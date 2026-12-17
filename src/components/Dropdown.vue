@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { prefs as appearance, uiText } from "@/locale/render";
 import { ref, computed, nextTick, onBeforeUnmount, onMounted, useId } from 'vue';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
@@ -108,7 +109,7 @@ function measureOptionText(text: string, fontSize: number, fontWeight: number): 
 }
 
 function getMenuWidth(triggerWidth: number, scale: number): number {
-  const optionFont = 14 * scale;
+  const optionFont = 14 * scale * appearance.size / 100;
   const menuPadding = 5 * scale;
   const optionPadding = 12 * scale;
   const optionGap = 8 * scale;
@@ -119,9 +120,9 @@ function getMenuWidth(triggerWidth: number, scale: number): number {
 
   for (const option of props.options) {
     const selected = option.value === props.modelValue;
-    let width = measureOptionText(option.label, optionFont, selected ? 600 : 400);
+    let width = measureOptionText(uiText(option.label), optionFont, selected ? 600 : 400);
     if (option.sub) {
-      width += subGap + measureOptionText(option.sub, optionFont, 400);
+      width += subGap + measureOptionText(uiText(option.sub), optionFont, 400);
     }
     // 每个选项统一预留勾选槽位，避免某一项被选中后文字列突然缩窄。
     width += optionGap + checkSize;
@@ -235,7 +236,7 @@ function computePosition() {
   menuStyle.value = {
     ...placement.style,
     '--dd-accent': colorVar(),
-    '--dd-popup-font-size': `${14 * scale}px`,
+    '--dd-popup-font-size': `${14 * scale * appearance.size / 100}px`,
     '--dd-popup-menu-padding': `${5 * scale}px`,
     '--dd-popup-menu-gap': `${2 * scale}px`,
     '--dd-popup-menu-radius': `${10 * scale}px`,

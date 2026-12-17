@@ -17,11 +17,16 @@ constexpr Model identify(std::string_view manufacturer, std::string_view board,
     return b == Model::Unknown ? s : b;
 }
 constexpr bool supported(Model m) noexcept { return m == Model::Lcd || m == Model::Oled; }
+// Physical Neptune only. This never authorizes a virtual target as input.
+constexpr bool nativeSixAxis(Model m) noexcept { return supported(m); }
+inline constexpr char motionProvider[] = "neptune-hid";
+// Bit order of the session evidence mask, independent of XInput button indices.
+inline constexpr const char* nativeButtonNames[] = {"Steam","QAM","L5","R5","L4","R4"};
 constexpr const char* label(Model m) noexcept {
     return m == Model::Lcd ? "Steam Deck LCD" : m == Model::Oled ? "Steam Deck OLED" : "";
 }
 
-// HC Devices/Valve/SteamDeck.cs cTDP. This is a scheduling domain, not a
+// Windows Deck uses 4..16 W by request. This is a scheduling domain, not a
 // detected firmware maximum or a substitute for the helper's CPU dispatch.
-inline constexpr int minimumWatts = 4, maximumWatts = 15;
+inline constexpr int minimumWatts = 4, maximumWatts = 16;
 } // namespace ymcc::capabilities::deck

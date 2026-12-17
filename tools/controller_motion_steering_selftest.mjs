@@ -3,24 +3,36 @@ import fs from 'node:fs';import path from 'node:path';import crypto from 'node:c
 import {spawnSync} from 'node:child_process';import {fileURLToPath} from 'node:url';
 import {sha,acquireOracle,freezeNative,method} from './fixtures/controller_motion_steering/extract_source.mjs';
 const runner=fileURLToPath(import.meta.url),repo=path.resolve(path.dirname(runner),'..'),workspace=path.resolve(repo,'../../..');
-const root=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/LegionRuntime/Steering');
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const options={};for(let i=2;i<process.argv.length;++i){const a=process.argv[i];assert(['--out','--vcvars','--manifest'].includes(a)&&process.argv[i+1],a);options[a.slice(2)]=process.argv[++i];}
-const out=path.resolve(options.out||path.join(root,new Date().toISOString().replace(/[:.]/g,'-')+'-'+crypto.randomBytes(3).toString('hex')));
-assert.equal(path.dirname(out).toLowerCase(),root.toLowerCase());fs.mkdirSync(root,{recursive:true});assert.equal(fs.realpathSync(root).toLowerCase(),path.resolve(root).toLowerCase());fs.mkdirSync(out);
+await withMotionOutput(workspace,options.out,async (out,retained)=>{
 const rel=p=>path.relative(out,p).replaceAll('\\','/');const json=(p,v)=>fs.writeFileSync(path.join(out,p),JSON.stringify(v,null,2)+'\n');
 const load=p=>JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));
 const walk=d=>fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name)).flatMap(e=>e.isDirectory()?walk(path.join(d,e.name)):e.isFile()?[path.join(d,e.name)]:[]);
 const receipt={schema:1,status:'running',startedAt:new Date().toISOString(),scope:'Isolated fixed-source HC steering decision/plane/local oracle vs exact native functions and frame snippets',actualHardware:false,actualPbt:false,wholeOnGamepadExecuted:false,fullHcActionCurveParity:false,inputs:[],oracleBuilds:[],configurations:[],mutations:[]};
 const save=()=>json('summary.json',receipt);save();
 const run=(exe,args,log,cwd=out,env=process.env)=>{const r=spawnSync(exe,args,{cwd,env,windowsHide:true,encoding:'utf8',timeout:60000,maxBuffer:24*1024*1024});fs.mkdirSync(path.dirname(path.join(out,log)),{recursive:true});fs.writeFileSync(path.join(out,log),(r.stdout||'')+(r.stderr||''));if(r.error)throw r.error;assert.equal(r.signal,null,log);return r;};
-const ok=(r,label)=>{assert.equal(r.status,0,label+'; evidence '+out);return r.stdout;};
+const ok=(r,label)=>{assert.equal(r.status,0,label+(retained?' evidence '+out:'')+' '+((r.stdout||'')+(r.stderr||'')).replace(/^Note: including file:.*$/gm,'').trim().slice(0,1400));return r.stdout;};
 const once=(s,a,b)=>{assert.equal(s.split(a).length-1,1,'Missing/ambiguous mutation anchor: '+a);return s.replace(a,b);};
 try{
   const fixture=path.join(repo,'tools/fixtures/controller_motion_steering');
   for(const p of [runner,...walk(fixture),path.join(repo,'deps/json/json.hpp')]){const bytes=fs.readFileSync(p),frozen=path.join(out,'source',path.relative(repo,p));fs.mkdirSync(path.dirname(frozen),{recursive:true});fs.writeFileSync(frozen,bytes);receipt.inputs.push({path:path.relative(repo,p).replaceAll('\\','/'),snapshot:rel(frozen),bytes:bytes.length,sha256:sha(bytes)});}
   const frozenFixture=path.join(out,'source/tools/fixtures/controller_motion_steering');
-  const manifestPath=path.resolve(options.manifest||path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/LegionFamilies/AUTO-STEERING-OPEN.json'));
-  const manifestBytes=fs.readFileSync(manifestPath),manifest=load(manifestPath);fs.writeFileSync(path.join(out,'AUTO-STEERING-OPEN.json'),manifestBytes);
+  const refDir=path.join(repo,'tools/fixtures/controller_motion_calibration/reference');
+  const treeBytes=fs.readFileSync(path.join(refDir,'historical-tree.json')),primary=load(path.join(refDir,'PRIMARY-SOURCE.json'));
+  assert.equal(sha(treeBytes),primary.fixedTreeSha256);
+  const tree=JSON.parse(treeBytes);
+  assert.equal(tree.sha,'06c0b9544db2b1f39abf9cd3796225ccfb096103');assert.equal(tree.truncated,false);
+  const fixedTreeBlob=tree.tree.find(e=>e.path==='HandheldCompanion/Managers/MotionManager.cs').sha;
+  const manifestPath=options.manifest?path.resolve(options.manifest):path.join(out,'AUTO-STEERING-OPEN.json');
+  const manifest=options.manifest?load(manifestPath):{
+    referencePath:path.join(repo,'deps/handheldcompanion-runtime/source/Managers/MotionManager.cs'),
+    sha256:'19a9c645351dc74b5a0e2a74d99c3ad95f105cf85edf173c8af8531713f6fc7e',
+    fixedTreeBlob,gitBlob:fixedTreeBlob,hcCommit:tree.sha,derivedFrom:primary.fixedTreeSha256
+  };
+  assert.equal(manifest.fixedTreeBlob,fixedTreeBlob);assert.equal(manifest.hcCommit,tree.sha);
+  const manifestBytes=options.manifest?fs.readFileSync(manifestPath):Buffer.from(JSON.stringify(manifest));
+  fs.writeFileSync(path.join(out,'AUTO-STEERING-OPEN.json'),manifestBytes,{flag:'wx'});
   const reference=acquireOracle(manifest.referencePath,manifest,out);
   receipt.oracleSource={...reference,fragments:reference.fragments.map(({code,...e})=>e),manifestPath,manifestSha256:sha(manifestBytes)};
   json('oracle-source-bindings.json',receipt.oracleSource);
@@ -31,8 +43,9 @@ try{
   for(const pin of spec.pinnedDecisions)add(pin.source,pin.axis,pin.gravity,pin.am,1);
   const inputs=path.join(out,'oracle-input.tsv');fs.writeFileSync(inputs,cases.map(c=>[c.id,c.source,c.axis,...c.gravity,c.am,c.gm,...c.gyro].join('\t')).join('\n')+'\n');
   receipt.corpus={rows:cases.length,source:'independent cases.json cartesian inputs plus manual pins',sha256:sha(fs.readFileSync(inputs)),manualPins:spec.pinnedDecisions.length};
-  const sdk=ok(run('dotnet',['--version'],'dotnet-version.log'),'dotnet').trim(),major=Number(sdk.split('.')[0]);assert(major>=8);
-  const dotnetEnv={...process.env,DOTNET_CLI_HOME:path.join(out,'dotnet-home'),DOTNET_NOLOGO:'1',DOTNET_SKIP_FIRST_TIME_EXPERIENCE:'1',DOTNET_CLI_TELEMETRY_OPTOUT:'1',NUGET_PACKAGES:path.join(out,'nuget-packages')};
+  const dotnet=path.join(workspace,'Environment/Toolchains/dotnet-sdk/10.0.400/dotnet.exe');
+  const dotnetEnv={...process.env,DOTNET_CLI_HOME:path.join(out,'dotnet-home'),DOTNET_NOLOGO:'1',DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE:'true',MSBUILDDISABLENODEREUSE:'1',DOTNET_SKIP_FIRST_TIME_EXPERIENCE:'1',DOTNET_CLI_TELEMETRY_OPTOUT:'1',NUGET_PACKAGES:path.join(out,'nuget-packages')};
+  const sdk=ok(run(dotnet,['--version'],'dotnet-version.log',out,dotnetEnv),'dotnet').trim(),major=Number(sdk.split('.')[0]);assert(major>=8);
   const dir=path.join(out,'oracle');fs.mkdirSync(dir);const sources=[path.join(frozenFixture,'Oracle.cs'),path.join(out,'HC-exact.generated.cs')];
   const project=path.join(dir,'Oracle.csproj'),xml=s=>s.replaceAll('&','&amp;').replaceAll('"','&quot;');
   fs.writeFileSync(path.join(dir,'NuGet.Config'),'<configuration><packageSources><clear /></packageSources></configuration>\n');
@@ -44,8 +57,8 @@ try{
   let expected;
   for(const configuration of ['Release','Checked']){
     const output=path.join(dir,configuration),args=['build',project,'--configuration',configuration,'--output',output,'--configfile',path.join(dir,'NuGet.Config'),'--nologo','-p:UseSharedCompilation=false','-p:CheckForOverflowUnderflow=true','-p:ImportDirectoryBuildProps=false','-p:ImportDirectoryBuildTargets=false',`-p:Optimize=${configuration==='Release'}`];
-    ok(run('dotnet',args,`oracle/${configuration}-build.log`,dir,dotnetEnv),'C# '+configuration);
-    const values=JSON.parse(ok(run('dotnet',[path.join(output,'Oracle.dll'),inputs],`oracle/${configuration}-results.json`,dir,dotnetEnv),'C# oracle '+configuration));
+    ok(run(dotnet,args,`oracle/${configuration}-build.log`,dir,dotnetEnv),'C# '+configuration);
+    const values=JSON.parse(ok(run(dotnet,[path.join(output,'Oracle.dll'),inputs],`oracle/${configuration}-results.json`,dir,dotnetEnv),'C# oracle '+configuration));
     if(expected)assert.deepEqual(values,expected,'C# configs disagree');expected=values;
     const actual=fs.readFileSync(path.join(dir,`actual-inputs-${configuration}.txt`),'utf8').replace(/^\uFEFF/,'').trim().split(/\r?\n/);
     for(const s of sources)assert(actual.includes(s));assert(actual.every(s=>s.toLowerCase().startsWith((out+path.sep).toLowerCase())));
@@ -58,7 +71,7 @@ try{
   receipt.expected={sha256:sha(fs.readFileSync(expectedFile)),origin:'Exact fixed-source C# output; Release and Checked identical'};
   let vcvars=options.vcvars;
   if(!vcvars){const vswhere=path.join(process.env['ProgramFiles(x86)']||'C:/Program Files (x86)','Microsoft Visual Studio/Installer/vswhere.exe');const install=ok(run(vswhere,['-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath'],'toolchain-discovery.log'),'MSVC discovery').trim();assert(install&&!/[\r\n]/.test(install));vcvars=path.join(install,'VC/Auxiliary/Build/vcvars64.bat');}
-  assert(fs.existsSync(vcvars)&&!/[\r\n"%&|<>^!]/.test(vcvars));const setup=path.join(out,'compiler-environment.cmd');assert(!/[\r\n"%&|<>^!]/.test(setup));fs.writeFileSync(setup,`@echo off\r\ncall "${vcvars}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\nset\r\n`);
+  assert(fs.existsSync(vcvars)&&!/[\r\n"%&|<>^!]/.test(vcvars));const setup=path.join(out,'compiler-environment.cmd');assert(!/[\r\n"%&|<>^!]/.test(setup));fs.writeFileSync(setup,calibrationToolchainPreamble(vcvars)+'set\r\n');
   const setupResult=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',setup],{encoding:'utf8',windowsHide:true,timeout:30000});if(setupResult.error)throw setupResult.error;assert.equal(setupResult.status,0);
   const env={...process.env};for(const line of setupResult.stdout.split(/\r?\n/)){const at=line.indexOf('=');if(at<=0)continue;const key=line.slice(0,at),old=Object.keys(env).find(k=>k.toLowerCase()===key.toLowerCase());env[old||key]=line.slice(at+1);}for(const k of Object.keys(env))if(['cl','_cl_','link','_link_'].includes(k.toLowerCase()))delete env[k];
   const compiler=path.join(env.VCToolsInstallDir,'bin/Hostx64/x64/cl.exe');receipt.compiler={compiler,sha256:sha(fs.readFileSync(compiler)),vcvars,vcToolsVersion:env.VCToolsVersion,windowsSdkVersion:env.WindowsSDKVersion};
@@ -97,5 +110,6 @@ try{
     `One decision per frame and same decision for diagnostics/default plane/contribution are source-anchored. Neutral position LocalSpace profile controls aim/trigger/curve/velocity behavior; the proof does not cover all HC actions/curves. Provider admission is controlled; there is no full onGamepad, raw reader, PBT/OS sleep, hardware, Host/Steam runtime or deployment acceptance.\n\n`+
     `Current methods/fragments/anchor/owned inputs and fixed HC source are stable. Current main SHA256 ${receipt.stability.currentMainSha256}; whole-main stable ${receipt.stability.wholeMainStable}. See native-bindings.json, oracle-source-bindings.json and summary.json for exact scopes and hashes.\n`);
   json('FILES.json',{note:'Self inventory excluded',files:walk(out).filter(p=>path.basename(p)!=='FILES.json').map(p=>({path:rel(p),bytes:fs.statSync(p).size,sha256:sha(fs.readFileSync(p))}))});
-  console.log(JSON.stringify({status:receipt.status,evidence:out,configurations:receipt.configurations.map(({configuration,rows,checks,failures})=>({configuration,rows,checks,failures})),stability:receipt.stability},null,2));
-}catch(e){receipt.status='failed';receipt.error=e.stack||String(e);receipt.finishedAt=new Date().toISOString();save();console.error(receipt.error);console.error('Evidence: '+out);process.exitCode=1;}
+  console.log(JSON.stringify({status:receipt.status,evidence:retained?out:null,configurations:receipt.configurations.map(({configuration,rows,checks,failures})=>({configuration,rows,checks,failures})),stability:receipt.stability},null,2));
+}catch(e){receipt.status='failed';receipt.error=e.stack||String(e);receipt.finishedAt=new Date().toISOString();save();console.error(receipt.error);if(retained)console.error('Evidence: '+out);process.exitCode=1;}
+});

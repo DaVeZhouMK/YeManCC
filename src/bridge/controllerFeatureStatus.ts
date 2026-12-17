@@ -24,6 +24,7 @@ export interface OemInputUsage extends OemKeysSnapshot {
   runtime: {
     keyboardActive: boolean; rawKeyboardActive: boolean;
     msiWmiState: number; msiWmiCurrent: boolean;
+    deckButtons?: { current: boolean; pressed: string[] };
     nativeRearAutomaticMapping: 'held' | 'experimental' | 'not-applicable' | 'unknown';
   };
   officialFrontend: { requested: boolean; applied: boolean; pending: boolean; failed: boolean };
@@ -36,10 +37,18 @@ export function normalizeOemInputUsage(raw: unknown): OemInputUsage | null {
   if (value.schemaVersion !== 1 || typeof value.deviceClass !== 'string') return null;
   const r = value.runtime && typeof value.runtime === 'object' ? value.runtime as Record<string, unknown> : {};
   const f = value.officialFrontend && typeof value.officialFrontend === 'object' ? value.officialFrontend as Record<string, unknown> : {};
+  const deck = r.nativeButtons as {source?: unknown; current?: unknown; buttons?: unknown} | undefined;
+  const rows = Array.isArray(deck?.buttons) ? deck.buttons : [];
+  const names = ['Steam', 'QAM', 'L4', 'R4', 'L5', 'R5'];
+  const deckButtons = value.familyId === 'valve-steam-deck' && value.deviceClass === 'HandheldCompanion.Devices.SteamDeck' &&
+    deck?.source === 'neptune-hid' && typeof deck.current === 'boolean' && rows.length === names.length &&
+    names.every(name => rows.some(row => row?.name === name && row.captureImplemented === true && typeof row.pressedThisSession === 'boolean'))
+    ? { current: deck.current, pressed: rows.filter(row => row.pressedThisSession).map(row => row.name) } : undefined;
   const requested = f.shortcutOwnerActive === true || f.effective === true;
   return {
     ...normalizeOemKeysSnapshot(value), deviceClass: value.deviceClass,
     runtime: {
+      ...(deckButtons ? {deckButtons} : {}),
       keyboardActive: r.keyboardActive === true, rawKeyboardActive: r.rawKeyboardActive === true,
       msiWmiState: Number.isInteger(r.msiWmiState) ? Number(r.msiWmiState) : 0,
       msiWmiCurrent: r.msiWmiCurrent === true,
@@ -69,6 +78,7 @@ export interface ControllerFeatureContext {
   usage?: OemInputUsage | null;
   virtualEnabled: boolean; persona: string; gyroEnabled: boolean; gyroSupported: boolean;
   physicalGyroSupported?: boolean | null;
+  deckMotionCurrent?: boolean | null;
   observedKeys?: readonly string[];
 }
 function frontendDetail(usage: OemInputUsage): string {
@@ -82,6 +92,16 @@ function keysStatus(id: 'back' | 'dedicated', context: ControllerFeatureContext)
   const name = id === 'back' ? '背部按键' : '专用按键';
   const base = { id, name, tone: 'pending' as const, value: '待确认', hint: '尚未取得机型信息', detail: '尚未取得能力总库和当前采集路线回执；这不等于硬件没有此功能。' };
   const usage = context.usage;
+  const deck = usage?.runtime.deckButtons;
+  if (deck) {
+    const names = id === 'back' ? ['L4', 'R4', 'L5', 'R5'] : ['Steam', 'QAM'];
+    const pressed = names.filter(key => deck.pressed.includes(key));
+    return { ...base, tone: deck.current && pressed.length ? 'on' : 'pending',
+      value: !deck.current ? '等待输入' : pressed.length ? '已收到 ' + pressed.length + '/' + names.length : '待按键确认',
+      hint: deck.current ? 'Neptune 原生采集已接入' : '查询时没有新鲜报告',
+      detail: '原生按键：' + names.join('、') + '。本次运行已收到：' + (pressed.join('、') || '暂无') +
+        '。按键信号仅说明设备上报，快捷动作和游戏响应需另行确认。' };
+  }
   if (!usage || !usage.supported) return base;
   const keys = usage.keys.filter(key => (key.backIndex !== null) === (id === 'back'));
   if (!keys.length) return { ...base, tone: 'off', value: '无适配', hint: '本机总库未登记', detail: '当前机型总库没有登记这类按键，不能据此断言硬件不存在。' };
@@ -130,7 +150,14 @@ function keysStatus(id: 'back' | 'dedicated', context: ControllerFeatureContext)
 export function controllerFeatureStatuses(context: ControllerFeatureContext): ControllerFeatureStatus[] {
   const gyro: ControllerFeatureStatus = { id: 'gyro', name: '陀螺仪', value: '需虚拟手柄', hint: '本机模式未接入', tone: 'warning',
     detail: '本机手柄模式暂未接入体感，需要开启虚拟手柄后使用体感功能。' };
-  if (context.virtualEnabled) {
+  if (context.usage?.deviceClass === 'HandheldCompanion.Devices.SteamDeck' || typeof context.deckMotionCurrent === 'boolean') {
+    const live = context.deckMotionCurrent === true;
+    gyro.value = '内置陀螺仪';
+    gyro.tone = live ? 'on' : 'pending';
+    gyro.hint = live ? '当前有读数' : '等待读数';
+    gyro.detail = 'Steam Deck 内置陀螺仪可独立工作，关闭虚拟手柄后仍可使用。' +
+      (live ? 'YMCC 已收到体感数据。' : 'YMCC 正在等待新的体感数据。');
+  } else if (context.virtualEnabled) {
     gyro.value = context.gyroEnabled ? (context.physicalGyroSupported === true ? '已识别体感源' : '等待输入') : '未开启';
     gyro.hint = context.gyroEnabled ? '沿用现有虚拟体感' : '可在体感设置开启';
     gyro.tone = context.gyroEnabled && context.physicalGyroSupported === true ? 'on' : 'pending';

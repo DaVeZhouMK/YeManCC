@@ -85,6 +85,34 @@ if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT
   for(const [key,value] of saved)if(value===undefined)delete process.env[key];else process.env[key]=value;
  }
 });
+if(!filterSpecified&&process.platform==='win32')nodeTest('scratch profile admission reserves the complete selected entry budget',()=>{
+ const script=String.raw`
+  $ErrorActionPreference='Stop'
+  . ./tools/ymcc_sim/optimization/fixture-storage.ps1
+  $limits=Get-FixtureStoragePolicy
+  function Get-FixtureStoragePolicy { $limits }
+  function Measure-FixtureTree {param($Path,$MaxEntries,[switch]$Details)
+   [pscustomobject]@{entries=$simEntries;bytes=$simBytes;truncated=$false}
+  }
+  foreach($case in @(@('boot',512),@('committed-delivery',256),@('browser',2048),@('monitor-native',128),@('hud-module',8),@('standalone-output',4096),@('native-scratch',2048),@('plan',128),@('snapshot',2),@('default',10000))){
+   $simEntries=$limits.maxEntries-$case[1]-3
+   $simBytes=0L
+   $fit=Get-FixtureStorageStatus -ScratchProfile $case[0]
+   if(!$fit.canReserveRun -or $fit.policy.runEntries -ne $case[1] -or $limits.runEntries -ne 10000){throw 'exact entry boundary'}
+   $simEntries++
+   if((Get-FixtureStorageStatus -ScratchProfile $case[0]).blockedBy -ne 'TOTAL_ENTRIES'){throw 'entry overflow'}
+   $simEntries=0
+   $expectedBytes=if($case[0] -eq 'snapshot'){16MB}elseif($case[0] -eq 'monitor-native'){128MB}elseif($case[0] -eq 'hud-module'){24MB}elseif($case[0] -eq 'native-scratch'){512MB}elseif($case[0] -eq 'plan'){64MB}else{$limits.runBytes}
+   if($fit.policy.runBytes -ne $expectedBytes){throw 'wrong byte reservation'}
+   $simBytes=$limits.maxBytes-$expectedBytes+1
+   if((Get-FixtureStorageStatus -ScratchProfile $case[0]).blockedBy -ne 'TOTAL_BYTES'){throw 'byte overflow'}
+  }
+ `;
+ const result=childProcess.spawnSync('G:/YeManCC-Work/Environment/Toolchains/PowerShell/7.4.6/pwsh.exe',
+  ['-NoProfile','-NonInteractive','-Command',script],{cwd:repo,encoding:'utf8',windowsHide:true,timeout:15000,
+   env:{...process.env,PSModuleAnalysisCachePath:'NUL',POWERSHELL_TELEMETRY_OPTOUT:'1'}});
+ assert.equal(result.status,0,result.stderr);
+});
 if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT)nodeTest('managed fixture storage rejects overflow, redirection and reuse without touching history',()=>{
  const scratch=createFixtureCaseScratch();
  try{
@@ -107,6 +135,8 @@ if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT
    $runDir=Join-Path $limits.root 'Runs\new'
    $bytes=Join-Path $runDir 'raw'
    $empty=Get-FixtureStorageStatus -Details
+   Need ($empty.capacity.smallRuns.plan.entryLimit -eq 4 -and $empty.capacity.smallRuns.snapshot.entryLimit -eq 2) 'small run summary did not respect policy'
+   Need ($empty.capacity.smallRuns.plan.entryMargin -eq 9 -and $empty.capacity.smallRuns.browser.entryMargin -eq 8) 'wrong lock reservation'
    Need ($empty.canReserveRun -and $empty.canStartWriter -and !(Test-Path $limits.root)) 'empty writer status or unexpected files'
    Need ($empty.writerMutex -eq 'absent' -and $empty.standaloneWriter -eq 'absent' -and !$empty.usage.largestFiles.Count) 'unexpected idle state'
    $absent=Get-FixtureNativeToolchain $env:TEMP
@@ -132,7 +162,8 @@ if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT
    $marker=Join-Path $limits.root '.monitor-writer.lock'
    [IO.File]::WriteAllText($marker,'do not replace')
    try{
-    $busy=Get-FixtureStorageStatus -CheckWriters
+    $busy=Get-FixtureStorageStatus -Details
+    Need ($busy.capacity.smallRuns.plan.blockedBy -eq 'BUSY') 'small plan ignored standalone marker'
     Need ($busy.standaloneWriter -eq 'present' -and $busy.canReserveRun -and !$busy.canStartWriter) 'marker not visible'
     Reject {Invoke-FixtureStorageRun $runDir {throw 'ran'}} 'FIXTURE_STORAGE_BUSY'
     Need (!(Test-Path $runDir) -and [IO.File]::ReadAllText($marker) -eq 'do not replace') 'pre-existing lock or output changed'
@@ -147,15 +178,27 @@ if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT
    Need ((Get-FixtureScratchParent) -eq $runDir) 'nested scratch left run'
    Remove-Item Env:YMCC_SIM_MANAGED_RUN
    Need ((Get-FixtureStorageStatus).canReserveRun) 'exact limit rejected'
+   Assert-FixtureRunBudget $runDir -SourceSnapshot
+   Assert-FixtureRunBudget $runDir -PlanOnly
+   Reject {Assert-FixtureRunBudget $runDir -SourceSnapshot -PlanOnly} 'PROFILE_CONFLICT'
+   Reject {Invoke-FixtureStorageRun (Join-Path $limits.root 'Runs\Snapshot-Conflict') {throw 'ran'} -SourceSnapshot -PlanOnly} 'PROFILE_CONFLICT'
+   $second=Join-Path $runDir 'second'
+   [IO.File]::WriteAllText($second,'')
+   try{Reject {Assert-FixtureRunBudget $runDir -SourceSnapshot} 'RUN_ENTRIES'}
+   finally{[IO.File]::Delete($second)}
+   Need ($limits.runEntries -eq 4 -and $limits.runBytes -eq 16) 'snapshot changed default policy'
    Reject {Invoke-FixtureStorageRun $runDir {throw 'ran'}} 'exists'
    [IO.File]::AppendAllText($bytes,'x')
    Reject {Assert-FixtureRunBudget $runDir} 'RUN_BYTES'
+   Reject {Assert-FixtureRunBudget $runDir -SourceSnapshot} 'RUN_BYTES'
+   Reject {Assert-FixtureRunBudget $runDir -PlanOnly} 'RUN_BYTES'
    Reject {Invoke-FixtureStorageRun (Join-Path $limits.root 'Runs\blocked') {throw 'ran'}} 'TOTAL_BYTES'
    Need ((Get-Item $bytes).Length -eq 17) 'history changed'
    $limits.maxBytes=100
    $limits.runBytes=32
    foreach($n in 1..3){[IO.File]::WriteAllText((Join-Path $runDir $n),'')}
    Reject {Assert-FixtureRunBudget $runDir} 'RUN_ENTRIES'
+   Reject {Assert-FixtureRunBudget $runDir -PlanOnly} 'RUN_ENTRIES'
    $limits.maxEntries=8
    Need ((Get-FixtureStorageStatus).blockedBy -eq 'TOTAL_ENTRIES') 'entry admission'
    $limits.maxEntries=32
@@ -233,6 +276,18 @@ if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT
    Need (($groups.bytes -join ',') -eq '51,42' -and $groups[0].files -eq 2) 'case folding and descending same-name totals'
    Need (!(Measure-FixtureTree $limits.root 64).PSObject.Properties['repeatedTempNames']) 'name grouping leaked into polling'
    Reject {Invoke-FixtureStorageRun (Join-Path $limits.root 'outside') {throw 'ran'}} 'INVALID_RUN'
+   $limits.maxEntries=260
+   $limits.maxBytes=1MB
+   $store=[IO.Directory]::CreateDirectory((Join-Path $temp 'browser-failures'))
+   [IO.File]::WriteAllBytes((Join-Path $store.FullName (('A'*64)+'.zip')),[byte[]]::new(17))
+   foreach($i in 1..62){[void][IO.Directory]::CreateDirectory((Join-Path $temp ('boot-file-ui-'+$i.ToString('D6'))))}
+   $snapshot=Get-FixtureStorageStatus -Details
+   Need ($snapshot.usage.browserRetention.bytes -eq 17 -and $snapshot.usage.browserRetention.archives -eq 1) 'browser archive accounting'
+   Need ($snapshot.capacity.smallRuns.browser.remainingFailureSlots -eq 1 -and !$snapshot.capacity.smallRuns.browser.blockedBy) 'browser final slot'
+   [IO.File]::WriteAllBytes((Join-Path $store.FullName (('B'*64)+'.zip')),[byte[]]::new(18))
+   $snapshot=Get-FixtureStorageStatus -Details
+   Need ($snapshot.capacity.smallRuns.browser.remainingFailureSlots -eq 0 -and $snapshot.capacity.smallRuns.browser.blockedBy -eq 'BROWSER_FAILURE_RUN_LIMIT') 'combined browser retention limit'
+   Need (!$snapshot.capacity.smallRuns.boot.blockedBy -and $snapshot.usage.browserRetention.legacyRoots -eq 62) 'browser limit leaked to boot'
    `;
   const env={...process.env,TEMP:scratch.root,TMP:scratch.root,TMPDIR:scratch.root,PSModuleAnalysisCachePath:'NUL'};
   const probe=childProcess.spawnSync('pwsh.exe',['-NoProfile','-NonInteractive','-Command',script],{cwd:repo,env,encoding:'utf8',windowsHide:true,timeout:15000});

@@ -116,6 +116,7 @@ async function onUpdatePredownloadChange(enabled:boolean,accepted:()=>void){
 }
 const backgroundFileLabel=ref('未选择背景文件'),backgroundPreviewUrl=ref('');
 
+import { prefs } from '../locale/render';
 const theme = ref<ThemeName>(getTheme());
 const bgEnabled = ref(false);
 const bgBusy = ref(false);
@@ -1488,12 +1489,16 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
 <template>
 <IntegratedPage title="设置" hide-heading><div class="page modern-settings-page settings-console-page settings-density-preview"><div v-if="errMsg" class="err-bar page-error" role="alert">{{errMsg}}</div>
 <SettingsSections :sections="settingsSections" :initial-section="settingsRoute.query.section === 'device' ? 'device' : undefined" label="设置" class="settings-layout settings-layout-b settings-console" @section-change="settingsSection = $event">
-<template #appearance="{ active }"><div class="appearance-flow"><div class="setting-position">
-
- <section class="card window-position-settings"><h3 class="card-title"><InlineIcon name="target" />窗口位置</h3><div class="window-placement-options" role="group" aria-label="窗口位置"><button type="button" :class="{active:windowPlacement==='left'}" :aria-pressed="windowPlacement==='left'" :disabled="windowPlacementBusy" data-key-feedback-own-cue @click="onWindowPlacementChange($event,'left')">左侧</button><button type="button" :class="{active:windowPlacement==='right'}" :aria-pressed="windowPlacement==='right'" :disabled="windowPlacementBusy" data-key-feedback-own-cue @click="onWindowPlacementChange($event,'right')">右侧</button></div><Toggle :model-value="floatingSummonEnabled" label="悬浮呼出" description="使用原呼出键；关闭后，下次呼出使用独立窗口。" color="accent" :disabled="floatingSummonBusy" data-floating-summon-toggle :commit="onFloatingSummonChange" /></section></div>
- <div class="setting-color"><section class="card interface-color-settings">
-      <h3 class="card-title"><InlineIcon name="star" /> 界面颜色</h3>
-      <SegButton
+<template #appearance="{ active }"><div class="appearance-flow"><div class="type-card">
+<h3 class="card-title"><b>Aa</b>字体与语言</h3>
+<div class="type-row"><strong>字体大小</strong><SegButton full v-model="prefs.size" :options="[{value:100,label:'标准'},{value:110,label:'大'},{value:120,label:'特大'}]"/></div>
+<div class="type-row"><strong>界面字体</strong><SegButton full v-model="prefs.font" :options="[{value:0,label:'默认'},{value:1,label:'等线'},{value:2,label:'宋体'}]"/></div>
+<div class="type-row"><strong>界面语言</strong><SegButton full v-model="prefs.lang" :options="[{value:'zh-CN',lang:'zh-CN',label:'简体中文'},{value:'en',lang:'en',label:'English'}]"/></div>
+</div>
+<div class="type-card">
+<h3 class="card-title"><InlineIcon name="target"/>窗口与配色</h3>
+<div class="type-row"><strong>窗口位置</strong><div class="window-placement-options" role="group" aria-label="窗口位置"><button type="button" :class="{active:windowPlacement==='left'}" :aria-pressed="windowPlacement==='left'" :disabled="windowPlacementBusy" data-key-feedback-own-cue @click="onWindowPlacementChange($event,'left')">左侧</button><button type="button" :class="{active:windowPlacement==='right'}" :aria-pressed="windowPlacement==='right'" :disabled="windowPlacementBusy" data-key-feedback-own-cue @click="onWindowPlacementChange($event,'right')">右侧</button></div></div>
+<div class="type-row"><strong>界面颜色</strong><SegButton
         :model-value="theme"
         :options="[
           { value: 'blue-black', label: '蓝黑' },
@@ -1504,8 +1509,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
         full
         :disabled="themeSaving"
         :commit="onThemeChange"
-      />
-    </section></div>
+      /></div><Toggle :model-value="floatingSummonEnabled" label="悬浮呼出" description="关闭后使用独立窗口" color="accent" :disabled="floatingSummonBusy" data-floating-summon-toggle :commit="onFloatingSummonChange" /></div>
  <div class="setting-wallpaper"><section class="card background-settings-card" aria-label="动态壁纸">
  <h3 class="card-title"><InlineIcon name="monitor" />动态壁纸</h3>
  <div class="wallpaper-editor-layout">
@@ -2464,4 +2468,15 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
 .modern-settings-page.settings-density-preview .settings-layout .interface-color-settings .seg { min-height:36px; height:36px; flex-shrink:0; }
 
 .modern-settings-page.settings-density-preview .settings-layout .interface-color-settings .seg-btn { height:36px!important; min-height:36px!important; max-height:36px; box-sizing:border-box; flex-shrink:0; }
+</style>
+
+<style>
+.appearance-flow>.type-card{grid-column:1/-1;display:grid;gap:10px}
+.appearance-flow>.type-card>.card-title{margin:0!important;display:flex;align-items:center;gap:8px}
+.type-card b{color:var(--accent);font:700 16px Georgia}
+.type-row{display:grid;grid-template-columns:30% minmax(0,1fr);align-items:center;gap:6px}
+.type-row strong{font-size:14px;font-weight:600}
+body .app-root .appearance-flow .type-row :is(.seg-btn,button){height:36px;min-width:0;padding:3px;font-size:14px}
+.type-row .seg{width:100%}
+.appearance-flow .type-row .seg.full .seg-btn{flex:1 1 auto;padding-inline:3px}
 </style>

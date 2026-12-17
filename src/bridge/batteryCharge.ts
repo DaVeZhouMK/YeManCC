@@ -43,7 +43,14 @@ export function batteryChargeOptions(state: BatteryChargeState): DropdownOption[
 export function batteryChargeStatus(state: BatteryChargeState): string {
   if (!state.supported && state.model && !state.batteryPresent) return '不支持（未检测到内置电池）';
   if (!state.supported && state.kind === 'unsupported' && state.model) return '此设备暂不支持充电上限';
+  if (!state.supported && state.family === 'Valve Steam Deck' && state.kind === 'firmware-percent') {
+    if (state.reason === 'Steam Deck 06 仅支持 Jupiter F7A0119/F7A0120') return state.reason;
+    if (/^Steam Deck 充电上限读数异常 \(0x[0-9A-F]{2}\)$/.test(state.reason)) return state.reason;
+    if (state.reason.startsWith('此 Steam Deck 板号或固件尚未适配')) return '当前板号或固件暂不支持充电上限';
+  }
   if (!state.ok || !state.supported) return state.verification === 'unconfirmed' ? '当前设置未确认' : '当前不可用';
+  if (state.family === 'Valve Steam Deck' && state.kind === 'firmware-percent' &&
+      state.currentLimit === null && state.verification === 'unknown') return '当前上限未知，可手动选择后应用';
   if (state.kind === 'software-bypass-threshold') return state.managed && state.verification === 'software-active'
     ? `当前目标：${state.requestedLimit}%` : '当前：100%';
   if (state.verification === 'acknowledged') return `当前设置：${state.requestedLimit}%（已接受）`;

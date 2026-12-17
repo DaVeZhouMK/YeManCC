@@ -1,7 +1,12 @@
 // Offline production recorder, file caps and export bounds. No app, games or hardware.
 import fs from 'node:fs';import path from 'node:path';import {spawnSync} from 'node:child_process';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_DETAIL_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-detail-bounds-20261016/tests');fs.mkdirSync(out,{recursive:true});
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
+const root=process.cwd();
+await withHwinfoFixtureOutput(process.env.YMCC_MONITOR_DETAIL_OUT,'detail-bounds',(out)=>{
+ if(fs.readdirSync(out).length||/[%"\r\n]/.test(out))throw Error('Fresh ordinary fixture output required');
+ const env=bootFixtureChildEnvironment(out);
 const native=String.raw`
 #include <windows.h>
 #include <future>
@@ -187,4 +192,5 @@ json result={{"ok",failures==0},{"cases",checks},{"failures",failures},{"hardwar
 `;
 fs.writeFileSync(out+'/detail-bounds.cpp',native);
 const cmd=calibrationToolchainPreamble("C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat")+`cl /nologo /std:c++20 /utf-8 /EHsc /W4 "${out}/detail-bounds.cpp" /I"${root}/native" /I"${root}/deps/json" /Fo"${out}/detail-bounds.obj" /Fe"${out}/detail-bounds.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/detail-bounds.exe" "${out}/fixtures"\r\nexit /b %errorlevel%\r\n`;fs.writeFileSync(out+'/build-detail-bounds.cmd',cmd);
-const run=spawnSync('cmd.exe',['/d','/c',out+'/build-detail-bounds.cmd'],{cwd:out,encoding:'utf8',timeout:45000,maxBuffer:3e6});fs.writeFileSync(out+'/DETAIL-BOUNDS-BUILD.log',(run.stdout||'')+(run.stderr||''));console.log(((run.stdout||'')+(run.stderr||'')).slice(-4000));if(run.status!==0){process.exitCode=2;}
+const run=spawnSync('cmd.exe',['/d','/c',out+'/build-detail-bounds.cmd'],{cwd:out,env,windowsHide:true,encoding:'utf8',timeout:45000,maxBuffer:3e6});fs.writeFileSync(out+'/DETAIL-BOUNDS-BUILD.log',(run.stdout||'')+(run.stderr||''));console.log(((run.stdout||'')+(run.stderr||'')).slice(-4000));if(run.status!==0){process.exitCode=2;}
+});

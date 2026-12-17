@@ -179,10 +179,12 @@ namespace YeMan.Setup {
    publicationLocks.Run(()=>{if(SafeFiles.HashOnce(change.Backup)!=change.OriginalSha256)throw new IOException("写入前备份校验失败："+change.Target);});
    if(observedDigest!=null&&observedDigest!=change.OriginalSha256)throw new IOException("备份期间检测到安装以外的改动，已保留："+change.Target);
   }
-  public void Put(string source, string target) {
+  public void Put(string source, string target, bool missingOnly=false) {
    SafeFiles.NoLinks(source); SafeFiles.NoLinks(target);
+   bool existed=File.Exists(target);
+   if(missingOnly&&existed)return;
    string sourceHash=SafeFiles.Hash(source);expected[Path.GetFullPath(target)]=sourceHash;
-   bool existed=File.Exists(target);string originalDigest=null;
+   string originalDigest=null;
    if(existed){publicationLocks.Run(()=>originalDigest=SafeFiles.HashOnce(target));if(sourceHash==originalDigest)return;}
    Directory.CreateDirectory(Path.GetDirectoryName(target));
    var c = new Change { Target = Path.GetFullPath(target), Existed = existed, Backup = NewBackupPath(), NewSha256 = sourceHash };

@@ -785,7 +785,7 @@ struct TouchHapticSuccessLogKey {
     unsigned backendMask=0,strengthMask=0;
     bool operator==(const TouchHapticSuccessLogKey&)const noexcept=default;
     static bool read(const SnapshotJson& row,TouchHapticSuccessLogKey& key) noexcept {
-        if(!row.is_object()||row.size()!=17)return false;
+        if(!row.is_object()||(row.size()!=17&&row.size()!=18))return false;
         const auto number=[](const SnapshotJson& object,const char* name,unsigned long long& out) noexcept {
             const auto v=object.find(name);if(v==object.end())return false;
             if(v->is_number_unsigned()){out=v->get<unsigned long long>();return true;}
@@ -795,7 +795,9 @@ struct TouchHapticSuccessLogKey {
         std::array<unsigned long long,10> counts{};
         static constexpr const char* names[]={"sent","dropped","failed","xinput","msi","minimal","medium","strong","outputBaselineAttempts","outputBaselineAccepted"};
         for(size_t i=0;i<counts.size();++i)if(!number(row,names[i],counts[i]))return false;
-        const auto sent=counts[0];if(!sent||counts[1]||counts[2]||counts[3]>sent||counts[4]!=sent-counts[3]||
+        unsigned long long neptune=0;
+        if(row.size()==18&&(!number(row,"neptune",neptune)||!neptune))return false;
+        const auto sent=counts[0];if(!sent||counts[1]||counts[2]||counts[3]>sent||neptune>sent-counts[3]||counts[4]!=sent-counts[3]-neptune||
             counts[5]>sent||counts[6]>sent-counts[5]||counts[7]!=sent-counts[5]-counts[6]||
             counts[8]>sent||counts[9]!=counts[8])return false;
         const auto flag=[](const SnapshotJson& object,const char* name) noexcept {
@@ -814,7 +816,7 @@ struct TouchHapticSuccessLogKey {
         size_t i=1;for(const char* name:{"minimal","medium","strong"})if(!number(*strengths,name,key.settings[i])||!key.settings[i]||key.settings[i++]>100)return false;
         const auto distance=row.find("distanceStep");if(distance==row.end()||!distance->is_number())return false;
         key.distanceStep=distance->get<double>();if(!std::isfinite(key.distanceStep)||key.distanceStep<=0||key.distanceStep>1)return false;
-        key.backendMask=(counts[3]?1u:0u)|(counts[4]?2u:0u);key.strengthMask=(counts[5]?1u:0u)|(counts[6]?2u:0u)|(counts[7]?4u:0u);
+        key.backendMask=(counts[3]?1u:0u)|(counts[4]?2u:0u)|(neptune?4u:0u);key.strengthMask=(counts[5]?1u:0u)|(counts[6]?2u:0u)|(counts[7]?4u:0u);
         return true;
     }
 };

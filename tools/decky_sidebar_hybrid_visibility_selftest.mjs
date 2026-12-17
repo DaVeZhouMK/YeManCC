@@ -35,11 +35,15 @@ check('uniform CPUs omit all three automatic core controls from the rendered pro
   assert(!hasLabel(nodes,'高功耗核心'));assert(!hasLabel(nodes,'低功耗核心'));
   assert.deepEqual(keys(v),['tdp','mode','bias','saving','hyperThreadMode']);
 });
-check('hybrid CPUs retain the paired choices, threshold slider and native horizontal focus group',()=>{
-  const v=view({hybrid:true}),nodes=render(v);assert(coreAuto.every(k=>keys(v).includes(k)));
-  const pair=nodes.find(n=>n.props['data-ymcc-performance-row']==='autoCore');assert(pair);
-  assert.equal(pair.type,'Focusable');assert.equal(pair.props.focusable,false);assert.equal(pair.props['flow-children'],'row');
-  assert(hasLabel(nodes,'高功耗核心'));assert(hasLabel(nodes,'低功耗核心'));
+check('auto core controls retain the owner high-core value but expose only the threshold and low selector',()=>{
+  const v=view({hybrid:true}),high=v.controls.find(c=>c.key==='coreHigh');
+  high.value=high.choices.at(-1).data;
+  const before=JSON.stringify(v),nodes=render(v);
+  assert(coreAuto.every(k=>keys(v).includes(k)));assert.equal(JSON.stringify(v),before);
+  assert(!hasLabel(nodes,'高功耗核心'));assert(hasLabel(nodes,'低功耗核心'));
+  assert(!nodes.some(n=>n.props['data-ymcc-performance-row']==='autoCore'));
+  const threshold=nodes.find(n=>n.type==='SliderField'&&n.props.label?.children?.[0]?.children?.[0]==='切换低功耗核心瓦数');
+  assert(threshold);assert.equal(threshold.props.value,v.controls.find(c=>c.key==='coreSplit').value);
 });
 check('uniform CPUs also omit the manual core selector and leave SMT in a full row',()=>{
   const nodes=render(view({mode:'manual'}));assert(!hasLabel(nodes,'大小核心'));assert(hasLabel(nodes,'超线程'));
@@ -47,11 +51,12 @@ check('uniform CPUs also omit the manual core selector and leave SMT in a full r
 });
 check('hybrid manual mode retains both core and SMT controls in the original native row',()=>{
   const nodes=render(view({mode:'manual',hybrid:true}));assert(hasLabel(nodes,'大小核心'));assert(hasLabel(nodes,'超线程'));
-  assert(nodes.some(n=>n.props['data-ymcc-performance-row']==='manualCore'&&n.props['flow-children']==='row'));
+  const pair=nodes.find(n=>n.props['data-ymcc-performance-row']==='manualCore');assert(pair);
+  assert.equal(pair.type,'Focusable');assert.equal(pair.props.focusable,false);assert.equal(pair.props['flow-children'],'row');
 });
 check('busy and read-only pages preserve controls on supported hardware',()=>{
   const v=view({hybrid:true});v.enabled=false;const nodes=render(v,true);
-  assert(coreAuto.every(k=>keys(v).includes(k)));assert(hasLabel(nodes,'高功耗核心'));assert(hasLabel(nodes,'低功耗核心'));
+  assert(coreAuto.every(k=>keys(v).includes(k)));assert(!hasLabel(nodes,'高功耗核心'));assert(hasLabel(nodes,'低功耗核心'));
   assert(nodes.filter(n=>n.type==='AnchoredDropdown').every(n=>n.props.disabled));
 });
 check('disabled frequency sliders remain visible when unlimited frequency is selected',()=>{
@@ -65,7 +70,7 @@ check('rendering and filtering preserve owner values, ordering and hardware flag
   const v=view({hybrid:true}),before=JSON.stringify(v);model.visiblePerformanceControls(v);render(v);assert.equal(JSON.stringify(v),before);
 });
 check('capability changes re-evaluate visibility without leaving an empty core group',()=>{
-  const hybrid=render(view({hybrid:true})),uniform=render(view());assert(hybrid.some(n=>n.props['data-ymcc-performance-row']==='autoCore'));
+  const hybrid=render(view({hybrid:true})),uniform=render(view());assert(hasLabel(hybrid,'低功耗核心'));assert(!hasLabel(uniform,'低功耗核心'));
   assert(!uniform.some(n=>n.props['data-ymcc-performance-row']==='autoCore'));assert(hasLabel(uniform,'节能浮动'));
 });
 check('hidden core controls remain rejected by the existing authenticated patch validator',()=>{
@@ -78,9 +83,9 @@ check('hardware visibility follows the same rule across AC/DC, global/game and b
     assert(coreKeys.every(k=>keys(v).includes(k)===hybrid));assert.equal(model.validPerformanceMirror(v),true);
   }
 });
-check('saving still immediately precedes SMT after unsupported core rows are removed',()=>{
+check('saving precedes the core heading and SMT after unsupported core controls are removed',()=>{
   const rows=render(view()).filter(n=>n.type==='PanelSectionRow');const saving=rows.findIndex(n=>hasLabel(flatten(n.children),'节能浮动'));
-  const smt=rows.findIndex(n=>hasLabel(flatten(n.children),'超线程'));assert(saving>=0);assert.equal(smt,saving+1);
+  const smt=rows.findIndex(n=>hasLabel(flatten(n.children),'超线程'));assert(saving>=0);assert.equal(smt,saving+2);assert.equal(rows[saving+1].children[0].children[0],'核心调度');
 });
 const result={status:'passed',cases:cases.length,results:cases,productionOwnerProjection:true,productionDeckyComponent:true,hardwareWrites:0,physicalControllerTested:false};
 fs.writeFileSync(path.join(validation,'HYBRID-CORE-VISIBILITY.json'),JSON.stringify(result,null,2)+'\n');

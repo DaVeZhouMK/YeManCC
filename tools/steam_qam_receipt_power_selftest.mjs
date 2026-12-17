@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   calibrationFixtureChildEnvironment,
   calibrationToolchainPreamble,
   makeFreshCalibrationFixtureOutput,
-  reclaimCalibrationFixtureScratch,
+  withCalibrationRun,
 } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
@@ -16,8 +16,8 @@ const args=process.argv.slice(2);
 assert(args.length===1,'Expected a new evidence directory or --receipt-only');
 const receiptOnly=args[0]==='--receipt-only';
 assert(receiptOnly||!args[0].startsWith('--'),'Unknown QAM fixture option');
-const out=makeFreshCalibrationFixtureOutput(workspace,receiptOnly
-  ? path.join(workspace,'Temp','lc-'+randomBytes(6).toString('hex')) : path.resolve(args[0]));
+await withCalibrationRun(workspace,receiptOnly,async (ownedScratch,retireScratch)=>{
+const out=ownedScratch??makeFreshCalibrationFixtureOutput(workspace,path.resolve(args[0]));
 try {
 const mainPath=path.join(root,'native/main.cpp');
 const mainBytes=fs.readFileSync(mainPath);
@@ -128,7 +128,18 @@ int main(){
     assert(submit());job();
     assert(sends==2 && event.at("ok")==true && event.at("button")==5 && event.at("powerScope")==json::array({7,3,6}));
     assert(promptScope==event.at("powerScope") && promptPublication==event.at("powerPublicationRevision"));
-    std::cout<<"STEAM_QAM_RECEIPT_POWER_OK cases=8\n";
+    const json target={{"buttonDispatch","not-invoked"},{"routing",{{"wakeOverlayRefusal","menu-changed"}}}};
+    const json rejected={{"ok",false},{"keyDelivered",false},{"mutated",false},{"menuTarget",target},
+        {"reason","steam-menu-game-running-unpublished"}};
+    nativeFrontendButtonReceipt(ymcc::FrontendButton::SteamQuickAccess,false,"steam-menu-unavailable",rejected,&live);
+    assert(receiptLog.at("menuTarget")==target && event.at("menuTarget")==target);
+    assert(event.at("keyDelivered")==false && event.at("liveReason")==rejected.at("reason"));
+    const auto retired=live;
+    ++live.suspendSerial;
+    event=nullptr;
+    nativeFrontendButtonReceipt(ymcc::FrontendButton::SteamQuickAccess,false,"steam-menu-unavailable",rejected,&retired);
+    assert(receiptLog.at("menuTarget")==target && event.is_null() && sends==2);
+    std::cout<<"STEAM_QAM_RECEIPT_POWER_OK cases=10\n";
 }
 `;
 fs.writeFileSync(path.join(out,'fixture.cpp'),cpp);
@@ -162,7 +173,8 @@ if (!receiptOnly) {
 }
 } finally {
   if (receiptOnly) {
-    const retired=reclaimCalibrationFixtureScratch(workspace,out);
+    const retired=retireScratch();
     console.error(`YMCC_FIXTURE_CLEANUP_OK: ${retired.files} files, ${retired.bytes} bytes`);
   }
 }
+});

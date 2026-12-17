@@ -1,12 +1,12 @@
 # Controller Auto steering: fixed-source isolated verification
 
 This task owns only tools/controller_motion_steering_selftest.mjs, this fixture
-and fresh evidence under ControllerMotion/LegionRuntime/Steering. No production
+and a temporary directory under Sim/Temp. Use --out for a fresh retained directory under Sim/Temp or Sim/Runs. No production
 file or previous fixture is changed. Run after the main owner confirms stability:
 
     node tools/controller_motion_steering_selftest.mjs
 
-The independent C# oracle reads AUTO-STEERING-OPEN.json and rechecks the actual
+The fixture derives AUTO-STEERING-OPEN.json from the pinned tree and rechecks the actual
 archived MotionManager.cs SHA256 and official fixed-tree Git blob at commit
 06c0b9544db2b1f39abf9cd3796225ccfb096103. DetermineSteeringAxis, SwapYawRoll,
 SetupMotion's exact Default-plane statements and ProcessMotion's LocalSpace

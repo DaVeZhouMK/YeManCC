@@ -25,6 +25,7 @@ function harness({navPresent=false,documentHidden=false,visible=false,apiMissing
   const contexts=[],events=new Map(),sockets=[],timers=new Map(),connectCalls=[],errors=[];
   let cursor=0,timerId=0,navCalls=0,documentListeners=0;
   const React={
+    forwardRef:render=>render,
     createElement:(type,props,...children)=>({type,props:props??{},children}),Fragment:'Fragment',
     createContext:value=>{const context={value,Provider:'Provider'};contexts.push(context);return context;},
     useContext:context=>{cursor++;return context.value;},
@@ -405,7 +406,69 @@ await check('unmounting the old QAM Content keeps the successor commit and subsc
     successor.unmount();
     assert.equal(h.panelState(),'unobserved');
     assert.deepEqual(socket.sent.slice(before).map(p=>[p.command,p.requestSource,p.subscribe]),[['snapshot','demand-stop',false]]);
+    assert.equal(socket.sent.at(-1).qamHadReadyCommit,true);
     assert.equal(h.sockets.length,1);assert.equal(socket.closed,false);assert.equal(h.timers.size,0);
+  }finally{h.unmount();}
+});
+await check('a reconnect or detached root cannot report a ready QAM commit for the replacement demand',()=>{
+  for(const reconnect of [false,true]){
+    const h=harness({visible:true,panelNode:{isConnected:reconnect}});
+    try{
+      const provenance={kind:'ymcc-native',pid:123};
+      h.render();h.seed({provenance});h.render();
+      if(reconnect){
+        assert.equal(h.panelState(),'native-ready-commit');
+        h.sockets[0].close();h.fireDelay(250);
+        h.seed({provenance});
+        assert.equal(h.panelState(),'committed');
+      }else assert.equal(h.panelState(),'unobserved');
+      h.setVisible(false);h.render();
+      const last=h.sockets.at(-1).sent.at(-1);
+      assert.equal(last.requestSource,'demand-stop');
+      assert(!Object.hasOwn(last,'qamHadReadyCommit'));
+    }finally{h.unmount();}
+  }
+});
+await check('missing Decky focus export preserves local controls and disabled semantics',()=>{
+  const h=harness({visible:true,panelNode:{isConnected:true}});
+  try{
+    const find=n=>Array.isArray(n)?n.map(find).find(Boolean):n&&typeof n==='object'?
+      n.props?.fallbackFocus??find(n.children):undefined;
+    const fallback=find(h.render());assert.equal(typeof fallback,'function');
+    const ref={current:null};let clicks=0,cancels=0;
+    const activate=()=>{clicks++;};
+    const disabled=fallback({focusable:false,onActivate:activate},ref);
+    assert.equal(disabled.type,'button');assert.equal(disabled.props.disabled,true);
+    const option=fallback({role:'option',focusable:true,preferredFocus:true,onActivate:activate},ref);
+    assert.equal(option.type,'button');assert.equal(option.props.type,'button');assert.equal(option.props.disabled,false);
+    assert.equal(option.props.ref,ref);assert.equal(option.props.role,'option');
+    assert(!('preferredFocus' in option.props));assert(!('onActivate' in option.props));
+    option.props.onClick();assert.equal(clicks,1);
+    const group=fallback({focusable:false,'flow-children':'row',onCancel:()=>{cancels++;}},ref);
+    assert.equal(group.type,'div');assert(!('flow-children' in group.props));
+    group.props.onKeyDown({key:'Escape',defaultPrevented:true});assert.equal(cancels,0);
+    group.props.onKeyDown({key:'Escape'});assert.equal(cancels,1);
+  }finally{h.unmount();}
+});
+await check('short QAM demand retains a previous native commit only in its own stop diagnostic',async()=>{
+  const h=harness({visible:true,panelNode:{isConnected:true}});
+  try{
+    const provenance={kind:'ymcc-native',pid:123};
+    h.render();h.seed({provenance});h.render();
+    const [s]=h.sockets;
+    assert.equal(h.panelState(),'native-ready-commit');
+    const before=s.sent.length;
+    h.setVisible(false);h.render();
+    assert.equal(h.panelState(),'unobserved');
+    assert.equal(s.sent.length,before+1);
+    assert.equal(s.sent.at(-1).requestSource,'demand-stop');
+    assert.equal(s.sent.at(-1).qamHadReadyCommit,true);
+    h.setVisible(true);h.render();
+    assert.equal(h.panelState(),'committed');
+    h.setVisible(false);h.render();
+    assert.equal(s.sent.at(-1).requestSource,'demand-stop');
+    assert.equal(s.sent.filter(p=>Object.hasOwn(p,'qamHadReadyCommit')).length,1);
+    assert.equal(h.timers.size,0);
   }finally{h.unmount();}
 });
 await check('verified hidden connection does not imply a QAM commit before or after visible demand',async()=>{

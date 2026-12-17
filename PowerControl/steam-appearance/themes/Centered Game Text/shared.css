@@ -1,21 +1,21 @@
-.BasicUI .appportrait_PortraitMessage_3gwMk .appportrait_Message_3CRLA,
-.BasicUI .appportrait_PortraitMessage_3gwMk .appportrait_SubMessage_3DR9f {
+.BasicUI :is(.appportrait_PortraitMessage_3gwMk,.UezQQmp7WEg-) :is(.appportrait_Message_3CRLA,._7binBMtXv2E-),
+.BasicUI :is(.appportrait_PortraitMessage_3gwMk,.UezQQmp7WEg-) :is(.appportrait_SubMessage_3DR9f,.ZZkmNwpwp2o-) {
     width: fit-content;
     margin: 0 auto 0 auto;
 }
 
-.basicgamecarousel_CarouselGameLabel_3CKji {
+:is(.basicgamecarousel_CarouselGameLabel_3CKji,.t6zEpkXPr10-) {
     width: 0;
     max-width: 0;
     margin: 0 auto 0 auto !important;
     overflow: visible !important;
 }
 
-.basicgamecarousel_CarouselGameLabelWrapper_ZkD6W {
+:is(.basicgamecarousel_CarouselGameLabelWrapper_ZkD6W,.bxuznikjijI-) {
     width: 100% !important;
 }
 
-.basicgamecarousel_CarouselGameLabel_3CKji > .appportrait_PortraitMessage_3gwMk {
+:is(.basicgamecarousel_CarouselGameLabel_3CKji,.t6zEpkXPr10-) > :is(.appportrait_PortraitMessage_3gwMk,.UezQQmp7WEg-) {
     overflow: visible !important;
     transform: translate(-50%, 0);
 }
@@ -26,4 +26,4 @@
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-789518ab5ff2ac3d: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-4f48d230935f33f4: 1; }
+:root { --ymcc-content-d0788966a68d4ba3: 1; }

@@ -28,7 +28,7 @@ const ready = {known:true, phase:'ready', hardwareWritesAllowed:true, generation
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return {promise, resolve}; };
 function setup() {
   const ref = value => ({value}), timers = new Set(), applied = [], saved = [];
-  const c = {power:{...ready}, feedbackActive:true, feedbackEpoch:1, ownershipBusy:ref(false), ledAvailable:ref(true),
+  const c = {ref, isUiVisible:()=>true, confirmSharedPowerPublication:async p=>p.current(), power:{...ready}, feedbackActive:true, feedbackEpoch:1, ownershipBusy:ref(false), ledAvailable:ref(true),
     oemLightingSelected:ref(false), ayaLightingLoading:ref(false), ayaFeedback:ref(false),
     feedbackLoaded:ref(true), capsLoading:ref(false), capsAdmitted:ref(false), caps:ref({oemRestoreAvailable:true}), status:ref('unchanged'),
     settings:ref({lighting:{enabled:true, mode:'solid'}}), cancelLightingDraft(){},
@@ -63,6 +63,7 @@ function setup() {
 {
   const {c,applied}=setup();
   const pending=c.applyLed(c.captureLightingPermit());
+  await new Promise(resolve=>setImmediate(resolve));
   assert.equal(JSON.stringify(applied[0].wire),'{"powerScope":[3,2,10],"powerPublicationRevision":7}');
   c.power.publicationRevision++;
   applied[0].resolve({ok:true});await pending;
@@ -90,6 +91,7 @@ for (const blocked of [{phase:'suspended',hardwareWritesAllowed:false},{scopeRea
   saved[0].resolve(true);await pending;
   assert.deepEqual([timers.size,accepted],[1,1]);
   [...timers][0]();
+  await new Promise(resolve=>setImmediate(resolve));
   assert.equal(applied.length,1);
   assert.equal(applied[0].wire,saved[0].permit.wire);
   assert.equal(applied[0].args.mode,'breathing');
@@ -144,7 +146,7 @@ for (const startup of ['current','changed','unknown','deactivated']) {
   const pending=c.saveFeedback({lighting:{mode:'breathing'}},c.captureLightingPermit());
   c.power.publicationRevision++;
   reject(Error('late settings failure'));
-  assert.equal(await pending,false);
+  assert.equal(await pending,undefined); // Unconfirmed power cannot authorize follow-up writes.
   assert.equal(c.feedbackSaveIssue.value,'unchanged');
 }
 {
@@ -172,4 +174,32 @@ for (const startup of ['current','changed','unknown','deactivated']) {
   assert.equal(c.settings.value.lighting.mode,'breathing');
   assert.equal(c.feedbackLoaded.value,true);
 }
-console.log('CONTROLLER_LIGHTING_PUBLICATION_OK cases=13 ports=memory');
+for (const mode of ['automatic','manual','power','leave','hidden','foreign','manual-first','non-deck']) {
+  const {c,timers,applied,saved}=setup();
+  const pending={vibrationAvailable:false,vibrationReason:'neptune-source-pending',vibrationBackend:mode==='non-deck'?'none':'neptune-hid',ledAvailable:false};
+  const response=deferred();
+  let queries=0;
+  c.gamepadFeedback.capabilities=async()=>++queries===1?pending:response.promise;
+  await c.refreshCapabilities(1,null);
+  if(mode==='non-deck'){assert.equal(timers.size,0);continue;}
+  assert.equal(timers.size,1);
+  if(mode!=='manual-first') [...timers][0]();
+  else void c.recheckDeckInput();
+  assert.equal(timers.size,0);
+  await c.recheckDeckInput();
+  assert.equal(queries,2);
+  if(mode==='power') c.power.publicationRevision++;
+  if(mode==='leave') c.feedbackEpoch++;
+  if(mode==='hidden') c.isUiVisible=()=>false;
+  const ok={...pending,ledAvailable:true,vibrationAvailable:true,vibrationReason:'ok'};
+  response.resolve(mode==='manual'?pending:mode==='foreign'?{...ok,vibrationBackend:'xinput'}:ok);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(c.caps.value.vibrationAvailable,mode==='automatic'||mode==='manual-first');
+  if(mode==='manual'){
+    c.gamepadFeedback.capabilities=async()=>ok;
+    await c.recheckDeckInput();
+    assert.equal(c.caps.value.vibrationAvailable,true);
+  }
+  assert.deepEqual([timers.size,applied.length,saved.length,c.caps.value.ledAvailable],[0,0,0,false]);
+}
+console.log('CONTROLLER_LIGHTING_PUBLICATION_OK cases=13 deck=8 ports=memory');

@@ -58,12 +58,15 @@ class StaticWakeFieldTest(unittest.TestCase):
     def test_armed_query_rejections_do_not_disclose_device_text(self):
         for code in ('wake-armed-unrecognized-output', 'wake-armed-empty-output-unproven',
                      'wake-armed-embedded-nul', 'wake-armed-invalid-label-format', 'wake-armed-invalid-utf8',
-                     'wake-armed-label-conversion-failed', 'wake-armed-label-not-in-inventory'):
+                     'wake-armed-label-conversion-failed', 'wake-armed-label-not-in-inventory',
+                     'wake-armed-numbered-label-base-known'):
             raw = b''.join(fact('static-wake-scan-result', dict(ok=False,
                                 status=dict(restorePending=0, lastError=error)))
-                           for error in (code, code + ' private target'))
+                           for prefix in ('', 'read: ', 'prewrite-read: ', 'readback: ',
+                                          'restore-read: ', 'restore-prewrite-read: ', 'restore-readback: ')
+                           for error in (prefix + code, prefix + code + ' private target'))
             rows = audit(archive(raw))['sameWriterObservations']
-            self.assertEqual([row.get('reportedStatusErrorTag') for row in rows], [code, None])
+            self.assertEqual([row.get('reportedStatusErrorTag') for row in rows], [code, None] * 7)
             self.assertNotIn('private target', json.dumps(rows))
 
     def test_restore_distinct_identity_reasons_are_exact_allowlist_tags(self):

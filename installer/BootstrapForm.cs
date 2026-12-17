@@ -33,7 +33,7 @@ namespace YeMan.Setup {
   void Render() {
    shortcut.Visible=defender.Visible=web.Visible=back.Visible=page==1;
    next.Enabled=page!=2;message.Height=page==1?56:190;
-   if(page==0){title.Text="安装 YeManCC "+BuildInfo.ProgramVersion;message.Text="WebView2 当前不可用，可以离线安装。";next.Text="下一步";}
+   if(page==0){title.Text="安装 YeManCC "+BuildInfo.ProgramVersion;message.Text="WebView2 当前不可用，可以离线安装。\r\nEarlyStart Service（Steam 高级启动）随包检查，失败不影响主程序安装。";next.Text="下一步";}
    if(page==1){title.Text="确认安装";message.Text=Plan.InstallRoot+Environment.NewLine+"为所有用户安装，保留设置。";next.Text="开始安装";}
    if(page==2){title.Text="正在安装";message.Text="正在准备文件…";next.Text="正在安装";}
    if(page==3)next.Text="关闭";

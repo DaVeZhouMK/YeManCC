@@ -113,14 +113,65 @@ internal static class PinnedFanHostConsumerChecks
     }
     private static JsonElement EnableBody(FanLease lease)=>JsonSerializer.SerializeToElement(new {
         leaseId=lease.LeaseId,nodes=Curve.Select(x=>new{tempC=x.TempC,dutyPercent=x.DutyPercent}).ToArray()});
-    private static FanHostEngine Engine(string authorization,string directory,PinnedFanDescriptor source,List<Terminal> terminals)
+    private static FanHostEngine Engine(string authorization,string directory,PinnedFanDescriptor source,List<Terminal> terminals,int? parent=null)
     {
-        var options=HostOptions.Parse(Array.Empty<string>()) with {RealBackend=true,AllowHardwareWrites=true,
+        var options=HostOptions.Parse(Array.Empty<string>()) with {RealBackend=true,AllowHardwareWrites=true,ParentPid=parent,
             AuthorizationPath=authorization,Confirmation=Token,SessionToken=Token};
         var engine=new FanHostEngine(options,new HostDiagnosticLog(directory));
         engine.RealBackendForSelfTest!.InstallPinnedSourceConsumerForSelfTest(source.Manufacturers[0],source.Products[0],()=>{
             var terminal=new Terminal(source);terminals.Add(terminal);return terminal;});
         return engine;
+    }
+    private static void RunExpiredParent(Action<bool,string> check,string directory,PinnedFanDescriptor source)
+    {
+        var old=Environment.GetEnvironmentVariable(HostDiagnosticLog.SelfTestLogRootEnvVar);
+        try
+        {
+            foreach(var mode in new[]{"no-write","written","failed-return","close-busy","same-parent"})
+            {
+                var root=Path.Combine(directory,"expired-"+mode);Directory.CreateDirectory(root);
+                Environment.SetEnvironmentVariable(HostDiagnosticLog.SelfTestLogRootEnvVar,root);
+                var auth=Path.Combine(root,"auth.txt");Allow(auth);
+                var terminals=new List<Terminal>();
+                using var engine=Engine(auth,Path.Combine(root,"log"),source,terminals,Environment.ProcessId);
+                engine.Handshake();engine.Open();engine.OpenEvents();
+                var lease=engine.AcquireControl();engine.Enable(EnableBody(lease));
+                if(mode!="no-write")engine.RealBackendForSelfTest!.DeliverPinnedSourceTemperatureForSelfTest(50);
+                var path=engine.PersistRecoveryCycleForSelfTest(mode=="same-parent"?Environment.ProcessId:4242,DateTime.UtcNow.AddDays(-2),30);
+                var record=System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllBytes(path))!;
+                record["parentExecutablePath"]=Environment.ProcessPath;
+                File.WriteAllText(path,record.ToJsonString());
+                var flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+                typeof(FanHostEngine).GetField("recoveryCycle",flags)!.SetValue(engine,null);
+                if(mode=="close-busy")engine.MarkCloseBoundaryClaimedForSelfTest();
+                terminals.Single().IgnoreAutomatic=mode=="failed-return";
+                var ack=JsonSerializer.SerializeToElement(engine.BeginParentExitHandoff(),JsonDefaults.Options);
+                engine.BeginParentExitHandoff();
+                var success=mode is "no-write" or "written";
+                if(mode is not ("close-busy" or "same-parent"))System.Threading.SpinWait.SpinUntil(()=>engine.Snapshot().CloseCalled,1500);
+                var result=engine.Snapshot();
+                var durable=System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllBytes(path))!;
+                check(durable["cycleId"]!.GetValue<string>()=="selftest-cycle"&&!durable["completed"]!.GetValue<bool>()&&
+                    durable["attempts"]!.GetValue<int>()==30&&durable["replacements"]!.GetValue<int>()==0,
+                    "source-expired:no-false-prior-settlement-"+mode);
+                check(!ack.GetProperty("recoveryAccepted").GetBoolean()&&engine.ParentExitAcceptanceCycleForSelfTest==null&&
+                    engine.ReadRecoveryCycleForSelfTest().Attempts==30&&engine.ReadRecoveryCycleForSelfTest().RemainingMs==0,
+                    "source-expired:old-debt-preserved-"+mode);
+                check(engine.ParentRecoveryCanFinalize()==success&&terminals.Count==1&&
+                    (success?result.SourceFanClosed&&result.State=="Stopped"&&(mode=="no-write"?!result.HardwareWritesObserved:Returned(result,source)):
+                    mode is "close-busy" or "same-parent"?!result.CloseCalled&&!engine.ParentExitHandoffQueuedForSelfTest:result.UnknownState),
+                    "source-expired:current-owner-close-"+mode);
+                terminals.Single().IgnoreAutomatic=false;
+                if(!success)
+                {
+                    // Retire the injected failure through the engine after observing the refusal.
+                    var restore=typeof(FanHostEngine).GetMethod("RestoreHardware",flags)!;
+                    check((bool)restore.Invoke(engine,new object[]{true,true,false,"fixture-teardown"})!,
+                        "source-expired:fixture-cleanup-"+mode);
+                }
+            }
+        }
+        finally{Environment.SetEnvironmentVariable(HostDiagnosticLog.SelfTestLogRootEnvVar,old);}
     }
     private static void RunEngine(Action<bool,string> check,string directory,PinnedFanDescriptor source)
     {
@@ -409,6 +460,8 @@ internal static class PinnedFanHostConsumerChecks
             check(count==terminal.Writes.Count,"source-host:late-callback-and-duplicate-close-no-write-"+source.DeviceId);
         }
         var descriptor=FanCapabilityCatalog.PinnedSourceDeclarations[0];
+        RunExpiredParent(check,directory,FanCapabilityCatalog.PinnedSourceDeclarations.Single(
+            d=>d.DeviceId=="ymcc.device.OneXPlayerX2MiniPro"));
         foreach(var engineSource in FanCapabilityCatalog.PinnedSourceDeclarations)
         {
             var ownDirectory=Path.Combine(directory,"outer-"+engineSource.DeviceId);Directory.CreateDirectory(ownDirectory);

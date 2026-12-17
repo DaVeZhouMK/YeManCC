@@ -1,8 +1,9 @@
+import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {controllerInputFixtureInputs,snapshotControllerInputFixture} from './lib/hc_controller_input_fixture.mjs';
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import {fileURLToPath} from 'node:url';
 import {extract,sha} from './fixtures/msi_owned_return_retired_io/source-binding.mjs';
-const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');let out=path.resolve(repo,'../../../Build/Validation/VirtualInput-CaptureProof-R122-20261016/power-gate');
+const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');let out=null;
 let resumeOnly=false,selectedCase=null,outSupplied=false;
 let sharedPowerOnly=false,prepareOnly=false,sharedMain=null,sharedHeaders=null,expectedMainSha256=null;
 for(let i=2;i<process.argv.length;i++){
@@ -37,8 +38,10 @@ if(resumeOnly){
  await runInputResumeFixture({repo,out,selectedCase,mainFile:sharedMain??path.join(repo,'native/main.cpp'),headerRoot:sharedHeaders??path.join(repo,'native'),expectedMainSha256,prepareOnly});
  process.exit(process.exitCode??0);
 }
+await withCalibrationRun(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..'),!out,async scratch=>{
+out??=scratch;
 const run=path.join(out,new Date().toISOString().replace(/[:.]/g,'-')),inc=path.join(run,'source');fs.mkdirSync(inc,{recursive:true});
-const files=[...controllerInputFixtureInputs,'native/main.cpp','native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/legion_motion_source.h','native/windows_motion_submission.h','native/virtual_output_status.h','native/msi_virtual_report_diagnostic.h','native/input_host_shared_power.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','deps/json/json.hpp','tools/fixtures/input_power_gate_r122/power.cpp'];
+const files=[...controllerInputFixtureInputs,'native/main.cpp','native/controller_hid_source_lane.h','native/neptune_input_protocol.h','native/neptune_gamepad.h','native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/legion_motion_source.h','native/windows_motion_submission.h','native/virtual_output_status.h','native/msi_virtual_report_diagnostic.h','native/input_host_shared_power.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','deps/json/json.hpp','tools/fixtures/input_power_gate_r122/power.cpp'];
 const bytes=new Map(files.map(n=>[n,fs.readFileSync(path.join(repo,n))]));const main=bytes.get('native/main.cpp').toString('utf8'),bindings=[];
 const fn=name=>extract(main,'function',name,'native/main.cpp',bindings),struct=name=>extract(main,'struct',name,'native/main.cpp',bindings);
 const powerEnum=main.match(/^enum class PowerLifecycle\s*:\s*uint8_t\s*\{[^\n]+\};\r?$/m);assert(powerEnum);bindings.push({symbol:'PowerLifecycle',kind:'enum',file:'native/main.cpp',startLine:main.slice(0,powerEnum.index).split('\n').length,endLine:main.slice(0,powerEnum.index).split('\n').length,sha256:sha(powerEnum[0])});
@@ -55,4 +58,6 @@ const mainAfter=fs.readFileSync(path.join(repo,'native/main.cpp'));
 const changedParts=Object.entries(parts).filter(([,code])=>code&&!mainAfter.toString('utf8').includes(code)).map(([name])=>name);
 assert.deepEqual(changedParts,[],'actual tested source fragments changed');
 const changed=files.filter(n=>n!=='native/main.cpp'&&sha(fs.readFileSync(path.join(repo,n)))!==sha(bytes.get(n)));assert.equal(changed.length,0,'relevant dependency changed during test');
-const sourceStability={relatedPartsStable:true,changedParts,dependenciesStable:true,wholeFileChanged:sha(mainAfter)!==sha(bytes.get('native/main.cpp')),sha256AtEnd:sha(mainAfter)};const result={passed:true,run,results,sourceChangedDuringRun:changed,sourceStability,productionChanges:false,noDeviceIo:true,actualPowerCallbacksExecuted:false,fieldAcceptance:false};save('RESULT.json',result);fs.writeFileSync(path.join(out,'LATEST.json'),JSON.stringify(result,null,2)+'\n');console.log('Evidence: '+run);
+const sourceStability={relatedPartsStable:true,changedParts,dependenciesStable:true,wholeFileChanged:sha(mainAfter)!==sha(bytes.get('native/main.cpp')),sha256AtEnd:sha(mainAfter)};const result={passed:true,run,results,sourceChangedDuringRun:changed,sourceStability,productionChanges:false,noDeviceIo:true,actualPowerCallbacksExecuted:false,fieldAcceptance:false};save('RESULT.json',result);fs.writeFileSync(path.join(out,'LATEST.json'),JSON.stringify(result,null,2)+'\n');console.log(scratch?'Temporary output completed':'Evidence: '+run);
+
+});

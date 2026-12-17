@@ -10,6 +10,7 @@ namespace YeMan.Setup {
  // isolated diagnostics compile the same engine with explicit inert OS ports.
  internal class InstallPlatform {
   internal virtual string Root {get{return Plan.InstallRoot;}}
+  internal string CssBackend {get{return Path.Combine(Path.GetDirectoryName(Root),@"CSSLoader Desktop\CssLoader-Standalone-Headless.exe");}}
   internal virtual string Hw {get{return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"HWiNFO64");}}
   internal virtual string Rtss {get{return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),"RivaTuner Statistics Server");}}
   internal virtual string Parent {get{return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"YeManCC-CoreSetup");}}
@@ -21,6 +22,10 @@ namespace YeMan.Setup {
    if(Root.Equals(Plan.InstallRoot,StringComparison.OrdinalIgnoreCase)) MaintenanceRegistration.Publish(app,version,mutable,warn);
   }
   internal virtual bool Admin {get{return Native.IsAdmin;}}
+  internal virtual string PrepareEarlyStart(){
+   if(GetType()!=typeof(InstallPlatform))return "NOT_RUN";
+   return EarlyStart.Prepare();
+  }
   internal virtual SystemObservation Compatibility(){return Native.SystemSupport();}
   internal virtual IDefenderClient Defender {get{return new WindowsDefenderClient();}}
   internal virtual void ConfirmCoreExit(string root,Action<string> log){InstalledProcesses.CloseCoreForInstall(root,log);}

@@ -1,4 +1,5 @@
 export interface HudViewport {
+  fitRetry?: boolean;
   width: number; height: number;
   workArea?: { left: number; top: number; width: number; height: number };
 }

@@ -39,6 +39,44 @@ internal sealed partial class FanHostEngine
         finally{System.Threading.Monitor.Exit(gate);}
     }
 
+    // The prior process's exhausted recovery remains unaccepted. Its budget
+    // does not cover the first ordinary Close of this process's own session.
+    private void QueueLocalSourceCloseAfterExhaustion()
+    {
+        var debt=System.Threading.Volatile.Read(ref recoveryCycle);
+        if(debt is not { Terminal:true, Completed:false, LastReason:"exhausted-without-settlement:parent-exit-handoff" } ||
+           !recoveryCycleInherited || options.SuccessorTakeover || options.ParentPid is not >0 ||
+           debt.ParentPid<=0 || debt.ParentPid==options.ParentPid || realBackend?.SourceControlMode!=true ||
+           System.Threading.Volatile.Read(ref closeBoundaryClaimed)!=0 ||
+           System.Threading.Interlocked.CompareExchange(ref parentExitHandoffQueued,1,0)!=0)return;
+        _=System.Threading.Tasks.Task.Run(()=>CompletePublicResourceOwner(()=>
+        {
+            lock(gate)
+            {
+                var backend=realBackend;
+                if(stopped || state.CloseCalled || state.UnknownState || state.HcCloseCleanupPending ||
+                   backend?.SourceControlMode!=true || !backend.SourceOwnerEntered ||
+                   backend.OperationTimedOut || backend.SourceIoPending || replacementHandoffInFlight ||
+                   recoveryTimer!=null || recoveryJournalBlocked || controlIntentJournalBlocked ||
+                   !ReferenceEquals(debt,recoveryCycle) || parentExitAcceptance!=null)return;
+                RetireResumeBusinessLocked("parent-exit");
+                state.CloseCalled=true;
+                var closed=RestoreHardware(close:true,cause:"parent-exit-local-source");
+                if(closed)
+                {
+                    activeCurve=null;
+                    suspendedCurve=null;
+                    state.State="Stopped";
+                    stopped=true;
+                }
+                else state.State=state.HcCloseCleanupPending?"AwaitingCloseCleanup":"FaultLocked";
+                diagnostics.Write("parent-exit-handoff.local-source-close",new {
+                    closed,priorCycleId=debt.CycleId,priorCycleSettled=false,newRecoveryBudget=false,
+                    generation=backend.SourceGeneration,physicalOwnershipClaimed=false });
+            }
+        }));
+    }
+
     private void ApplySourceSnapshot(HostState snapshot)
     {
         var backend=realBackend;if(backend?.SourceControlMode!=true)return;

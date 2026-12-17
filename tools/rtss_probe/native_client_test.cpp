@@ -181,6 +181,21 @@ static void checkRepeatedOverlayRepair(const fspath::path& root){
 }
 int wmain(int argc,wchar_t**argv){
  try {
+    if(argc==2&&(!std::wcscmp(argv[1],L"--guard-only")||!std::wcscmp(argv[1],L"--guard-control"))){
+        const bool control=!std::wcscmp(argv[1],L"--guard-control");
+        const bool original=ymcc::rtssguard::enabled();
+        SetEnvironmentVariableW(L"YMCC_RTSS_LEGACY_EXTENSIONS",control?L"1":nullptr);
+        const auto policy=ymcc::rtssguard::protect(true);
+        require(policy.requested!=control&&!policy.error,"process-local RTSS guard requested or opted out");
+        require(ymcc::rtssguard::enabled()==(original||!control),"extension point policy readback");
+        const HWND hwnd=CreateWindowW(L"STATIC",L"Private RTSS test",WS_OVERLAPPED,0,0,32,32,nullptr,nullptr,nullptr,nullptr);
+        require(hwnd!=nullptr,"hidden window creation");
+        const bool resident=ymcc::rtssguard::loaded();
+        DestroyWindow(hwnd);
+        std::cout<<"control="<<control<<" preloaded="<<policy.preloaded<<" resident="<<resident<<"\n";
+        require(control||policy.preloaded||!resident,"protected window did not newly load RTSSHooks64.dll");
+        return 0;
+    }
     checkFrameTemplateFormula();
     if(argc==2&&!std::wcscmp(argv[1],L"--repeat-repair-only")){
         checkRepeatedOverlayRepair(fspath::path(exe_dir())/L"repeat-repair");
@@ -617,7 +632,48 @@ int wmain(int argc,wchar_t**argv){
     if(argc!=3)return 2;
     const std::wstring root=argv[1],assets=argv[2];
     require(ownedProbeHost(root),"cross-process probe operates on its private RTSS only");
+    {
+        const auto profiles=fspath::path(root)/L"Profiles";
+        const auto web=profiles/L"msedgewebview2.exe.cfg", app=profiles/L"YeManCC.exe.cfg";
+        fspath::remove(web);
+        write(app,"[Hooking]\r\nEnableHooking=1\r\n[Other]\r\nKeep=42\r\n");
+        require(!nativeRtssPrepareExclusions(root,[]{return false;}).value("ok",false)&&!fspath::exists(web),"retired exclusion repair does not write");
+        auto receipt=nativeRtssPrepareExclusions(root,[]{return true;});
+        require(receipt.value("exclusionVerifiedMask",0)==15&&
+            GetPrivateProfileIntW(L"Hooking",L"EnableHooking",1,web.c_str())==0&&
+            GetPrivateProfileIntW(L"Hooking",L"EnableHooking",1,app.c_str())==0&&
+            GetPrivateProfileIntW(L"Other",L"Keep",0,app.c_str())==42,"repair browser and app exclusions without losing other settings");
+        require(nativeRtssPrepareExclusions(root,[]{return true;}).value("exclusionCommittedMask",-1)==0,"verified profiles need no rewrite");
+    }
     privateRtssInventory=true;
+    {
+        const auto profiles=fspath::path(root)/L"Profiles",web=profiles/L"msedgewebview2.exe.cfg";
+        const auto app=profiles/L"YeManCC.exe.cfg",game=profiles/L"NieRAutomata.exe.cfg";
+        const auto before=sha256File((profiles/L"Global").wstring());
+        const auto guard=[&](bool startup){return nativeRtssProtectBrowser(root,[]{return true;},startup,nullptr);};
+        const auto clean=guard(true);
+        require(clean.value("ok",false)&&(ymcc::rtssguard::loaded()?clean.value("reloadOk",false):!clean.contains("reloadOk")),
+            "warm browser startup reasserts profiles only with a resident hook");
+        require(std::string(ymcc::rtssguard::browserHook(GetCurrentProcessId()))=="unknown","wrong browser image cannot prove absence");
+        fspath::remove(web);
+        {
+            HANDLE locked=CreateFileW(game.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);
+            require(locked!=INVALID_HANDLE_VALUE,"hold unrelated game profile");
+            const auto repaired=guard(true);
+            CloseHandle(locked);
+            require(repaired.value("ok",false)&&repaired.value("reloadOk",false)&&repaired.value("exclusionCommittedMask",0)==8,"browser startup repair ignores locked game profile");
+        }
+        fspath::remove(web);
+        fspath::remove(app);
+        fspath::create_directory(app);
+        const auto partial=guard(true);
+        require(!partial.value("ok",true)&&partial.value("reloadOk",false)&&partial.value("exclusionVerifiedMask",0)==8,"browser survives invalid app profile without claiming full success");
+        fspath::remove(app);
+        const auto recovery=guard(false);
+        require(recovery.value("ok",false)&&recovery.value("exclusionVerifiedMask",0)==12&&guard(false).value("reloadOk",false),"crash repair reasserts warm profiles");
+        require(!nativeRtssProtectBrowser(root,[]{return false;},false,nullptr).value("ok",true)&&
+            sha256File((profiles/L"Global").wstring())==before,"expired browser repair rejected and Global unchanged");
+    }
     // Exercise the real "deployed after RTSS started" failure without touching
     // the installed RTSS or restarting any process. Disk configuration must
     // never count as a successful live load or persist the requested Layout.

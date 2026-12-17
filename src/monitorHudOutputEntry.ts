@@ -3,7 +3,7 @@
 import { admitHudDragPlacement, matchesHudDragPlacement, type HudDragPlacement } from './bridge/monitorHudDrag';
 import { nextTick } from 'vue';
 import { invoke, on, isNativeRuntime } from './bridge/ipc';
-import { mountMonitorHud } from './bridge/monitorHudRenderer';
+import { mountMonitorHud, type HudUpdateOutcome } from './bridge/monitorHudRenderer';
 import { createHudLayoutLane } from './bridge/monitorHudLayoutLane';
 import { validHudViewport, type HudViewport } from './bridge/monitorHudViewport';
 import { admitDesktopHudFrame } from './bridge/desktopHudProtocol';
@@ -14,13 +14,21 @@ const params=new URLSearchParams(location.search),nonce=params.get('nonce')??'',
 let seq=0,position=1,disposed=false;
 let activeTemplate:string|undefined,templateRevision=0,committedPlacement:Partial<HudDragPlacement>|null=null;
 let dragPreview:{value:HudDragPlacement;dragging:boolean;automatic:boolean}|null=null;
+let lastDisplayReused=false;
 let layoutAppearance: HudDisplayAppearance | null = null;
 const container=document.getElementById('hud')!;
 const trusted=isNativeRuntime&&Number.isSafeInteger(hudId)&&hudId>0&&/^[a-zA-Z0-9-]{16,80}$/.test(nonce);
 let renderer:ReturnType<typeof mountMonitorHud>|null=null;
 let screenViewport:HudViewport|undefined,crosshairEnabled=false;
 function syncContainerWidth(){if(screenViewport)container.style.width=(crosshairEnabled?screenViewport.width:screenViewport.workArea?.width??screenViewport.width)+'px';}
-function acceptViewport(value:unknown){if(!validHudViewport(value))return;screenViewport=value;syncContainerWidth();renderer?.setViewport(value);layoutLane.invalidate();void nextTick(()=>renderer?.measure());}
+function acceptViewport(value:unknown){
+  if(!validHudViewport(value))return;
+  screenViewport=value;syncContainerWidth();
+  const scheduled=renderer?.setViewport(value);
+  layoutLane.invalidate();
+  // A repeated viewport still needs a fresh receipt even when Vue has no update.
+  if(renderer&&!scheduled)void nextTick(()=>renderer?.measure());
+}
 const offViewport=on<HudViewport & {id:number}>('desktopHud.viewport',value=>{if(trusted&&!disposed&&value.id===hudId)acceptViewport(value);});
 const identity={hudId,nonce};
 function clearInteractionFeedback(){delete document.documentElement.dataset.hudDragging;container.classList.remove('radial-holding','radial-hold-ready','radial-monitor-return');}
@@ -44,7 +52,7 @@ const offInteraction=on<{id:number;nonce:string;seq:number;dragging:boolean;auto
  const p=admitHudDragPlacement(event.placement);if(!p)return;
  if(p.dragLocked)clearInteractionFeedback();
  dragPreview={value:p,dragging:event.dragging,automatic:event.automatic===true};
- if(crosshairEnabled)renderer?.setPlacement(p);if(event.dragging&&!p.dragLocked){container.classList.remove('radial-holding','radial-hold-ready','radial-monitor-return');document.documentElement.dataset.hudDragging='true';}
+ if(crosshairEnabled){lastDisplayReused=false;renderer?.setPlacement(p);}if(event.dragging&&!p.dragLocked){container.classList.remove('radial-holding','radial-hold-ready','radial-monitor-return');document.documentElement.dataset.hudDragging='true';}
 });
 function dispose(){if(disposed)return;disposed=true;offInteraction();clearInteractionFeedback();window.removeEventListener('blur',clearInteractionFeedback);document.removeEventListener('visibilitychange',onVisibility);container.removeEventListener('animationend',onFeedbackAnimationEnd);layoutLane.dispose();off();offViewport();expiryLease.dispose();layoutAppearance=null;renderer?.dispose();renderer=null;}
 const off=on<unknown>('desktopHud.frame',raw=>{
@@ -68,16 +76,24 @@ const off=on<unknown>('desktopHud.frame',raw=>{
   if(!frame.show){clearInteractionFeedback();container.style.visibility='hidden';return;}
   if(frame.preferences.ymcc.dragLocked)clearInteractionFeedback();
   container.style.visibility='visible';
-  if(!renderer)renderer=mountMonitorHud(container,{preferences:frame.preferences,data:frame.data,viewport:screenViewport,onSize:(width,height)=>{
+  // Mount always queues a measurement. Reuse only work from this same call.
+  let outcome:HudUpdateOutcome='measuring';
+  if(!renderer)renderer=mountMonitorHud(container,{preferences:frame.preferences,data:frame.data,viewport:screenViewport,onSize:(width,height,fitScale)=>{
     if(!seq||disposed)return;
-    layoutLane.request({width,height,position});
+    layoutLane.request({width,height,position,...(fitScale<1?{fitScale}:{})});
   },onError:close});
-  else renderer.update(frame.preferences,frame.data);
+  else outcome=renderer.update(frame.preferences,frame.data);
+  // Consecutive strict matches against the same renderer prove layout equality.
+  // Still compare the first match after mount, normalization or drag placement.
+  const repeat=lastDisplayReused&&outcome==='reused';
+  lastDisplayReused=outcome==='reused';
+  if(repeat)return;
   const presentedAppearance=frame.preferences.ymcc;
   // Position changes can leave dimensions unchanged. Compare owned normalized
   // placement/field values directly; avoid JSON/DOM signatures on every frame.
   if(!layoutAppearance||!sameHudLayoutAppearance(layoutAppearance,presentedAppearance)){
-    layoutAppearance=presentedAppearance;layoutLane.invalidate();void nextTick(()=>renderer?.measure());
+    layoutAppearance=presentedAppearance;layoutLane.invalidate();
+    if(outcome!=='measuring')void nextTick(()=>renderer?.measure());
   }
 });
 function onVisibility(){if(document.hidden)clearInteractionFeedback();}

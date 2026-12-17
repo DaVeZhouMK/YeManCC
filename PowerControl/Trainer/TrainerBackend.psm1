@@ -586,6 +586,24 @@ function Find-LocalTrainer([string[]]$Roots, [string[]]$Aliases, [string]$Databa
     }
     return $null
 }
+# An absent drive is different from an inaccessible directory on a present drive.
+function Test-TrainerMissingD([string]$Path) {
+    if ($Path -notmatch '^D:[\\/]') { return $false }
+    return -not (Get-PSDrive -Name D -PSProvider FileSystem -ErrorAction SilentlyContinue)
+}
+function Get-TrainerProfileDirectory([string]$Name) {
+    $profileRoot = $env:APPDATA
+    if (!$profileRoot -or (Test-TrainerMissingD $profileRoot)) {
+        $profileRoot = [Environment]::GetFolderPath('LocalApplicationData')
+    }
+    if (!$profileRoot -or (Test-TrainerMissingD $profileRoot)) {
+        $profileRoot = [IO.Path]::Combine([Environment]::GetFolderPath('UserProfile'),'AppData\Local')
+    }
+    if (!$profileRoot -or ![IO.Path]::IsPathRooted($profileRoot) -or (Test-TrainerMissingD $profileRoot)) {
+        throw '未找到可用的系统用户目录'
+    }
+    return [IO.Path]::Combine($profileRoot,$Name)
+}
 function Get-GcmTrainerRoot([string]$SettingsRoot, [string]$DefaultRoot) {
     $settings = Read-TrainerJson (Join-Path $SettingsRoot 'settings.json') 65536
     Assert-TrainerLaunchOptions $settings
@@ -594,6 +612,14 @@ function Get-GcmTrainerRoot([string]$SettingsRoot, [string]$DefaultRoot) {
     # into a scalar and would hide the persisted wrong type.
     if ($null -ne $settings -and $null -ne $settings.PSObject.Properties['downloadPath'] -and $settings.downloadPath -is [string]) { $configured = $settings.downloadPath }
     $root = if ($configured) { $configured } else { $DefaultRoot }
+    # Use the same managed location for prepare, refresh and launch. Never
+    # reinterpret an arbitrary download path as an executable path on C:.
+    if (Test-TrainerMissingD $root) {
+        $root = $DefaultRoot
+        if (Test-TrainerMissingD $root) {
+            $root = Get-TrainerProfileDirectory 'GCM Trainers'
+        }
+    }
     if (-not [IO.Path]::IsPathRooted($root)) { throw '修改器管理器下载目录必须是绝对路径' }
     $root = [IO.Path]::GetFullPath($root).TrimEnd('\', '/')
     if ($root -eq [IO.Path]::GetPathRoot($root).TrimEnd('\', '/')) { throw '修改器管理器下载目录不能是磁盘根目录' }
@@ -767,7 +793,7 @@ function Register-GcmTrainer($Record, $Local, [string]$DatabasePath, [string[]]$
 
 function Invoke-TrainerPrepare {
     param([string]$GameName, [string]$CacheRoot, [string]$ResultPath, [string]$RequestId, [switch]$Force, [string]$GameExecutablePath = '', [int]$GameProcessId = 0, [string]$GameProcessCreated = '',
-        [string]$GcmSettingsRoot = (Join-Path $env:APPDATA 'GCM Settings'), [string]$GcmDefaultRoot = (Join-Path $env:APPDATA 'GCM Trainers'), [string]$CustomLibraryRoot = 'D:\YeMan\CustomSteamLibrary\data')
+        [string]$GcmSettingsRoot = (Get-TrainerProfileDirectory 'GCM Settings'), [string]$GcmDefaultRoot = (Get-TrainerProfileDirectory 'GCM Trainers'), [string]$CustomLibraryRoot = '')
     if (-not $GameName.Trim() -or $GameName.Length -gt 240 -or $RequestId -notmatch '^[a-zA-Z0-9-]{10,80}$') { throw '修改器准备参数无效' }
     $CacheRoot = [IO.Path]::GetFullPath($CacheRoot)
     Assert-TrainerNotReparse $CacheRoot

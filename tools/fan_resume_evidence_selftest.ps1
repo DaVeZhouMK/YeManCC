@@ -9,19 +9,13 @@ Invoke-YmccWorkspaceFixture -Prefix 'fan-resume-evidence' -OutputDirectory $Outp
         $file=Join-Path $project $_
         @{path=$file;sha256=(Get-FileHash -LiteralPath $file).Hash}
     })
-    $vcvars='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
-    if (!(Test-Path -LiteralPath $vcvars)){throw 'MSVC_TOOLCHAIN_UNAVAILABLE'}
-    @(
-        '@echo off'
-        "call `"$vcvars`" >nul"
-        'if errorlevel 1 exit /b %ERRORLEVEL%'
-        "cl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX /MT /I`"$project\deps\json`" /I`"$project\native`" `"$project\tools\fan_resume_evidence_selftest.cpp`" /Foowner.obj /Feselftest.exe"
-        'exit /b %ERRORLEVEL%'
-    ) | Set-Content -LiteralPath (Join-Path $output 'compile.cmd') -Encoding ascii
     $compilerLog=Join-Path $output 'compile.log'
-    & (Join-Path $env:SystemRoot 'System32\cmd.exe') /d /c compile.cmd *> $compilerLog
-    if($LASTEXITCODE){Get-Content -LiteralPath $compilerLog;throw 'FAN_RESUME_EVIDENCE_COMPILE_FAILED'}
     $exe=Join-Path $output 'selftest.exe'
+    try {
+        Invoke-YmccFixtureCompiler @('/nologo','/std:c++20','/utf-8','/EHsc','/W4','/WX','/MT',
+            "/I$project\deps\json","/I$project\native","$project\tools\fan_resume_evidence_selftest.cpp",
+            "/Fo$output\owner.obj","/Fe$exe") *> $compilerLog
+    } catch { Get-Content -LiteralPath $compilerLog;throw }
     $gateLog=Join-Path $output 'gate.log'
     & $exe *> $gateLog
     $exit=$LASTEXITCODE

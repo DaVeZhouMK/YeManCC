@@ -352,7 +352,7 @@ class Store {
     static bool clearedSteamIdentity(const Json& item){
         const auto flag=item.find("idCleared");return flag!=item.end()&&(!flag->is_boolean()||flag->get<bool>());
     }
-    bool compatibleManualIdentity(const Json& match,const std::string& executable,const std::string& fileKey={},const std::function<void()>& check={})const{
+    bool compatibleManualIdentity(const Json& match,const std::string& executable,const std::string& fileKey={},const std::function<void()>& check={},const std::string* validatedPath=nullptr)const{
         if(executable.empty()&&fileKey.empty())return true;
         struct Snapshot {
             const Json document;
@@ -388,7 +388,9 @@ class Store {
         },check);
         const auto items=document->document.find("items");if(items==document->document.end())return true;
         if(!items->is_object())throw std::runtime_error("media-manual-overrides-invalid");
-        const auto wanted=normalized(executable);
+        // identity() already validated this path and folded slashes and case.
+        const auto computed=validatedPath?std::string{}:normalized(executable);
+        const auto& wanted=validatedPath?*validatedPath:computed;
         const auto conflicts=[&](const std::string& key,const Json& item){
             const auto path=normalized(key);
             return ((!wanted.empty()&&path==wanted)||(!fileKey.empty()&&"exe-"+digestKey(path)==fileKey))&&
@@ -1457,7 +1459,7 @@ public:
             const auto& value=parsed?*parsed:uncached;
             if (!cache::detail::recordValidValue(value, now(), [&]() -> const auto& { return key; })) return Json::object();
             const auto& match=value["match"];
-            if(!compatibleManualIdentity(match,executable))return Json::object();
+            if(!compatibleManualIdentity(match,executable,{},{},&key))return Json::object();
             return {{"appId",cache::integer(match,"appId")},{"name",stringField(value,"formalName",stringField(match,"formalName",stringField(match,"displayName")))},
                 {"verified",true},{"source","library-identity"}};
         }catch(const std::exception& error){

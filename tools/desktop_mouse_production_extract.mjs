@@ -60,7 +60,7 @@ assert.match(shellExecutors[0][0],/desktopMouseWithExecutableLaunch\(executable,
 definitions.unshift(inventoryDefinition,extract(text,'DesktopCursorObservation','struct'));
 const inputRead=extract(text,'gamepadReadStateUnlocked').code;
 const samplerSession=[...inputRead.matchAll(/^    const auto desktopSession = g_desktopMouseFeeding[^\r\n]+\r?\n        \? g_desktopMouseFeedSession[^\r\n]+;$/gm)];
-const samplerOffer=[...inputRead.matchAll(/^    if\(desktopSession&&g_desktopMouseFeeding[^\r\n]+\r?\n        desktopMouseOfferInput\([^\r\n]+\r?\n            [^\r\n]+,desktopSession,desktopUnboundXboxSamples,externalPriority\);$/gm)];
+const samplerOffer=[...inputRead.matchAll(/^    if\(desktopSession&&g_desktopMouseFeeding[^\r\n]+\r?\n        desktopMouseOfferInput\([^\r\n]+\r?\n            [^\r\n]+,desktopSession,desktopUnboundXboxSamples,externalPriority,live&&!deckVirtual&&deckRead\.tick\?&deckRead:nullptr\);$/gm)];
 assert.equal(samplerSession.length,1,'Expected one desktop mouse feed session capture');
 assert.equal(samplerOffer.length,1,'Expected one desktop mouse sample offer with the unbound slot mask');
 const samplerSource=[];
@@ -72,7 +72,8 @@ if (/\bmsiInputSource\b/.test(samplerOffer[0][0])) {
 const sampler=`static void desktopMouseSampleCostBoundary(DWORD admittedMask,bool live,std::string_view inputSource,
     const XINPUT_GAMEPAD& pad,const MsiCanonicalReadProof& msiCanonicalReadProof,ULONGLONG probeNow,
     bool diagnosticReadPowerKnown,std::uint64_t diagnosticReadPower,unsigned diagnosticReadTopology,unsigned diagnosticReadIdentity,
-    DWORD desktopUnboundXboxSamples=0,bool externalPriority=false) {
+    DWORD desktopUnboundXboxSamples=0,bool externalPriority=false,bool deckVirtual=false,
+    const ymcc::neptune_source::Sample& deckRead={}) {
 ${[...samplerSource,samplerSession[0][0],samplerOffer[0][0]].join('\n')}
 }`;
 definitions.push({symbol:'gamepadReadStateUnlocked:desktop-mouse-boundaries',code:sampler,

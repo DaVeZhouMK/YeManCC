@@ -22,18 +22,24 @@ function notify(enabled: boolean): void {
     if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(GAME_BAR_CONTROLLER_CHANGED_EVENT, { detail: { enabled } }));
 }
 type ReadPower = Pick<TaskPower, 'powerScope' | 'publicationRevision' | 'check'>;
-async function rawState(power: ReadPower): Promise<0 | 1 | null> {
-    power.check();
-    const value: unknown = await registry.readGameBarController(power.powerScope, publication(power));
-    power.check();
+function flag(value: unknown): 0 | 1 | null {
     if (value === 0 || value === 1) return value;
     if (value === null) return null;
     throw new Error('Game Bar 手柄入口的 Windows 设置无效。');
 }
+async function rawState(power: ReadPower) {
+    power.check();
+    const value: unknown = await registry.readGameBarController(power.powerScope, publication(power));
+    power.check();
+    if (typeof value === 'object' && value !== null && 'desktop' in value && 'legacyGuide' in value)
+        return { desktop: flag(value.desktop), legacy: flag(value.legacyGuide) };
+    return { desktop: flag(value), legacy: undefined };
+}
 /** Read only. An absent value uses Windows' controller-shortcut default. */
 export async function readGameBarControllerEnabled(origin?: ReadPower): Promise<boolean> {
     const power = origin ?? bindScheduledTaskPower(captureTaskBatchPower());
-    return (await rawState(power)) !== 0;
+    const state = await rawState(power);
+    return state.desktop !== 0 || (state.legacy !== undefined && state.legacy !== 1);
 }
 function publication(power: ReadPower): number {
     if (power.publicationRevision === undefined) throw new Error('电源状态未确认，未提交 Game Bar 手柄入口设置。');
@@ -46,7 +52,9 @@ async function apply(enabled: boolean, power: TaskPower, current: () => void, be
     current();
     await power.confirm();
     current();
-    if (before === desired) return;
+    const matches = (state: typeof before) => state.desktop === desired &&
+        (before.legacy === undefined ? state.legacy === undefined : state.legacy === 1 - desired);
+    if (matches(before)) return;
     beforeWrite?.();
     const written = await registry.writeGameBarController(enabled, power.powerScope, publication(power));
     current();
@@ -54,7 +62,7 @@ async function apply(enabled: boolean, power: TaskPower, current: () => void, be
     const after = await rawState(power);
     await power.confirm();
     current();
-    if (after !== desired) throw new Error('Game Bar 手柄入口设置回读不一致，请检查 Windows 设置。');
+    if (!matches(after)) throw new Error('Game Bar 手柄入口设置回读不一致，请检查 Windows 设置。');
 }
 /** Wait outside the write queue before each pre-write startup attempt. */
 export function ensureGameBarControllerStartup(signal?: AbortSignal): Promise<void> {

@@ -157,7 +157,7 @@ function Update-TrainerPublicCatalog($Context, [string]$LibraryRoot, [string]$Da
 }
 function Invoke-TrainerDataRefresh {
     param([string]$CacheRoot, [string]$ResultPath, [string]$RequestId,
-        [string]$GcmSettingsRoot=(Join-Path $env:APPDATA 'GCM Settings'), [string]$GcmDefaultRoot=(Join-Path $env:APPDATA 'GCM Trainers'))
+        [string]$GcmSettingsRoot=(Get-TrainerProfileDirectory 'GCM Settings'), [string]$GcmDefaultRoot=(Get-TrainerProfileDirectory 'GCM Trainers'))
     $CacheRoot = [IO.Path]::GetFullPath($CacheRoot)
     Assert-TrainerNotReparse $CacheRoot
     $ResultPath = Assert-TrainerChild $ResultPath (Join-Path $CacheRoot 'requests')

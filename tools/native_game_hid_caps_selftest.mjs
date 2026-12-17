@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {makeFreshCalibrationFixtureOutput, reclaimCalibrationFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {makeFreshCalibrationFixtureOutput, withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {managedFixtureEnvironment} from './ymcc_sim/global/controller-signal-evidence/environment.mjs';
 
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -23,10 +23,11 @@ const dotnet=path.resolve(cold?coldDotnet:path.join(workspace,'Environment/Toolc
 const relativeDotnet=path.relative(workspace,dotnet);
 assert(relativeDotnet&&!path.isAbsolute(relativeDotnet)&&relativeDotnet!=='..'&&!relativeDotnet.startsWith('..'+path.sep)&&
  fs.lstatSync(dotnet).isFile()&&path.relative(dotnet,fs.realpathSync.native(dotnet))==='', 'Expected a regular workspace dotnet executable');
-const output=explicit?path.resolve(values.get('--output')):path.join(workspace,'Temp','lc-'+crypto.randomBytes(6).toString('hex'));
+await withCalibrationRun(workspace,!explicit,async (ownedScratch,retireScratch)=>{
+const output=explicit?path.resolve(values.get('--output')):ownedScratch;
 const inertImportNames=new Set(['WaitForCycleCancellation','Locate','Property','Parent','DeviceId','DevNodeStatus','Disable','Enable',
  'InterfaceSize','Interfaces','InterfaceProperty','OpenHid','OpenDevice','CycleUsbHubPort','HidAttributesRead','HidPreparsedRead','HidCapabilitiesRead','HidPreparsedFree']);
-makeFreshCalibrationFixtureOutput(workspace,output);
+if(!ownedScratch)makeFreshCalibrationFixtureOutput(workspace,output);
 try {
  const env=managedFixtureEnvironment({ambient:process.env,dotnetRoot:path.dirname(dotnet),out:output});
  const scratch=path.join(output,'.managed');
@@ -48,7 +49,7 @@ try {
   runGpdColdLifetime({repo,values,out:output,dotnet,invoke,prepareSource,renderFixture,runnerPath:fileURLToPath(import.meta.url)});
  }else runCaps(invoke);
 } finally {
- if(!explicit)console.log('FIXTURE_SCRATCH_RECLAIMED '+JSON.stringify(reclaimCalibrationFixtureScratch(workspace,output)));
+ if(!explicit)console.log('FIXTURE_SCRATCH_RECLAIMED '+JSON.stringify(retireScratch()));
 }
 
 function prepareSource(raw,{baseline=false}={}){
@@ -142,3 +143,4 @@ fs.writeFileSync(path.join(output,'RESULT.json'),JSON.stringify({...identity,pas
  throw error;
 }
 }
+});

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {freeze, verify} from './fixtures/legion_motion_consumer/extract_main.mjs';
-import {calibrationFixtureChildEnvironment, calibrationToolchainPreamble, makeFreshCalibrationFixtureOutput, reclaimCalibrationFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {calibrationFixtureChildEnvironment, calibrationToolchainPreamble, makeFreshCalibrationFixtureOutput, withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const runner = fileURLToPath(import.meta.url), repo = path.resolve(path.dirname(runner), '..');
 const workspace = path.resolve(repo, '../../..');
 const roots = {
@@ -29,9 +29,10 @@ const inferred = options.out && Object.entries(roots).find(([,p]) => path.dirnam
 const root = roots[options.root || inferred?.[0] || 'runtime'];
 const retained=Boolean(options.out);
 assert(options.root===undefined || retained, '--root selects where to retain an explicit --out');
-const out=path.resolve(options.out || path.join(workspace,'Temp','lc-'+crypto.randomBytes(6).toString('hex')));
+await withCalibrationRun(workspace,!retained,async (ownedScratch,retireScratch)=>{
+const out=path.resolve(options.out || ownedScratch);
 if(retained) assert.equal(path.dirname(out).toLowerCase(),root.toLowerCase(),'Use a fresh direct child of the selected approved evidence root');
-makeFreshCalibrationFixtureOutput(workspace,out);
+if(!ownedScratch)makeFreshCalibrationFixtureOutput(workspace,out);
 const childEnv=calibrationFixtureChildEnvironment(out);
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const relative=f=>path.relative(out,f).replaceAll('\\','/');
@@ -213,7 +214,8 @@ try {
 }catch(error){receipt.status='failed';receipt.error=error.stack||String(error);receipt.finishedAt=new Date().toISOString();save();console.error(receipt.error);if(retained)console.error('Evidence: '+out);process.exitCode=1;
 }finally{
   if(!retained){
-    try{console.log('FIXTURE_SCRATCH_RECLAIMED '+JSON.stringify(reclaimCalibrationFixtureScratch(workspace,out)));}
+    try{console.log('FIXTURE_SCRATCH_RECLAIMED '+JSON.stringify(retireScratch()));}
     catch(error){console.error('Fixture scratch not fully reclaimed: '+out, error);process.exitCode=1;}
   }
 }
+});

@@ -265,7 +265,7 @@ try{
             $monitorSource=[IO.File]::ReadAllText($monitorPath)
             $stale='if(layoutSeq<s->seq)'
             $exact='if(layoutSeq!=s->seq||!s->seq)'
-            $placed='if(config.visibleFramePlaced&&IsWindowVisible(s->hwnd))config.visibleFramePlaced(s->hwnd);'
+            $placed='if(config.visibleFramePlaced)config.visibleFramePlaced(s->hwnd);'
             foreach($anchor in @($stale,$exact,$placed)){
                 if(([regex]::Matches($monitorSource,[regex]::Escape($anchor))).Count -ne 1){throw "Missing unique monitor placement control: $anchor"}
             }

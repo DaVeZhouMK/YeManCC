@@ -49,7 +49,7 @@ struct HidHideVisibilitySnapshot {
     std::vector<std::wstring> hidden, applications;
     std::string inverseRaw = "--inv-off";
 };
-enum class YmccFamily { Unknown, MSI, Other };
+enum class YmccFamily { Unknown, MSI, Other, OneXPlayer };
 struct MachineIdentity { bool resolved = true; YmccFamily family = YmccFamily::MSI; std::string deviceClass = "handheld", inputHidKey = "physical"; };
 enum class PowerLifecycle { Ready, Suspended };
 static MachineIdentity g_machineIdentity;
@@ -81,13 +81,15 @@ struct HubOpen { std::string root; DWORD desiredAccess = 0, error = ERROR_SUCCES
 struct HubQuery { std::string root; ULONG port = 0; DWORD desiredAccess = 0, capacity = 0; };
 struct Child { bool completed = false; DWORD code = 0; bool exitCodeReadable = true; };
 struct World {
+    bool detail=false,failDetail=false;
+    std::vector<json> bleDetails;
     ULONGLONG now = 1000; std::uint64_t power = 1;
     json settings = json::object(); std::vector<Device> devices;
     HidHideVisibilitySnapshot visibility; ep::VisibilityDebt durable;
     bool board = true, writes = true, host = true, stopLeavesHost = false, borrowBusy = false, exitFence = false;
     bool nativeIsolationBusy = false;
     std::string persona = "xbox360";
-    bool resolveOk = true, loadOk = true, saveOk = true, launchOk = true, snapshotOk = true;
+    bool discoveryComplete = true, resolveOk = true, loadOk = true, saveOk = true, launchOk = true, snapshotOk = true;
     std::wstring failVerb, realLedgerPath;
     ep::DebtLoadFailure loadFailure = ep::DebtLoadFailure::InvalidRecord;
     int resolves = 0, snapshots = 0, saves = 0, launches = 0, stops = 0, refreshes = 0, resets = 0, reprobes = 0;
@@ -244,7 +246,13 @@ std::uint64_t currentPowerGeneration() {
 }
 std::uint64_t inputHostEpochToken() { return 1; }
 std::string inputHostConfiguredPersona() { return offline::w.persona; }
-void appendNativeLifecycleLog(const char*, const json& value) { offline::w.logs.push_back(value); }
+bool domainLogEnabled(const char* domain){return offline::w.detail && std::string(domain)=="virtual";}
+void appendNativeLifecycleLog(const char* event, const json& value) {
+    if(std::string(event)=="external-controller-priority-ble-probe"){
+        if(offline::w.failDetail)throw std::runtime_error("offline detail sink unavailable");
+        offline::w.bleDetails.push_back(value);
+    }else offline::w.logs.push_back(value);
+}
 bool hardwareWriteAllowed() { return offline::w.writes; }
 bool msiClawKnownBoardAuthority() { return offline::w.board; }
 bool ymccOpenXInputAvailable() { return true; }
@@ -263,9 +271,10 @@ bool hidHideIsVirtualIdentity(const std::string& leaf, const std::string& root) 
 std::vector<std::wstring> msiForegroundIsolationLocations(const std::string& root) {
     const auto d = offline::byRoot(root); if (!d || d->location.empty()) return {}; return {U2W(d->location)};
 }
-bool hidHideResolvePhysicalIdentities(std::vector<HidHidePhysicalIdentity>& out) {
+bool hidHideResolvePhysicalIdentities(std::vector<HidHidePhysicalIdentity>& out, bool* complete=nullptr) {
+    if(complete)*complete=offline::w.resolveOk && offline::w.discoveryComplete;
     ++offline::w.resolves; if (!offline::w.resolveOk) return false;
-    for (const auto& d : offline::w.devices) out.push_back(d.identity); return true;
+    for (const auto& d : offline::w.devices) if(d.identity.resolved)out.push_back(d.identity); return true;
 }
 std::vector<std::string> hidHidePhysicalTargets(const HidHidePhysicalIdentity& c) {
     return {c.baseContainerDeviceInstanceId, c.deviceInstanceId};
@@ -355,6 +364,9 @@ static std::atomic<bool> g_externalPriorityPolicyEnabled{false};
 static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{0};
 static std::atomic<std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan>> g_externalPriorityDesktopMouseLoan;
 static bool nativeDesktopMouseSupported() { return g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5"; }
+struct OfflineMouseRequest {std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan> externalLoan;};
+static std::atomic<std::shared_ptr<const OfflineMouseRequest>> g_nativeDesktopMouseRequest;
+static void nativeDesktopMouseInputChanged(){offline::w.events.push_back("mouse-input-changed");}
 static std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan> mouseRefreshingLoan;
 [[maybe_unused]] static bool msiNativeForegroundDesktopMouseRefreshing(
         const std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan>& loan) {
@@ -392,7 +404,7 @@ void reset(bool enabled = true) {
     w = {}; g_externalPriority = {}; g_machineIdentity = {}; g_offlinePowerOverride = 0;
     g_externalPriorityUiInput={}; g_axisCalibrationXinputKeys={};
     g_externalPriorityPolicyEnabled = false;
-    mouseRefreshingLoan.reset();
+    mouseRefreshingLoan.reset();g_nativeDesktopMouseRequest.store({});
     g_externalPriorityDesktopMouseLoan.store({}); g_sharedPowerSuspendSerial=0; mouseOwnedPaths.clear();
     g_inputReady = true; g_powerLifecycle = PowerLifecycle::Ready; g_inputHostReleaseQuarantined = false;
     g_externalPriorityVirtualSuspended = false; g_externalPrioritySourceMask = 0; g_externalPrioritySourceDeadline = 0;
@@ -460,6 +472,102 @@ void run(const char* name, const std::function<void()>& test) {
 }
 int main() {
     using namespace offline;
+    const auto ble=[](unsigned slot){
+        const std::string id="HID\\{00001812-0000-1000-8000-00805F9B34FB}&DEV&VID_045E&PID_0B20&REV_0523&TEST&IG_00\\A&ABCD&0&0000";
+        auto d=device(id,"",-1,slot);
+        d.identity.resolved=false; // No base found by the common HID resolver.
+        d.parentRoot="BTHLEDEVICE\\{00001812-0000-1000-8000-00805F9B34FB}_DEV_TEST\\A&TEST";
+        auto path=id;std::replace(path.begin(),path.end(),'\\','#');
+        d.identity.baseContainerDevicePath="\\\\?\\"+path+"#{EC87F1E3-C13B-4100-B5F7-8B84D54260CB}";
+        return d;
+    };
+    run("BLE failure detail is gated and bounded without changing reads or topology logs", [&] {
+        int queries=-1;
+        for(int mode=0;mode<3;++mode){
+            reset();w.detail=mode!=0;w.failDetail=mode==2;
+            auto bad=ble(1);bad.parentRoot="USB";w.devices.push_back(bad);
+            for(unsigned i=0;i<120;++i){
+                std::vector<HidHidePhysicalIdentity> builtins;
+                std::vector<ep::Candidate> externals;
+                externalPriorityObserveDevices(g_externalPriority,1000+500*i,builtins,externals);
+                CHECK(builtins.size()==1 && externals.size()==1 && externals.front().slot==0);
+            }
+            CHECK(w.logs.size()==1 && w.logs.front()["devices"][1]["roleEvidence"]=="external-connector");
+            CHECK(w.resolves==30 && w.snapshots==0 && noMutations());
+            if(queries<0)queries=w.pnpQueries;
+            CHECK(queries==w.pnpQueries);
+            CHECK(w.bleDetails.size()==(mode==1?2u:0u));
+            for(const auto& entry:w.bleDetails){
+                CHECK(entry.at("rejected").size()==1 && entry.at("rejected").at(0).at("stage")=="unexpected-parent");
+                CHECK(entry.dump().find("ABCD")==std::string::npos);
+            }
+        }
+    });
+    run("OneX X2 Mini Pro BLE replaces an ambiguous USB preference without hiding either pad", [&] {
+        for(const auto persona:{"disabled","steamdeck","dualsense-edge","elite"}){
+            reset();w.board=false;w.persona=persona;w.host=w.persona!="disabled";
+            g_machineIdentity={true,YmccFamily::OneXPlayer,"HandheldCompanion.Devices.OneXPlayerX2MiniPro","onex"};
+            w.devices={device(externalRoot,externalLocation,1,0)};
+            step(1000);step(1500);step(2000);
+            CHECK(g_externalPriority.externalRoot==externalRoot);
+            w.devices.push_back(ble(1));++g_xinputTopologyEpoch;
+            g_axisCalibrationXinputKeys[1]=std::make_shared<const std::string>(w.devices.back().identity.baseContainerDevicePath);
+            for(ULONGLONG t=2500;t<=6000;t+=500)step(t);
+            CHECK(externalPriorityUiSlot(3,w.now)==1);
+            CHECK(g_externalPrioritySourceMask==2 && noMutations() && w.visibility.hidden.empty());
+            CHECK(g_externalPriority.reason=="ble-verified-builtin-identity-unknown-or-ambiguous");
+            CHECK(std::any_of(w.logs.begin(),w.logs.end(),[](const json& entry){
+                return entry.contains("builtinCandidates") && entry.at("builtinCandidates")==0 &&
+                    entry.at("externalCandidates")==1 && entry.at("slot")==1 && entry.at("builtinHiddenAtSelection")==false;
+            }));
+            CHECK(externalPrioritySelectSource(2)==(w.persona=="disabled"));
+            w.devices.pop_back();++g_xinputTopologyEpoch;step(6500);
+            CHECK(externalPriorityUiSlot(3,w.now)!=1 && noMutations());
+        }
+    });
+    run("BLE exact XInput HID routes keep the existing verified builtin hide and return", [&] {
+        reset();w.devices.back()=ble(1);takeover();
+        CHECK(g_externalPrioritySourceMask==2 && g_externalPriority.builtinRoot==builtinRoot);
+        CHECK(w.visibility.hidden.size()==2);
+        beginReturn();step(w.now+500);complete();step(w.now+3000);
+        CHECK(w.visibility.hidden.empty());
+    });
+    run("BLE verifies source independently of family and never borrows a USB mouse route", [&] {
+        for(const auto model:{"GPDWin5","ROGAllyX","XboxROGAllyX","OneXPlayerX2MiniPro","LegionGo",
+                "SteamDeck","Ayaneo","Aokzoe","ZotacGamingZone","Ayn","Minisforum","SuiPlay","ValveSteamMachine"}){
+            for(const auto persona:{"disabled","steamdeck","dualsense-edge","elite"}){
+                reset();w.board=false;w.persona=persona;w.host=w.persona!="disabled";
+                g_machineIdentity={true,std::string(model)=="OneXPlayerX2MiniPro"?YmccFamily::OneXPlayer:YmccFamily::Other,
+                    std::string("HandheldCompanion.Devices.")+model,"physical"};
+                w.devices={ble(0)};
+                g_axisCalibrationXinputKeys[0]=std::make_shared<const std::string>(w.devices.front().identity.baseContainerDevicePath);
+                step(1000);step(1500);step(2000);
+                CHECK(externalPriorityUiSlot(1,w.now)==0 && g_externalPrioritySourceMask==1);
+                CHECK(!g_externalPriorityDesktopMouseLoan.load() && !g_externalPriorityVirtualSuspended && noMutations());
+            }
+        }
+    });
+    run("BLE hidden externally or visibility unknown cannot initiate takeover", [&] {
+        for(int i=0;i<3;++i){
+            reset();w.devices.back()=ble(1);
+            if(i==0)w.visibility.valid=false;
+            else w.visibility.hidden={U2W(i==1?w.devices.back().parentRoot:w.devices.back().identity.baseContainerDeviceInstanceId)};
+            step(1000);step(1500);step(2000);
+            CHECK(noMutations() && !g_externalPrioritySourceMask && !g_externalPriorityVirtualSuspended);
+        }
+    });
+    run("BLE path requires a Bluetooth ancestor, live reverse binding and enabled preference", [&] {
+        for(int i=0;i<5;++i){
+            reset(i!=0);w.devices.back()=ble(1);
+            if(i==1)w.devices.back().parentRoot="ROOT\\VIRTUAL";
+            if(i==2)w.devices.back().reverse=false;
+            if(i==3)w.devices.back().fresh=false;
+            if(i==4)w.devices.back().identity.baseContainerDevicePath+="BAD";
+            g_axisCalibrationXinputKeys[1]=std::make_shared<const std::string>(w.devices.back().identity.baseContainerDevicePath);
+            step(1000);step(2000);step(3000);
+            CHECK(noMutations() && !g_externalPrioritySourceMask && externalPriorityUiSlot(3,w.now)==4);
+        }
+    });
     run("Only a verified external slot can steer UI across families and virtual choices", [] {
         for(const auto* model:{"HandheldCompanion.Devices.GPDWin5","HandheldCompanion.Devices.XboxROGAllyX",
                 "HandheldCompanion.Devices.ClawA2VM","HandheldCompanion.Devices.OneXPlayer",""}){
@@ -953,6 +1061,50 @@ int main() {
         step(3500); CHECK(w.launches == 1); CHECK(w.durable.refreshPending); CHECK(g_externalPriorityVirtualSuspended.load());
         CHECK(w.durable.locationPath == builtinLocation);
     });
+    run("Win5 223548 waits for builtin return without repeated configuration queries", [] {
+        reset();w.persona="disabled";w.host=false;
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        takeover();
+        const auto builtin=w.devices.front();
+        w.devices.clear();++g_xinputTopologyEpoch;
+        step(3000);step(5000);step(5500);
+        CHECK(w.durable.refreshPending && w.durable.hiddenPaths.empty() && w.durable.applications.empty());
+        CHECK(g_externalPriority.returning && g_externalPriorityVirtualSuspended.load());
+        const int saves=w.saves,snapshots=w.snapshots;
+        for(unsigned t:{8500,11500,14500,17500})step(t);
+        CHECK(w.launches==1 && w.durable.refreshPending && !g_externalPriority.returnCycleAttempts);
+        CHECK(w.snapshots==snapshots && w.saves==saves);
+        w.devices.push_back(builtin);++g_xinputTopologyEpoch;
+        w.snapshotOk=false;step(20500);
+        CHECK(w.snapshots>snapshots && w.launches==1 && w.durable.refreshPending);
+        w.snapshotOk=true;step(23500);
+        CHECK(w.launches==2 && g_externalPriority.cycleRestoring && w.durable.refreshPending);
+        complete();step(24000);step(26500);
+        CHECK(!g_externalPriorityVirtualSuspended.load() && !externalPriorityHasDebt(w.durable));
+    });
+    run("Win5 other external pad cannot mask an absent builtin or authorize its return", [] {
+        reset();w.persona="disabled";w.host=false;
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        takeover();
+        const auto builtin=w.devices.front();
+        w.devices={device(onexTopologyLeaf,externalLocation,1,1)};
+        ++g_xinputTopologyEpoch;
+        step(3000);step(5000);step(5500);step(6000);step(6500);
+        CHECK(w.durable.refreshPending && w.durable.hiddenPaths.empty() && w.durable.applications.empty());
+        CHECK(g_externalPriority.returning && g_externalPriorityVirtualSuspended.load());
+        const int saves=w.saves,snapshots=w.snapshots;
+        for(unsigned t:{9500,12500,15500,18500})step(t);
+        CHECK(w.launches==1 && w.durable.refreshPending && !g_externalPriority.returnCycleAttempts);
+        CHECK(w.snapshots==snapshots && w.saves==saves);
+        auto wrong=builtin;wrong.location=externalLocation;
+        w.devices.push_back(wrong);++g_xinputTopologyEpoch;step(21500);
+        CHECK(w.snapshots==snapshots && w.saves==saves && w.launches==1 && w.durable.refreshPending);
+        step(24000);
+        w.devices.back()=builtin;step(24500); // cached location is stale
+        CHECK(w.launches==2 && g_externalPriority.cycleRestoring && w.durable.refreshPending);
+        complete();step(25000);step(27500);
+        CHECK(!g_externalPriorityVirtualSuspended.load() && !externalPriorityHasDebt(w.durable));
+    });
     run("startup inherited refresh only duty paid before unfreeze", [] {
         reset(false); ownDebt(); w.durable.hiddenPaths.clear(); w.durable.applications.clear(); w.durable.cloakChanged = false;
         w.visibility.hidden.clear(); w.visibility.applications.clear(); w.visibility.cloaking = false;
@@ -1231,6 +1383,76 @@ int main() {
         w.resolveOk=true; changed(10);
         CHECK(w.snapshots==0 && w.saves==0 && w.launches==0);
     });
+    run("Win5 lone external mouse route uses existing discovery and yields before builtin takeover", [] {
+        reset();w.persona="disabled";w.host=false;
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        auto builtin=w.devices.front();w.devices.erase(w.devices.begin());
+        step(1000);step(1500);CHECK(!g_externalPriorityDesktopMouseLoan.load());
+        step(2000);
+        const auto loan=g_externalPriorityDesktopMouseLoan.load();
+        CHECK(loan && loan->externalOnly && loan->root==externalRoot && !g_externalPriority.active);
+        CHECK(loan->route==U2W(w.devices.front().identity.baseContainerDevicePath));
+        for(unsigned i=3;i<120;++i)step(1000+500*i);
+        CHECK(w.resolves==30 && w.snapshots==0 && noMutations());
+        CHECK(g_externalPriorityDesktopMouseLoan.load()==loan && !g_externalPriorityVirtualSuspended.load());
+        g_nativeDesktopMouseRequest.store(std::make_shared<const OfflineMouseRequest>(loan));
+        w.nativeIsolationBusy=true;
+        w.devices.push_back(builtin);++g_xinputTopologyEpoch;step(61000);
+        CHECK(!g_externalPriorityDesktopMouseLoan.load() && noMutations());
+        CHECK(g_externalPriority.reason=="native-isolation-return-pending");
+        CHECK(loan->revoked.load() && std::count(w.events.begin(),w.events.end(),"mouse-input-changed")==1);
+        w.nativeIsolationBusy=false;step(61500);
+        CHECK(g_externalPriorityVirtualSuspended.load() && w.launches==1);
+        complete();step(62000);
+        const auto active=g_externalPriorityDesktopMouseLoan.load();
+        CHECK(active && !active->externalOnly && g_externalPriority.active && g_externalPriority.builtinHidden);
+    });
+    run("Win5 single route holds only through its own refresh and renews after wake", [] {
+        reset();w.persona="disabled";w.host=false;
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        w.devices.erase(w.devices.begin());
+        step(1000);step(1500);step(2000);
+        mouseRefreshingLoan=g_externalPriorityDesktopMouseLoan.load();
+        CHECK(mouseRefreshingLoan && mouseRefreshingLoan->externalOnly);
+        w.devices.front().fresh=false;step(2500);
+        CHECK(g_externalPriorityDesktopMouseLoan.load()==mouseRefreshingLoan);
+        auto pad=w.devices.front();w.devices.clear();++g_xinputTopologyEpoch;step(3000);
+        CHECK(g_externalPriorityDesktopMouseLoan.load()==mouseRefreshingLoan);
+        mouseRefreshingLoan.reset();step(3500);
+        CHECK(!g_externalPriorityDesktopMouseLoan.load());
+        pad.fresh=true;w.devices.push_back(pad);++g_xinputTopologyEpoch;step(4000);
+        auto next=g_externalPriorityDesktopMouseLoan.load();
+        CHECK(next && next->externalOnly);
+        ++g_sharedPowerSuspendSerial;w.nativeIsolationBusy=true;step(4500);
+        CHECK(!g_externalPriorityDesktopMouseLoan.load());
+        w.nativeIsolationBusy=false;step(5000);
+        auto renewed=g_externalPriorityDesktopMouseLoan.load();
+        CHECK(renewed && renewed!=next && renewed->suspend==g_sharedPowerSuspendSerial.load());
+        CHECK(w.snapshots==0 && noMutations() && !g_externalPriorityVirtualSuspended.load());
+    });
+    run("Win5 lone external route requires unambiguous complete discovery and live input", [] {
+        for(int scenario=0;scenario<8;++scenario){
+            reset();w.persona="disabled";w.host=false;
+            g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+            w.devices.erase(w.devices.begin());
+            step(1000);step(1500);step(2000);
+            const auto old=g_externalPriorityDesktopMouseLoan.load();
+            CHECK(old);
+            if(scenario==0)w.discoveryComplete=false;
+            if(scenario==1)w.devices.push_back(device(onexTopologyLeaf,builtinLocation,-1));
+            if(scenario==2)w.devices.front().fresh=false;
+            if(scenario==3)w.settings["ownership"]["externalControllerPriority"]=false;
+            if(scenario==4)w.writes=false;
+            if(scenario==5)w.settingsThrow=true;
+            if(scenario==6)w.devices.clear();
+            if(scenario==7)w.devices.front().identity.productId=0x0001;
+            ++g_xinputTopologyEpoch;step(2500);
+            if(g_externalPriorityDesktopMouseLoan.load() || g_externalPriorityVirtualSuspended.load())
+                throw std::runtime_error("unexpected grant or suspension scenario="+std::to_string(scenario)+" reason="+g_externalPriority.reason);
+            CHECK(!g_externalPriorityDesktopMouseLoan.load() && !g_externalPriorityVirtualSuspended.load());
+            CHECK(noMutations() && w.snapshots==0);
+        }
+    });
     run("Win5 loans only its audited route and preserves its builtin hide during mouse isolation", [] {
         reset(); w.persona="disabled"; w.host=false;
         g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
@@ -1386,6 +1608,46 @@ int main() {
                 const auto next=g_externalPriorityDesktopMouseLoan.load();
                 CHECK(next && next!=prior && next->power==w.power && next->suspend==2);
                 CHECK(w.snapshots==snapshots+2 && g_externalPrioritySourceMask.load());
+            }
+        }
+    });
+    run("Win5 post-refresh grace retains the grant until verified return or disconnect", [] {
+        for(const unsigned gap : {496u,1500u,2000u}){
+            reset(); w.persona="disabled"; w.host=false;
+            g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+            takeover();
+            const auto loan=g_externalPriorityDesktopMouseLoan.load();
+            CHECK(loan && !loan->externalOnly);
+            g_nativeDesktopMouseRequest.store(std::make_shared<const OfflineMouseRequest>(loan));
+            const auto hidden=w.durable.hiddenPaths;
+            const auto saved=w.saves, launches=w.launches;
+            const auto snapshots=w.snapshots;
+            const auto offers=std::count(w.events.begin(),w.events.end(),"mouse-reoffer");
+            mouseRefreshingLoan=loan;
+            w.devices.back().fresh=false;
+            step(3000);
+            CHECK(g_externalPriority.reason=="desktop-mouse-loan-refresh");
+            mouseRefreshingLoan.reset();
+            step(3500);
+            CHECK(g_externalPriority.reason=="external-source-grace");
+            CHECK(g_externalPriorityDesktopMouseLoan.load()==loan && !loan->revoked.load());
+            w.devices.back().fresh=gap<2000;
+            step(3500+gap);
+            if(gap==496){
+                CHECK(g_externalPriority.reason=="external-source-grace");
+                CHECK(g_externalPriority.nextTick==4000);
+                step(4000);
+            }
+            if(gap==2000){
+                CHECK(loan->revoked.load() && !g_externalPriorityDesktopMouseLoan.load());
+                CHECK(g_externalPriority.returning);
+                CHECK(std::count(w.events.begin(),w.events.end(),"mouse-input-changed")==1);
+            }else{
+                CHECK(g_externalPriority.active && g_externalPriority.state=="active");
+                CHECK(g_externalPriorityDesktopMouseLoan.load()==loan && !loan->revoked.load());
+                CHECK(g_externalPriority.builtinHidden && w.durable.hiddenPaths==hidden);
+                CHECK(w.saves==saved && w.launches==launches && w.snapshots==snapshots);
+                CHECK(std::count(w.events.begin(),w.events.end(),"mouse-reoffer")==offers);
             }
         }
     });

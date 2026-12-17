@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   calibrationFixtureChildEnvironment,
   makeFreshCalibrationFixtureOutput,
-  reclaimCalibrationFixtureScratch,
+  withCalibrationRun,
 } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const args = process.argv.slice(2);
@@ -15,10 +14,11 @@ const receiptOnly = args[0] === '--receipt-only';
 assert(receiptOnly || !args[0].startsWith('--'), 'Unknown undervolt runtime option');
 const root = path.resolve(import.meta.dirname, '..');
 const workspace = path.resolve(root, '../../..');
+await withCalibrationRun(workspace,receiptOnly,async (ownedScratch,retireScratch)=>{
 const out = receiptOnly
-  ? makeFreshCalibrationFixtureOutput(workspace, path.join(workspace, 'Temp', 'lc-' + randomBytes(6).toString('hex')))
+  ? ownedScratch
   : path.resolve(args[0]);
-if (!receiptOnly) fs.mkdirSync(out, { recursive: true });
+if (!receiptOnly) makeFreshCalibrationFixtureOutput(workspace,out);
 const save = (name, contents) => {
   if (!receiptOnly) fs.writeFileSync(path.join(out, name), contents, { flag: 'wx' });
 };
@@ -46,7 +46,8 @@ try {
   console.log(hidden);
 } finally {
   if (receiptOnly) {
-    const retired = reclaimCalibrationFixtureScratch(workspace, out);
+    const retired = retireScratch();
     console.error(`YMCC_FIXTURE_CLEANUP_OK: ${retired.files} files, ${retired.bytes} bytes`);
   }
 }
+});

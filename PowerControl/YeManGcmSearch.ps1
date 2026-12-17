@@ -7,7 +7,10 @@
 
 $ErrorActionPreference = 'Stop'
 $gcmExe = 'C:\SOFT\Game Cheats Manager\Game Cheats Manager.exe'
-$trainerRoot = 'C:\Users\DaVe\AppData\Roaming\GCM Trainers'
+$backend = Import-Module (Join-Path $PSScriptRoot 'Trainer\TrainerBackend.psm1') -PassThru -DisableNameChecking
+$trainerRoot = & $backend {
+  Get-GcmTrainerRoot (Get-TrainerProfileDirectory 'GCM Settings') (Get-TrainerProfileDirectory 'GCM Trainers')
+}
 $beforeSnapshot = @{}
 $downloadStartedAt = [DateTime]::UtcNow
 

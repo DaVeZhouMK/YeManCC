@@ -41,6 +41,35 @@ public:
         TrackerObservationPolicy policy = TrackerObservationPolicy::ProcessOnlyObservation,
         TrackerAccountDomain account = {});
 };
+// Only the active GameLink worker lends a buffer. Delayed readers keep a
+// separate immutable observation until its last reference is released.
+class ConsoleTailScope final {
+    static inline thread_local std::string* slot_=nullptr;
+    std::string* previous_;
+    struct Held {
+        std::string bytes;
+        explicit Held(std::string&& data) noexcept:bytes(std::move(data)){}
+        ~Held(){
+            // On another thread or outside a read scope just release the allocation.
+            // Allow for the allocator rounding up a full 8 MiB read.
+            if(slot_ && slot_->empty() && bytes.capacity()<=steamLogMaximumBytes(SteamLogKind::Console)+64)
+                slot_->swap(bytes);
+        }
+    };
+public:
+    explicit ConsoleTailScope(std::string& spare) noexcept:previous_(slot_){slot_=&spare;}
+    ~ConsoleTailScope(){slot_=previous_;}
+    ConsoleTailScope(const ConsoleTailScope&)=delete;
+    static std::string* storage(SteamLogKind kind) noexcept {
+        return kind==SteamLogKind::Console?slot_:nullptr;
+    }
+    static std::shared_ptr<const std::string> publish(SteamLogKind kind,std::string&& data){
+        if(!storage(kind))return std::make_shared<const std::string>(std::move(data));
+        auto held=std::make_shared<Held>(std::move(data));
+        const auto* bytes=&held->bytes;
+        return {std::move(held),bytes};
+    }
+};
 struct TrackerTailRead {
     std::string bytes;
     bool availableKnown = false, available = false, truncatedKnown = false, truncated = false;
@@ -601,7 +630,7 @@ private:
         observation.originalBytesKnown=tail.originalBytesKnown;observation.originalBytes=tail.originalBytes;observation.copiedBytesKnown=tail.copiedBytesKnown;observation.copiedBytes=tail.copiedBytes;
         observation.limitBytesKnown=tail.limitBytesKnown;observation.limitBytes=tail.limitBytes;observation.returnedBytes=tail.bytes.size();observation.readReason=tail.reason;
         observation.win32ErrorKnown=tail.win32ErrorKnown;observation.win32Error=tail.win32Error;
-        if(tail.bytes.size()<=steamLogMaximumBytes(kind))observation.bytes=std::make_shared<const std::string>(std::move(tail.bytes));
+        if(tail.bytes.size()<=steamLogMaximumBytes(kind))observation.bytes=ConsoleTailScope::publish(kind,std::move(tail.bytes));
         if(!held()||!MainTrackerFactsAdapter::sourceCurrent(*key)||!allowed())return refuse(Reason::ContextChanged);
         observation.metadataComplete=observation.availableKnown&&observation.available&&observation.truncatedKnown&&!observation.truncated&&observation.bytes&&
             observation.originalBytesKnown&&observation.copiedBytesKnown&&observation.limitBytesKnown&&observation.limitBytes==steamLogMaximumBytes(kind)&&

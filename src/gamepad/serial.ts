@@ -24,10 +24,12 @@ export function enqueueGamepadTask<T>(task: GamepadTask<T>): Promise<T> {
   return run;
 }
 
-export function enqueueGamepadTaskDetached(task: GamepadTask<void>): void {
+export function enqueueGamepadTaskDetached(task: GamepadTask<void>): () => boolean {
   void enqueueGamepadTask(task).catch((error) => {
     console.error('[gamepad serial]', error);
   });
+  const ticket = tail;
+  return () => ticket === tail;
 }
 
 export function gamepadSerialPending(): number {

@@ -23,18 +23,11 @@ Invoke-YmccWorkspaceFixture -Prefix 'fan-resume-owner' -OutputDirectory $Evidenc
     if($worker -notmatch 'g_fanResumeRequestOwner\.reservePost\(ticket,'){throw 'Production POST bypasses cumulative slots'}
     if($worker -notmatch 'const auto next=g_fanResumeRequestOwner\.finishRequest\(ticket,[^\r\n]+\);\s+if \(next\) fanHostStartResumeTicket\(next\);'){throw 'Production completion no longer hands off the exact retained ticket'}
     if($text -match 'g_fanResumeRecoveryInFlight'){throw 'Obsolete drop-on-busy owner reappeared'}
-    $build=Join-Path $output 'compile.cmd'
     $exe=Join-Path $output 'fan-resume-owner.exe'
-    $vcvars='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
-    @(
-        '@echo off'
-        "call `"$vcvars`" >nul"
-        'if errorlevel 1 exit /b %ERRORLEVEL%'
-        "cl /nologo /std:c++17 /EHsc /utf-8 /MT `"$fixture`" /Foowner.obj /Fefan-resume-owner.exe"
-        'exit /b %ERRORLEVEL%'
-    ) | Set-Content -LiteralPath $build -Encoding ascii
-    & (Join-Path $env:SystemRoot 'System32\cmd.exe') /d /c compile.cmd *> (Join-Path $output 'build.out')
-    if($LASTEXITCODE -ne 0){Get-Content -LiteralPath (Join-Path $output 'build.out');throw 'Owner gate compile failed'}
+    $buildLog=Join-Path $output 'build.out'
+    try {
+        Invoke-YmccFixtureCompiler @('/nologo','/std:c++17','/EHsc','/utf-8','/MT',$fixture,"/Fo$output\owner.obj","/Fe$exe") *> $buildLog
+    } catch { Get-Content -LiteralPath $buildLog;throw }
     $log=Join-Path $output 'gate.out'
     & $exe *> $log
     $code=$LASTEXITCODE

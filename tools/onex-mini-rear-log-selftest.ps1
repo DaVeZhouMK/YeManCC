@@ -1,6 +1,9 @@
 #requires -Version 7.0
 $ErrorActionPreference='Stop'
-$archive=Join-Path ([IO.Path]::GetTempPath()) ("mini-"+[guid]::NewGuid()+".zip")
+. (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+Invoke-YmccWorkspaceFixture -Prefix 'onex-mini-rear' -ToolsDirectory $PSScriptRoot -Action {
+param($miniScratch)
+$archive=Join-Path $miniScratch ("mini-"+[guid]::NewGuid()+".zip")
 function Row($birth,$accepted){
     @{event='onex-x2-owner';pid=7;writerProcessCreation100ns=$birth
       selectedClass='HandheldCompanion.Devices.OneXPlayerX2MiniPro'
@@ -41,6 +44,9 @@ try {
             if($case -eq 'other-model'){$machine.deviceClass='AIR'}
             if($case -eq 'invalid-state'){$states.deckAccepted=16}
             $summary=@{schema='ymcc.model-adaptation-summary/1';machine=$machine;miniRear=@{processStates=$states}}
+            if($case -eq 'independent-output'){
+                $summary.miniRear.sameFrameSlots=@{mappedMissingFromFrame=0;frameMissingFromEffective=2;mappedAndAccepted=1;mappedAndRejected=0}
+            }
             Member 'log-export-availability.json' (@{exportOperation=$op;modelAdaptation=@{summary=$summary}}|ConvertTo-Json -Depth 9)
         } finally {$zip.Dispose()}
         try {$result=& "$PSScriptRoot/onex-mini-rear-log.ps1" -Archive $archive | ConvertFrom-Json}
@@ -50,7 +56,10 @@ try {
             continue
         }
         if($case -eq 'independent-output'){
-            if($result.physicalInputWitnesses.left.Count -ne 0 -or
+            if(($result.sameFrameSlots.mappedAndAccepted -join ',') -ne 'L5' -or
+                ($result.sameFrameSlots.frameMissingFromEffective -join ',') -ne 'R5' -or
+                $result.sameFrameSlots.mappedAndRejected.Count -ne 0 -or
+                $result.physicalInputWitnesses.left.Count -ne 0 -or
                 ($result.physicalInputWitnesses.right -join ',') -ne 'keyboard' -or
                 ($result.deckOutputWitnesses.L5 -join ',') -ne 'deckMapped,deckFrame,deckAccepted' -or
                 ($result.deckOutputWitnesses.R5 -join ',') -ne 'deckMapped,deckFrame' -or
@@ -62,3 +71,4 @@ try {
     }
     'PASS summary without detail, export mismatch, model and state validation'
 } finally {if(Test-Path -LiteralPath $archive){Remove-Item -LiteralPath $archive}}
+}

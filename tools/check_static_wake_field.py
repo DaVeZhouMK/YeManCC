@@ -47,10 +47,12 @@ JOURNAL_STAGES = ('observed', 'applied', 'prepared', 'restore-prepared', 'retry-
                   'preexisting', 'external-change')
 STATUS_ERROR_TAGS = {
     **{prefix + reason: reason
-       for prefix in ('', 'restore-read: ', 'restore-prewrite-read: ', 'restore-readback: ')
+       for prefix in ('', 'read: ', 'prewrite-read: ', 'readback: ',
+                      'restore-read: ', 'restore-prewrite-read: ', 'restore-readback: ')
        for reason in ('wake-armed-unrecognized-output', 'wake-armed-empty-output-unproven',
                       'wake-armed-embedded-nul', 'wake-armed-invalid-label-format', 'wake-armed-invalid-utf8',
-                      'wake-armed-label-conversion-failed', 'wake-armed-label-not-in-inventory')},
+                      'wake-armed-label-conversion-failed', 'wake-armed-label-not-in-inventory',
+                      'wake-armed-numbered-label-base-known')},
     'power-admission-retired': 'power-admission-retired',
     'static-wake-operation-busy': 'operation-busy',
     'machine-journal-owner-lock-unavailable': 'machine-owner-lock-unavailable',

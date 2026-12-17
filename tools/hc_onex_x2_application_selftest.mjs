@@ -1,6 +1,7 @@
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 // Application composition test: real owner/ledger/UI/serial admission, memory
 // Win32 mocks. Does not launch YMCC/Host, enumerate hardware or execute real IO.
-// node tools/hc_onex_x2_application_selftest.mjs [--out <OneXApplication/Tests child>] [--vcvars <batch>] [--no-mutations]
+// node tools/hc_onex_x2_application_selftest.mjs [--out <fresh Sim/Temp or Sim/Runs child>] [--vcvars <batch>] [--no-mutations]
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -10,19 +11,10 @@ import {extract,generated} from './fixtures/hc_onex_x2_application/extract.mjs';
 import {writeHandoff} from './fixtures/hc_onex_x2_application/handoff.mjs';
 const runner=fileURLToPath(import.meta.url), repo=path.resolve(path.dirname(runner),'..');
 const fixtures=path.join(repo,'tools/fixtures/hc_onex_x2_application');
-let workspace=repo;
-while(!fs.existsSync(path.join(workspace,'Docs/Research/PcCapabilities-HC-CTW-20261014/upstream/source-manifest.json'))){const next=path.dirname(workspace);if(next===workspace)throw Error('Workspace marker missing');workspace=next;}
+const workspace=path.resolve(repo,'../../..');
 const options={},args=process.argv.slice(2);
 for(let i=0;i<args.length;++i){if(['--out','--vcvars'].includes(args[i])&&args[i+1])options[args[i].slice(2)]=args[++i];else if(args[i]==='--no-mutations')options.noMutations=true;else throw Error(`Unknown/incomplete argument: ${args[i]}`);}
-let root=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/OneXApplication/Tests');
-const out=path.resolve(options.out||path.join(root,new Date().toISOString().replace(/[:.]/g,'-')));
-const inside=(base,target)=>{const rel=path.relative(base,target);return rel===''||(!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith(`..${path.sep}`));};
-const coreEvidence=path.join(workspace,'Testing/YMCC/Evidence');
-if(inside(coreEvidence,out)&&out!==coreEvidence)root=coreEvidence;
-if(!inside(root,out)||root===out)throw Error('Use a fresh child of OneXApplication/Tests or Testing/YMCC/Evidence');
-fs.mkdirSync(root,{recursive:true});const realRoot=fs.realpathSync(root);if(path.resolve(root)!==realRoot)throw Error('Validation root redirected');
-let parent=out;while(!fs.existsSync(parent))parent=path.dirname(parent);if(!inside(realRoot,fs.realpathSync(parent)))throw Error('Output parent redirected');
-fs.mkdirSync(out,{recursive:true});if(fs.readdirSync(out).length)throw Error('Output directory must be empty');
+await withMotionOutput(workspace,options.out,async (out,retained)=>{
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const receipt={schemaVersion:1,status:'running',startedAt:new Date().toISOString(),scope:'actual application owner, ledger, Mini keyboard, Home UI and queued serial guards composed with real headers and memory Win32 boundary',realDeviceApiCalls:0,hardwareAccess:false,network:false,deployment:false,configurations:[],mutations:[]};
 const save=()=>fs.writeFileSync(path.join(out,'source-bindings.json'),JSON.stringify(receipt,null,2)+'\n');save();
@@ -65,7 +57,7 @@ try{
   if(!vcvars){const vswhere=path.join(process.env['ProgramFiles(x86)']||'C:/Program Files (x86)','Microsoft Visual Studio/Installer/vswhere.exe');const install=run(vswhere,['-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath'],'toolchain-discovery.log').trim();vcvars=path.join(install,'VC/Auxiliary/Build/vcvars64.bat');}
   if(!fs.existsSync(vcvars)||/[\r\n"%]/.test(vcvars))throw Error('MSVC environment batch unavailable/unsupported');
   const envCmd=path.join(out,'compiler-environment.cmd');if(/[&|<>^%\r\n"]/.test(envCmd))throw Error('Unsupported batch path');
-  fs.writeFileSync(envCmd,`@echo off\r\ncall "${vcvars}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\nset\r\n`);
+  fs.writeFileSync(envCmd,calibrationToolchainPreamble(vcvars)+'set\r\n');
   const er=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',envCmd],{windowsHide:true,encoding:'utf8',timeout:30000});if(er.error||er.status!==0)throw Error('MSVC setup failed');
   const env={...process.env};for(const line of er.stdout.split(/\r?\n/)){const at=line.indexOf('=');if(at<=0)continue;const key=line.slice(0,at),old=Object.keys(env).find(k=>k.toLowerCase()===key.toLowerCase());env[old||key]=line.slice(at+1);}
   const temp=path.join(out,'compiler-temp');fs.mkdirSync(temp);for(const key of ['TEMP','TMP']){const old=Object.keys(env).find(k=>k.toLowerCase()===key.toLowerCase());env[old||key]=temp;}
@@ -124,5 +116,6 @@ try{
   const material=receipt.drift.filter(i=>i.path!==mainPath);
   if(receipt.drift.some(i=>i.path===mainPath)){const current=extract(fs.readFileSync(mainPath,'utf8'),fs.readFileSync(beforePath,'utf8'));const stable=JSON.stringify(current.evidence.ranges.map(r=>[r.name,r.sha256]))===JSON.stringify(parts.evidence.ranges.map(r=>[r.name,r.sha256]));receipt.application.unrelatedMainFileDrift={observed:true,allBoundRangesStable:stable};if(!stable)material.push({path:mainPath});}
   if(material.length)throw Error('Bound source or fixture changed since snapshot; rerun with fresh output');
-  receipt.status='pass';receipt.finishedAt=new Date().toISOString();save();writeHandoff(out,receipt);console.log(`Evidence: ${path.join(out,'source-bindings.json')}`);
+  receipt.status='pass';receipt.finishedAt=new Date().toISOString();save();writeHandoff(out,receipt);if(retained)console.log(`Evidence: ${path.join(out,'source-bindings.json')}`);
 }catch(error){receipt.status='fail';receipt.error=error.message;receipt.finishedAt=new Date().toISOString();save();console.error(error.stack||error.message);process.exitCode=1;}
+});

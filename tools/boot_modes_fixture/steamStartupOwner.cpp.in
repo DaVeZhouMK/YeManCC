@@ -157,6 +157,7 @@ static void ipc_on(const char* name,std::function<json(const json&)> fn){ownerNe
 static void appendNativeLifecycleLog(const char* name,const json& value){ownerNeed(std::string(name)=="steam-startup-service"&&value.is_object(),"unexpected memory log");++ownerState->logs;}
 static struct {void notifyRequestChanged(){}} g_steamCssUse;
 namespace ymcc::earlystart {
+static bool available(){return true;}
 static json read(){++ownerState->serviceReads;ownerPause("service");return {{"known",true},{"installed",true},{"automatic",true},{"running",true},{"fixture","memory-service"}};}
 static json repair(){++ownerState->serviceRepairs;ownerPause("service");return {{"known",true},{"installed",true},{"automatic",true},{"running",true},{"fixture","memory-service"}};}
 }
@@ -169,7 +170,10 @@ static std::string W2U(const std::wstring& text){
 namespace ymcc::maintenance {
 // Isolate the independent maintenance journal and service; execute the real Startup callback.
 template<class Write> bool writeEarlyStart(const std::wstring& file,const std::string&,bool,Write write){ownerPath(file);return write();}
-template<class Encode> json repairEarlyStartService(Encode){return earlystart::repair();}
+template<class Encode> json repairEarlyStartService(Encode,const std::function<bool()>& current){
+    if(current&&!current())throw std::runtime_error("STEAM_STARTUP_POWER_EXPIRED");
+    return earlystart::repair();
+}
 }
 // The code behind these terminals stays byte-identical. Only API leaves for
 // owned files and the isolated mutex are bound here, never an owner model.

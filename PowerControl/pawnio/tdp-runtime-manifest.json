@@ -1,16 +1,16 @@
 {
   "schemaVersion": 1,
   "status": "SOURCE_BOUND_OFFLINE_VERIFIED_NOT_INSTALLED",
-  "helperSha256": "f249dea763bf5107bc3b93f2c9086fe97e940cd8244b68a1afbe45aeaa5fe170",
+  "helperSha256": "6b41b19cb8d9023091274dd62da38cabb68eff7a710218f9f070f15509c96304",
   "pythonVersion": "3.13.17",
   "pyinstallerVersion": "6.13.0",
   "source": {
-    "path": "G:\\YeManCC-Work\\Mainline\\_scratch\\ME1212\\PowerControl\\pawnio\\YeManTdpCtl.py",
-    "sha256": "3aaa4e4297cfa73525132e9676a048d720770166b7ec1b4740b8103848338ba3",
-    "bytes": 267652
+    "path": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.py",
+    "sha256": "c8275d0c23ee1dfbdf16cd12f67e63ac52b8aa69694a4e52b8aaea6f65519d57",
+    "bytes": 269335
   },
   "recipe": {
-    "path": "G:\\YeManCC-Work\\Mainline\\_scratch\\ME1212\\PowerControl\\pawnio\\YeManTdpCtl.spec",
+    "path": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.spec",
     "sha256": "00a502b154896f6f1fc4848f3ff0ee881da66f715107d30da3f2e1539f087e43",
     "bytes": 1018
   },
@@ -20,24 +20,24 @@
     "bytes": 105696
   },
   "sourceBinding": {
-    "path": "G:\\YeManCC-Work\\Mainline\\Build\\Tasks\\MonitorEnergyLocalTest-20261212\\embedded-source.json",
-    "sha256": "8fac596736302cc94411783838387e83df851dd7a378f38ebe14e1d390b023fe",
-    "bytes": 293
+    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\DeckCapabilities1217\\binding.json",
+    "sha256": "4b8816cdbf17887d36cb4afa43f03b290239e49ac218b8a3a1347b9e0d601fda",
+    "bytes": 496
   },
   "fixtureResults": {
-    "path": "G:\\YeManCC-Work\\Mainline\\Build\\Tasks\\MonitorEnergyLocalTest-20261212\\helper-fixture-r2\\helper-results.json",
-    "sha256": "657c7b22f067e09884316c0f3be4b8c28d3a4e0ada87b39945ea7aeace810fb0",
-    "bytes": 2532
+    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\DeckCapabilities1217\\helper-results.json",
+    "sha256": "e6d1bc6f82dcbbc4fd930fc4c01f99e1d92134064ffa4a33f21073dcd666107a",
+    "bytes": 181
   },
   "files": [
     {
       "name": "YeManTdpCtl.exe",
-      "sha256": "f249dea763bf5107bc3b93f2c9086fe97e940cd8244b68a1afbe45aeaa5fe170",
-      "bytes": 1705768
+      "sha256": "6b41b19cb8d9023091274dd62da38cabb68eff7a710218f9f070f15509c96304",
+      "bytes": 1707229
     },
     {
       "name": "_internal/base_library.zip",
-      "sha256": "4090943bc11b16e796a4a4b65e33a6f28005d1fce4f786fb2e3bd6ed3cf74cee",
+      "sha256": "9c1909203f1b12aac15f3bcaff00b62a6b4eb2d9ebdcfde40d39d28f279bf085",
       "bytes": 1280258
     },
     {

@@ -4,7 +4,15 @@ No expected AppID is ever passed to the worker. Games and Steam are never starte
 import argparse,concurrent.futures,datetime,hashlib,json,os,pathlib,shutil,subprocess,time,urllib.request
 REPO=pathlib.Path(__file__).resolve().parents[1]
 BUILD=(REPO/'../../Build/CustomSteamLibrary').resolve()
-PRODUCTION=pathlib.Path('D:/YeMan/CustomSteamLibrary/data')
+def library_data_root():
+ configured=pathlib.Path(os.environ.get('YEMAN_STEAM_BIG_PICTURE_DATA_ROOT',''))
+ if configured.is_absolute() and configured.is_dir():return configured
+ roots=[pathlib.Path('D:/YeMan/CustomSteamLibrary/data'),REPO/'CustomSteamLibrary/data']
+ scans=[root for root in roots if (root/'state/library-scan.json').is_file()]
+ if scans:return max(scans,key=lambda root:(root/'state/library-scan.json').stat().st_mtime_ns)
+ if os.environ.get('LOCALAPPDATA'):roots.append(pathlib.Path(os.environ['LOCALAPPDATA'])/'YeMan/CustomSteamLibrary/data')
+ return next((root for root in roots if root.is_dir()),roots[1])
+PRODUCTION=library_data_root()
 def load(p):return json.loads(p.read_text('utf-8-sig'))
 def save(p,m):
  p.parent.mkdir(parents=True,exist_ok=True);t=p.with_suffix(p.suffix+'.tmp');t.write_text(json.dumps(m,ensure_ascii=False,indent=2),encoding='utf-8');t.replace(p)
@@ -27,7 +35,7 @@ def prepare(root,worker):
  for name in ['identity','steam-appdetails','steam-search']:
   p=PRODUCTION/'cache'/name
   if p.exists():shutil.copytree(p,root/'production-snapshot/cache'/name)
- save(root/'source.json',{'capturedAt':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),'worker':str(frozen),'workerSha256':sha(frozen),'productionInputs':files,'scope':'configured D:/Game and G:/GAME plus all collection children; full actual PE metadata and local INI/AppID discovery; expected Steam IDs never injected'})
+ save(root/'source.json',{'capturedAt':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),'worker':str(frozen),'workerSha256':sha(frozen),'productionInputs':files,'scope':'configured game roots plus all collection children; full actual PE metadata and local INI/AppID discovery; expected Steam IDs never injected'})
  config=load(root/'production-snapshot/config/library-config.json');data=root/'scan-data';save(data/'config/library-config.json',config)
  options=['--scan-library',root/'scan-jobs']
  for path in config.get('roots',[]):options+=['--root',path]

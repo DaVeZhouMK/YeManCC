@@ -1,12 +1,18 @@
 #include "harness_base.inc"
+static std::shared_ptr<const PowerPolicyWriteScope> currentCalibrationPowerScope(){
+    const auto p=fixtureReadSharedPower();return std::make_shared<const PowerPolicyWriteScope>(json{{"powerScope",json::array({p.generation,p.suspendSerial,p.observedNotificationSequence})},{"powerPublicationRevision",p.publicationRevision}});}
 struct CarrierProbe { bool issue=false,request=false,scoped=false,controller=false,windows=false;json response;InputFrameSubmission frame; };
 static CarrierProbe carrierProbe(bool physicalSourceAdmitted,bool semanticNeutral,const std::function<void(unsigned)>& interleave={}){
+    CarrierProbe result;
+    auto submit=[&]() -> json {
 #include "submit_carrier_prefix.generated.inl"
-    CarrierProbe result;result.scoped=t_inputFrameSubmission==&frameSubmission;result.controller=frameSubmission.controllerMotion==t_legionMotionSubmission;result.windows=frameSubmission.windowsMotion==t_windowsMotionSubmission;
+    frameSubmission.powerScope=g_inputHostInputPowerCache.acquire(&readSharedSystemPower,g_sharedPowerRevocations,sgShouldKeepInputDuringStandby());
+    result.scoped=t_inputFrameSubmission==&frameSubmission;result.controller=frameSubmission.controllerMotion==t_legionMotionSubmission;result.windows=frameSubmission.windowsMotion==t_windowsMotionSubmission;
     if(interleave)interleave(0);result.issue=inputHostFrameSubmissionMayIssue(&frameSubmission);
-    if(interleave)interleave(1);result.request=inputHostFrameSubmissionRequestCurrent("SUBMIT_FRAME",&result.response,"private-main-binary-probe");result.frame=frameSubmission;return result;
+    if(interleave)interleave(1);result.request=inputHostFrameSubmissionRequestCurrent("SUBMIT_FRAME",&result.response,"private-main-binary-probe");result.frame=frameSubmission;return nullptr;
+    };CHECK(submit().is_null());return result;
 }
-static InputCaptureGamepadSnapshot commonSnapshot(){InputCaptureGamepadSnapshot in;in.live=true;in.connectedMask=1;in.inputSource="xinput";in.readAttemptSequence=1;in.readPowerGeneration=frameCurrent.power;in.readTopologyGeneration=frameCurrent.topology;in.readIdentityGeneration=frameCurrent.identity;in.readStartedTick=in.readCompletedTick=clockMs;in.readContextStable=true;return in;}
+static InputCaptureGamepadSnapshot commonSnapshot(){InputCaptureGamepadSnapshot in;in.live=true;in.connectedMask=1;in.inputSource="xinput";in.readAttemptSequence=1;in.readPowerGeneration=frameCurrent.power;in.readTopologyGeneration=frameCurrent.topology;in.readIdentityGeneration=frameCurrent.identity;in.readStartedTick=in.readCompletedTick=clockMs;in.readContextStable=true;in.sharedPower=fixtureReadSharedPower();in.readBindingOrdinal=inputCaptureReadBindingOrdinal(inputCaptureBindStandardInput(&in));CHECK(in.readBindingOrdinal!=0);return in;}
 static std::vector<BYTE> rawBytes(const std::string& hex){CHECK(hex.size()%2==0);std::vector<BYTE> out;for(std::size_t i=0;i<hex.size();i+=2)out.push_back(static_cast<BYTE>(std::stoul(hex.substr(i,2),nullptr,16)));return out;}
 static unsigned serialCase=0;
 static void setupModel(const json& model,unsigned side,bool automatic=false){
@@ -50,7 +56,7 @@ static void steadyModeAndBorrow(){
  g_realStickTest.autoCalibrate=true;nextFresh();finiteResult(actualConsume(decodeAtCurrentQueueTime()));CHECK(bridge_mode_read(h)==3);g_realStickTest.autoCalibrate=false;nextFresh();finiteResult(actualConsume(decodeAtCurrentQueueTime()));CHECK(bridge_mode_read(h)==0);
  g_realStickTest.autoCalibrate=true;nextFresh();finiteResult(actualConsume(decodeAtCurrentQueueTime()));CHECK(bridge_mode_read(h)==3);
  const std::array<float,3> live{0.75f,-0.25f,0.125f};bridge_offset(h,live[0],live[1],live[2],8);++clockMs;
- const auto request=inputCaptureControllerCalibrationRequest();CHECK(request.value("ok",false));const auto duplicate=inputCaptureControllerCalibrationRequest();CHECK(!duplicate.value("ok",true)&&duplicate.value("reason","")=="in-progress");
+ const auto request=inputCaptureControllerCalibrationRequest(currentCalibrationPowerScope());CHECK(request.value("ok",false));const auto duplicate=inputCaptureControllerCalibrationRequest(currentCalibrationPowerScope());CHECK(!duplicate.value("ok",true)&&duplicate.value("reason","")=="in-progress");
  const auto preRequest=legionMotionSnapshot(clockMs);CHECK(preRequest&&preRequest->capturedAt<clockMs);const auto calls=processCalls;CHECK(!inputCaptureLegionMotion(preRequest,preRequest?axes(*preRequest):cm::RawSixAxes{},static_cast<double>(clockMs)/1000));CHECK(processCalls==calls);CHECK(g_controllerCalibrationActiveRequest.has_value());
  inputCaptureControllerCalibrationAbort();CHECK(!g_controllerCalibrationHasRequest.load()&&!g_controllerCalibrationActiveRequest);CHECK(bridge_mode_read(h)==0);const auto restored=actualOffset(h);for(unsigned i=0;i<3;++i)CHECK(near(restored[i],live[i]));
  nextFresh();finiteResult(actualConsume(decodeAtCurrentQueueTime()));CHECK(bridge_mode_read(h)==3);const float confidence=inputCaptureControllerCalibrationOps().getConfidence(h);CHECK(std::isfinite(confidence));effects.push_back({{"event","actual-borrow-abort-live-baseline"},{"liveOffset",live},{"confidenceObserved",confidence},{"convergenceGate",false},{"requestBeforeTraining",true}});
@@ -62,7 +68,7 @@ static void freshTrainingAndCancel(){
  const std::array<float,3> live{1.25f,-0.375f,0.625f};bridge_offset(h,live[0],live[1],live[2],8);
  const auto liveBefore=actualOffset(h);for(unsigned i=0;i<3;++i)CHECK(near(liveBefore[i],live[i]));
  json storedBefore;{std::ifstream f(calibrationPath);f>>storedBefore;}
- ++clockMs;const auto request=inputCaptureControllerCalibrationRequest();CHECK(request.value("ok",false));
+ ++clockMs;const auto request=inputCaptureControllerCalibrationRequest(currentCalibrationPowerScope());CHECK(request.value("ok",false));
  CHECK(g_controllerCalibrationRequest.has_value());if(!g_controllerCalibrationRequest)return;
  const auto requestedAt=g_controllerCalibrationRequest->requestedAt;CHECK(requestedAt==clockMs);
  const auto nativeResetsBefore=bridge_reset_calls(),nativeProcessesBefore=bridge_process_calls();

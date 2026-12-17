@@ -1,10 +1,15 @@
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$OutputDirectory, [string]$FrameReplayPath = '')
+param([string]$OutputDirectory, [string]$FrameReplayPath = '')
+if (!$PSBoundParameters.ContainsKey('OutputDirectory')) {
+ if ($FrameReplayPath) { throw 'Recorded frame replay requires an explicit fresh OutputDirectory' }
+ & "$PSScriptRoot/steamdeck_pad_fixture_memory.ps1" -Suite sdk_memory
+ return
+}
 $ErrorActionPreference='Stop'
 $sourceRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
-if(Test-Path -LiteralPath $OutputDirectory){throw 'Use fresh output; never overwrite evidence'}
-[IO.Directory]::CreateDirectory($OutputDirectory)|Out-Null
+. "$PSScriptRoot/steamdeck_pad_fixture_storage.ps1"
+Invoke-SteamDeckFixtureEvidence $OutputDirectory {
 $receipt=[ordered]@{ok=$false;contract='HIDMaestro-2.0.0-shared-input-v4';startedAtUtc=[DateTime]::UtcNow.ToString('o');phase='freeze';inputs=@();failures=@();fieldFlickerVerified=$false;socketPayloadObserved=$false}
 $probe=$null
 try{
@@ -72,3 +77,4 @@ try{
  $receipt|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $OutputDirectory 'receipt.json') -Encoding utf8
 }
 $receipt|ConvertTo-Json -Depth 8
+}

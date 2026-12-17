@@ -48,6 +48,18 @@ static CommandResult msiClawCommandWriteBounded(HANDLE h,const BYTE*p,size_t len
 static void Sleep(DWORD ms){calls.push_back("sleep:"+std::to_string(ms));}
 static std::string W2U(const std::wstring&s){return std::string(s.begin(),s.end());}
 static void appendNativeLifecycleLog(const char*name,json value){value["event"]=name;logs.push_back(std::move(value));}
+// Simulate the shared power owner across the real preparation calls.
+static bool readSharedSystemPower(){return powerReady;}
+static int g_sharedPowerRevocations=0;
+namespace ymcc::inputHost::sharedPower {
+enum class Use {Input};
+struct Scope {
+ uint64_t generation=powerGeneration;
+ bool current()const{return powerReady&&generation==powerGeneration;}
+ static std::shared_ptr<Scope> create(bool(*ready)(),int&,bool,Use){return ready()?std::make_shared<Scope>():nullptr;}
+};
+}
+static std::shared_ptr<ymcc::inputHost::sharedPower::Scope> t_inputHostRequestPower;
 @@PRODUCTION@@
 static unsigned checks=0,cases=0;
 static void check(bool ok,const char*label){++checks;if(!ok)throw std::runtime_error(label);}static void test(const std::string&name,const std::function<void()>&body){body();++cases;std::cerr<<"PASS "<<name<<'\n';}
@@ -69,6 +81,28 @@ int main(){try{
  test("all ushort firmware remain exact no nearest fallback",[]{for(unsigned fw=0;fw<=65535;++fw){total::RearEndpoint endpoint{0xdb0,0x1901,static_cast<uint16_t>(fw),0xffa0,1,64};const auto binding=total::bindRear(total::rearModels[0].deviceClass,"MS-1T41",endpoint,RearRoute::DInputButtons);check(bool(binding.firmware)==ymcc::msi::rearProtocol::knownFirmware(static_cast<uint16_t>(fw)),"unknown firmware admitted by total library");}});
  test("source protocol bad tuples and route aliases rejected",[]{total::RearEndpoint endpoint{0xdb0,0x1901,0x411,0xffa0,1,64};for(unsigned part=0;part<7;++part){auto bad=endpoint;if(part==0)bad.vendor=0;if(part==1)bad.product=0x1903;if(part==2)bad.usagePage=0xfff0;if(part==3)bad.usage=2;if(part==4)bad.outputBytes=63;if(part==5)bad.firmware=0x419;const auto binding=total::bindRear("HandheldCompanion.Devices.ClawCG3EM",part==6?"MS-UNKNOWN":"MS-1T91",bad,RearRoute::DInputButtons);check(!binding.model,"bad physical tuple admitted");}for(const auto name:{"ClawCG3EM","Other.ClawCG3EM","HandheldCompanion.Devices.ClawCG3EM.extra","HandheldCompanion.Devices.GPDWin3"})check(!total::bindRear(name,"MS-1T91",endpoint,RearRoute::DInputButtons).model,"alias inferred authority");endpoint.product=0x1902;endpoint.usagePage=0xfff0;endpoint.usage=0x40;check(total::bindRear("HandheldCompanion.Devices.ClawCG3EM","MS-1T91",endpoint,RearRoute::DInputButtons).model!=nullptr,"existing DInput endpoint rejected");check(!total::bindRear("HandheldCompanion.Devices.ClawCG3EM","MS-1T91",endpoint,RearRoute::XInputKeyboard).model,"DInput used by native keyboard route");});
  for(const auto&m:total::rearModels)for(auto b:m.boards)if(!b.empty())for(const auto&fw:total::rearFirmware){test("actual consumers "+std::string(m.deviceId)+" "+std::to_string(fw.value),[&]{reset();model(m,b);endpoints[0].firmware=fw.value;compareSd("SD result changed");const auto issued=reports;const auto receipt=candidate::msiClawPrepareForVirtualStart();check(receipt&&reports==issued,"cached SD rewrote firmware");reset();model(m,b);endpoints[0].firmware=fw.value;compareNative("native result changed");});}
+ for(bool dinput:{false,true})test(dinput?"A8 0314 DInput":"A8 0314 XInput command endpoint", [=]{
+  reset();g_machineIdentity.deviceClass="HandheldCompanion.Devices.ClawBZ2EM";g_machineIdentity.product="MS-1T8K";
+  auto& e=endpoints[0];e.firmware=0x314;
+  if(dinput){e.product=0x1902;e.page=0xfff0;e.usage=0x40;}
+  ymcc::msi::rearSdPreparation::Receipt r;
+  check(candidate::msiClawPrepareForVirtualStart(&r)&&r.firmware==0x314&&reports.size()==3,"A8 preparation");
+  const auto expected=ymcc::msi::rearProtocol::reports(0x308,ymcc::msi::rearProtocol::Route::DInputButtons);
+  check(reports[0]==expected.m1&&reports[1]==expected.m2&&reports[2]==expected.sync,"A8 wire bytes");
+  check(candidate::msiClawPrepareForVirtualStart()&&reports.size()==3,"A8 cache");balanced();
+ });
+ test("0314 recipe isolated",[]{
+  const auto cls="HandheldCompanion.Devices.ClawBZ2EM";
+  total::RearEndpoint e{0xdb0,0x1902,0x314,0xfff0,0x40,64};
+  const auto route=RearRoute::DInputButtons;
+  auto binding=total::bindRear(cls,"MS-1T8K",e,route);
+  check(binding.model&&binding.endpoint.firmware==0x314&&binding.firmware->value==0x308,"A8 identity");
+  check(!total::consumeRear(binding,cls,"MS-1T8K-extra",route).valid,"board drift");
+  check(!total::bindRear(cls,"MS-1T8K",e,RearRoute::XInputKeyboard).model,"keyboard route");
+  check(!total::bindRear("HandheldCompanion.Devices.ClawCG3EM","MS-1T91",e,route).model,"other Claw");
+  e.firmware=0x315;check(!total::bindRear(cls,"MS-1T8K",e,route).model,"neighbor firmware");
+  check(total::nearestRearFirmware(0x314)==0x308&&total::nearestRearFirmware(0x419)==0x411,"nearest diagnostics");
+ });
  for(unsigned fault=0;fault<14;++fault)test("actual discovery or source failure "+std::to_string(fault),[&]{reset();switch(fault){case 0:classOk=false;break;case 1:endpoints.clear();break;case 2:endpoints[0].sizeOk=false;break;case 3:endpoints[0].detailOk=false;break;case 4:endpoints[0].openOk=false;break;case 5:endpoints[0].attrOk=false;break;case 6:endpoints[0].prepOk=false;break;case 7:endpoints[0].capsOk=false;break;case 8:endpoints[0].vendor=0;break;case 9:endpoints[0].product=0x1903;break;case 10:endpoints[0].usage=2;break;case 11:endpoints[0].firmware=0x419;break;case 12:endpoints[0].product=0x1902;endpoints[0].page=0xfff0;endpoints[0].usage=0x40;break;case 13:g_inputHostReleaseQuarantined=true;break;}compareSd("discovery SD result changed");compareNative("discovery native result changed");});
  for(unsigned mask=1;mask<8;++mask)for(bool shortWrite:{false,true})test("actual partial write "+std::to_string(mask)+(shortWrite?" short":" failed"),[&]{reset();if(shortWrite)shortMask=mask;else failureMask=mask;compareSd("SD failure result changed");check(!g_msiM12RemapDone,"partial SD write cached success");compareNative("native failure result changed");});
  test("native unique-source selection and incomplete inventory never writes",[]{for(unsigned mode=0;mode<2;++mode){reset();if(mode==0)endpoints.push_back(Endpoint{});else endError=5;compareNative("native ambiguous source result changed");check(reports.empty(),"ambiguous native endpoint written");}});

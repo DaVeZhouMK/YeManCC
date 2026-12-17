@@ -41,10 +41,11 @@ export function installConsoleDefault(dfl:any,host:any,id:number,owns:()=>boolea
   // A missing patch API keeps the original selection-only behavior intact.
   const open=Object.getOwnPropertyDescriptor(prototype,'OpenSideMenu');
   let observing=false;
-  let navigationOpen:{window?:any}|null=null;
+  type NavigationRequest={window?:any;tabRequest:boolean};
+  let navigationOpen:NavigationRequest|null=null;
   // Observe only this synchronous Decky navigation. A different window may
   // call MenuStore directly from inside the focus resolver.
-  const observeReceiver=(request:{window?:any})=>{
+  const observeReceiver=(request:NavigationRequest)=>{
     try{
       const store=host.SteamUIStore,key='GetFocusedWindowInstance';
       const own=Object.getOwnPropertyDescriptor(store??{},key);
@@ -78,26 +79,32 @@ export function installConsoleDefault(dfl:any,host:any,id:number,owns:()=>boolea
     const opening=new WeakSet<object>();
     try{
       const observation:{original:Function}=dfl.replacePatch(prototype,'OpenSideMenu',function consoleCheckOpen(this:any,args:any[]){
+        let alreadyOpen:boolean;
         try{
-          if(args[0]!==dfl.SideMenu.QuickAccess||!checkable(this)||opening.has(this)||
-             this.GetOpenSideMenu()===dfl.SideMenu.QuickAccess)return dfl.callOriginal;
+          if(args[0]!==dfl.SideMenu.QuickAccess||!checkable(this)||opening.has(this))return dfl.callOriginal;
+          alreadyOpen=this.GetOpenSideMenu()===dfl.SideMenu.QuickAccess;
+          if(alreadyOpen&&
+              !(navigationOpen?.tabRequest&&navigationOpen.window===this.m_Instance))return dfl.callOriginal;
         }catch{return dfl.callOriginal;}
         // Only the outer observation owns the transition. Release it even
         // when Steam throws; a nested call cannot overwrite its start state.
+
         opening.add(this);
         let result:any;
         try{
           try{
-            if(navigationOpen?.window===this.m_Instance){
+            if(navigationOpen&&navigationOpen.window===this.m_Instance){
+              const {tabRequest}=navigationOpen;
               navigationOpen=null;
-              if(owns())select(this);
+              const tab=tabRequest?this.GetQuickAccessTab():undefined;
+              if((tab===undefined||tab===dfl.QuickAccessTab.Decky)&&owns())select(this);
             }
           }catch{/* Preserve Steam's opening. */}
           result=Reflect.apply(observation.original,this,args);
         }
         finally{opening.delete(this);}
         try{
-          if(checkable(this)&&this.GetOpenSideMenu()===dfl.SideMenu.QuickAccess&&
+          if(!alreadyOpen&&checkable(this)&&this.GetOpenSideMenu()===dfl.SideMenu.QuickAccess&&
             typeof host.dispatchEvent==='function'&&typeof host.Event==='function')
             host.dispatchEvent(new host.Event('ymcc-decky-connection-check'));
         }catch{/* Observation must never change Steam's action or its return value. */}
@@ -124,16 +131,20 @@ export function installConsoleDefault(dfl:any,host:any,id:number,owns:()=>boolea
         }catch{/* Unknown focused windows keep the original navigation. */}
       };
       if(scoped){
-        // Decky resolves the receiver once for a generic open. A nested tab
+        // Decky resolves the receiver once per opening. A nested tab
         // request masks the outer selection until its own navigation returns.
         try{
           const route:{original:Function}=dfl.replacePatch(navigation,name,function consoleNavigate(this:any,args:any[]){
             const previous=navigationOpen;
-            const request=generic&&!stopped&&args[0]===dfl.SideMenu.QuickAccess?{}:null;
+            // Let Decky resolve focus just once. Steam applies a requested
+            // tab before entering OpenSideMenu on that same receiver.
+            const wantsConsole=generic?args[0]===dfl.SideMenu.QuickAccess:
+              args[0]===undefined||args[0]===dfl.QuickAccessTab.Decky;
+            const request=!stopped&&wantsConsole?{tabRequest:!generic}:null;
             navigationOpen=request;
             const release=request&&observeReceiver(request);
             try{
-              if(!generic)before(args);
+
               return Reflect.apply(route.original,this,args);
             }finally{
               navigationOpen=previous;
@@ -148,5 +159,22 @@ export function installConsoleDefault(dfl:any,host:any,id:number,owns:()=>boolea
     }
   }catch{dispose();return inactive;}
   function dispose(){if(stopped)return;stopped=true;for(const patch of patches.reverse())try{patch.unpatch();}catch{}patches.length=0;}
+  // Consume only the same still-open main menu. Never toggle, reopen, or
+  // overwrite a tab that the user has selected while the plugin was loading.
+  try{
+    const pending=host.__YMCC_PENDING_MAIN_QAM__;
+    if(pending&&Reflect.deleteProperty(host,'__YMCC_PENDING_MAIN_QAM__')){
+      const bridge=host.__YMCC_DECKY_MIRROR__,menu=primary.MenuStore;
+      const age=host.performance.now()-pending.stamp,wallAge=host.Date.now()-pending.wall;
+      const active=host.SteamUIStore?.ActiveWindowInstance;
+      if(age>=0&&age<=1500&&wallAge>=0&&wallAge<=1500&&bridge?.runId&&pending.runId===bridge.runId&&bridge.revoked!==true&&
+         (active==null||active===primary)&&pending.menu.deref()===menu&&primary===stores.GamepadUIMainWindowInstance&&
+         host.SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance===primary&&
+         host.SteamUIStore.GetShowingLockScreen?.()===false&&primary.IsOverlayWindow?.()===false&&
+         primary.BHasMenus?.()===true&&eligible(menu)&&menu.GetOpenSideMenu()===dfl.SideMenu.QuickAccess&&
+         menu.GetQuickAccessTab()===pending.tab&&primary.m_flLastQuickAccessPressMS===pending.stamp)
+        menu.OpenQuickAccessMenu(id,false);
+    }
+  }catch{/* Unknown hosts retain Steam's selection. */}
   return {get active(){return !stopped&&owns();},dispose};
 }

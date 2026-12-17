@@ -2,15 +2,15 @@
 	--key-pointer-background-color: #77849c;
 }
 
-.DefaultTheme .virtualkeyboard_KeyboardKey_2KhPX.virtualkeyboard_Focused_21EoN {
+.DefaultTheme :is(.virtualkeyboard_KeyboardKey_2KhPX,.XAg5S4OXHfs-):is(.virtualkeyboard_Focused_21EoN,.KYyL28hMlIs-) {
 	background: #77849c;
 }
 
-.DefaultTheme .virtualkeyboard_KeyboardKey_2KhPX.virtualkeyboard_Focused_21EoN::before {
+.DefaultTheme :is(.virtualkeyboard_KeyboardKey_2KhPX,.XAg5S4OXHfs-):is(.virtualkeyboard_Focused_21EoN,.KYyL28hMlIs-)::before {
 	background: #77869a;
 }
 
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-078065ca6772d007: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-5992afce3abef646: 1; }
+:root { --ymcc-content-85b4d9918caa2cc0: 1; }

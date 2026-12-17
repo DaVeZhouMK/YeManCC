@@ -24,12 +24,19 @@ class MiniRearEvidence {
             seen.fetch_or(bits, std::memory_order_relaxed);
     }
 public:
-    unsigned load() const noexcept { return seen.load(std::memory_order_relaxed); }
+    unsigned snapshot() const noexcept { return seen.load(std::memory_order_relaxed); }
+    unsigned load() const noexcept { return snapshot() & 0xffffffu; }
     void keyboard(unsigned state) noexcept { note(mark(state)); }
     void vendor(unsigned state) noexcept { note(mark(state) << 4); }
     void deck(bool sampled, unsigned mapped, unsigned frame, unsigned effective, bool accepted) noexcept {
+        // Upper byte relates stages of this submission only. Each pair is
+        // a slot mask. Never infer an originating physical key from a slot.
+        const unsigned selected = sampled ? (mapped & 3u) : 0u;
+        const unsigned emitted = selected & frame & effective;
         note((sampled ? mark(mapped) << 8 : 0u) | (mark(frame) << 12) |
-             (mark(effective) << (accepted ? 16 : 20)));
+             (mark(effective) << (accepted ? 16 : 20)) |
+             ((selected & ~frame) << 24) | ((selected & frame & ~effective) << 26) |
+             (emitted << (accepted ? 28 : 30)));
     }
 };
 class MiniRearSelector {

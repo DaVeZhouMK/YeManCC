@@ -104,7 +104,7 @@ static bool sgWriteMonitorSnapshotDurable(const std::wstring&,const std::string&
 namespace ymcc::monitorEmptyTarget {
 struct Key {unsigned long long identity,rules,power,inventory;};
 struct Receipt {
- bool canDefer(const std::wstring&,bool,Key,ULONGLONG) const noexcept{return false;}
+ bool canDefer(const std::wstring&,bool,Key,ULONGLONG,ULONGLONG) const noexcept{return false;}
  void record(bool,bool,Key,ULONGLONG,std::string) noexcept{}
 };
 }

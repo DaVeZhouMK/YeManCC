@@ -65,4 +65,26 @@ assert.equal(restored.length,2);
 assert.equal(restored[0].game,undefined);
 assert.deepEqual(restored[1].game,game);
 assert.equal(restored[1].ms,336000);
-console.log('Sleep battery forward/reverse, latest-five and per-cycle game checks passed');
+import {sleepLossLabel} from '../src/bridge/sleepBattery.ts';
+// Win5 2026-12-16, same completed Windows sleep segment, including late delivery.
+const counters={PowerStateAc:false,SleepFullEnergyCapacityAtStart:69180,SleepFullEnergyCapacityAtEnd:69180,
+ SleepEnergyCapacityAtStart:40817,SleepEnergyCapacityAtEnd:38401,EnergyDrain:4304};
+function lossText(change,points=[]){
+ const energy={...counters,...change};
+ const facts=outcomePoints([{at:start.at,end:end.at,ms:590000,status:'entered',energy}],'first');
+ const rows=readSessions(JSON.parse(JSON.stringify(recentSleepPoints([...points,...facts]))));
+ assert.equal(rows.length,1);
+ return sleepLossLabel(rows[0]);
+}
+assert.equal(lossText({}),'3.49%');
+assert.equal(lossText({},[start,end]),'3.49%');
+assert.equal(lossText({SleepEnergyCapacityAtStart:42200,SleepEnergyCapacityAtEnd:41509}),'1%');
+assert.equal(lossText({SleepEnergyCapacityAtEnd:40816}),'<0.01%');
+assert.equal(lossText({PowerStateAc:true},[start,end]),'插电');
+assert.equal(lossText({SleepEnergyCapacityAtEnd:40817,EnergyDrain:0}),'无变化');
+assert.equal(lossText({SleepEnergyCapacityAtEnd:undefined},[start,end]),'4%');
+for(const change of [{SleepEnergyCapacityAtEnd:40817},{SleepFullEnergyCapacityAtStart:65294},
+ {SleepEnergyCapacityAtEnd:51000},{SleepEnergyCapacityAtEnd:0},{SleepEnergyCapacityAtStart:4294967295}]){
+ assert.equal(lossText(change,[start,end]),'—');
+}
+console.log('Sleep battery forward/reverse, latest-five, per-cycle game and energy checks passed');

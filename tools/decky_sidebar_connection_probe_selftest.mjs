@@ -201,7 +201,7 @@ await check(peerRejectionCase,checkHostPeerRejection);
 await check('proven elevated desktop refusal keeps its specific UI reason ahead of stale recovery status',()=>{
  const ui=loadSidebarUi();
  for(const phase of ['recovering','manual-required']){const state={enabled:true,steamKnown:true,steamRunning:true,pid:0,revision:1,phase:'failed',reason:'launch-failed',launchStage:'shell-token-elevated',error:5,recovery:{phase,attempted:true}};
-  const summary=ui.deckyConnectionSummary(state);assert.equal(summary.label,'启动权限不满足');assert.match(summary.detail,/Windows 桌面也在以管理员权限运行/);assert.equal(summary.tone,'warning');assert.equal(ui.deckySidebarCanRepair(state),false);}
+  const summary=ui.deckyConnectionSummary(state);assert.equal(summary.label,'启动权限不满足');assert.match(summary.detail,/Windows 桌面也在以管理员权限运行/);assert.match(summary.detail,/恢复普通权限后.*自动重试/);assert.match(summary.detail,/shell-token-elevated/);assert.equal(summary.tone,'warning');assert.equal(ui.deckySidebarCanRepair(state),false);}
 });
 await check(recoveryExhaustionCase,checkRecoveryExhaustion);
 reportResult('CONNECTION-PROBE-SELFTEST.json', {passed:tests.length,tests,realHardware:false,productionRelay:true});console.log('Connection probe PASS '+tests.length);

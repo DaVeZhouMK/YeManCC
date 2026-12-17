@@ -79,7 +79,7 @@ static bool monitorHWiNFOCancelled();
 // ACTUAL_CANCELLATION
 static bool g_nativeHWiNFORecoveryArmed=false,g_hwInfoRecoveryCancelLogged=false;
 #define GetTickCount64() tick
-static bool admission(){return
+static bool admission([[maybe_unused]] const ymcc::monitorrecovery::RetryBudget& hwRecoveryBudget){return
 // ACTUAL_ADMISSION
 ;}
 static void consume(ymcc::monitorrecovery::RetryBudget& hwRecoveryBudget,ymcc::monitorrecovery::StalledProducer& hwProducerStall,bool hwHealthy=false){
@@ -491,8 +491,36 @@ try{using ymcc::monitorrecovery::RetryBudget;using ymcc::monitorrecovery::Stalle
  check("suspend cannot reset or arm a disconnected recovery",budget.attempts==100&&!g_nativeHWiNFORecoveryArmed);
  g_powerLifecycle=PowerLifecycle::Ready;consume(budget,stall);
  check("new Ready generation restores recovery admission",budget.attempts==0&&!budget.waiting&&g_nativeHWiNFORecoveryArmed);
- g_monitorHWiNFOManagementPending=true;check("old worker cannot consume the new recovery admission",!admission()&&g_nativeHWiNFORecoveryArmed);g_monitorHWiNFOManagementPending=false;
- check("new recovery stays armed until the old worker is released",admission());
+ g_monitorHWiNFOManagementPending=true;check("old worker cannot consume the new recovery admission",!admission(budget)&&g_nativeHWiNFORecoveryArmed);g_monitorHWiNFOManagementPending=false;
+ check("new recovery stays armed until the old worker is released",admission(budget));
+#if defined(HW_DISCOVERY_GATE) && HW_DISCOVERY_GATE
+ {
+  RetryBudget missing;
+  const auto now=tick;
+  const auto savedDemand=g_monitorHWiNFODemandGeneration.load();
+  g_monitorHWiNFODemandGeneration=1;
+  consume(missing,stall);
+  publish(2,2,1);
+  g_monitorHWiNFODemandGeneration=2;
+  consume(missing,stall);
+  check("SD retired discovery result delays scanning without scheduling a stale retry",
+        missing.missingUntil==now+30000&&!missing.waiting&&g_nativeHWiNFORecoveryArmed);
+  g_monitorHWiNFODemandGeneration=3;
+  consume(missing,stall);
+  check("SD missing executable remains debounced across demand changes",!admission(missing));
+  tick=now+29999;
+  check("SD discovery stays blocked before thirty seconds",!admission(missing));
+  tick=now+30000;
+  check("SD discovery reopens at thirty seconds",admission(missing));
+  tick=now;
+  missing.healthy();
+  check("fresh poll clears SD discovery delay",admission(missing));
+  publish(2,1,3);
+  consume(missing,stall);
+  check("old power discovery does not delay SD recovery",admission(missing));
+  g_monitorHWiNFODemandGeneration=savedDemand;
+ }
+#endif
  RetryBudget next;consume(next,stall);next.started();publish(15,1);consume(next,stall);
  check("old completion cannot delay the new generation",next.attempts==1&&!next.waiting);
  publish(0,1);consume(next,stall);check("old successful receipt cannot alter disconnected recovery",next.attempts==1&&!next.waiting);
@@ -559,7 +587,7 @@ try{using ymcc::monitorrecovery::RetryBudget;using ymcc::monitorrecovery::Stalle
   intermittent.sample(1000,true,(tick+1000)/1000,500);
   check("one good poll can reach the display during an owned transaction",jobs.size()==1&&intermittent.g_monitorLastFreshMs==tick/1000*1000);
   if(!jobs.empty())runJob();
-  check("completed but unconsumed worker cannot be overtaken by a new launch",!admission());
+  check("completed but unconsumed worker cannot be overtaken by a new launch",!admission(intermittent.hwRecoveryBudget));
   intermittent.sample(1000,false,0,500);
   check("a late failure after transient health cannot bypass the 30 second delay",
         jobs.empty()&&intermittent.hwRecoveryBudget.waiting&&intermittent.hwRecoveryBudget.retryAt==tick+30000);

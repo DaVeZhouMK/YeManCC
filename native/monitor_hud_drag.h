@@ -28,6 +28,15 @@ struct Position {double x=0,y=0;bool placed=false,locked=false;std::uint64_t rev
 inline bool samePlacement(const Position& a,const Position& b){
  return a.locked==b.locked&&a.placed==b.placed&&(!a.placed||(a.x==b.x&&a.y==b.y));
 }
+// Interior coordinates retain the existing work-area fraction. An exact
+// far edge stays attached when the template, DPI or orientation changes.
+inline double dragAxis(double offset,int travel,int panel){
+ if(travel<=0||offset<=0)return 0;
+ return offset>=travel?1.0:offset/(travel+panel);
+}
+inline int placedAxis(double fraction,int extent,int panel){
+ return std::clamp((int)std::lround(fraction*extent),0,std::max(0,extent-panel));
+}
 struct Result {bool moved=false,started=false,ended=false,switchTemplate=false,commit=false;};
 class Gesture {
  bool down_=false,moving_=false,touch_=false,tapped_=false,tapTouch_=false,preview_=false;unsigned id_=0;
@@ -54,10 +63,17 @@ public:
   Result r;if(!down_||id!=id_||position.locked)return r;
   if(!moving_&&std::hypot(x-downX_,y-downY_)<7)return r;
   r.started=!moving_;moving_=true;tapped_=false;
-  const double nx=freeX>0?std::clamp(x-offsetX_-left,0.0,(double)freeX)/std::max(1,freeX+panelWidth):0;
-  const double ny=freeY>0?std::clamp(y-offsetY_-top,0.0,(double)freeY)/std::max(1,freeY+panelHeight):0;
+  const double nx=dragAxis(x-offsetX_-left,freeX,panelWidth);
+  const double ny=dragAxis(y-offsetY_-top,freeY,panelHeight);
   r.moved=!position.placed||position.x!=nx||position.y!=ny;
   position.x=nx;position.y=ny;position.placed=true;return r;
+ }
+ Result release(unsigned id,double x,double y,std::uint64_t at,bool cancelled,unsigned doubleMs,
+                int left,int top,int width,int height,int panelWidth,int panelHeight){
+  // A coalesced UP may carry the last part of an active drag. Never turn
+  // a tap, cancelled contact or hold into a new drag on release.
+  if(moving_&&!cancelled)move(id,x,y,left,top,width-panelWidth,height-panelHeight,panelWidth,panelHeight);
+  return end(id,x,y,at,cancelled,doubleMs);
  }
  Result end(unsigned id,double x,double y,std::uint64_t at,bool cancelled,unsigned doubleMs=500){
   Result r;if(!down_||id!=id_)return r;r.ended=moving_;

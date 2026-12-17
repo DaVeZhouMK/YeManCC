@@ -110,6 +110,76 @@ export interface LsResolve {
   alreadyHadProfile?: boolean; // 已有此 exe 的 Profile，跳过写入
 }
 
+// HDR is a creation default only. Never re-evaluate or patch an existing profile.
+async function initialLsHdr(check: LosslessCheckpoint, gamePath?: string, target?: LosslessReturnTarget): Promise<boolean> {
+  check();
+  if (gamePath !== undefined && (!target || !gamePath || !Number.isSafeInteger(target.pid) ||
+      target.pid <= 0 || target.pid > 0xffffffff || !/^[1-9]\d{0,19}$/.test(target.processCreated) ||
+      normalizeLsPath(target.path) !== normalizeLsPath(gamePath))) return false;
+  try {
+    const value = await waitForLosslessRead(check, () => losslessRuntime.initialHdr(target));
+    check();
+    return value === true;
+  } catch {
+    check();
+    return false;
+  }
+}
+
+async function initializeLsSettings(file: string, check: LosslessCheckpoint, gamePath?: string, target?: LosslessReturnTarget) {
+  const {default: seed} = await import('../assets/apps/lossless-default.xml?raw');
+  check();
+  // Only the unbound default may be initialized; named presets are user choices.
+  const [first] = validateLsSettingsText(seed);
+  const field = '<HdrSupport>false</HdrSupport>';
+  if (!first || first.path || first.title !== '默认' || first.block.split(field).length !== 2)
+    throw new Error('小黄鸭内置默认配置未确认');
+  if (await waitForLosslessRead(check, () => fs.exists(file + '.ymccbak')))
+    throw new Error('发现小黄鸭配置备份，请先确认原配置');
+  const hdr = await initialLsHdr(check, gamePath, target);
+  const defaults = hdr ? seed.slice(0, first.start) + first.block.replace(field, '<HdrSupport>true</HdrSupport>') +
+    seed.slice(first.end) : seed;
+  const xml = gamePath ? defaults.replace('</GameProfiles>', () =>
+    buildProfileXml(basename(gamePath), gamePath, hdr) + '\n  </GameProfiles>') : defaults;
+  const profiles = validateLsSettingsText(xml);
+  if (gamePath && !matchLsProfile(profiles, gamePath)?.enabled) throw new Error('小黄鸭初始游戏配置未确认');
+  const runtime = await waitForLosslessRead(check, readLosslessRuntime);
+  if (!runtime.known || runtime.running) throw new Error('小黄鸭运行状态已变化，未初始化配置');
+  check();
+  const powerScope = sharedPowerWriteScope(getSharedPowerLifecycle());
+  if (!powerScope || !await fs.mkdir(dirnameOf(file), lsWriteTimeoutMs, {powerScope}))
+    throw new Error('无法创建小黄鸭配置目录');
+  check();
+  await writeLsSettingsFile(file, xml, check, true);
+  const saved = await waitForLosslessRead(check, () => readLsSettingsText(file));
+  if (saved !== xml) throw new Error('小黄鸭配置回读不一致');
+}
+
+async function canInitializeSteamLs(file: string, check: LosslessCheckpoint): Promise<boolean> {
+  if (await waitForLosslessRead(check, () => fs.exists(file + '.ymccbak'))) return false;
+  const ls = await waitForLosslessRead(check, () => resolveLs(check));
+  return ls.source === 'steam';
+}
+
+export function launchStandaloneLossless(original: LosslessCheckpoint): Promise<string> {
+  const check = bindLosslessCheckpoint(original);
+  return withLsSettingsLock(async () => {
+    check();
+    const runtime = await waitForLosslessRead(check, readLosslessRuntime);
+    if (!runtime.known) throw new Error('无法确认小黄鸭运行状态');
+    if (runtime.running) return '小黄鸭已在运行，已保留当前配置';
+    const root = await waitForLosslessRead(check, getSteamPath);
+    if (!root || !await findSteamLs(root, check)) throw new Error('未找到 Steam 版小黄鸭，请先在 Steam 安装');
+    await prepareLsSettingsAccess(check);
+    const file = await waitForLosslessRead(check, getLsSettingsPath);
+    const seed = !await waitForLosslessRead(check, () => fs.exists(file));
+    if (seed) await initializeLsSettings(file, check);
+    check();
+    if (!await shell.open('steam://run/' + LS_APPID, check.permit)) throw new Error('Steam 启动请求失败');
+    return (seed ? '已初始化内置配置' : '已保留本地配置') + '，已请求 Steam 启动小黄鸭';
+  });
+}
+
 export async function resolveLs(check: () => void = () => {}): Promise<LsResolve> {
   check();
   const runtime=await readLosslessRuntime();
@@ -333,7 +403,7 @@ async function prepareLsSettingsAccess(checkpoint: LosslessCheckpoint): Promise<
     throw new Error('小黄鸭配置仍有未确认写入，请稍后重试');
   }
 }
-async function writeLsSettingsFile(file:string,content:string,checkpoint:LosslessCheckpoint): Promise<void>{
+async function writeLsSettingsFile(file:string,content:string,checkpoint:LosslessCheckpoint,createOnly=false): Promise<void>{
   checkpoint();
   const scope=sharedPowerWriteScope(getSharedPowerLifecycle());
   if(!scope||pendingLsWrite)throw new Error('小黄鸭配置写入尚未获准');
@@ -342,7 +412,7 @@ async function writeLsSettingsFile(file:string,content:string,checkpoint:Lossles
     throw new Error('小黄鸭配置写入尚未获准');
   pendingLsWrite=ticket;
   try{
-    await fs.writeTextFileAtomic(file,content,lsWriteTimeoutMs,{losslessSettingsWriteTicket:ticket,powerScope:scope});
+    await fs.writeTextFileAtomic(file,content,lsWriteTimeoutMs,{losslessSettingsWriteTicket:ticket,powerScope:scope,losslessCreateOnly:createOnly});
     if(pendingLsWrite===ticket)pendingLsWrite=0;
   }catch(error){
     // A rejected local reply can leave Native still holding the write.
@@ -367,7 +437,7 @@ async function writeLsSettingsTransaction(file: string, original: string, next: 
 
 // 用户提供的 LS 优质模板（LSFG3 / 1.5x / FIXED 等），精确缩进对齐 LS 原生 Settings.xml
 // 只改 Title 与 Path，其他字段一字不动
-function buildProfileXml(title: string, path: string): string {
+function buildProfileXml(title: string, path: string, hdr = false): string {
   const t = xmlEscape(title);
   const p = xmlEscape(path);
   return `    <Profile>
@@ -401,7 +471,7 @@ function buildProfileXml(title: string, path: string): string {
       <SyncMode>DEFAULT</SyncMode>
       <MaxFrameLatency>5</MaxFrameLatency>
       <GsyncSupport>true</GsyncSupport>
-      <HdrSupport>false</HdrSupport>
+      <HdrSupport>${hdr}</HdrSupport>
       <DrawFps>true</DrawFps>
       <CaptureApi>DXGI</CaptureApi>
       <QueueTarget>2</QueueTarget>
@@ -418,7 +488,7 @@ function buildProfileXml(title: string, path: string): string {
 
 // 确保 Settings.xml 中存在该游戏的 Profile（字符串插入，保留原始格式/命名空间/缩进）
 let lsSettingsQueue: Promise<void> = Promise.resolve();
-export async function ensureLsProfile(gamePath: string, original: LosslessCheckpoint = () => {}): Promise<void> {
+export async function ensureLsProfile(gamePath: string, original: LosslessCheckpoint = () => {}, target?: LosslessReturnTarget): Promise<void> {
   const checkpoint = bindLosslessCheckpoint(original);
   return withLsSettingsLock(async () => {
     await prepareLsSettingsAccess(checkpoint);
@@ -426,6 +496,11 @@ export async function ensureLsProfile(gamePath: string, original: LosslessCheckp
     // Validate first; a malformed document is never a reason to close LS.
     const file = await waitForLosslessRead(checkpoint, getLsSettingsPath);
     if (!await waitForLosslessRead(checkpoint, () => fs.exists(file))) {
+      if (await canInitializeSteamLs(file, checkpoint)) {
+        await initializeLsSettings(file, checkpoint, gamePath, target);
+        notifyLosslessScalingChanged();
+        return;
+      }
       throw new Error('未找到 Lossless Scaling 配置文件，请先手动启动一次小黄鸭');
     }
     const before = await waitForLosslessRead(checkpoint, () => readLsSettingsText(file));
@@ -441,7 +516,7 @@ export async function ensureLsProfile(gamePath: string, original: LosslessCheckp
         await closeOriginalLossless(ls.exe, running.pid, checkpoint);
         closedByUs = true;
       }
-      await ensureLsProfileUnlocked(gamePath, 0, checkpoint);
+      await ensureLsProfileUnlocked(gamePath, 0, checkpoint, target);
     }
     finally {
       try {
@@ -451,7 +526,7 @@ export async function ensureLsProfile(gamePath: string, original: LosslessCheckp
     }
   });
 }
-async function ensureLsProfileUnlocked(gamePath: string, attempt = 0, checkpoint: LosslessCheckpoint = () => {}): Promise<void> {
+async function ensureLsProfileUnlocked(gamePath: string, attempt = 0, checkpoint: LosslessCheckpoint = () => {}, target?: LosslessReturnTarget): Promise<void> {
   checkpoint();
   const localAppData = await waitForLosslessRead(checkpoint, getLocalAppData);
   const settingsPath = joinPath(
@@ -486,7 +561,7 @@ async function ensureLsProfileUnlocked(gamePath: string, attempt = 0, checkpoint
     // and the rest of the document when the switch is turned on again.
     const block = existing.block.replace(/<AutoScale>\s*(?:true|false)\s*<\/AutoScale>/,
       '<AutoScale>true</AutoScale>').replace(/<Path>[\s\S]*?<\/Path>/,
-      `<Path>${xmlEscape(gamePath)}</Path>`);
+      () => `<Path>${xmlEscape(gamePath)}</Path>`);
     xml = original.slice(0, existing.start) + block + original.slice(existing.end);
   } else {
     // LS can save compact XML. Match the closing tag, including its existing
@@ -494,7 +569,9 @@ async function ensureLsProfileUnlocked(gamePath: string, attempt = 0, checkpoint
     const ending = /(?:\r?\n[ \t]*)?<\/GameProfiles>/.exec(xml);
     if (!ending) throw new Error('Settings.xml 格式异常：找不到 </GameProfiles>');
     const newline=xml.includes('\r\n')?'\r\n':'\n';
-    xml = xml.slice(0, ending.index) + newline + buildProfileXml(title, gamePath).replace(/\n/g,newline) +
+    const hdr = await initialLsHdr(checkpoint, gamePath, target);
+    checkpoint();
+    xml = xml.slice(0, ending.index) + newline + buildProfileXml(title, gamePath, hdr).replace(/\n/g,newline) +
       (ending[0].startsWith('<')?newline:'') + xml.slice(ending.index);
   }
   if (xml === original) return;
@@ -502,7 +579,7 @@ async function ensureLsProfileUnlocked(gamePath: string, attempt = 0, checkpoint
   // newer document instead of intentionally overwriting an observed change.
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(settingsPath)) !== original) {
     if (attempt >= 2) throw new Error('Lossless Scaling 配置正在变化，请稍后重试');
-    return ensureLsProfileUnlocked(gamePath, attempt + 1, checkpoint);
+    return ensureLsProfileUnlocked(gamePath, attempt + 1, checkpoint, target);
   }
   await writeLsSettingsTransaction(settingsPath, original, xml, checkpoint);
 }
@@ -574,7 +651,7 @@ async function oneClickFrameGenAttempt(
         if(current.enabled!==true)throw new Error('小黄鸭正在处理另一 EXE 或倒计时未归属，未关闭其它游戏');
       }
     }
-    await ensureLsProfile(gamePath, checkpoint);
+    await ensureLsProfile(gamePath, checkpoint, gameTarget);
   }
 
   // 2. 解析 LS 路径（主路径 → Steam 回退）
@@ -1168,7 +1245,11 @@ async function readLosslessGameState(gamePath: string, waitForEnabled: boolean |
   check();
   const exists = await fs.exists(settingsPath);
   check();
-  if (!exists) return {settingsPath,xml:'',profile:null,enabled:false,running:false,configuredEnabled:false,controlAvailable:false,reason:'未找到小黄鸭 Settings.xml；请先手动启动一次'};
+  if (!exists) {
+    const available = await canInitializeSteamLs(settingsPath, check);
+    return {settingsPath,xml:'',profile:null,enabled:false,running:false,configuredEnabled:false,
+      controlAvailable:available,reason:available?'':'未找到小黄鸭 Settings.xml；请先手动启动一次'};
+  }
   const {xml, profiles} = await readLsSettingsDocument(settingsPath);
   check();
   const profile = matchLsProfile(profiles, gamePath);

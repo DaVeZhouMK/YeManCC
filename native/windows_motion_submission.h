@@ -18,9 +18,13 @@ struct Stamp {
     std::shared_ptr<const PublicationFence> publication;
 };
 template<class SensorOwner>
+std::shared_ptr<const std::atomic<std::uint64_t>> retainCounter(const std::shared_ptr<SensorOwner>& owner) noexcept {
+    if(!owner)return {};
+    return {owner,&owner->activeBindingGeneration};
+}
+template<class SensorOwner>
 Stamp retain(const std::shared_ptr<SensorOwner>& owner, std::uint64_t binding) noexcept {
-    return {owner ? std::shared_ptr<const std::atomic<std::uint64_t>>(owner, &owner->activeBindingGeneration)
-                  : std::shared_ptr<const std::atomic<std::uint64_t>>{}, binding};
+    return {retainCounter(owner),binding};
 }
 template<class Value>
 inline bool sameOwner(const std::shared_ptr<const std::atomic<Value>>& a,

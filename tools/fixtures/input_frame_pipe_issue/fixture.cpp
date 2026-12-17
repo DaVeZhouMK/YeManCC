@@ -34,6 +34,15 @@ static ymcc::VirtualStartProtection g_virtualStartProtection;
 static bool g_inputHostHello=true,g_inputHostReleaseQuarantined=false;
 struct XINPUT_GAMEPAD{std::uint16_t wButtons=0;BYTE bLeftTrigger=0,bRightTrigger=0;short sThumbLX=0,sThumbLY=0,sThumbRX=0,sThumbRY=0;};
 namespace ymcc::screenpads{struct Snapshot{bool present=false;};inline json snapshotJson(const Snapshot&){return json::object();}}
+#include "neptune_gamepad.h"
+namespace ymcc::commonhid {
+@@TRIGGER_TYPE@@
+}
+// Overlay demand is outside the inert pipe fixture.
+static struct { unsigned accessoryDemand() const { return 0; } } g_gamepadStatusOverlay;
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&) {
+    throw std::logic_error("unexpected accessory power capture");
+}
 @@SNAPSHOT@@
 static thread_local const ymcc::legion_motion::Sample* t_legionMotionSubmission=nullptr;
 static thread_local const ymcc::windows_motion::Stamp* t_windowsMotionSubmission=nullptr;
@@ -111,7 +120,8 @@ static std::atomic<bool> g_legionRawInputSubscribed{true},g_inputCaptureStop{fal
 enum class PowerLifecycle{Ready=0,Suspending=1,Suspended=2,Resuming=3,Stopped=4};static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static unsigned selectedMotionSensor=0;static unsigned legionMotionSelectedSensorIndex() noexcept{return selectedMotionSensor;}
 // Machine identity is an inert input; the model cache and final guard are production code.
-enum class YmccFamily {Unknown,LenovoLegionGo};
+enum class YmccFamily {Unknown,LenovoLegionGo,ValveSteamDeck};
+namespace ymcc::capabilities::deck { constexpr char motionProvider[]="unused-deck-provider"; }
 static struct{YmccFamily family=YmccFamily::LenovoLegionGo;std::string deviceClass="HandheldCompanion.Devices.LegionGoTablet";}g_machineIdentity;
 // One controlled Reader input for actual public Scope/Registration/helper code.
 // This is not acceptance of Native's producer or notification callback wiring.
@@ -232,7 +242,7 @@ static Result submit(const InputCaptureGamepadSnapshot* original,bool physicalSo
 @@SUBMISSION_RESULT@@
  r.hostSubmission=result.value("hostSubmission","");return r;
 }
-static InputCaptureGamepadSnapshot makeSample(const std::string& source="xinput",DWORD mask=1){InputCaptureGamepadSnapshot s;s.live=true;s.inputSource=source;s.connectedMask=mask;s.readAttemptSequence=9;s.readStartedTick=tick-2;s.readCompletedTick=tick-1;s.readPowerGeneration=power;s.readTopologyGeneration=g_xinputTopologyEpoch;s.readIdentityGeneration=static_cast<unsigned>(g_xinputSlotIdentityEpoch.load());s.readContextStable=true;readSharedSystemPower(&s.sharedPower,sizeof(s.sharedPower));s.readMsiSourceRevision=g_msiMainSourceRevision;s.readMsiModeGeneration=g_msiFeedbackModeGeneration;@@STAMP_SAMPLE_BINDING@@return s;}
+static InputCaptureGamepadSnapshot makeSample(const std::string& source="xinput",DWORD mask=1){InputCaptureGamepadSnapshot s;s.live=true;s.inputSource=source;s.connectedMask=mask;s.readAttemptSequence=9;s.readStartedTick=fixtureTick-2;s.readCompletedTick=fixtureTick-1;s.readPowerGeneration=power;s.readTopologyGeneration=g_xinputTopologyEpoch;s.readIdentityGeneration=static_cast<unsigned>(g_xinputSlotIdentityEpoch.load());s.readContextStable=true;readSharedSystemPower(&s.sharedPower,sizeof(s.sharedPower));s.readMsiSourceRevision=g_msiMainSourceRevision;s.readMsiModeGeneration=g_msiFeedbackModeGeneration;@@STAMP_SAMPLE_BINDING@@return s;}
 static void reset(){
  preWireRecoveryOffers=0;preWireRecoveryIdentity=false;
  fixtureOffer=FixtureOffer::Available;fixtureOfferCalls=fixtureForgottenTargets=0;
@@ -245,7 +255,7 @@ static void reset(){
  t_inputHostRequestPower.reset();t_inputHostRequestHardwareRequired=false;g_sharedPowerRevocations.revoke();
  fixturePublication=fixtureNotification=fixtureSuspendSerial=1;fixtureNotificationPending=false;fixtureKeepTarget=true;
  t_inputHostOneXStartWrite=false;t_inputHostDeferredPhysicalHideWrite=nullptr;t_inputHostDeferredPhysicalHideRefreshIssueActive=false;
- auto& rt=ymcc::inputHost::pipeTransport::processRuntime();if(g_inputHostServerPipe){fake::completeConnect=true;rt.close(g_inputHostServerPipe);rt.maintenance();g_inputHostServerPipe=nullptr;}fake::clear();g_inputHostProcess=reinterpret_cast<HANDLE>(std::uintptr_t(0x555));power=g_inputHostEpoch=1;g_inputHostSwitchRecoveryStartDeadline=0;g_inputHostPrepareMayHaveReachedHost=false;g_inputHostVirtualIntentRevision=0;g_inputHostVirtualIntentWriters=0;g_msiMainSourceRevision=7;g_msiFeedbackModeGeneration=1;t_legionMotionSubmission=nullptr;t_windowsMotionSubmission=nullptr;g_machineIdentity.deviceClass="HandheldCompanion.Devices.LegionGoTablet";g_hidResolveCacheGeneration=g_legionMotionCaptureEpoch=g_legionMotionEpochStartedAt=1;g_legionRawInputSubscribed=true;g_inputCaptureStop=false;g_powerLifecycle=PowerLifecycle::Ready;selectedMotionSensor=0;g_xinputTopologyEpoch=1;g_xinputSlotIdentityEpoch=1;g_inputReady=true;writerAllowed=true;exitFence=isMsi=false;g_inputHostPowerAdmissionRevoked=g_inputHostFaultHoldsStart=false;g_inputHostPrepared=g_inputHostNeutralized=true;g_inputHostTransportFault=g_inputHostPipeConnected=false;g_msiDinputRouteDinputArmed=false;g_msiDinputRouteConfirmed=g_msiDinputSourceValid=true;g_msiDinput.enabled=g_msiDinput.mainInterfaceMatched=true;g_msiDinput.productId=0x1902;tick=1000;commandSequence=0;faultBranches=newHosts=publicationNotes=0;logs=json::array();g_inputHostReadProgress={};}
+ auto& rt=ymcc::inputHost::pipeTransport::processRuntime();if(g_inputHostServerPipe){fake::completeConnect=true;rt.close(g_inputHostServerPipe);rt.maintenance();g_inputHostServerPipe=nullptr;}fake::clear();g_inputHostProcess=reinterpret_cast<HANDLE>(std::uintptr_t(0x555));power=g_inputHostEpoch=1;g_inputHostSwitchRecoveryStartDeadline=0;g_inputHostPrepareMayHaveReachedHost=false;g_inputHostVirtualIntentRevision=0;g_inputHostVirtualIntentWriters=0;g_msiMainSourceRevision=7;g_msiFeedbackModeGeneration=1;t_legionMotionSubmission=nullptr;t_windowsMotionSubmission=nullptr;g_machineIdentity.deviceClass="HandheldCompanion.Devices.LegionGoTablet";g_hidResolveCacheGeneration=g_legionMotionCaptureEpoch=g_legionMotionEpochStartedAt=1;g_legionRawInputSubscribed=true;g_inputCaptureStop=false;g_powerLifecycle=PowerLifecycle::Ready;selectedMotionSensor=0;g_xinputTopologyEpoch=1;g_xinputSlotIdentityEpoch=1;g_inputReady=true;writerAllowed=true;exitFence=isMsi=false;g_inputHostPowerAdmissionRevoked=g_inputHostFaultHoldsStart=false;g_inputHostPrepared=g_inputHostNeutralized=true;g_inputHostTransportFault=g_inputHostPipeConnected=false;g_msiDinputRouteDinputArmed=false;g_msiDinputRouteConfirmed=g_msiDinputSourceValid=true;g_msiDinput.enabled=g_msiDinput.mainInterfaceMatched=true;g_msiDinput.productId=0x1902;fixtureTick=1000;commandSequence=0;faultBranches=newHosts=publicationNotes=0;logs=json::array();g_inputHostReadProgress={};}
 struct Checks{json cases=json::array(),failures=json::array();unsigned assertions=0;std::string name;bool collectOnly=false;std::vector<std::string> selected,planned;void check(bool b,const char* why){++assertions;if(!b)failures.push_back({{"case",name},{"assertion",why}});}template<class F>void run(const char* n,F f){if(collectOnly){planned.emplace_back(n);return;}if(!selected.empty()&&std::find(selected.begin(),selected.end(),n)==selected.end())return;fake::activeCase=name.c_str();reset();name=n;fake::activeCase=name.c_str();const auto before=failures.size();try{f();}catch(const std::exception&e){check(false,e.what());}cases.push_back({{"name",n},{"passed",failures.size()==before},{"writes",fake::writes},{"connects",fake::connects},{"sequence",commandSequence},{"faultBranches",faultBranches},{"newHosts",newHosts},{"logs",logs}});}};
 
 // Parameterized additions to this original fixture/ID. All Win32 leaves remain
@@ -343,7 +353,7 @@ static void runPipeCancellationCases(Checks& c){
  });
  run("preparation-time-consumes-budget",[&]{
   const HANDLE pipe=open();char data[2]{};c.check(processRuntime().run(pipe,Kind::Write,data,2,100).ok,"warm cache for actual ResetEvent boundary");
-  auto owner=std::make_shared<BorrowedCancellationOwner>();const HANDLE borrowed=owner->event;fake::pendingReads=true;fake::resetHook=[]{tick+=20;};
+  auto owner=std::make_shared<BorrowedCancellationOwner>();const HANDLE borrowed=owner->event;fake::pendingReads=true;fake::resetHook=[]{fixtureTick+=20;};
   fake::queueWait(2,80,30,[=]{SetEvent(borrowed);});fake::queueWait(1,50,20,[]{fake::completePending();});
   const auto r=observe(processRuntime().run(pipe,Kind::Read,data,2,100,7,nullptr,nullptr,{borrowed,owner,true}));
   c.check(r.ok&&r.scopeRevoked&&fake::blockingBudgets()==std::vector<DWORD>{80,50}&&GetTickCount64()==1070,"preparation plus cancellation never renew caller-supplied balance");
@@ -453,7 +463,7 @@ static void runOriginalCases(Checks& c){
  c.run("normal-xinput",[&]{auto s=makeSample();auto r=submit(&s,true);c.check(r.sent&&!r.neutral&&fake::writes==1,"current normal frame writes");});
  c.run("unknown-route-becomes-full-neutral",[&]{auto s=makeSample("unknown");auto r=submit(&s,true);c.check(r.sent&&r.neutral&&r.frame["buttons"]==0&&r.frame["backButtons"]==0&&r.frame["raw"]["bLeftTrigger"]==0&&r.frame["imu"]["gyroDps"]["x"]==0,"unknown data cannot leak buttons/axes/IMU");});
  c.run("counterexample/source-absent-same-host-neutral",[&]{auto s=makeSample("none",0);s.live=false;auto r=submit(&s,false);c.check(r.neutral,"actual first-lock source code chooses semantic neutral");c.check(r.sent&&fake::writes==1,"same target must receive full neutral to release last held buttons even without source");});
- c.run("stale-read-to-neutral",[&]{auto s=makeSample();tick+=2000;auto r=submit(&s,true);c.check(r.sent&&r.neutral&&r.frame["buttons"]==0,"expired snapshot sends only neutral in original context");});
+ c.run("stale-read-to-neutral",[&]{auto s=makeSample();fixtureTick+=2000;auto r=submit(&s,true);c.check(r.sent&&r.neutral&&r.frame["buttons"]==0,"expired snapshot sends only neutral in original context");});
  c.run("msi-zero-connected-mask",[&]{isMsi=true;g_msiDinputRouteDinputArmed=true;auto s=makeSample("msi-dinput",0);auto r=submit(&s,true);c.check(r.sent&&!r.neutral,"confirmed MSI canonical source permits zero XInput mask");});
  c.run("msi-revision-retired",[&]{isMsi=true;g_msiDinputRouteDinputArmed=true;auto s=makeSample("msi-dinput",0);++g_msiMainSourceRevision;auto r=submit(&s,true);c.check(r.sent&&r.neutral,"stale MSI revision becomes neutral");});
  c.run("msi-xinput-fallback-disarmed",[&]{isMsi=true;auto s=makeSample();++g_msiMainSourceRevision;auto r=submit(&s,true);c.check(r.sent&&!r.neutral,"disarmed MSI XInput fallback does not require unrelated DInput revision");});
@@ -470,11 +480,11 @@ static void runOriginalCases(Checks& c){
  c.run("windows-motion-current",[&]{auto binding=std::make_shared<std::atomic<std::uint64_t>>(1);ymcc::windows_motion::Stamp stamp;stamp.activeBinding=binding;stamp.bindingGeneration=1;t_windowsMotionSubmission=&stamp;auto s=makeSample();auto r=submit(&s,true);c.check(r.sent&&fake::writes==1,"current actual Windows motion stamp permits existing transport");});
  c.run("windows-motion-retired-at-WriteFile",[&]{auto binding=std::make_shared<std::atomic<std::uint64_t>>(1);ymcc::windows_motion::Stamp stamp;stamp.activeBinding=binding;stamp.bindingGeneration=1;t_windowsMotionSubmission=&stamp;auto s=makeSample();fake::resetHook=[binding]{binding->store(2);};auto r=submit(&s,true);c.check(!fake::resetHook&&fake::resets>0,"actual Windows motion terminal interleave ran");c.check(r.contextRejected&&!r.sent&&fake::writes==0&&commandSequence==0&&faultBranches==0,"actual Windows motion guard rejects source retirement before WriteFile");});
  c.run("windows-motion-publication-pending",[&]{auto binding=std::make_shared<std::atomic<std::uint64_t>>(1);ymcc::windows_motion::Stamp stamp;stamp.activeBinding=binding;stamp.bindingGeneration=1;stamp.captureLease=std::make_shared<std::atomic<bool>>(true);t_windowsMotionSubmission=&stamp;auto s=makeSample();auto r=submit(&s,true);c.check(r.contextRejected&&!r.sent&&fake::writes==0&&commandSequence==0&&faultBranches==0,"canonical Windows capture without publication proof cannot issue");bool pending=false;for(const auto& row:logs)pending=pending||row["row"].value("reason",std::string{})=="windows-source-publication-not-committed";c.check(pending,"actual adapter retains publication-pending distinction");});
- c.run("controller-motion-current",[&]{ymcc::legion_motion::Sample motion;motion.context={power,1};motion.source.captureEpoch=1;motion.source.sensorIndex=0;motion.source.capabilityToken=legionMotionModelBinding().token();motion.capturedAt=tick-1;t_legionMotionSubmission=&motion;auto s=makeSample();auto r=submit(&s,true);c.check(r.sent&&fake::writes==1,"verbatim current controller-motion guard permits existing transport");});
- c.run("controller-motion-retired-at-WriteFile",[&]{ymcc::legion_motion::Sample motion;motion.context={power,1};motion.source.captureEpoch=1;motion.source.sensorIndex=0;motion.source.capabilityToken=legionMotionModelBinding().token();motion.capturedAt=tick-1;t_legionMotionSubmission=&motion;auto s=makeSample();fake::resetHook=[]{++g_legionMotionCaptureEpoch;};auto r=submit(&s,true);c.check(!fake::resetHook&&fake::resets>0,"actual controller-motion terminal interleave ran");c.check(r.contextRejected&&!r.sent&&fake::writes==0&&commandSequence==0&&faultBranches==0,"verbatim controller-motion guard rejects retired capture before WriteFile");});
- c.run("controller-motion-model-change-at-WriteFile",[&]{ymcc::legion_motion::Sample motion;motion.context={power,1};motion.source.captureEpoch=1;motion.source.sensorIndex=0;motion.source.capabilityToken=legionMotionModelBinding().token();motion.capturedAt=tick-1;t_legionMotionSubmission=&motion;auto s=makeSample();fake::resetHook=[]{g_machineIdentity.deviceClass="HandheldCompanion.Devices.LegionGoSZ1";};auto r=submit(&s,true);c.check(!fake::resetHook&&fake::resets>0,"model changes at the actual terminal issue boundary");c.check(r.contextRejected&&!r.sent&&fake::writes==0&&commandSequence==0&&faultBranches==0,"old model capability token cannot issue through the new total binding");});
- c.run("controller-motion-missing-capability-token",[&]{ymcc::legion_motion::Sample motion;motion.context={power,1};motion.source.captureEpoch=1;motion.source.sensorIndex=0;motion.capturedAt=tick-1;t_legionMotionSubmission=&motion;auto s=makeSample();auto r=submit(&s,true);c.check(r.sent&&r.neutral&&r.frame["buttons"]==0&&r.frame["backButtons"]==0&&r.frame["imu"]["gyroDps"]["x"]==0,"missing total capability token must release the same target with complete neutral");});
- c.run("controller-motion-unknown-model",[&]{g_machineIdentity.deviceClass="HandheldCompanion.Devices.Unknown";ymcc::legion_motion::Sample motion;motion.context={power,1};motion.source.captureEpoch=1;motion.source.sensorIndex=0;motion.source.capabilityToken=1;motion.capturedAt=tick-1;t_legionMotionSubmission=&motion;auto s=makeSample();auto r=submit(&s,true);c.check(r.sent&&r.neutral&&r.frame["buttons"]==0&&r.frame["raw"]["bLeftTrigger"]==0&&r.frame["imu"]["admitted"]==false,"unknown model cannot supply motion or buttons but must not block neutral release");});
+ c.run("controller-motion-current",[&]{ymcc::legion_motion::Sample motion;motion.context={power,1};motion.source.captureEpoch=1;motion.source.sensorIndex=0;motion.source.capabilityToken=legionMotionModelBinding().token();motion.capturedAt=fixtureTick-1;t_legionMotionSubmission=&motion;auto s=makeSample();auto r=submit(&s,true);c.check(r.sent&&fake::writes==1,"verbatim current controller-motion guard permits existing transport");});
+ c.run("controller-motion-retired-at-WriteFile",[&]{ymcc::legion_motion::Sample motion;motion.context={power,1};motion.source.captureEpoch=1;motion.source.sensorIndex=0;motion.source.capabilityToken=legionMotionModelBinding().token();motion.capturedAt=fixtureTick-1;t_legionMotionSubmission=&motion;auto s=makeSample();fake::resetHook=[]{++g_legionMotionCaptureEpoch;};auto r=submit(&s,true);c.check(!fake::resetHook&&fake::resets>0,"actual controller-motion terminal interleave ran");c.check(r.contextRejected&&!r.sent&&fake::writes==0&&commandSequence==0&&faultBranches==0,"verbatim controller-motion guard rejects retired capture before WriteFile");});
+ c.run("controller-motion-model-change-at-WriteFile",[&]{ymcc::legion_motion::Sample motion;motion.context={power,1};motion.source.captureEpoch=1;motion.source.sensorIndex=0;motion.source.capabilityToken=legionMotionModelBinding().token();motion.capturedAt=fixtureTick-1;t_legionMotionSubmission=&motion;auto s=makeSample();fake::resetHook=[]{g_machineIdentity.deviceClass="HandheldCompanion.Devices.LegionGoSZ1";};auto r=submit(&s,true);c.check(!fake::resetHook&&fake::resets>0,"model changes at the actual terminal issue boundary");c.check(r.contextRejected&&!r.sent&&fake::writes==0&&commandSequence==0&&faultBranches==0,"old model capability token cannot issue through the new total binding");});
+ c.run("controller-motion-missing-capability-token",[&]{ymcc::legion_motion::Sample motion;motion.context={power,1};motion.source.captureEpoch=1;motion.source.sensorIndex=0;motion.capturedAt=fixtureTick-1;t_legionMotionSubmission=&motion;auto s=makeSample();auto r=submit(&s,true);c.check(r.sent&&r.neutral&&r.frame["buttons"]==0&&r.frame["backButtons"]==0&&r.frame["imu"]["gyroDps"]["x"]==0,"missing total capability token must release the same target with complete neutral");});
+ c.run("controller-motion-unknown-model",[&]{g_machineIdentity.deviceClass="HandheldCompanion.Devices.Unknown";ymcc::legion_motion::Sample motion;motion.context={power,1};motion.source.captureEpoch=1;motion.source.sensorIndex=0;motion.source.capabilityToken=1;motion.capturedAt=fixtureTick-1;t_legionMotionSubmission=&motion;auto s=makeSample();auto r=submit(&s,true);c.check(r.sent&&r.neutral&&r.frame["buttons"]==0&&r.frame["raw"]["bLeftTrigger"]==0&&r.frame["imu"]["admitted"]==false,"unknown model cannot supply motion or buttons but must not block neutral release");});
 }
 
 // Explicit manual selection only: default all retains the previous case set.
@@ -489,8 +499,8 @@ static void runSchedulingDelayCases(Checks& c){
    c.run(name.c_str(),[&]{FakeHandle host{true,false,false,0};g_inputHostProcess=&host;pending();
     fake::queueWait(2,1000,1000);
     for(unsigned ms=1100;ms<=delay;ms+=100)fake::queueWait(1,100,100,ms==delay?std::function<void()>([]{fake::completePending();}):std::function<void()>{});
-    const auto sample=makeSample();const auto begin=tick;const auto result=submit(&sample,true,neutral);
-    c.check(result.sent&&tick-begin==delay,"one delayed ACK remains accepted on the existing target");
+    const auto sample=makeSample();const auto begin=fixtureTick;const auto result=submit(&sample,true,neutral);
+    c.check(result.sent&&fixtureTick-begin==delay,"one delayed ACK remains accepted on the existing target");
     c.check(fake::writes==1&&fake::reads==1&&fake::cancels==0&&faultBranches==0&&newHosts==0,"no replay, cancellation, teardown or replacement for scheduling delay");
     c.check(fake::waitSteps.empty()&&!fake::waitMismatch,"exact planned waits consumed once");c.check(close(),"original owner returned");
    });
@@ -505,18 +515,18 @@ static void runSchedulingDelayCases(Checks& c){
     if(edge==2){fixtureNotificationPending=true;g_sharedPowerRevocations.revoke();}
     if(edge==3)++g_inputHostEpoch;
    });
-   const auto sample=makeSample();const auto begin=tick;const auto result=submit(&sample,true);
-   c.check(!result.sent&&tick-begin<=1200,"OFF/exit/power/foreign Host revoke prolonged wait promptly");
+   const auto sample=makeSample();const auto begin=fixtureTick;const auto result=submit(&sample,true);
+   c.check(!result.sent&&fixtureTick-begin<=1200,"OFF/exit/power/foreign Host revoke prolonged wait promptly");
    c.check(fake::writes==1&&fake::reads==1&&newHosts==0,"revocation cannot replay command or create target");c.check(close(),"revoked issued IO still returns actual owner");
   });
  }
  c.run("scheduling-delay/finite-ceiling",[&]{FakeHandle host{true,false,false,0};g_inputHostProcess=&host;pending();
-  const auto sample=makeSample();const auto begin=tick;const auto result=submit(&sample,true);
-  c.check(!result.sent&&tick-begin>=65000&&tick-begin<=65050,"real unresponsive transport remains bounded by65seconds plus existing cleanup");
+  const auto sample=makeSample();const auto begin=fixtureTick;const auto result=submit(&sample,true);
+  c.check(!result.sent&&fixtureTick-begin>=65000&&fixtureTick-begin<=65050,"real unresponsive transport remains bounded by65seconds plus existing cleanup");
   c.check(fake::writes==1&&fake::reads==1&&fake::cancels==1,"expiry retains exactly one issued read and one cancellation");c.check(close(),"expired operation closes owned transport");
  });
  c.run("scheduling-delay/minute-idle-does-not-disconnect",[&]{FakeHandle host{true,false,false,0};g_inputHostProcess=&host;
-  tick+=60000;c.check(fake::writes==0&&faultBranches==0&&newHosts==0,"no input for60seconds has no synthetic pipe failure");
+  fixtureTick+=60000;c.check(fake::writes==0&&faultBranches==0&&newHosts==0,"no input for60seconds has no synthetic pipe failure");
   const auto sample=makeSample();const auto result=submit(&sample,true,true);
   c.check(result.sent&&faultBranches==0&&newHosts==0,"first fresh neutral frame after idle retains existing Host");c.check(close(),"idle transport closes only explicitly");
  });

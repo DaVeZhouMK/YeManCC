@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import {AsyncLocalStorage} from 'node:async_hooks';
 import path from 'node:path';
 import {createRequire} from 'node:module';
 import {createHash,randomInt,randomUUID} from 'node:crypto';
@@ -103,6 +104,33 @@ export function fixturePowerShellJobEnvironment(directory,inherited=process.env)
  return {...env,PSModuleAnalysisCachePath:path.join(env.TEMP,'ps-module-analysis-cache'),POWERSHELL_TELEMETRY_OPTOUT:'1'};
 }
 let bootBrowserLaunching=false;
+export function workspaceChromium(){
+ const workspace=path.resolve(repo,'../../..');
+ const sources=process.env.YMCC_UI_BROWSER_MODULE_DIR?[process.env.YMCC_UI_BROWSER_MODULE_DIR]:[
+  path.join(workspace,'Testing/YMCC/Workspace/NodeTools/node_modules'),
+  path.join(workspace,'Testing/YMCC/Workspace/SleepBrowserDependency-20261213-015450-972/node_modules'),
+  path.join(workspace,'Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps/node_modules')
+ ];
+ for(const dir of sources){
+  const location=path.resolve(dir,'playwright');
+  if(!fs.existsSync(location))continue;
+  const packageRoot=displayOwnerDirectory(fs.realpathSync.native(location));
+  const driver=fs.realpathSync.native(require.resolve(packageRoot));
+  if(!isOutputChild(packageRoot,driver))throw Error('Browser driver outside workspace package');
+  return require(driver).chromium;
+ }
+ throw Error('Set YMCC_UI_BROWSER_MODULE_DIR to the workspace Playwright node_modules directory');
+}
+const browserScratchOwner=new AsyncLocalStorage();
+export async function withBootBrowserScratch(root,verify,run,onSettled){
+ const owner={root:fixtureOutputDirectory(root),verify,active:true,pending:new Set()};
+ try{
+  const result=await browserScratchOwner.run(owner,run);
+  if(owner.pending.size)throw Error('Browser fixture has unfinished sessions; profile retained');
+  return result;
+ }
+ finally{owner.active=false;if(!owner.pending.size)onSettled?.();}
+}
 async function removeBrowserScratch(scratch){
  // Windows can briefly hold profile files after close. Recheck ownership on every attempt.
  for(const delay of [50,150,300,0]){
@@ -116,7 +144,13 @@ async function removeBrowserScratch(scratch){
 export async function launchBootBrowser(loadChromium,{executablePath}={}){
  if(bootBrowserLaunching)throw Error('Concurrent boot browser launch would share temp state');
  if(process.env.SELENIUM_REMOTE_URL)throw Error('Boot browser fixture requires a local browser');
- const scratch=createBootScratch('boot-browser-');
+ const owner=browserScratchOwner.getStore();
+ if(owner){
+  if(!owner.active)throw Error('Browser fixture owner retired');
+  owner.verify();
+ }
+ const scratch=createBootScratch('boot-browser-',owner?.root);
+ owner?.pending.add(scratch);
  const keys=['TEMP','TMP','TMPDIR'];
  const previous=Object.fromEntries(keys.map(key=>[key,process.env[key]]));
  let browser;
@@ -126,7 +160,7 @@ export async function launchBootBrowser(loadChromium,{executablePath}={}){
   for(const key of keys)process.env[key]=scratch.root;
   browser=await loadChromium().launch({...executablePath?{executablePath}:{channel:'msedge'},headless:true,env:bootFixtureChildEnvironment(scratch.root),downloadsPath:scratch.root,tracesDir:scratch.root});
  }catch(error){
-  try{await removeBrowserScratch(scratch);}catch(cleanup){throw new AggregateError([error,cleanup],'Browser launch and scratch cleanup failed: '+scratch.root);}
+  try{await removeBrowserScratch(scratch);owner?.pending.delete(scratch);}catch(cleanup){throw new AggregateError([error,cleanup],'Browser launch and scratch cleanup failed: '+scratch.root);}
   throw error;
  }finally{
   for(const key of keys){if(previous[key]===undefined)delete process.env[key];else process.env[key]=previous[key];}
@@ -135,7 +169,9 @@ export async function launchBootBrowser(loadChromium,{executablePath}={}){
  return {browser,async close(){
   // Failed close leaves the directory in place rather than deleting from a live browser.
   try{await browser.close();}catch(error){throw new Error('Browser close failed; retained scratch: '+scratch.root,{cause:error});}
+  owner?.verify();
   await removeBrowserScratch(scratch);
+  owner?.pending.delete(scratch);
  }};
 }
 export function bootFixtureOutputFile(directory,name){
@@ -205,7 +241,7 @@ export async function runtimeBundle(out,options={}){
  if(options.inMemory&&options.diskSettingsPort)throw Error('In-memory runtime cannot use disk settings');
  if(options.disposable&&(!options.reuseCompiled||options.inMemory||options.diskSettingsPort||options.actualDisplayPlatform))throw Error('Only the ordinary disk runtime may be disposable');
  const file=options.inMemory?null:bootFixtureOutputFile(out,'boot-runtime.mjs');
- const key=options.reuseCompiled?JSON.stringify([file??fixtureOutputDirectory(out),!!options.inMemory,options.diskSettingsPort??null,!!options.actualDisplayPlatform]):'';
+ const key=options.reuseCompiled?JSON.stringify([file??(out===undefined&&options.inMemory?null:fixtureOutputDirectory(out)),!!options.inMemory,options.diskSettingsPort??null,!!options.actualDisplayPlatform]):'';
  const cached=key&&compiledRuntimes.get(key);
  if(cached){
   for(const [input,sha] of Object.entries(cached.sourceHashes))if(hash(path.resolve(repo,input))!==sha)throw Error('Runtime source changed during isolated file round '+input);

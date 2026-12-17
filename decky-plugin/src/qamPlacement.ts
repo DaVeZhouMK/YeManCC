@@ -1,8 +1,34 @@
 import { installConsoleDefault } from './qamDefaultTab';
 // Dedicated, direct-to-controls console tab. Original Decky home is left intact.
 export const YMCC_CONSOLE_TAB_ID = 100019;
-export function installConsoleTab(dfl: any, host: any, content: any, icon: any): { active: boolean; dispose(): void } {
+export function installConsoleTab(dfl: any, host: any, content: any, icon: any, cloneElement?:(element:any,props:any,...children:any[])=>any): { active: boolean; dispose(): void } {
   const hook=host.__TABS_HOOK_INSTANCE, id=YMCC_CONSOLE_TAB_ID;
+  // Decky 4 binds its React renderer before plugins load. Register via
+  // QAM state and let Decky own rendering and visibility updates.
+  if(typeof hook?.qamState?.publicState==='function'){
+    const inactive={active:false,dispose(){}};
+    const state=hook.qamState;
+    const registration={id,title:'',content,icon};
+    const registered=()=>state.publicState()?.tabs;
+    let stopped=false,selection:ReturnType<typeof installConsoleDefault>|undefined;
+    const owns=()=>registered()?.includes(registration)===true;
+    const current=()=>!stopped&&host.__TABS_HOOK_INSTANCE===hook&&hook.qamState===state&&owns();
+    function dispose(){
+      if(stopped)return;
+      stopped=true;
+      try{selection?.dispose();}catch{}
+      try{if(hook.qamState===state&&owns())hook.removeById(id);}catch{}
+    }
+    try{
+      const tabs=registered();
+      if(!Array.isArray(tabs)||!tabs.some(t=>t?.id===999)||tabs.some(t=>t?.id===id)||
+        typeof hook.add!=='function'||typeof hook.removeById!=='function'||dfl.QuickAccessTab?.Decky!==999)return inactive;
+      hook.add(registration);
+      if(!current()){dispose();return inactive;}
+      selection=installConsoleDefault(dfl,host,id,current);
+      return {get active(){return current();},dispose};
+    }catch{dispose();return inactive;}
+  }
   const nativeRender=hook && Object.getPrototypeOf(hook)?.render;
   if(typeof dfl.afterPatch!=='function'||typeof dfl.beforePatch!=='function'||typeof nativeRender!=='function'||
     typeof hook?.render!=='function'||typeof hook.add!=='function'||typeof hook.removeById!=='function'||
@@ -13,7 +39,32 @@ export function installConsoleTab(dfl: any, host: any, content: any, icon: any):
   const consoleKey=String(id);
   const isConsole=(tab:any,key=String(tab?.key))=>key===consoleKey&&tab?.decky===true;
   const providerProps=(tab:any)=>tab?.panel?.props?.children?.props;
-  const panelContent=(tab:any)=>providerProps(tab)?.children;
+  // Decky's provider compares against its last render. Opposite requests in
+  // one batch can lose the second edge. Carry the latest intent per native
+  // tab, keeping the existing provider, error boundary and React keys.
+  const bindings=new WeakMap<object,{child:any;visible:boolean}>();
+  const panelContent=(tab:any)=>{
+    const child=providerProps(tab)?.children;
+    return child&&bindings.get(tab)?.child===child?content:child;
+  };
+  const bindVisibility=(tab:any,visible:any)=>{
+    if(typeof visible!=='boolean'||!cloneElement||providerProps(tab)?.tab!==tab)return;
+    const existing=bindings.get(tab);
+    if(existing&&existing.child===providerProps(tab).children){existing.visible=visible;return;}
+    if(providerProps(tab).children!==content||Object.isFrozen(tab))return;
+    const panel=tab.panel,provider=panel.props.children;
+    const binding={child:null as any,visible};
+    const child=cloneElement(content,{qamVisibility:{
+      read:()=>binding.visible,
+      reconcile:(observed:boolean)=>{
+        if(observed===binding.visible||!isCurrent()||providerProps(tab)?.children!==binding.child)return;
+        try{tab.qAMVisibilitySetter?.(binding.visible);}catch{/* Keep a replacement provider isolated. */}
+      }
+    }});
+    binding.child=child;
+    tab.panel=cloneElement(panel,{},cloneElement(provider,{},child));
+    bindings.set(tab,binding);
+  };
   const isNativeTab=(tab:any)=>tab?.decky===true&&Number.isSafeInteger(tab.key)&&providerProps(tab)?.tab===tab;
   const matches=(tab:any,entry:any)=>entry&&tab.key===entry.id&&tab.title===entry.title&&tab.tab===entry.icon&&panelContent(tab)===entry.content;
   const seen=new WeakSet<any[]>(), receipts:WeakRef<any[]>[]=[];
@@ -82,6 +133,7 @@ export function installConsoleTab(dfl: any, host: any, content: any, icon: any):
           else if(isConsole(tab,key)&&panelContent(tab)===content){current=tab;++owned;}
         }
         if(!owned)return result;
+        if(owned===1)bindVisibility(current,args[1]);
         if(!seen.has(tabs)){for(let i=receipts.length-1;i>=0;i--)if(!receipts[i].deref())receipts.splice(i,1);
           if(receipts.length===32){
             // Retire only the oldest array receipt, never the live console.

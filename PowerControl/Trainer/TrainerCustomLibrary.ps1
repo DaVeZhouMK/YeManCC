@@ -10,10 +10,38 @@ function Get-TrainerStoreAppId($Value) {
     if(-not [long]::TryParse($text,[ref]$number) -or $number -gt 2147483647L){return ''}
     return $text
 }
+function Get-TrainerDefaultLibraryRoot {
+    $configured = $env:YEMAN_STEAM_BIG_PICTURE_DATA_ROOT
+    if ($configured -and [IO.Path]::IsPathRooted($configured) -and !(Test-TrainerMissingD $configured)) {
+        return $configured
+    }
+    # PowerControl\Trainer and YeManCC are siblings under the installed YeMan root.
+    $base = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot,'..\..'))
+    $portable = [IO.Path]::Combine($base,'YeManCC\CustomSteamLibrary\data')
+    $durable = 'D:\YeMan\CustomSteamLibrary\data'
+    $roots = @()
+    if (!(Test-TrainerMissingD $durable)) { $roots += $durable }
+    $roots += $portable
+    if ($env:LOCALAPPDATA) { $roots += [IO.Path]::Combine($env:LOCALAPPDATA,'YeMan\CustomSteamLibrary\data') }
+    $selected = ''
+    $latest = [DateTime]::MinValue
+    foreach ($candidate in $roots) {
+        if ($selected -and $candidate -ne $portable) { break }
+        $scan = [IO.FileInfo]::new([IO.Path]::Combine($candidate,'state\library-scan.json'))
+        if (!$scan.Exists -or $scan.Length -le 64) { continue }
+        if (!$selected -or $scan.LastWriteTimeUtc -gt $latest) {
+            $selected = $candidate
+            $latest = $scan.LastWriteTimeUtc
+        }
+
+    }
+    return $selected
+}
 function Get-TrainerCustomLibraryIdentity([string]$ExecutablePath,[string]$Root) {
     $key=Get-TrainerPathKey $ExecutablePath
     if(-not $key -or -not $Root -or -not [IO.File]::Exists($ExecutablePath)){return $null}
-    $scanPath=Join-Path $Root 'state/library-scan.json'
+    if (!(Test-Path -LiteralPath $Root -PathType Container -ErrorAction SilentlyContinue)) { return $null }
+    $scanPath=[IO.Path]::Combine($Root,'state/library-scan.json')
     try {
         Assert-TrainerNotReparse $scanPath
         $scan=Read-TrainerJson $scanPath 16777216

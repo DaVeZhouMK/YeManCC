@@ -2,7 +2,7 @@
 Does not access live Steam, sleep Windows, resume games or create input devices.
 """
 from pathlib import Path
-import argparse,subprocess,re,json,uuid,importlib.util,sys,runpy
+import argparse,subprocess,re,json,uuid,importlib.util,sys,runpy,os
 sys.dont_write_bytecode=True
 p=argparse.ArgumentParser();p.add_argument('--output',help='Retain evidence in a fresh workspace directory; default cleans scratch')
 p.add_argument('--finish-evidence-only',action='store_true')
@@ -36,9 +36,19 @@ scope=runpy.run_path(str(root/'tools/fixtures/sleep_residency/output_scope.py'))
 if args.prepare_only and args.output is None:
     p.error('--prepare-only requires --output to retain generated sources')
 if args.output is None:
+    if len(scope['simulator_areas'](p,workspace) or []) == 2:
+        node=workspace/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+        launcher=root/'tools/fixtures/sleep_residency/standalone.mjs'
+        raise SystemExit(subprocess.call([str(node),str(launcher),Path(__file__).name,
+                                         'scratch','-',sys.executable,*sys.argv[1:]]))
     raise SystemExit(scope['run_ephemeral'](p,workspace,args,Path(__file__).resolve(),
                                             'sleep-steam-',output_flag='--output'))
-out=scope['reserve_output'](p,workspace,args.output)
+out=scope['simulator_output'](p,workspace,args.output)
+reserved=scope['standalone_output'](p,workspace,out,Path(__file__))
+temporary_cases=(reserved and os.environ.pop('YMCC_STEAM_ONLY_SCRATCH','')==args.output
+                 and re.fullmatch(r'hwinfo-native-scratch-[a-zA-Z0-9]{6}',out.name) is not None)
+if not reserved:
+    out=scope['reserve_output'](p,workspace,out)
 node=workspace/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
 node_executable=str(node) if node.is_file() else 'node'
 
@@ -572,6 +582,46 @@ cpp=r'''
 #include "sleep_steam_preferences.h"
 using json=nlohmann::json;namespace fspath=std::filesystem;
 std::wstring SG_DIR,SG_SLEEP_LEASE_DIR,steamRoot;
+#ifdef YMCC_STEAM_ONLY_TEMP_CASES
+// Only the default owned simulator scratch build enters this branch.
+struct TemporarySteamCase {
+    fspath::path parent,leaf;
+    HANDLE held=INVALID_HANDLE_VALUE;
+    unsigned retired=0;
+    static void require(bool ok){if(!ok)throw std::runtime_error("unsafe Steam-only scratch");}
+    void start(const std::wstring& root,int index){
+        const auto absolute=fspath::canonical(root);
+        require(absolute==fspath::absolute(root) && absolute.parent_path()==fspath::current_path() &&
+                absolute.filename().wstring().starts_with(L"owned-SleepSteamOnly-20261011-fixture-") &&
+                absolute.parent_path().filename().wstring().starts_with(L"hwinfo-native-scratch-"));
+        if(held!=INVALID_HANDLE_VALUE){
+            require(parent==absolute && leaf==absolute/(L"case-"+std::to_wstring(index-1)));
+            std::vector<fspath::path> children;
+            for(const auto& entry:fspath::recursive_directory_iterator(leaf)){
+                const auto attrs=GetFileAttributesW(entry.path().c_str());
+                require(attrs!=INVALID_FILE_ATTRIBUTES && !(attrs&FILE_ATTRIBUTE_REPARSE_POINT));
+                require(children.size()<256 && (entry.is_directory() ||
+                    (entry.is_regular_file() && fspath::hard_link_count(entry.path())==1)));
+                children.push_back(entry.path());
+            }
+            for(auto it=children.rbegin();it!=children.rend();++it)require(fspath::remove(*it));
+            CloseHandle(held);held=INVALID_HANDLE_VALUE;
+            require(fspath::remove(leaf));++retired;
+        }
+        parent=absolute;
+        leaf=parent/(L"case-"+std::to_wstring(index));
+        require(fspath::create_directory(leaf));
+        held=CreateFileW(leaf.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,
+                         OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        require(held!=INVALID_HANDLE_VALUE);
+        BY_HANDLE_FILE_INFORMATION info{};
+        require(GetFileInformationByHandle(held,&info) && (info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)
+                && !(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT));
+    }
+    ~TemporarySteamCase(){if(held!=INVALID_HANDLE_VALUE)CloseHandle(held);}
+};
+static TemporarySteamCase temporarySteamCase;
+#endif
 std::atomic<ULONGLONG> g_sleepRecoveryAutoConfigEpoch{1};
 std::atomic<bool> g_sleepRecoveryAutoEnabled{false},g_sleepRecoveryAutoPending{false},g_exitRequested{false};
 enum class PowerLifecycle{Ready,Suspending,Suspended,Resuming};
@@ -900,6 +950,8 @@ static std::optional<ymcc::steamrecordwin::TypedNativeRoleObservation> nativeSte
  return std::nullopt;
 }
 static void sleepRecoveryAutoPowerReady(unsigned long long generation);
+// This offline Steam fixture has no battery history samples.
+namespace sleepBatteryHistory { static void repeatedSuspend(ULONGLONG,ULONGLONG) noexcept {} }
 #include "sleep_steam_recovery.h"
 __TRACKER_SOURCE_PORTS__
 #include "steam_game_link_state.h"
@@ -1010,6 +1062,9 @@ void reset(){
  registrySteamPid=registryAccountOverride=0;sessionDiscoveryCalls=0;sessionReadMalformed=false;SleepSteamRecovery::liveAccountSession={};g_aiFanMockSession.isolated=false;steamProcessAvailable=observerAvailable=true;registryAccountUnavailable=observerWrongRoot=observerWrongBirth=false;steamReadFailure.clear();
  SleepSteamRecovery::captured={};SleepSteamRecovery::cancelPreparedSuspend();inputContextAvailable=false;gamePaused=false;controllersObserved=true;raiseFocusesOriginal=true;steamFocusedApp=413080;foregroundPid=0;inputCalls=0;
  keepMissingList=false;listRejectReason="steam-list-readback-unconfirmed";preflightRejects=0;windowPrepCalls=0;preflightShapeOverride=nullptr;postMutationGuardFailure=false;lastInputRequest=nullptr;uiReadbackStale=rejectListMutation=false;onReturn={};deferForeground=false;steamOverlayApp=0;foregroundWaitCalls=0;onForegroundWait={};
+#ifdef YMCC_STEAM_ONLY_TEMP_CASES
+ temporarySteamCase.start(base,cases+1);
+#endif
  ++cases;SG_DIR=base+L"\\case-"+std::to_wstring(cases);steamRoot=SG_DIR+L"\\steam";
  SG_SLEEP_LEASE_DIR=SG_DIR+L"\\leases";assert(sgEnsureMarkerDir(SG_SLEEP_LEASE_DIR));
  assert(sgEnsureMarkerDir(steamRoot+L"\\logs"));SleepRecoveryAuto::state={};ymcc::sleeppower::nativeWakeFacts.resetLocked();modernStandby=false;jobs.clear();facts.clear();events.clear();
@@ -2493,6 +2548,45 @@ static void fixtureRunDenseTrackerConsumers(){
    assert(inputCalls==0&&scopeCalls==0&&pidActivateCalls==0);
   }
   pass("all5 production tracker consumers read dense complete snapshots and late invalidation without app input scope or focus writes");
+  {
+   using namespace ymcc::steamgamefacts;
+   const auto file=steamRoot+L"\\logs\\console-buffer-test.txt";
+   std::string storage;
+   std::shared_ptr<const std::string> delayed;
+   {
+    ConsoleTailScope active(storage);
+    assert(!ConsoleTailScope::storage(SteamLogKind::GameProcess));
+    auto read=[&](){
+     auto tail=SleepRecoveryApi::readTailCore<true>(file,128,ConsoleTailScope::storage(SteamLogKind::Console));
+     assert(tail.status==SleepRecoveryApi::TailStatus::Ok);
+     return ConsoleTailScope::publish(SteamLogKind::Console,std::move(tail.bytes));
+    };
+    assert(sgWriteFileAtomic(file,std::string(160,'A')));
+    delayed=read();
+    assert(*delayed==std::string(128,'A')&&storage.empty());
+    assert(sgWriteFileAtomic(file,std::string(128,'B')));
+    {auto second=read();assert(*second==std::string(128,'B'));}
+    assert(storage.size()==128);
+    const auto prior=storage.data();
+    assert(sgWriteFileAtomic(file,std::string(128,'C')));
+    {auto same=read();assert(same->data()==prior&&*same==std::string(128,'C'));}
+    assert(sgWriteFileAtomic(file,"short")&&*read()=="short");
+    // After a real growth miss, the next small append must reuse storage.
+    std::string{}.swap(storage);
+    assert(sgWriteFileAtomic(file,std::string(32,'D'))&&*read()==std::string(32,'D'));
+    assert(sgWriteFileAtomic(file,std::string(80,'E'))&&*read()==std::string(80,'E'));
+    assert(storage.capacity()>=128);
+    const auto grown=storage.data();
+    assert(sgWriteFileAtomic(file,std::string(90,'F')));
+    {auto next=read();assert(next->data()==grown&&*next==std::string(90,'F'));}
+    assert(*delayed==std::string(128,'A'));
+    assert(DeleteFileW(file.c_str()));
+    const auto missing=SleepRecoveryApi::readTailCore<true>(file,128,&storage);
+    assert(missing.status==SleepRecoveryApi::TailStatus::MissingOrNotRegular&&missing.bytes.empty());
+   }
+   assert(!ConsoleTailScope::storage(SteamLogKind::Console)&&*delayed==std::string(128,'A'));
+   pass("console tail storage rereads replacements and keeps outstanding readers immutable");
+  }
   for(int kind=0;kind<2;++kind){reset();const auto client=SleepSteamRecovery::session();const SleepSteamRecovery::Game game{selected.pid,selected.processCreated,selected.path};
    const auto file=steamRoot+L"\\logs\\gameprocess_log.txt";
    if(kind==0)assert(DeleteFileW(file.c_str()));else assert(sgWriteFileAtomic(file,std::string(trackerMaximumBytes+1,'x')));
@@ -2756,6 +2850,24 @@ int wmain(int argc,wchar_t** argv){std::cout<<std::unitbuf;assert(argc==9);base=
  if(__CAPTURE_BUDGET_ONLY__){const auto r=fixtureRunCaptureBudgetCases();std::cout<<"CAPTURE_BUDGET_ONLY "<<r.dump()<<"\n";return r.value("failed",0u)==0?0:3;}
  if(__FINISH_EVIDENCE_ONLY__){const auto finishEvidenceResult=fixtureRunFinishEvidenceSnapshotCases();std::cout<<"FINISH_EVIDENCE_ONLY "<<finishEvidenceResult.dump()<<"\n";return finishEvidenceResult.value("failed",0u)==0?0:3;}
  using namespace ymcc::sleepsteam;
+ {
+   std::string_view at="unchanged";
+   assert(!timestampView("[2026-12-17 12:34:56]",at)&&at=="unchanged");
+   assert(timestampView("[0000-01-01 00:00:00] ",at)&&at=="0000-01-01 00:00:00");
+   assert(timestampView("[9999-12-31 23:59:59] ",at));
+   assert(timestampView("[2026-02-31 00:00:00] ",at)); // Field bounds only.
+   for(auto invalid:{"2026-00-01 00:00:00","2026-13-01 00:00:00","2026-01-00 00:00:00",
+       "2026-01-32 00:00:00","2026-01-01 24:00:00","2026-01-01 00:60:00","2026-01-01 00:00:60"}){
+     const std::string line=std::string("[")+invalid+"] ";
+     assert(!timestampView(line,at)&&at==invalid&&at.data()==line.data()+1);
+   }
+   for(size_t i=1;i<=19;++i){
+     std::string line="[2026-12-17 12:34:56] ";
+     line[i]=static_cast<char>(0xff);
+     assert(!timestampView(line,at)&&at.data()==line.data()+1);
+   }
+   pass("Steam timestamp field bounds, byte validation and view lifetime contract");
+ }
  std::uint32_t app=0;assert(appId("2399932135",app)&&app==2399932135U);assert(appId("-1895035161",app)&&app==2399932135U);assert(appId("10307630032478011392",app)&&app==2399932135U);assert(appId("945360",app)&&app==945360);
  pass("three exact TMNT shortcut identities normalize to one app without 64bit rounding");
  reset();{
@@ -3264,6 +3376,25 @@ int wmain(int argc,wchar_t** argv){std::cout<<std::unitbuf;assert(argc==9);base=
  pass("same client PID/birth with a different actual account still produces a different session identity token");
 
  reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;begin();job();auto stableIdentityReport=SleepSteamRecovery::inspect(7);SettleWindow provenanceWindow;bool provenanceComplete=false;
+ {
+   SettleWindow window;
+   auto disconnected=stableIdentityReport;
+   disconnected["steam"]["inputContext"]["controllers"]=json::array();
+   assert(!window.observe(stableIdentityReport,1500));
+   assert(!window.observe(disconnected,48000));
+   assert(!window.observe(stableIdentityReport,49000));
+   assert(!window.observe(stableIdentityReport,58500)&&"two observations after reconnect cannot borrow earlier samples");
+   assert(window.observe(stableIdentityReport,59500));
+   assert(window.samples==5&&window.summary().at("stableSamples")==3);
+   assert(!window.observe(stableIdentityReport,49000)&&window.stableSamples==1);
+   assert(!window.observe(stableIdentityReport,49000)&&window.stableSamples==1);
+   assert(!window.observe(stableIdentityReport,58000)&&window.stableSamples==2);
+   assert(window.observe(stableIdentityReport,59000));
+   auto replacement=stableIdentityReport;
+   replacement["steamClient"]["pid"]=4001;
+   assert(!window.observe(replacement,59500)&&window.stableSamples==1);
+   pass("controller reconnect requires three matching observations in the new stable interval");
+ }
  for(unsigned i=1;i<=20;++i){auto sample=stableIdentityReport;sample["steamClient"]["registeredPid"]=i%2?1736:4000;sample["steamClient"]["source"]=i%2?"verified-session-observer":"verified-active-process";sample["steamClient"]["integrityRid"]=i%2?json():json(12288);provenanceComplete=provenanceWindow.observe(sample,i*1500);}
  assert(provenanceComplete&&provenanceWindow.stableSince==1500);pass("alternating discovery PID/source/probe metadata cannot perpetually reset the 9s stable window of the same verified Steam identity");
  for(const auto key:{"pid","created","identityToken"}){auto changed=stableIdentityReport;if(std::string(key)=="pid")changed["steamClient"][key]=4001;else changed["steamClient"][key]="134361500000000001";
@@ -3462,6 +3593,23 @@ reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;capt
  pass("disable/re-enable invalidates old capture and Kernel proof epochs; toggling alone never launches a repair");
  reset();running=true;inputContextAvailable=true;begin();assert(g_sleepRecoveryAutoPending&&SleepRecoveryAuto::state.wakeAdmission["source"]=="pbt-resume-suspend-s3");job();assert(inputCalls==1);
  pass("S3 machines retain their explicit RESUMESUSPEND path and do not wait for S0-only Kernel506/507 events");
+ {
+  reset();running=true;inputContextAvailable=true;begin();assert(jobs.size()==1);
+  auto oldRead=std::move(jobs.front());jobs.clear();
+  generation=8;tick=2000;g_powerLifecycle=PowerLifecycle::Suspending;
+  sleepRecoveryAutoCaptureSuspend(8);
+  while(!jobs.empty())job();
+  assert(SleepSteamRecovery::captured.generation==8&&inputCalls==0);
+  tick=3000;g_powerLifecycle=PowerLifecycle::Ready;
+  ymcc::sleeppower::nativeWakeFacts.interactive(8,7,tick,tick,sgNowFileTime());
+  ymcc::sleeppower::nativeWakeFacts.ready(8);
+  sleepRecoveryAutoArm(8);
+  assert(g_sleepRecoveryAutoPending&&SleepRecoveryAuto::state.wakeAdmission["source"]=="pbt-resume-suspend-s3");
+  oldRead();
+  assert(g_sleepRecoveryAutoPending&&SleepRecoveryAuto::state.generation==8&&inputCalls==0);
+  tick=4500;sleepRecoveryAutoTick();job();assert(inputCalls==1);
+  pass("second classic wake keeps its own interactive receipt when the first queued read returns late");
+ }
  reset();running=true;inputContextAvailable=true;begin();assert(g_sleepRecoveryAutoPending&&jobs.size()==1);
  modernStandby=true;generation=8;tick=2000;g_powerLifecycle=PowerLifecycle::Suspending;sleepRecoveryAutoCaptureSuspend(8);
  while(!jobs.empty())job();g_powerLifecycle=PowerLifecycle::Ready;sleepRecoveryAutoArm(8);
@@ -3850,6 +3998,28 @@ reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;capt
    assert(ui.role=="steam-ui"&&ui.pid==5000&&ui.created==extraForegroundCreated&&SleepSteamRecovery::allowedForeground(ui));
  }
  pass("real production name normalizer and exact verified install-path Steam UI executable agree for webhelper/overlay UI and mixed-case paths");
+ // Same root and leaf observed in the Steam game-overlay registration.
+ for(int mode=0;mode<6;++mode){
+   reset();extraForegroundPid=5000;foregroundPid=extraForegroundPid;
+   extraForegroundPath=steamRoot+L"\\GameOverlayUI64.exe";
+   if(mode==1)extraForegroundPath=steamRoot+L"\\other\\gameoverlayui64.exe";
+   if(mode==2)extraForegroundPath=steamRoot+L"-fake\\gameoverlayui64.exe";
+   if(mode==3)extraForegroundPath+=L".bak";
+   if(mode==4)extraForegroundCreated=0;
+   if(mode==5)extraForegroundAvailable=false;
+   const auto ui=SleepSteamRecovery::foreground(SleepSteamRecovery::currentGame(),SleepSteamRecovery::session());
+   assert(ui.role==(mode==0?"steam-ui":"unknown")&&SleepSteamRecovery::allowedForeground(ui)==(mode==0));
+ }
+ pass("64-bit overlay foreground requires exact Steam root and verified process identity");
+ reset();running=true;inputContextAvailable=true;extraForegroundPid=5000;extraForegroundPath=steamRoot+L"\\gameoverlayui64.exe";foregroundPid=5000;
+ begin();job();assert(inputCalls==1&&scopeCalls==0&&SleepRecoveryAuto::state.receipt["inputResume"]["originalPid"]==12932);
+ assert(SleepRecoveryAuto::state.before["foreground"]["role"]=="steam-ui"&&SleepRecoveryAuto::state.last["game"]["pid"]==12932);complete(false);
+ assert(SleepRecoveryAuto::get()["phase"]=="recorded"&&inputCalls==1);
+ pass("idle verified 64-bit overlay returns only to the original captured game PID once");
+ reset();running=true;inputContextAvailable=true;extraForegroundPid=5000;extraForegroundPath=steamRoot+L"\\gameoverlayui64.exe";foregroundPid=5000;inputInteractiveIdle=false;
+ begin();job();assert(inputCalls==0&&scopeCalls==0&&g_sleepRecoveryAutoPending);complete(false);
+ assert(SleepRecoveryAuto::get()["phase"]=="blocked"&&inputCalls==0&&pidActivateCalls==0);
+ pass("interactive 64-bit overlay retains its focus and blocks game return");
  for(int mode=0;mode<7;++mode){reset();extraForegroundPid=5000;foregroundPid=extraForegroundPid;
    if(mode==0)extraForegroundPath=steamRoot+L"-fake\\steamwebhelper.exe";
    if(mode==1)extraForegroundPath=L"D:\\OtherSteam\\steamwebhelper.exe";
@@ -4238,6 +4408,20 @@ reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;capt
      f.second.value("generation",0ULL)==7&&f.second.value("configEpoch",json())==saved["configEpoch"];}));
  assert(saved["wakeReadiness"]["sharedReady"]==false&&saved["wakeReadiness"]["sharedStateModified"]==false&&saved["wakeReadiness"]["inputDeviceGateUsed"]==false);
  assert(std::any_of(facts.begin(),facts.end(),[](const auto& f){return f.first=="sleep-recovery-automatic-result"&&f.second.contains("wakeReadiness")&&f.second.contains("attempts");}));
+ {
+  const auto terminal=std::find_if(facts.rbegin(),facts.rend(),[](const auto& f){return f.first=="sleep-recovery-automatic-result";});
+  assert(terminal!=facts.rend()&&terminal->second.at("controllerObservationsV1")==SleepRecoveryAuto::controllerObservationCounts(saved));
+  json row={{"controllerListValid",true},{"inputControllers",json::array()},{"foreground",{{"role","yeman-ui"}}}};
+  json sequence=json::array({row});
+  row["foreground"]["role"]="original-game";sequence.push_back(row);
+  row["controllerListValid"]=false;sequence.push_back(row);
+  row["controllerListValid"]=true;row["inputControllers"].push_back({{"id","private"}});sequence.push_back(row);
+  sequence.push_back(nullptr);
+  const auto result=SleepRecoveryAuto::controllerObservationCounts({{"observations",sequence}});
+  assert(result.at("empty")==2&&result.at("unknown")==2&&result.at("nonempty")==1&&
+         result.at("emptyWhileYmccForeground")==1&&result.at("emptyWhileGameForeground")==1&&
+         result.dump().find("private")==std::string::npos);
+ }
  assert(saved["after"]["game"]["pid"]==selected.pid&&saved["after"]["originalGameRecovery"]["jointBindingVerified"]==true&&saved["after"]["originalGameRecovery"]["gameInputVerified"]==false);
  assert(!sleepSteamWakeOperationAllows(7,g_sleepRecoveryAutoConfigEpoch.load())&&g_powerLifecycle==PowerLifecycle::Resuming);
  SleepRecoveryAuto::exportCurrentSnapshot();auto exported=json::parse(readFile(SG_DIR+L"\\wake-recovery-current.json"));
@@ -4529,6 +4713,8 @@ copy_native_includes(cpp)
 observer_js='import fs from "node:fs";import {steamSessionObserverPublication} from "./tools/fixtures/steam_session_observer_publication.mjs";const p=steamSessionObserverPublication(fs.readFileSync(process.argv[1]));fs.writeFileSync(process.argv[2],p.bytes);delete p.bytes;process.stdout.write(JSON.stringify(p));'
 publication=subprocess.check_output([node_executable,'--input-type=module','-e',observer_js,str(fixture_headers/'steam_session_observer.h'),str(fixture_headers/'steam_session_observer.h')],cwd=root)
 (out/'observer-publication.json').write_bytes(publication)
+if temporary_cases:
+    cpp='#define YMCC_STEAM_ONLY_TEMP_CASES 1\n'+cpp
 source=out/'sleep_steam_only_selftest.cpp';source.write_text(re.sub(r'(^\s*#include ")([^"\n]+)(")',lambda m:m[1]+('native/' if (fixture_headers/m[2]).is_file() else '')+m[2]+m[3],cpp,flags=re.M),'utf-8')
 if args.prepare_only:
     print(json.dumps({'status':'PREPARED_ONLY','source':str(source),'selection':'game-selection-cache-only' if args.game_selection_cache_only else 'game-link-selection-only' if args.game_link_selection_only else 'shared-account-only' if args.shared_account_only else 'existing','businessExecuted':False}))
@@ -4538,5 +4724,12 @@ cmd=out/'run-steam-only.cmd'
 toolchain_prefix=calibration_preamble()
 cmd.write_text(toolchain_prefix+f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 "{source}" /I"{root / "native"}" /I"{root / "deps/json"}" /Fo"{out / "sleep_steam_only_selftest.obj"}" /Fe"{exe}" /link advapi32.lib\r\nif errorlevel 1 exit /b 1\r\n"{exe}" "{fixtureDir}" "{root / "tools/fixtures/sleep_steam_tmnt_gameprocess_20261011.txt"}" "{root / "tools/fixtures/sleep_steam_msi_2077_wake_20261011.json"}" "{root / "tools/fixtures/sleep_steam_msi_2077_s4_s0_20261011.json"}" "{root / "tools/fixtures/sleep_steam_msi_2077_r23_073143_20261012.json"}" "{root / "tools/fixtures/sleep_steam_msi_wrong_target_213819.json"}" "{root / "tools/fixtures/sleep_steam_rog_r25_014614_20261013.json"}" "{root / "tools/fixtures/sleep_steam_msi_tmnt_r31_delayed_window_023942.json"}"\r\n',encoding='ascii')
 res=subprocess.run(['cmd.exe','/d','/c',str(cmd)],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+if temporary_cases and res.returncode == 0:
+    children=list(fixtureDir.glob('case-*'))
+    if len(children)>1:
+        raise RuntimeError('unexpected retained simulation cases')
+    if children and not re.fullmatch(r'case-[1-9][0-9]*',children[0].name):
+        raise RuntimeError('unexpected simulation directory name')
+    print('TEMP_CASE_RETIREMENT remaining='+str(len(children))+' final='+str(children[0].name if children else 'none'))
 (out/'sleep-steam-only-selftest.log').write_bytes(res.stdout);print(res.stdout.decode('utf-8',errors='replace'));print('nativeReturn',res.returncode)
 raise SystemExit(res.returncode)

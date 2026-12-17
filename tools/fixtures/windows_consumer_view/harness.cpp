@@ -69,10 +69,17 @@ struct InputFrameSubmission{ymcc::input::frameSubmission::Ticket ticket;std::opt
 // @@DSU_POWER_POLICY@@
 // @@DSU_GATE@@
 struct ReadView{std::array<double,6> raw{};bool gyro=false,accel=false;InputCaptureSensorMeta meta;InputCaptureLegacySensorFields fields;ymcc::windows_motion::Stamp stamp,calibration,reviewed,dsu,host;std::uint64_t gyroSequence=0,accelSequence=0;};
+// This fixture exercises the Windows route with no Neptune processor.
+namespace ymcc::capabilities::deck { constexpr int motionProvider=1; }
 static ReadView readConsumer(const std::function<void()>& between={}){
  double gx=0,gy=0,gz=0,ax=0,ay=0,az=0;bool gyro=false,accel=false;
  std::uint64_t gyroTimestamp100ns=0,accelTimestamp100ns=0,gyroReceiptTick=0,accelReceiptTick=0,gyroSequence=0,accelSequence=0,gyroRejectedSamples=0,accelRejectedSamples=0,gyroBindingGeneration=0,accelBindingGeneration=0;
  double gyroTimeOfDayMs=0,accelTimeOfDayMs=0;
+ enum class YmccFamily { Other, ValveSteamDeck };
+ const struct { YmccFamily family; } g_machineIdentity{YmccFamily::Other};
+ const int inputSource=0,connectedMask=0;
+ const bool live=true;
+ std::optional<int> g_neptuneProcessor;
 // @@CONSUMER_PREFIX@@
  if(between)between();
 // @@CONSUMER_META@@

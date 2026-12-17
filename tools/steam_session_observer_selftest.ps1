@@ -41,24 +41,7 @@ Invoke-YmccWorkspaceFixture -Prefix 'steam-session-observer' -OutputDirectory $O
     $obj = Join-Path $scratch 'observer-selftest.obj'
     $fixture = Join-Path $PSScriptRoot 'steam_session_observer_selftest.cpp'
     $json = Join-Path $root 'deps\json'
-    $toolEnvLines = & $env:ComSpec /d /s /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && set'
-    if ($LASTEXITCODE -ne 0) { throw 'Steam observer fixture MSVC setup failed' }
-    $previous = @{}
-    try {
-        foreach ($line in $toolEnvLines) {
-            if ($line -match '^(Path|Include|Lib|LibPath)=(.*)$') {
-                $name = $Matches[1]
-                $previous[$name] = [Environment]::GetEnvironmentVariable($name)
-                [Environment]::SetEnvironmentVariable($name, $Matches[2])
-            }
-        }
-        $compiler = (Get-Command cl.exe -CommandType Application -ErrorAction Stop).Source
-        & $compiler /nologo /std:c++20 /utf-8 /EHsc /MT /O2 "/I$scratch" "/I$native" "/I$json" $fixture "/Fo$obj" "/Fe$exe" /link advapi32.lib user32.lib shell32.lib
-        if ($LASTEXITCODE -ne 0) { throw "Steam observer fixture compilation failed: $LASTEXITCODE" }
-    } finally {
-        foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }
-    }
-
+    Invoke-YmccFixtureCompiler @('/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2',"/I$scratch","/I$native","/I$json",$fixture,"/Fo$obj","/Fe$exe",'/link','advapi32.lib','user32.lib','shell32.lib')
     $fixtureArgs = @($scratch)
     if ($HistoricalStartupRetention) {
         $fixtureArgs += @('--steam-log-source','--case','historical-startup-retention')

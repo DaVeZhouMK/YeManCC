@@ -89,6 +89,7 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* value,
     prefix+='namespace ymcc::inputHost::sharedPower {\n'+inline('inputAdmitted')+'\n'+inline('capture')+'\n}\n'
     prefix+=function('sgUserWakeCancelsSleepIntent')+'\n'
     prefix+=function('sgSleepTimeoutSuccessAfter',timeout,'native/sleep_timeout_native.inc')+'\n'
+    prefix+=function('sgButtonEntryConflicted',timeout,'native/sleep_timeout_native.inc')+'\n'
     prefix+=function('sgSleepTimeoutObservationRecoveryVeto',timeout,'native/sleep_timeout_native.inc')+'\n'
     prefix+=function('sgKernelPowerWakePredatesLatestEntry',timeout,'native/sleep_timeout_native.inc')+'\n'
     if 'static const char* sgS4WakeEntryConflict(' in source:

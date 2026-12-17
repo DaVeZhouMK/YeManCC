@@ -46,7 +46,7 @@ HidHide 完全缺失时由安装器离线补装。检测到 `1.1.50.0` 时，先
 
 ## 本地核心与 WebView2 例外
 
-固定八项资源：YMCC 0.0.39 正式绿色 ZIP、HWiNFO、RTSS 7.3.8.28315、.NET 10.0.12 Desktop x64、VC++ 14.51.36247 x64/x86、WebView2 **小型微软引导程序**，以及绿色启动器。资源清单记录长度和 SHA256，执行微软安装文件前核验 Authenticode 签名。
+完整安装器含九项资源，包括原始 YMCC 发布 ZIP、HWiNFO、RTSS、.NET Desktop x64、VC++ x64/x86、WebView2 **小型微软引导程序**、绿色启动器和 CSSLoader 主题后端。资源清单记录长度和 SHA256，执行微软安装文件前核验 Authenticode 签名。
 
 WebView2 是唯一联网项。已有满足要求的 WebView2（至少 123）直接复用，不运行引导程序；缺失时，通过微软签名的 Evergreen Bootstrapper 在线补装。**不携带 205 MiB 的完整离线 WebView2 安装器**。资源读取与构建同时拒绝大于 5 MiB 的 WebView2 引导程序，避免误带完整运行库。其余组件全部使用包内文件，不查询版本、不下载 YMCC，不改变应用自身的正常更新器。
 
@@ -80,7 +80,9 @@ YMCC / PowerControl 并列。经源码盘点，启动、输入、风扇、调度
 
 `build.ps1` 必须显式传入已下载并验收的 `-ProgramZip` 和同一发布的 `-ReleaseManifest`。它用共享发布读回验证 ZIP 哈希、包内版本和 EXE，并要求源码 `package.json` / `version.json` 同版本。安装器显示核心版本，EXE 文件版本为 `<核心版本>.<InstallerRevision>`（默认修订 `1`）。它只读指定本地资源和本机 HWiNFO EXE，先固定安装器源码，再生成资源清单并调用 `Compile-Setup.ps1`。WebView2 SDK 使用仓库已有的必要三个二进制及许可。已压缩资源的外层 ZIP 使用 NoCompression。构建记录包含源字节、发布清单/ZIP/安装器身份和 HWiNFO 来源。
 
-`--validate <新隔离目录>` 实际展开并校验八项资源，不运行它们。构建输出及证据均在仓库外；历史 EXE、预览和失败证据保持原样。
+CSSLoader 后端取自系统源目录下的 `1C盘主文件\SOFT\CSSLoader Desktop\CssLoader-Standalone-Headless.exe`，构建时核验固定 SHA-256。安装器只在 `C:\SOFT\CSSLoader Desktop\CssLoader-Standalone-Headless.exe` 缺失时补装，不覆盖已有文件和主题配置。该文件独立嵌入安装器，原始 `YeManCC.zip` 保持不变。
+
+`--validate <新隔离目录>` 实际展开并校验九项资源，不运行它们。构建输出及证据均在仓库外；历史 EXE、预览和失败证据保持原样。
 
 工程 EXE 尚未签名。真实渲染和软件导航结果不等于缺环境系统实装、在线 WebView2 补装、物理手柄、硬件调度或重启验收；这些系统动作在开发机上保持 NOT_RUN。普通 `YeManCC.zip` 与应用自身更新通道保持独立。
 

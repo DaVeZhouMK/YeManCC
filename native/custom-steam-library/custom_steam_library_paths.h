@@ -59,6 +59,10 @@ inline fs::path workspaceUiPath(const fs::path& appRoot) {
     return appRoot / L"workspace-ui";
 }
 
+inline bool missingDurableDrive(const fs::path& path, DWORD drives) {
+    // A zero mask is a failed query. Do not abandon existing data on a query failure.
+    return drives != 0 && !(drives & (1u << (L'D'-L'A'))) && lower(path.root_name().wstring()) == L"d:";
+}
 inline fs::path configuredDataRoot() {
     const DWORD needed = GetEnvironmentVariableW(L"YEMAN_STEAM_BIG_PICTURE_DATA_ROOT", nullptr, 0);
     if (needed <= 1) return {};
@@ -67,7 +71,9 @@ inline fs::path configuredDataRoot() {
         L"YEMAN_STEAM_BIG_PICTURE_DATA_ROOT", value.data(), needed);
     if (length == 0 || length >= needed) return {};
     value.resize(length);
-    return fs::absolute(fs::path(value));
+    const auto path = fs::path(value);
+    if (missingDurableDrive(path, GetLogicalDrives())) return {};
+    return fs::absolute(path);
 }
 
 // Probe only when choosing a fresh root. Existing data is never silently
@@ -119,9 +125,9 @@ inline fs::path selectDefaultDataRoot(const fs::path& appRoot, const fs::path& d
     const bool dDriveExists = fs::exists(durableVolume, error);
     error.clear();
     const auto localDataRoot = appRoot / L"data";
-    const bool dDataExists = fs::is_directory(dLibraryRoot / L"data", error);
+    const bool dDataExists = dDriveExists && fs::is_directory(dLibraryRoot / L"data", error);
     error.clear();
-    const bool dLegacyExists = fs::is_directory(dLegacyRoot, error);
+    const bool dLegacyExists = dDriveExists && fs::is_directory(dLegacyRoot, error);
     error.clear();
     const bool localDataExists = fs::is_directory(localDataRoot, error);
 

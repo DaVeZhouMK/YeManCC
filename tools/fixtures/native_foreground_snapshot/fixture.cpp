@@ -460,6 +460,7 @@ struct OneShotHelperDiagnostic {
 struct NativeForegroundRefreshTarget {HidHidePhysicalIdentity source;bool xusb=false;};
 struct MsiColdReturnReceipt {};
 struct NativeDesktopMouseRequest;
+namespace ymcc::isolationhid { struct Permit; }
 @@LEASE@@
 static MsiNativeForegroundLease g_msiNativeForegroundLease;
 static std::atomic<bool> g_msiNativeForegroundCyclePending{false};
@@ -524,6 +525,10 @@ struct SECURITY_ATTRIBUTES {DWORD nLength;void* lpSecurityDescriptor;BOOL bInher
 static HANDLE GetCurrentProcess(){return unexercisedDependency<HANDLE>("parent handle");}
 static HANDLE CreateEventW(SECURITY_ATTRIBUTES*,BOOL,BOOL,const wchar_t*){return unexercisedDependency<HANDLE>("cancellation event");}
 static int msiNativeForegroundPollCycleLocked(bool maintenancePoll=false);
+// This fixture only exercises the asynchronous game-node path.
+static bool nativeRogCycleRoot(ymcc::nativeForeground::Profile,const std::string&){return unexercisedDependency<bool>("ROG cycle admission");}
+static bool nativeAllyClassicRoot(const std::string&){return unexercisedDependency<bool>("RC71L root");}
+static bool nativeAllyClassicInternal(const std::string&,const std::vector<std::wstring>&){return unexercisedDependency<bool>("RC71L internal");}
 @@CYCLE@@
 @@POLL@@
 int main(int argc,char** argv){

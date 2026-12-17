@@ -97,6 +97,7 @@ function Resolve-TrainerManagerProgram($Settings,[string]$ManagerPath,[string]$A
     } finally { if($wsh) { [Runtime.InteropServices.Marshal]::ReleaseComObject($wsh)|Out-Null } }
     foreach($seed in @($AppDirectory,$PSScriptRoot,$SettingsRoot,$env:ProgramFiles,[Environment]::GetEnvironmentVariable('ProgramFiles(x86)'))) {
         if(-not $seed -or -not [IO.Path]::IsPathRooted($seed)) { continue }
+        if (Test-TrainerMissingD $seed) { continue }
         $directory=[IO.Path]::GetFullPath($seed)
         for($depth=0;$directory -and $depth -lt 4;$depth++) {
             $candidates.Add((Join-Path $directory 'Game Cheats Manager\Game Cheats Manager.exe'))

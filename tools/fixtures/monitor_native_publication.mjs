@@ -82,6 +82,11 @@ export function runPublicationParser({variable,name,receipt,buildSource,verify,r
     new Set(outputs.map(f=>f.toLowerCase())).size===outputs.length,'Invalid or duplicate parser report');
   const explicit=process.env[variable];
   const root=process.cwd();
+  // Reject malformed external rows before acquiring a writer or creating scratch.
+  // The input is re-pinned below, after admission, before compiling the parser.
+  const provided=recordedRows?process.env.YMCC_MONITOR_MACHINE_ROWS:undefined;
+  const external=provided===undefined?null:resolveHwinfoInput(provided);
+  const validated=external?recordedInput(external):null;
   const summary=withHwinfoFixtureOutput(explicit,name,out=>{
     const publish=(file,bytes)=>{
       assert(Buffer.byteLength(bytes)<=reportLimit,'Parser output exceeds 1 MiB: '+file);
@@ -91,9 +96,9 @@ export function runPublicationParser({variable,name,receipt,buildSource,verify,r
       assert(!fs.lstatSync(path.join(out,file),{throwIfNoEntry:false}),'Report already exists: '+file);
     }
     const rows=path.join(out,'LIVE-HWINFO-LABELS.json');
-    const selectedRows=recordedRows?(process.env.YMCC_MONITOR_MACHINE_ROWS??(explicit&&fs.existsSync(rows)?rows:null)):null;
+    const selectedRows=external??(recordedRows&&explicit&&fs.existsSync(rows)?rows:null);
     const archive=selectedRows===null?null:resolveHwinfoInput(selectedRows);
-    const sample=archive?recordedInput(archive):null;
+    const sample=validated??(archive?recordedInput(archive):null);
     const prior=baseline?resolveHwinfoInput(baseline):null;
     const generator='tools/monitor_memory_publication_selftest.mjs';
     const product=['native/main.cpp','native/monitor_filesystem_rates.h','native/monitor_gpu_selection.h'];

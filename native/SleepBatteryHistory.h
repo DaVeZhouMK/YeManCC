@@ -13,20 +13,37 @@ static size_t cursor{};
 static bool enabled=true;
 static unsigned long long pending{},lastRead{};
 static std::deque<json> outcomes;
+static constexpr UINT changedMessage=WM_APP+864;
+static std::atomic<bool> notificationPending{false};
+static void notifyChanged() noexcept {
+    const auto window=g_wakeGameRecoveryStatusWindow.load(std::memory_order_acquire);
+    if(!window || notificationPending.exchange(true,std::memory_order_acq_rel))return;
+    if(!PostMessageW(window,changedMessage,0,0))
+        notificationPending.store(false,std::memory_order_release);
+}
 // Passive display receipts only. Never request power changes from this journal.
 static void outcome(const char* status, ULONGLONG end100ns, ULONGLONG spanMs=0,
-                    ULONGLONG sleepMs=0) noexcept {
+                    ULONGLONG sleepMs=0,const json* values=nullptr) noexcept {
     try {
         if(end100ns<=116444736000000000ULL)return;
         const auto end=(end100ns-116444736000000000ULL)/10000ULL;
         if(!end||spanMs>=end||sleepMs>spanMs)return;
+        json receipt={{"at",end-spanMs},{"end",end},{"ms",sleepMs},{"status",status}};
+        // Carry only this completed 507's parsed sleep counters, never a later monitor sample.
+        if(values) {
+            for(const auto key:{"PowerStateAc","SleepEnergyCapacityAtStart","SleepEnergyCapacityAtEnd",
+                                "SleepFullEnergyCapacityAtStart","SleepFullEnergyCapacityAtEnd","EnergyDrain"}) {
+                const auto it=values->find(key);
+                if(it!=values->end())receipt["energy"][key]=*it;
+            }
+        }
         {
             std::lock_guard lock(gate);
             if(!enabled)return;
-            outcomes.push_back({{"at",end-spanMs},{"end",end},{"ms",sleepMs},{"status",status}});
+            outcomes.push_back(std::move(receipt));
             if(outcomes.size()>32)outcomes.pop_front();
         }
-        ipc_emit("sleep.historyChanged",json::object());
+        notifyChanged();
     } catch(...) {}
 }
 static void completed(const json& residency, ULONGLONG exitTime) noexcept {
@@ -37,7 +54,24 @@ static void completed(const json& residency, ULONGLONG exitTime) noexcept {
         const auto total=v.at("DurationInUs").get<ULONGLONG>();
         const auto slept=entered?v.at("SleepDurationInUs").get<ULONGLONG>():0ULL;
         if(!total||slept>total||total>604800000000ULL)return;
-        outcome(entered?"entered":"failed",exitTime,total/1000,slept/1000);
+        outcome(entered?"entered":"failed",exitTime,total/1000,slept/1000,entered?&v:nullptr);
+    } catch(...) {}
+}
+// The recovery owner has already verified both suspend receipts as one entry.
+// Keep the latest cycle for Ready and preserve the original game if needed.
+static void repeatedSuspend(ULONGLONG first,ULONGLONG next) noexcept {
+    try {
+        if(first<=116444736000000000ULL || next<=first)return;
+        std::lock_guard lock(gate);
+        if(!pending || cursor<2)return;
+        auto& latest=samples[(cursor-1)%768];
+        auto& previous=samples[(cursor-2)%768];
+        if(latest.kind!=1 || latest.cycle!=pending || previous.kind!=1 ||
+           previous.utc!=(first-116444736000000000ULL)/10000ULL ||
+           latest.utc!=(next-116444736000000000ULL)/10000ULL)return;
+        if(previous.game.is_object() && !previous.game.value("desktop",false) &&
+           (latest.game.is_null() || latest.game.value("desktop",false)))latest.game=previous.game;
+        previous.kind=0;
     } catch(...) {}
 }
 static void bindGame(ULONGLONG cycle,json game) noexcept {

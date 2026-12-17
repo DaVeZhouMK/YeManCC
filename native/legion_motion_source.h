@@ -30,6 +30,10 @@ struct Sample {
     std::uint64_t capturedAt = 0;
     Context context{};
     Source source{};
+    // Shared controller submission envelope. Nonzero only for physical Neptune.
+    std::uint64_t neptuneRevision = 0;
+    std::uint32_t sequence = 0;
+    unsigned topology = 0, identity = 0;
 };
 
 // Export/query-only evidence. lastAccepted is historical when sampleCurrent is

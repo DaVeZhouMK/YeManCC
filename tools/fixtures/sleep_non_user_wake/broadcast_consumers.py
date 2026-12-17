@@ -9,6 +9,20 @@ def bind(c):
 #include <map>
 #include "sleep_wake_admission.h"
 #include <stdexcept>
+// Keep the full broadcast handler. No game or battery journal is available here.
+enum class NativeGameDiscoveryState { Complete };
+struct FixtureHistorySnapshot {
+ NativeGameDiscoveryState discoveryState{};
+ ULONGLONG qualificationObservedAt{};
+ struct { DWORD pid{}; ULONGLONG processCreated{}; std::wstring path,title,name; } game;
+};
+static std::atomic<const FixtureHistorySnapshot*> g_gameValveObservation{nullptr};
+static std::string W2U(const std::wstring&){return {};}
+namespace sleepBatteryHistory {
+static void observe(int,ULONGLONG,std::nullptr_t,ULONGLONG,ULONGLONG) noexcept {}
+static void bindGame(ULONGLONG,const nlohmann::json&) noexcept {}
+static void outcome(const char*,ULONGLONG) noexcept {}
+}
 [[maybe_unused]] static void fanHostSessionDisplayChanged(DWORD) {}
 [[maybe_unused]] static void traceLogTry(const char*, ...) noexcept {}
 static std::string fault;
@@ -965,6 +979,7 @@ int main(int argc,char** argv){
    }
   }else if(selected=="suspend-steam-cross-sleep"||selected=="suspend-steam-no-wake"){
    const bool wakeDuringPrepare=selected=="suspend-steam-cross-sleep";
+   fixtureUseNativeQueue=true;
    const auto before=currentPowerGeneration();
    const auto requestsBefore=requestCount;
    g_sgSleepQueryGateClosed=false;g_sgSleepQueryOwnsGeneration=false;
@@ -973,7 +988,7 @@ int main(int argc,char** argv){
     if(std::strcmp(stage,"steam-prepare")!=0)return;
     check(g_sgTask.generation==currentPowerGeneration()&&g_sgTask.mode==SgSleepMode::S3&&
           visits["suspending-public"]==1,"committed task and notification precede synchronous Steam capture");
-    check(fixtureFanCount==1&&suspendQueued==0,"handoff precedes capture and pause waits for the original capture");
+    check(fixtureFanCount==1&&visits["ordinary-queue-entry"]==0,"handoff precedes capture and pause waits for the original capture");
     if(!wakeDuringPrepare)return;
     at(nowTick+2386125);
     check(suspendResumeSubscriptionCallback(nullptr,PBT_APMRESUMECRITICAL,nullptr)==ERROR_SUCCESS,
@@ -982,8 +997,14 @@ int main(int argc,char** argv){
    broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
    fixtureResumeStageHook=nullptr;
    check(currentPowerGeneration()==before+1&&fixtureFanCount==1&&visits["steam-prepare"]==1&&
-         visits["suspending-public"]==1&&suspendQueued==(wakeDuringPrepare?0u:1u),
+         visits["suspending-public"]==1&&visits["ordinary-queue-entry"]==1,
+         "one pause submission reaches the production admission gate");
+   SgWorkItem pause{};
+   check((wakeDuringPrepare ? !sgTakeWorkDeliveryLocked(pause) :
+          sgTakeWorkDeliveryLocked(pause)&&pause.kind==SgWork::Suspend&&pause.generation==before+1&&
+          !sgTakeWorkDeliveryLocked(pause)),
          "only an original suspend without later wake ingress may submit pause");
+   fixtureUseNativeQueue=false;
    if(wakeDuringPrepare){
     const auto wake=g_sleepPowerDispatch.latestResumeBoundary();
     check(g_powerLifecycle==PowerLifecycle::Suspending&&g_sleepPowerDispatch.hasPending(),

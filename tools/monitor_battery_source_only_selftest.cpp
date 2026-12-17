@@ -10,6 +10,7 @@
 namespace fixture {
 struct Pack { bool absolute; BATTERY_STATUS status; };
 std::array<Pack,2> packs{};
+ULONG design[2]={50000,75000};
 unsigned statusQueries=0, closes=0;
 int failSlot=-1;
 HANDLE handle(unsigned slot){return reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(slot+1));}
@@ -35,7 +36,7 @@ BOOL ioctl(HANDLE h,DWORD code,LPVOID in,DWORD,LPVOID out,DWORD bytes,LPDWORD wr
         case IOCTL_BATTERY_QUERY_INFORMATION: {
             auto* info=static_cast<BATTERY_INFORMATION*>(out);
             info->Capabilities=BATTERY_SYSTEM_BATTERY|(pack.absolute?0:BATTERY_CAPACITY_RELATIVE);
-            info->FullChargedCapacity=40000;break;
+            info->DesignedCapacity=design[i]; info->FullChargedCapacity=40000;break;
         }
         case IOCTL_BATTERY_QUERY_STATUS:
             if(static_cast<BATTERY_WAIT_STATUS*>(in)->BatteryTag!=i+1)std::abort();
@@ -64,6 +65,18 @@ int main(){
         if(!ok)std::exit(1);
         ++checks;
     };
+    packs[0].absolute=packs[1].absolute=true;
+    const auto health=WindowsBattery::readHealth();
+    check(health.fullMwh==80000 && health.designMwh==125000,"aggregate absolute capacities");
+    check(health.percent==64 && closes==2 && !statusQueries,"weighted manual health and release");
+    design[1]=0;
+    check(WindowsBattery::readHealth().percent==-1 && closes==4,"no partial result");
+    design[1]=BATTERY_UNKNOWN_CAPACITY;
+    check(WindowsBattery::readHealth().percent==-1 && closes==6,"unknown design");
+    design[1]=25000;
+    check(WindowsBattery::readHealth().percent==100,"cap overdesign");
+    packs[1].absolute=false;
+    check(WindowsBattery::readHealth().percent==-1 && closes==10,"incompatible units");
     WindowsBattery source,full;
     const auto status=[](ULONG flags,LONG rate){return BATTERY_STATUS{flags,24000,12000,rate};};
     const auto compare=[&](int expected,const char* name){

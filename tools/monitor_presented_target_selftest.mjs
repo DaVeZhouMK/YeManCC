@@ -43,13 +43,14 @@ const results={};for(const side of before?['before','after']:['after']){
  const topCall=cut(main,'            (void)nativeMonitorTopPayloadText(hw, ac, hasBattery, batteryPercent, remain,','            monitorWriteSnapshotGuarded(MONITOR_TOP_JSON,');
  const controlBinding=topCall.match(/^ +(.+),\r?\n +game\.processCreated, gameNameUtf8\(\), &monitorTopText\);/m)?.[1];
  assert(controlBinding,'Expected the Displayed control PID expression from the top monitor call');
- const shared=main.includes('const bool displayedTargetMatches = fps &&') ?
+ const shared=main.includes('bool displayedTargetMatches = fps &&') ?
    cut(main,'        const bool hasDisplayed = hw.displayedSensorIndex','        if (top) {') : '';
  if(side==='after')assert(shared.includes('targetMatches(hw.displayedTargetCaption.data(), game.name)'));
  cpp+='\n'+fs.readFileSync(root+'/tools/monitor_presented_target_selftest.cpp','utf8')
   .replace('// TARGET_WORKER_HARDWARE_BRANCH',(shared?'const bool fps=true, top=false;\n'+shared:'')+branch)
   .replace('return /* TOP_CONTROL_PID */ 0;', (shared?'const bool top=true;\n'+shared:'')+'return /* TOP_CONTROL_PID */ 0;')
   .replace('/* TOP_CONTROL_PID */ 0',controlBinding);
+ if(side==='after'&&process.argv.includes('--live-background'))cpp='#define YMCC_CHECK_LIVE_BACKGROUND 1\n'+cpp;
  const {run,removed,finish}=runMonitorBuild(dir,'target',cpp);
  builds.push({side,finish});
  for(const entry of removed)removedBuildFiles.push({side,name:path.basename(entry.path),bytes:entry.bytes,sha256:entry.sha256});

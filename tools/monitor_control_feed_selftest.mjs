@@ -302,7 +302,17 @@ static void appendNativeLifecycleLog(const char*,const json&){++failureLogs;}
 static int gamepadUiSessionKey(){return 0;}
 static void logGamepadMainTargetUnavailable(const json&){}
 namespace ymcc::logging { static void addGamepadIpcFailureAction(json&,const json&,int){} }
+static int conversions=0,fallbacks=0;
+static bool failConversion=false;
+static int fixtureConvert(UINT cp,DWORD flags,LPCCH src,int bytes,LPWSTR dst,int units){
+    ++conversions;
+    if(auto hook=std::exchange(onConvert,{}))hook();
+    if(failConversion)return 0;
+    return MultiByteToWideChar(cp,flags,src,bytes,dst,units);
+}
+#define MultiByteToWideChar fixtureConvert
 static std::wstring U2W(const std::string& utf8){
+    ++fallbacks;
     if(auto hook=std::exchange(onConvert,{}))hook();
     return {utf8.begin(),utf8.end()};
 }
@@ -419,7 +429,20 @@ int main(){
   before=deliveries;check(ipc_post_json(0,{{"event","ordinary.unguarded"}})&&deliveries==before+1,
     "ordinary event still uses the default unguarded path");
   assert(lateFailures==0);
-  std::cout<<"Control feed native: PASS (11 focused checks)\n";
+  for(int bytes:{511,512,65536,65537}){
+    const json msg=std::string(bytes-2,'x');
+    conversions=fallbacks=0;
+    check(ipc_post_json(0,msg,{},nullptr,[]{return true;})&&lastDelivery==msg&&
+          conversions==(bytes<=65536)&&fallbacks==(bytes>65536),"guarded conversion threshold");
+  }
+  failConversion=true;conversions=fallbacks=0;
+  check(ipc_post_json(0,"fallback",{},nullptr,[]{return true;})&&lastDelivery=="fallback"&&
+        conversions==1&&fallbacks==1,"guarded conversion failure uses original fallback");
+  failConversion=false;
+  const json outer=std::string(1024,'o');
+  check(ipc_post_json(0,outer,{},nullptr,[]{return ipc_post_json(0,"nested");})&&lastDelivery==outer,
+        "reentrant lease check preserves prepared message");
+  std::cout<<"Control feed native: PASS (17 focused checks)\n";
 }
 `;
 const scratch=createFixtureCaseScratch(),work=scratch.root;

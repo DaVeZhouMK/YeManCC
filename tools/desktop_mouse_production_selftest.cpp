@@ -23,6 +23,10 @@ using ymcc::sleeppower::SharedPowerV1;
 using ymcc::desktopMouse::Source;
 using ymcc::desktopMouse::Frame;
 namespace fspath=std::filesystem;
+#include "../native/virtual_output_status.h"
+namespace ymcc::neptune_source {
+struct Sample {std::uint64_t tick{},power{},revision{};unsigned topology{},identity{};};
+}
 struct MsiCanonicalReadProof {
     std::uint64_t sequence=0,startedTick=0,completedTick=0,power=0,mode=0,sourceRevision=0;
     unsigned topology=0;
@@ -571,6 +575,52 @@ int main(int argc,char** argv){
             inputHostClearBoundPersona();
             verify(!g_desktopMouseTakeover.view().owned()&&!desktopMouseCurrent()&&!dispatch(click),"unbinding does not rearm the lease");
         }
+        // SD 1011908: the configured target may be off while Elite is still bound.
+        g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+        g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
+        g_desktopMouseContext.pointerOnly=false;
+        hit=hwnd(30);
+        ymcc::neptune_source::publishedRevision=111;
+        const Source deckSource{71,4,NeptuneHid,81,21,111};
+        const auto serial=g_desktopMouseSourceFence.publish(deckSource,true);
+        const Frame deckFrame{{},deckSource,modeledTick,g_desktopMouseBoundary.load(),true,serial};
+        verify(desktopMouseSourceCurrent(deckFrame)&&desktopMouseCurrent(),"physical Deck starts with current proofs");
+        const auto wakes=g_mousePolicy.wakes;
+        inputHostBeginBuildPersona("dualsense-edge");
+        inputHostSetBoundPersona("dualsense-edge");inputHostEndBuildPersona();
+        inputHostBeginBuildPersona("elite");inputHostClearBoundPersona();
+        verify(g_desktopMouseTakeover.view().owned()&&!desktopMouseDispatch(click,deckFrame),
+            "building Elite keeps Neptune fenced when PS unbinds");
+        inputHostSetBoundPersona("elite");inputHostEndBuildPersona();
+        g_desktopMouseVirtualRequested=false;
+        for(unsigned i=0;i<4096;++i)desktopMouseUpdateVirtualOwnerLocked();
+        verify(g_desktopMouseTakeover.view().owned()&&!desktopMouseDispatch(move,deckFrame)&&g_mousePolicy.wakes==wakes+1,
+            "disabled setting cannot release retained Elite or repeat wakes");
+        inputHostClearBoundPersona();
+        verify(!g_desktopMouseTakeover.view().owned()&&g_mousePolicy.wakes==wakes+2&&!desktopMouseCurrent(),
+            "final unbind wakes policy once without restoring obsolete context");
+        inputHostClearBoundPersona();
+        verify(g_mousePolicy.wakes==wakes+2,"duplicate unbind stays quiet");
+        ymcc::neptune_source::publishedRevision=112;
+        verify(!desktopMouseSourceCurrent(deckFrame),"old physical revision cannot drive resumed mouse");
+        // Model policy successfully requalifying the foreground after unbind.
+        g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+        g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
+        g_desktopMouseFeeding=true;
+        g_desktopMouseFeedSession.fetch_add(2);
+        g_desktopMouseArmedAt=++modeledTick;
+        const auto resumed=[&](WORD buttons,std::uint64_t revision){
+            ymcc::neptune_source::Sample sample{++modeledTick,21,revision,71,81};
+            desktopMouseSampleCostBoundary(0,true,"neptune-hid",XINPUT_GAMEPAD{buttons},{},modeledTick,true,
+                21,71,81,0,false,false,sample);
+            desktopMousePump();
+        };
+        const auto beforeResume=injected.size();
+        resumed(XINPUT_GAMEPAD_A,111);resumed(XINPUT_GAMEPAD_A,112);
+        verify(injected.size()==beforeResume,"retired or held press does not replay across handoff");
+        resumed(0,112);resumed(XINPUT_GAMEPAD_A,112);resumed(0,112);
+        verify(injected.size()==beforeResume+2 && injected[beforeResume].kind==Event::Down &&
+               injected.back().kind==Event::Up,"new neutral and press after handoff yield one complete click");
         std::cout<<"DESKTOP_MOUSE_VIRTUAL_HANDOFF_CHECKS="<<checks<<'\n';return 0;
     }
     verify(dispatch(move)==1&&moves==1&&injected.empty()&&cursor.x==-88&&hitPoint.x==cursor.x,
@@ -730,6 +780,41 @@ int main(int argc,char** argv){
     desktopMouseOfferInput(0,true,msiPad,msi,modeledTick,true,21,71,81,g_desktopMouseFeedSession.load());desktopMousePump();
     verify(injected.size()==4&&injected.back().kind==Event::Up,"MSI binding retirement pays owned release without stale down");
     --g_msiMainSourceRevision;
+    {
+        using namespace ymcc::neptune_source;
+        Sample deck{modeledTick,21,111,71,81};
+        publishedRevision=111;
+        const auto sendDeck=[&](const XINPUT_GAMEPAD& input,bool virt=false,bool priority=false){
+            desktopMouseSampleCostBoundary(0,true,"neptune-hid",input,{},modeledTick,true,21,71,81,0,priority,virt,deck);
+            desktopMousePump();
+        };
+        const auto baseline=injected.size();
+        sendDeck({});sendDeck(msiPad);
+        verify(injected.size()==baseline+1&&injected.back().kind==Event::Down,"native Neptune click without XInput");
+        publishedRevision=0;sendDeck(msiPad);
+        verify(injected.size()==baseline+2&&injected.back().kind==Event::Up,"retired Neptune releases held click");
+        publishedRevision=111;
+        sendDeck({},true);sendDeck(msiPad,true);
+        sendDeck({},false,true);sendDeck(msiPad,false,true);
+        deck.tick=modeledTick-51;sendDeck({});sendDeck(msiPad);
+        deck.tick=modeledTick;deck.power=20;sendDeck({});sendDeck(msiPad);
+        deck.power=21;deck.identity=80;sendDeck({});sendDeck(msiPad);
+        deck.identity=81;deck.topology=70;sendDeck({});sendDeck(msiPad);
+        verify(injected.size()==baseline+2,"virtual, external priority, expired and previous generation Neptune samples rejected");
+        deck.topology=71;sendDeck({});
+        const auto quiet=g_mousePolicy.samples,clockBefore=motionClockReads;
+        for(unsigned i=0;i<10000;++i)
+            desktopMouseSampleCostBoundary(0,true,"neptune-hid",{}, {},modeledTick,true,21,71,81,0,false,false,deck);
+        verify(g_mousePolicy.samples==quiet&&motionClockReads==clockBefore,
+            "neutral Neptune cache adds no policy wake or high resolution clock read");
+        const auto oldCursor=cursor;const auto oldMoves=moves;cursor.x=0;
+        XINPUT_GAMEPAD stick{};stick.sThumbLX=28000;
+        sendDeck(stick);
+        modeledTick+=16;deck.tick=modeledTick;sendDeck(stick);
+        verify(moves>oldMoves&&cursor.x>0,"built-in Neptune left stick drives pointer without Xbox");
+        sendDeck({});publishedRevision=0;sendDeck({});
+        cursor=oldCursor;modeledTick-=16;injected.resize(baseline);
+    }
     // Stable connected-neutral samples never notify the policy worker repeatedly.
     g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
     const auto beforeIdle=g_mousePolicy.samples;

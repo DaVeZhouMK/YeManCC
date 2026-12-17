@@ -483,17 +483,52 @@ inline auto sortFreshRows(const std::vector<ymcc::processInventory::Entry>& rows
     std::sort(order.begin(), order.end(), [](const auto* a, const auto* b) { return a->pid < b->pid; });
     return order;
 }
+inline std::vector<const ymcc::processInventory::Entry*> orderChangedRows(
+    const Memo& memo, const std::vector<ymcc::processInventory::Entry>& rows) {
+    // A small change near the end of the process list leaves most PID order
+    // intact. Borrow only the permutation, never the old process facts.
+    using Row = ymcc::processInventory::Entry;
+    constexpr std::size_t limit = 32;
+    const auto& old = memo.rawSource->rows;
+    const auto common = (std::min)(old.size(), rows.size());
+    if (common < 64 || rows.size() - common > limit || old.size() - common > limit)
+        return sortFreshRows(rows);
+    std::size_t prefix = 0;
+    while (prefix < common && old[prefix].pid == rows[prefix].pid) ++prefix;
+    if (rows.size() - prefix > limit || old.size() - prefix > limit)
+        return sortFreshRows(rows);
+
+    const Row* tail[limit];
+    const auto count = rows.size() - prefix;
+    for (std::size_t i = 0; i < count; ++i) tail[i] = &rows[prefix + i];
+    std::sort(tail, tail + count, [](const Row* a, const Row* b) { return a->pid < b->pid; });
+    std::vector<const Row*> order;
+    order.reserve(rows.size());
+    std::size_t next = 0;
+    for (const auto* prior : memo.rawOrder) {
+        const auto index = static_cast<std::size_t>(prior - old.data());
+        if (index >= prefix) continue;
+        while (next < count && tail[next]->pid < rows[index].pid) order.push_back(tail[next++]);
+        order.push_back(&rows[index]);
+    }
+    while (next < count) order.push_back(tail[next++]);
+    // Preserve the original sort's tie ordering even on duplicate PID input.
+    for (std::size_t i = 1; i < order.size(); ++i)
+        if (order[i-1]->pid >= order[i]->pid) return sortFreshRows(rows);
+    return order;
+}
 inline std::vector<const ymcc::processInventory::Entry*> orderFreshRows(
     const Memo& memo, const std::vector<ymcc::processInventory::Entry>& rows) {
     // rawOrder is a permutation of rawSource. Reuse only its indices, never
     // the old identity or name. Identical input PID order preserves ties.
-    if (!memo.rawSource || memo.rawSource->rows.size() != rows.size() || memo.rawOrder.size() != rows.size())
+    if (!memo.rawSource || memo.rawOrder.size() != memo.rawSource->rows.size())
         return sortFreshRows(rows);
+    if (memo.rawOrder.size() != rows.size()) return orderChangedRows(memo, rows);
     const auto* base = memo.rawSource->rows.data();
     // Reject changes at either end before walking the remaining rows.
     if (!rows.empty() && base->pid != rows.front().pid) return sortFreshRows(rows);
     for (std::size_t i = rows.size(); i-- > 1;)
-        if (base[i].pid != rows[i].pid) return sortFreshRows(rows);
+        if (base[i].pid != rows[i].pid) return orderChangedRows(memo, rows);
     std::vector<const ymcc::processInventory::Entry*> order(rows.size());
     for (std::size_t i = 0; i < rows.size(); ++i)
         order[i] = &rows[memo.rawOrder[i] - base];

@@ -123,12 +123,13 @@ function bridgeFixture(exeDir: string, existing: string[] = [], files: Record<st
   const diagnostics: { where: string; message: unknown }[] = [];
   const unexpected = () => { throw new Error('Unexpected process/window/IPC operation in read-only fixture'); };
   const api = {
+    paths: { localAppDataEnvironment: async () => 'C:\\Users\\Fixture\\AppData\\Local' },
     app: { exeDir: async () => exeDir, pid: runtime ? (timeoutMs?: number, signal?: AbortSignal) => runtime.invoke('app.pid', {}, { timeoutMs, signal }) : unexpected },
     fs: {
       exists: async (file: string) => {
         existsCalls.push(file);
         if (denied.includes(file)) throw new Error('Fixture access denied');
-        return existing.includes(file);
+        return existing.includes(file) || Object.keys(files).some(path => path.startsWith(file + '\\'));
       },
       readTextFile: async (file: string) => {
         readCalls.push(file);
@@ -1186,6 +1187,10 @@ async function checkCurrentContracts(): Promise<void> {
   const durable = bridgeFixture(exeDir, [], { [durablePlan]: plan(durableRoot, 2), [portablePlan]: plan(portableRoot, 4), [oldPlan]: plan(oldPlan, 99) });
   assert((await durable.summary()).waiting === 2, 'summary prefers durable data over portable and legacy caches');
   assert(JSON.stringify(durable.readCalls) === JSON.stringify([durablePlan]), 'summary stops after the first readable durable plan');
+  const userRoot = windowsPath('C:', 'Users', 'Fixture', 'AppData', 'Local', 'YeMan', 'CustomSteamLibrary', 'data');
+  const userPlan = windowsPath(userRoot, 'state', 'steam-add-plan.json');
+  const systemOnly = bridgeFixture(exeDir, [], { [userPlan]: plan(userRoot, 3) });
+  assert((await systemOnly.summary()).waiting === 3, 'absent D and portable cache fall back to user library');
   const portableSummary = bridgeFixture(exeDir, [], { [durablePlan]: '{broken', [portablePlan]: plan(portableRoot, 4) });
   assert((await portableSummary.summary()).waiting === 4, 'corrupt durable plan falls back to portable child data');
   const malformedFirst = bridgeFixture(exeDir, [], { [durablePlan]: '{}', [portablePlan]: plan(portableRoot, 4) });

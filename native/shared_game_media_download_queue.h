@@ -899,16 +899,20 @@ class Queue {
     std::string phase = "resolving";
     for (const auto &item : active) {
       bytes += item.value("bytes",uint64_t{0});
-      total += item.value("totalBytes",uint64_t{0});
+      const auto laneTotal=item.value("totalBytes",uint64_t{0});
+      total+=laneTotal;
       resumed += item.value("resumedBytes",uint64_t{0});
-      known = known && item.value("totalBytes",uint64_t{0}) > 0;
+      known = known && laneTotal > 0;
       oldest = (std::min)(oldest,item.value("taskStartedAt",INT64_MAX));
       heartbeat = (std::max)(heartbeat,item.value("heartbeatAt",int64_t{0}));
-      if (item.value("phase",std::string{}) == "downloading") phase = "downloading";
-      else if (phase != "downloading" && item.value("phase",std::string{}) == "publishing") phase = "publishing";
+      const auto lanePhase=item.value("phase",std::string{});
+      if (lanePhase == "downloading") phase = "downloading";
+      else if (phase != "downloading" && lanePhase == "publishing") phase = "publishing";
     }
-    const auto key = j.value("current",Json::object()).value("key",std::string{});
-    j["current"] = active.contains(key) ? active[key] : active.begin().value();
+    const auto current=j.find("current");
+    const auto key=current==j.end()?std::string{}:current->value("key",std::string{});
+    const auto selected=active.find(key);
+    j["current"] = selected==active.end()?active.begin().value():*selected;
     if(active.size()==1){
       const auto lanePhase=stringField(j["current"],"phase");
       if(lanePhase=="retrying"||lanePhase=="requesting")phase=lanePhase;
@@ -1142,7 +1146,14 @@ public:
     if (!policyAllowed(j,token) || !j.value("resourcePauseReason",std::string{}).empty()) return false;
     const auto priorPhase=j.value("phase",std::string{});
     const auto selected=key.empty()?j.value("current",Json::object()).value("key",std::string{}):key;
-    if (!key.empty() && !j.value("active",Json::object()).contains(key)) return false;
+    // j stays local and unchanged through the manual admission checks.
+    const auto active=j.find("active");
+    Json* lane=nullptr;
+    if(active!=j.end()&&active->is_object()){
+      const auto found=active->find(selected);
+      if(found!=active->end())lane=&*found;
+    }
+    if(!key.empty()&&!lane)return false;
     // Check the existing progress read, not every network chunk. A different
     // game joining the manual batch must not interrupt a current transfer.
     if(!key.empty()&&manualRun(durable)&&manualTarget(durable,key)&&
@@ -1158,8 +1169,8 @@ public:
          selectedCacheScope(durable,durable.at("jobs")))
         *requestedLanes=permittedDownloadLanes(durable,token);
     }
-    if (j.value("active",Json::object()).contains(selected)) {
-      auto &item=j["active"][selected];item["phase"]=phase;item["bytes"]=bytes;item["totalBytes"]=total;item["heartbeatAt"]=now();
+    if(lane){
+      auto &item=*lane;item["phase"]=phase;item["bytes"]=bytes;item["totalBytes"]=total;item["heartbeatAt"]=now();
       activeSummary(j);
     } else {j["phase"]=phase;j["bytes"]=bytes;j["totalBytes"]=total;}
     j["statusRevision"]=j.value("statusRevision",uint64_t{0})+1;
@@ -1171,8 +1182,12 @@ public:
   void resumed(const std::string &token,const std::string &key,uint64_t bytes) {
     if(!bytes) return;
     Lock lock(root_);auto j=liveStatus();
-    if(token.empty()||j.value("session",std::string{})!=token||!j.value("active",Json::object()).contains(key)) return;
-    auto &item=j["active"][key];item["resumedBytes"]=bytes+item.value("resumedBytes",uint64_t{0});
+    if(token.empty()||j.value("session",std::string{})!=token)return;
+    const auto active=j.find("active");
+    if(active==j.end()||!active->is_object())return;
+    const auto lane=active->find(key);
+    if(lane==active->end())return;
+    auto &item=*lane;item["resumedBytes"]=bytes+item.value("resumedBytes",uint64_t{0});
     j["sessionResumedBytes"]=bytes+j.value("sessionResumedBytes",uint64_t{0});
     j["statusRevision"]=j.value("statusRevision",uint64_t{0})+1;activeSummary(j);writeStatus(j);notify(root_,false);
   }

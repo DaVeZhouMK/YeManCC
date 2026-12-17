@@ -269,7 +269,7 @@ onBeforeUnmount(()=>{alive=false;stopPower?.();scopeAbort?.abort();window.remove
     <div class="mouse-policy-modes" role="group" aria-label="鼠标模式" data-gp-group="mouse-policy">
       <button v-for="mode in modes" :key="mode.value" type="button" :data-mouse-policy="mode.value" :aria-pressed="desktopReady&&visibleMode?.mode===mode.value" :disabled="blocked" data-key-feedback-own-cue @click="selectMode(mode.value,$event)">{{mode.label}}</button>
     </div>
-    <p v-if="steamDeckActive" class="mouse-settings-hint" role="status">由 Steam 管理，挡位不可切换</p>
+    <p v-if="steamDeckActive || visibleMode?.provider === 'steam'" class="mouse-settings-hint" role="status">由 Steam 管理，挡位不可切换</p>
     <slot name="backend" :busy="busy" :desktopReady="desktopReady"/>
     <template v-if="visibleMode?.backend==='joyxoff'||visibleMode?.backend==='ymcc'">
     <section v-for="list in lists" :key="list.kind" class="mouse-rule-list" :data-mouse-rule-list="list.kind">

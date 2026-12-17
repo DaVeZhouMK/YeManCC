@@ -81,7 +81,7 @@ static constexpr int tdpIntelDefaultPl2Offset=ymcc::capabilities::tdp::intelPl2O
   for (const auto& variant : {"Jupiter","Galileo"}) {
     g_machineIdentity={true,"AMD","Board","HandheldCompanion.Devices.SteamDeck",true,"Valve",variant};
     auto d=tdpExecutionCapability();
-    check("deck-system-product-range",d["ready"]==true&&d["selected"]==false&&d["provider"]=="default"&&d["minPL1"]==4&&d["maxPL1"]==15&&d["machineMaximumKnown"]==false&&d["capabilityCatalog"]["hardwareAcceptance"]==false&&d["capabilityCatalog"]["sourceLimitsApplied"]==true);
+    check("deck-system-product-range",d["ready"]==true&&d["selected"]==false&&d["provider"]=="default"&&d["minPL1"]==4&&d["maxPL1"]==16&&d["machineMaximumKnown"]==false&&d["capabilityCatalog"]["hardwareAcceptance"]==false&&d["capabilityCatalog"]["sourceLimitsApplied"]==true);
     g_machineIdentity.product=variant;g_machineIdentity.systemProduct="Steam Deck";
     check("deck-board-variant",tdpExecutionCapability()["model"]==(std::string_view(variant)=="Jupiter"?"Steam Deck LCD":"Steam Deck OLED"));
   }

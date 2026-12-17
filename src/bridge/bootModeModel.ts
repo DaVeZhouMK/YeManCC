@@ -60,6 +60,7 @@ export interface BootModuleReceipt {
     proof?: InputApplicationProof;
 }
 export type BootModuleReceipts = Partial<Record<BootModeModule, BootModuleReceipt>>;
+export const EARLY_START_SKIPPED = 'EarlyStart Service 未安装或运行文件不可用，已跳过 Steam 高级启动';
 export const BOOT_PREPARATION_STEPS = ['legacyMouse', 'windows', 'steam', 'audioStartup', 'frameStartup'] as const;
 export type BootPreparationStep = typeof BOOT_PREPARATION_STEPS[number];
 export interface BootPreparationStepReceipt {
@@ -89,7 +90,9 @@ export function normalizeBootPreparation(raw: unknown, revision: number): BootMo
         if (!object(row) || typeof row.state !== 'string' || !['waiting', 'requested', 'confirmed', 'failed', 'skipped'].includes(row.state) ||
             row.detail !== undefined && typeof row.detail !== 'string' || row.observed !== undefined && !object(row.observed) ||
             row.state === 'confirmed' && (!object(row.observed) || Object.keys(row.observed).length === 0)) return;
-        if (row.state === 'skipped' && !(raw.mode === 'global' && id !== 'steam')) return;
+        if (row.state === 'skipped' && !(raw.mode === 'global' && id !== 'steam') &&
+            !(id === 'steam' && raw.enabled && (raw.mode === 'steam' || raw.mode === 'xbox-steam') &&
+              row.detail === EARLY_START_SKIPPED && row.observed === undefined)) return;
         if (row.state === 'confirmed') {
             const observed = row.observed as Record<string, unknown>;
             if (id === 'legacyMouse' && observed.legacyJoyxoff !== 'removed' && observed.legacyJoyxoff !== 'not-present-or-unrelated-preserved') return;
@@ -105,6 +108,7 @@ export function normalizeBootPreparation(raw: unknown, revision: number): BootMo
                 if (observed.known !== true || observed.enabled !== enabled || observed.conflict !== false ||
                     observed.command !== (enabled ? 'recognized' : 'empty-or-absent') || !object(service) ||
                     ['known', 'installed', 'automatic', 'running'].some(key => typeof service[key] !== 'boolean') ||
+                    (service.filesPresent !== undefined && (typeof service.filesPresent !== 'boolean' || enabled && !service.filesPresent)) ||
                     enabled && !['known', 'installed', 'automatic', 'running'].every(key => service[key] === true) ||
                     !object(file) || file.known !== true || typeof file.exists !== 'boolean' || file.exists !== enabled ||
                     !Number.isSafeInteger(file.bytes) || Number(file.bytes) < 0 ||

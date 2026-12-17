@@ -1,3 +1,44 @@
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "controller_hid_source_lane.h"
+#include "input_host_shared_power.h"
+#undef near
+#undef FALSE
+#undef ERROR_SUCCESS
+#undef ERROR_INVALID_WINDOW_HANDLE
+#undef RIDEV_INPUTSINK
+#undef RIDEV_DEVNOTIFY
+#undef INVALID_HANDLE_VALUE
+#undef GENERIC_WRITE
+#undef CREATE_NEW
+#undef FILE_ATTRIBUTE_NORMAL
+#undef FILE_FLAG_WRITE_THROUGH
+#undef MOVEFILE_REPLACE_EXISTING
+#undef MOVEFILE_WRITE_THROUGH
+#define ULONGLONG motionFixtureULONGLONG
+#define USHORT motionFixtureUSHORT
+#define USAGE motionFixtureUSAGE
+#define BYTE motionFixtureBYTE
+#define DWORD motionFixtureDWORD
+#define UINT motionFixtureUINT
+#define UINT_PTR motionFixtureUINT_PTR
+#define HWND motionFixtureHWND
+#define BOOL motionFixtureBOOL
+#define RAWINPUTDEVICE motionFixtureRAWINPUTDEVICE
+#define HANDLE motionFixtureHANDLE
+#define GetTickCount64 motionFixtureGetTickCount64
+#define GetMessageTime motionFixtureGetMessageTime
+#define RegisterRawInputDevices motionFixtureRegisterRawInputDevices
+#define GetLastError motionFixtureGetLastError
+#define SetTimer motionFixtureSetTimer
+#define GetCurrentProcessId motionFixtureGetCurrentProcessId
+#define CreateFileW motionFixtureCreateFileW
+#define WriteFile motionFixtureWriteFile
+#define FlushFileBuffers motionFixtureFlushFileBuffers
+#define CloseHandle motionFixtureCloseHandle
+#define MoveFileExW motionFixtureMoveFileExW
+#define DeleteFileW motionFixtureDeleteFileW
 #include "controller_motion_session.h"
 #include "controller_motion_bank_sessions.h"
 #include "controller_motion_calibration.h"
@@ -7,6 +48,9 @@
 #include "input_frame_submission.h"
 #include "windows_motion_submission.h"
 #include "json.hpp"
+
+#include "neptune_gamepad.h"
+#include "game_feedback_receipt.h"
 #include "native_bridge.h"
 #include <functional>
 #include <algorithm>
@@ -47,7 +91,7 @@ namespace cm = ymcc::controller_motion;
 namespace fsb = ymcc::input::frameSubmission;
 using MotionSample = ymcc::legion_motion::Sample;
 
-struct XINPUT_GAMEPAD { unsigned short wButtons=0; BYTE bLeftTrigger=0,bRightTrigger=0; short sThumbLX=0,sThumbLY=0,sThumbRX=0,sThumbRY=0; };
+
 #include "production_extra_types.generated.h"
 #include "production_types.generated.h"
 
@@ -73,10 +117,21 @@ static std::string inputCaptureCalibrationJsonPath() { ++calibrationPathCalls; r
 static void inputCaptureQueueSample(const json& row) { trace.push_back(row); }
 
 enum class PowerLifecycle { Ready, Suspending, Suspended, Resuming };
-enum class YmccFamily { Unknown, LenovoLegionGo, RogAlly, MsiClaw, Gpd };
+enum class YmccFamily { Unknown, LenovoLegionGo, RogAlly, MsiClaw, Gpd, ValveSteamDeck };
+enum class OemChordProfileId { OneXX2MiniPro=1 };
+static std::atomic<int> g_oemBackProfileId{0};
+static std::atomic<std::uint64_t> g_xinputTopologyEpoch{0}, g_xinputSlotIdentityEpoch{0};
+namespace ymcc::capabilities::deck { constexpr char motionProvider[]="unused-deck-provider"; }
 struct Machine { YmccFamily family = YmccFamily::LenovoLegionGo;
-    std::string deviceClass = "HandheldCompanion.Devices.LegionGoTablet"; };
+    std::string deviceClass = "HandheldCompanion.Devices.LegionGoTablet";
+    bool attempted = false, resolved = true; };
 static Machine g_machineIdentity;
+namespace ymcc::neptune_source {
+    static bool chassis(){return g_machineIdentity.family==YmccFamily::ValveSteamDeck;}
+    static void invalidate(){
+        if(chassis())throw std::logic_error("unexpected Deck invalidation in Legion fixture");
+    }
+}
 static std::atomic<std::uint64_t> g_powerGeneration{7}, g_hidResolveCacheGeneration{11}, g_legionMotionCaptureEpoch{1};
 static std::atomic<unsigned> g_legionMotionSensorIndex{0};
 static std::uint64_t g_legionMotionSelectionRevision = 0;
@@ -85,9 +140,35 @@ static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool> g_inputCaptureStop{false}, g_gmSessionResetRequested{false};
 static bool g_inputCaptureReady = true;
 static std::atomic<bool> g_legionRawInputSubscribed{true};
+static std::atomic<bool> g_gpStateFallbackTimerArmed{false};
 static bool g_rawInputRegistered = true;
 static std::atomic<bool> g_keyboardModifierRawSubscribed{true};
 static HWND g_hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x33330000));
+#define YMCC_ROG_FSE_EXPERIMENTS 0
+static void ymccResolveMachineIdentityOnce(){g_machineIdentity.attempted=true;}
+// The current registration front door no longer asks the ROG family predicate.
+static const char* ymccFamilyName(YmccFamily family){return family==YmccFamily::LenovoLegionGo?"lenovo-legion-go":"other";}
+#ifndef YMCC_CALIBRATION_ONLY
+// Controlled registration effects; no live HWND creation, cache or OEM hook work.
+static HWND fixtureSink = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(0x55550000));
+static bool fixtureSinkAvailable = true;
+static HWND ensureRawInputSinkWindow(DWORD* error){*error=fixtureSinkAvailable ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;return fixtureSinkAvailable ? fixtureSink : nullptr;}
+static unsigned backgroundInvalidations=0, commonInvalidations=0, mouseRegistrations=0, oemRawResets=0;
+static bool mouseRegistrationBackground=false, mouseRegistrationOk=false;
+static std::mutex g_gamepadReadMx;
+namespace ymccBackgroundUi { static void invalidate(){++backgroundInvalidations;} }
+namespace ymccCommonHid { static void invalidate(){++commonInvalidations;} }
+static std::atomic<bool> g_inputEdgeHooksWanted{false};
+static DWORD inputEdgeRawMouseFlags(bool background) noexcept {return RIDEV_DEVNOTIFY|(background?RIDEV_INPUTSINK:0u);}
+static void inputEdgeRawMouseInitialRegistration(bool background,bool ok) noexcept {
+    ++mouseRegistrations;mouseRegistrationBackground=background;mouseRegistrationOk=ok;
+}
+static HWND g_oemOneXCommonRawOwner=nullptr, g_oemRawAdmitDev=nullptr;
+static void oemRawPathReset(const char* reason){
+    CHECK(std::string_view(reason)=="onex-common-raw-registration");
+    CHECK(!g_oemOneXCommonRawOwner&&!g_oemRawAdmitDev);++oemRawResets;
+}
+#endif
 static bool vendorRegistrationResult = true, baseRegistrationResult = true;
 static DWORD rawInputLastError = 0;
 static unsigned getLastErrorCalls = 0, existingTimerCalls = 0;
@@ -125,7 +206,7 @@ static ymcc::legion_motion::Lease g_legionMotion;
 static std::uint64_t currentPowerGeneration() noexcept { return g_powerGeneration.load(std::memory_order_acquire); }
 // Fixture setting assignments publish to the same atomic state read by production.
 static std::atomic<bool> g_controllerAutoCalibrationRequested{true};
-struct MotionSettings { std::string motionInput = "local-space"; std::atomic<bool>& autoCalibrate = g_controllerAutoCalibrationRequested; };
+struct MotionSettings { bool enabled=true,virtualTargetEnabled=true; std::string motionInput = "local-space"; std::atomic<bool>& autoCalibrate = g_controllerAutoCalibrationRequested; };
 static MotionSettings g_realStickTest;
 
 struct NativeHandle { unsigned id = 0; bool alive = true; int mode = -1; cm::Calibration offset{};
@@ -171,6 +252,38 @@ static auto g_gmWorld = &getWorld;
 // Complete real frame decide() remains in input_frame_submission.h. Only its
 // external current globals are replaced; no source/admission verdict is stubbed.
 static fsb::Current frameCurrent;
+namespace sp=ymcc::sleeppower;namespace ip=ymcc::inputHost::sharedPower;
+static sp::RevocationMirrors g_sharedPowerRevocations;
+static ip::Cache g_inputHostInputPowerCache;
+static thread_local std::shared_ptr<ip::Scope> t_inputHostRequestPower;
+static thread_local bool t_inputHostRequestHardwareRequired=false;
+static bool sgShouldKeepInputDuringStandby(){return true;}
+// Existing final-frame Current is this consumer's controlled power input.
+// Controller lifecycle mutations remain original separate source-retirement inputs.
+static int __cdecl readSharedSystemPower(sp::SharedPowerV1* output,std::uint32_t bytes){
+ if(!output||bytes!=sizeof(*output))return 0;sp::SharedPowerV1 v;
+ v.generation=frameCurrent.power;v.publicationRevision=1;v.observedNotificationSequence=1;
+ v.suspendSerial=1;v.flags=sp::kKnown|(frameCurrent.ready?sp::kHardwareAllowed:0u);v.phase=0;*output=v;return 1;
+}
+static sp::SharedPowerV1 fixtureReadSharedPower(){sp::SharedPowerV1 v;return sp::capturePowerObservation(&readSharedSystemPower,v)?v:sp::SharedPowerV1{};}
+static bool captureSharedPowerLifecycle(sp::SharedPowerV1& out) noexcept{return sp::capturePowerObservation(&readSharedSystemPower,out);}
+static bool sharedPowerLifecycleCurrent(const sp::SharedPowerV1& value) noexcept{return sp::powerObservationCurrent(&readSharedSystemPower,value);}
+static bool inputHostFrameSharedPowerCurrent(InputFrameSubmission& frame) noexcept{
+ if(!frame.powerScope||!frame.powerScope->current()){frame.rejected=true;frame.reason=fsb::Verdict::PowerUnavailable;return false;}
+ if(!frame.ticket.neutral&&frame.physicalSourceAdmitted&&
+    (!sp::powerObservationCurrent(&readSharedSystemPower,frame.sourcePower)||
+     !sp::samePowerObservationBoundary(frame.sourcePower,frame.powerScope->power()))){frame.rejected=true;frame.reason=fsb::Verdict::SourceRetired;return false;}
+ return true;}
+static sp::RevocationMirrors::Registration observeSharedPowerRevocation(const sp::SharedPowerV1& value) noexcept{return g_sharedPowerRevocations.observe(&readSharedSystemPower,value);}
+[[maybe_unused]] static void refreshPowerPublication() noexcept{frameCurrent.power+=1;}
+static thread_local const void* t_inputHostOneXStartWrite=nullptr;
+static bool inputHostOneXStartCurrent(){return false;}
+static bool inputHostOneXStartMayIssue(){return false;}
+static thread_local const void* t_inputHostDeferredPhysicalHideWrite=nullptr;
+static thread_local bool t_inputHostDeferredPhysicalHideRefreshIssueActive=false;
+static bool inputHostDeferredPhysicalHideWriteCurrent(){return false;}
+static bool inputHostDeferredPhysicalHideReserveRefreshIssue(){return false;}
+
 static unsigned frameNotes = 0;
 static thread_local InputFrameSubmission* t_inputFrameSubmission = nullptr;
 static thread_local const MotionSample* t_legionMotionSubmission = nullptr;
@@ -185,7 +298,21 @@ static thread_local const InputCaptureGamepadSnapshot* t_commonFrameSource=nullp
 static thread_local const ymcc::windows_motion::Stamp* t_windowsMotionSubmission=nullptr;
 static std::atomic<uint64_t> g_inputHostVirtualIntentRevision{43};
 static uint64_t inputHostEpochToken(){return frameCurrent.host;}
+namespace ymcc::inputHost::diagnostics {struct Scope { Scope(){} ~Scope(){} };}
+namespace ymcc::customtouch {static std::atomic<bool> editing{false};}
+namespace ymcc::screenpads {
+ enum class NativeTransportReason { TargetDisabled, PersonaUnbound };
+ static void observeNativeTransport(int,bool,NativeTransportReason){CHECK(false);}
+}
+static std::atomic<bool> g_inputHostRequestedPersonaMatchesBound{true};
+enum class InputHostPublicationStage {TargetDisabled,HostUnavailable};
+static void inputHostNotePublicationStage(InputHostPublicationStage){CHECK(false);}
+static const char* inputHostPersona(){return "fixture";}
+static struct {unsigned accessoryDemand()const{return 0;}} g_gamepadStatusOverlay;
+static void nativeSubmitGameFeedbackFrame(const InputFrameSubmission&,bool){}
+static void gamepadSerialRevokeGameFeedback(){CHECK(false);}
 #include "production_extra_scopes.generated.h"
+
 #include "production_scopes.generated.h"
 #include "production_functions.generated.h"
 #include "production_extra_functions.generated.h"

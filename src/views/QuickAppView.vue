@@ -11,7 +11,6 @@ import {
   setLosslessScalingEnabled,
   oneClickOptiScaler,
   dirnameOf,
-  LS_PRIMARY,
   type OptiBackend,
   type OptiAction,
   optiscalerAnalyze,
@@ -1026,7 +1025,12 @@ const menuTriggerEl = ref<HTMLElement | null>(null);
 const LAUNCH_MENU_WIDTH = 220;
 const LAUNCH_MENU_HEIGHT = 220;
 
+import { uiText } from '@/locale/render';
 const DEFAULT_LAUNCH_APPS = createDefaultQuickApps().apps;
+function launchDisplayName(app: LaunchApp) {
+  return DEFAULT_LAUNCH_APPS.some(item => item.path === app.path && item.name === app.name)
+    ? uiText(app.name) : app.name.replace(/\.exe$/i, '');
+}
 
 function launchIconKind(app: LaunchApp) {
   return quickAppIconKind(app);
@@ -1481,7 +1485,7 @@ onUnmounted(() => {
 
 <template>
   <IntegratedPage title="快捷应用">
-  <div class="page">
+  <div class="page quick-app-page">
     <div v-if="errMsg" class="err-bar">{{ errMsg }}</div>
     <div v-if="statusMsg" class="ok-bar">{{ statusMsg }}</div>
 
@@ -1509,7 +1513,7 @@ onUnmounted(() => {
           <div class="launch-icon" :aria-label="`${app.name}图标`">
             <QuickAppIcon :kind="launchIconKind(app)" :variant="launchIconVariant(app)" :app-path="app.path" />
           </div>
-          <span class="launch-name">{{ app.name.replace(/\.exe$/i, '') }}</span>
+          <span class="launch-name">{{ launchDisplayName(app) }}</span>
         </button>
       </div>
       <!-- 点击/右键弹出菜单 -->
@@ -2362,4 +2366,17 @@ onUnmounted(() => {
   font-size: 11px;
   line-height: 1.4;
 }
+.page.quick-app-page { grid-auto-rows:max-content; align-content:start; }
+body .app-root .integrated-page-body>.page.quick-app-page,
+.quick-app-page .display-bubbles { gap:6px; }
+body .app-root .integrated-page-body .quick-app-page .card { padding-block:7px; margin-block:0; min-width:0; }
+.quick-app-page .err-bar { margin-bottom:0; padding-block:5px; }
+.quick-app-page .launch-grid { row-gap:4px; margin-top:4px; grid-auto-rows:minmax(40px,auto); }
+.quick-app-page .launch-card { padding:3px 6px; gap:6px; }
+.quick-app-page .launch-apps-head,.quick-app-page .sub-head { margin-block:0 4px; }
+.quick-app-page .card-title { margin-block:0 4px; padding-block:0 4px; }
+.quick-app-page .quick-btn { padding-block:6px; }
+.quick-app-page .display-tip { margin-top:3px; }
+.quick-app-page .topology-grid { row-gap:4px; }
+.quick-app-page .topology-btn { min-height:42px; padding-block:3px; }
 </style>

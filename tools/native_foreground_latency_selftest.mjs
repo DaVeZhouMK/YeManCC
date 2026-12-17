@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {calibrationFixtureChildEnvironment, calibrationToolchainPreamble, makeFreshCalibrationFixtureOutput,
-  reclaimCalibrationFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+  withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {extract} from './fixtures/msi_owned_return_retired_io/source-binding.mjs';
 
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -16,19 +16,20 @@ const explicitOutput=args.includes('--output');
 const requestedOutput=option('--output',null);
 assert(!explicitOutput || (args.filter(a=>a==='--output').length===1 && requestedOutput && !requestedOutput.startsWith('--')),
   'Expected one path after --output');
+await withCalibrationRun(workspace,!explicitOutput,async (ownedScratch,retireScratch)=>{
 const output=explicitOutput ? path.resolve(requestedOutput) :
-  path.join(workspace,'Temp','lc-'+crypto.randomBytes(6).toString('hex'));
+  ownedScratch;
 assert.equal(path.parse(workspace).root.toLowerCase(),'g:\\','Expected G: workspace');
 const childEnvironment=calibrationFixtureChildEnvironment(output);
 const hash=data=>crypto.createHash('sha256').update(data).digest('hex');
 const rootReturnOnlyFlags=['--runtime-source','--diagnostic-source','--baseline-runtime','--baseline-diagnostic','--variant','--prepare-only'];
 if(!['gpd-root-return','gpd-idle-wake'].includes(option('--case',null)))assert(!args.some(arg=>rootReturnOnlyFlags.includes(arg)),'Private source/variant options require an explicit GPD case');
-makeFreshCalibrationFixtureOutput(workspace,output);
+if(!ownedScratch)makeFreshCalibrationFixtureOutput(workspace,output);
 try {
     await runSelection();
 } finally {
     if(!explicitOutput)console.log('FIXTURE_SCRATCH_RECLAIMED '+
-        JSON.stringify(reclaimCalibrationFixtureScratch(workspace,output)));
+        JSON.stringify(retireScratch()));
 }
 
 async function runSelection(){
@@ -315,3 +316,4 @@ function runHelperExitQuery(){
  }catch(error){save('FAIL.json',{...result,error:error.stack});throw error;}
  console.log(JSON.stringify({status:result.status,checks:result.configurations.map(q=>q.report.checks)}));
 }
+});

@@ -246,7 +246,7 @@ export async function checkForUpdate(appVersion: string, background = false, adm
   updateSnapshot.operationId = activeOperation;
   updateSnapshot.phase = 'checking';
   updateSnapshot.error = '';
-  updateSnapshot.message = '正在连接更新服务器';
+  updateSnapshot.message = '正在检查更新，连接不畅时会自动切换线路';
   const ownsCheck = () => generation === maintenanceGeneration && !updateCacheState.busy &&
     activeOperation === checkOperation && updateSnapshot.operationId === checkOperation && updateInfo.value === priorInfo;
   const restoreCheckDisplay = () => {
@@ -313,7 +313,13 @@ export async function checkForUpdate(appVersion: string, background = false, adm
       return 'busy';
     }
     updateSnapshot.phase = 'failed';
-    updateSnapshot.error = `检查失败：${error instanceof Error ? error.message : String(error)}`;
+    const detail = error instanceof Error ? error.message : String(error);
+    const reason = /UPDATE_MANIFEST_UNAVAILABLE|HTTP request deadline exceeded|WinHTTP (12002|12030)/.test(detail)
+      ? '暂时无法连接更新服务器，请稍后重试或切换网络'
+      : /UPDATE_MANIFEST_(INVALID|CONFLICT|STALE)/.test(detail)
+        ? '服务器返回的版本信息无效或不一致，请稍后重试'
+        : detail;
+    updateSnapshot.error = `检查失败：${reason}`;
     updateSnapshot.message = updateSnapshot.error;
     return false;
   }

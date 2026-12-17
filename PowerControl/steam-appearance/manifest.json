@@ -52,39 +52,39 @@
     },
     {
       "path": "Art Hero/FullBG.css",
-      "sha256": "9d5bc23a2052dc8fa0c6213c8e063e3e127bc45a4970c6b73b36d111620f9b60",
-      "bytes": 302,
-      "contentProperty": "--ymcc-content-1de201dae6de6c82"
+      "sha256": "fa341cc51515a47642f2568f826f12cb6f2dcbd23c67202be8c9d563d310b6e4",
+      "bytes": 322,
+      "contentProperty": "--ymcc-content-13eaef9baa9d330d"
     },
     {
       "path": "Art Hero/invertedgradient.css",
-      "sha256": "4a0e57efb6976511b3175ed276910ab81420ac78be6e2911f8093fdd6ed1dec5",
-      "bytes": 488,
-      "contentProperty": "--ymcc-content-97c798d2463d0fec"
+      "sha256": "dae3850f461793a75a97b6500d39b5c091b839b72d3274bd7f5301b3f8c5b547",
+      "bytes": 526,
+      "contentProperty": "--ymcc-content-4a797169b7284aca"
     },
     {
       "path": "Art Hero/LeakingBG.css",
-      "sha256": "ac0569db7312e55d6c6ccdfaf7895db9e43bea951e113559ebb72588e87ed4c1",
-      "bytes": 309,
-      "contentProperty": "--ymcc-content-dc81e34b0da11965"
+      "sha256": "f9cb39089a649fc8408da842007944031529520da032198a80db6f0e366d8aaa",
+      "bytes": 329,
+      "contentProperty": "--ymcc-content-9a5c5ab2f892dfa2"
     },
     {
       "path": "Art Hero/lineargradient.css",
-      "sha256": "1fe2de23d790581b9c937e126e173f75c303f0b440be84726636ca007db0a081",
-      "bytes": 488,
-      "contentProperty": "--ymcc-content-83123d5e1c391180"
+      "sha256": "24003bb90876935e3d273fe43fe3e099467abc232dded286e87d32b11103dd03",
+      "bytes": 526,
+      "contentProperty": "--ymcc-content-b188b895f8deaf16"
     },
     {
       "path": "Art Hero/lineargradientinverted.css",
-      "sha256": "26a0780391df7b45215e7c7a51de19ca005cd3670d84d07220c6d85b025318e3",
-      "bytes": 488,
-      "contentProperty": "--ymcc-content-2f6594ada529250b"
+      "sha256": "852218651fa0c8f1db2cc9a8c963abc9cb2bc59d93f57613a01e9a0810da044d",
+      "bytes": 526,
+      "contentProperty": "--ymcc-content-76a6fecc383906c7"
     },
     {
       "path": "Art Hero/NoBG.css",
-      "sha256": "be7b56de9ea2909fc2901d8fbb2e7f2c690851c7cdf7a0be6f5714a064d2d9eb",
-      "bytes": 387,
-      "contentProperty": "--ymcc-content-5ee084dc5144d55a"
+      "sha256": "e0fa41ab8a76be817f07a9e7b3201dafc92145ff279c2d3562449923c6ba9a4d",
+      "bytes": 445,
+      "contentProperty": "--ymcc-content-bd7e1a370294eeb4"
     },
     {
       "path": "Art Hero/nofooter.css",
@@ -94,33 +94,33 @@
     },
     {
       "path": "Art Hero/noheader.css",
-      "sha256": "3d744ddb581d3fcc46b04c2bf7c0a127c825fea61d75b4ba99e3026c94a1c085",
-      "bytes": 257,
-      "contentProperty": "--ymcc-content-19588224e45a73fb"
+      "sha256": "47c9d2098aa09d2654cfa537eecb14892a7069c1c5135177c8b25221f0638590",
+      "bytes": 276,
+      "contentProperty": "--ymcc-content-724356d7dc89e889"
     },
     {
       "path": "Art Hero/noherogradient.css",
-      "sha256": "29337bf5ade2ba0199cf1346b5cf7f06a2b0229a04952dd88fbcb34eedb770a0",
-      "bytes": 488,
-      "contentProperty": "--ymcc-content-a5b1a5ac5efb246c"
+      "sha256": "4df334b07525cf05fc714222fd5d1dc8c20c358466d9fb46209503a03e9f4bff",
+      "bytes": 526,
+      "contentProperty": "--ymcc-content-a0689394e7ede56c"
     },
     {
       "path": "Art Hero/shared.css",
-      "sha256": "305e94265c48f6d13ae665d433e6c03f85a58b9463c2a915f9e496b3b6652ff0",
-      "bytes": 6193,
-      "contentProperty": "--ymcc-content-0ec7833c31fa61df"
+      "sha256": "43285fb95da34909e929c2e238bc3c75a608afa9e0642fa961b73a2e990cbcfd",
+      "bytes": 7000,
+      "contentProperty": "--ymcc-content-e6c529dded75a924"
     },
     {
       "path": "Art Hero/StandardBG.css",
-      "sha256": "edc21e652f1ee2cd064a339eabf633dd6b0a916b1ad9a86f6ff85b61dfb50972",
-      "bytes": 297,
-      "contentProperty": "--ymcc-content-80a6c1664a22a5b6"
+      "sha256": "f9c591a88e47c1b2d64db62dbf428eacbd14f0d39c04e75f889d7fb39b97885a",
+      "bytes": 317,
+      "contentProperty": "--ymcc-content-e6a3c34a5ff10328"
     },
     {
       "path": "Art Hero/subtlegradient.css",
-      "sha256": "71736155a15e4156cbad361046a3e14a4a13fe45e025c2dd27576a37281b33b2",
-      "bytes": 488,
-      "contentProperty": "--ymcc-content-a37db5d2e2e2e988"
+      "sha256": "1cc7795edfe1838d2f608b061cd5717f9628b6ba6ba8404c047d84ab19562af9",
+      "bytes": 526,
+      "contentProperty": "--ymcc-content-f54272aa447461e8"
     },
     {
       "path": "Art Hero/theme.json",
@@ -139,9 +139,9 @@
     },
     {
       "path": "Centered Game Text/shared.css",
-      "sha256": "c59f1edb3eab39a48fc770309697bb8aed87412e5e7fca96df000012b4825f09",
-      "bytes": 922,
-      "contentProperty": "--ymcc-content-4f48d230935f33f4"
+      "sha256": "46c448f50eb0908b1beab37ecb4fd57acd191a78aab685a4c84a9dc4b5142452",
+      "bytes": 1075,
+      "contentProperty": "--ymcc-content-d0788966a68d4ba3"
     },
     {
       "path": "Centered Game Text/theme.json",
@@ -172,9 +172,9 @@
     },
     {
       "path": "Darken Unfocused Games/shared.css",
-      "sha256": "799d9fd35562b9b8f48a4d5da85ad7569ace6b103159435a5731b631ce558d06",
-      "bytes": 894,
-      "contentProperty": "--ymcc-content-79423d593918733e"
+      "sha256": "b92af30b371967508ce92ddfc2aea2402d4a69eca254aefa121af17d69042515",
+      "bytes": 953,
+      "contentProperty": "--ymcc-content-1e6b95cd7b1e0c43"
     },
     {
       "path": "Darken Unfocused Games/theme.json",
@@ -188,39 +188,39 @@
     },
     {
       "path": "Mini Carousel/eight.css",
-      "sha256": "8ac29e3bfb3413e5ea0bde9a6143cf988ad416b8d03ba52826fe82c4feee72b5",
-      "bytes": 282,
-      "contentProperty": "--ymcc-content-9a2d2d20985bf382"
+      "sha256": "493030a45be0b1528ad82998417ab3580b46b99d901cfdb6700481344e56cf27",
+      "bytes": 301,
+      "contentProperty": "--ymcc-content-ab26e89aab84f00d"
     },
     {
       "path": "Mini Carousel/five.css",
-      "sha256": "c5e4a1b9829ea796b30ca942f2f5a58ff8562538e637dd0fa4cdfdf092c6a128",
-      "bytes": 280,
-      "contentProperty": "--ymcc-content-e6d9abd345b8dc33"
+      "sha256": "d22a7dc1e8e022499ac990c605e0461be502c5f2284f2221172f28f75e373135",
+      "bytes": 299,
+      "contentProperty": "--ymcc-content-3cecebd3e657e43c"
     },
     {
       "path": "Mini Carousel/nine.css",
-      "sha256": "042176bc93129f93e582fb2ad8bc1710f860edb6e2127718fc23db4397114950",
-      "bytes": 282,
-      "contentProperty": "--ymcc-content-f0c72837779812e5"
+      "sha256": "36149b51daebff044e7145b24d796c786943d9cfc7cc72df42126cbcc32d0894",
+      "bytes": 301,
+      "contentProperty": "--ymcc-content-d6fefc8eda8906dd"
     },
     {
       "path": "Mini Carousel/seven.css",
-      "sha256": "145f2f7f3d55398951d67eebddd111c2e63a6a173ba4870fb7698205b27d64c1",
-      "bytes": 282,
-      "contentProperty": "--ymcc-content-f01756e2e78c67e2"
+      "sha256": "569f73ef6fb21b5c506b3604514f9726ccd2a9f1e71cec5c8ec04377cb3ece94",
+      "bytes": 301,
+      "contentProperty": "--ymcc-content-359f551f034f6e1c"
     },
     {
       "path": "Mini Carousel/shared.css",
-      "sha256": "41ceed6d8448503d2066dd3f3ae25427af0a6ae826757c8ee0c1fbe1ba24ac5b",
-      "bytes": 507,
-      "contentProperty": "--ymcc-content-1caac2267e91781c"
+      "sha256": "89425bda9774f2693fa75448f3ebef831867388d03a690f4308c02f32a19794f",
+      "bytes": 526,
+      "contentProperty": "--ymcc-content-fe25dd6df59b797b"
     },
     {
       "path": "Mini Carousel/six.css",
-      "sha256": "9869ebe18e5dcb8fb1805e502a24d3562fac0e280bd5a30e1537b75b2b3cb0e7",
-      "bytes": 282,
-      "contentProperty": "--ymcc-content-e0e319c32b85380d"
+      "sha256": "fc7b578d39c928b41d4549c0ecc43afd2e14588bbb4807541288de5e0d503903",
+      "bytes": 301,
+      "contentProperty": "--ymcc-content-44301b1898305a78"
     },
     {
       "path": "Mini Carousel/theme.json",
@@ -234,63 +234,63 @@
     },
     {
       "path": "NEX-85 Keyboard/focus/blue.css",
-      "sha256": "412a92807c99985d8f27b14f7da87340b9c1ad708d137500557391c7f808daca",
-      "bytes": 493,
-      "contentProperty": "--ymcc-content-5992afce3abef646"
+      "sha256": "51c9d962b55c462ceb6516fa12714b71766380fcee6c9709112445dc0976fc05",
+      "bytes": 569,
+      "contentProperty": "--ymcc-content-85b4d9918caa2cc0"
     },
     {
       "path": "NEX-85 Keyboard/focus/default.css",
-      "sha256": "fe03437f93075ad4112687e158a6d86a2c7bd9d7a4b100ced45b8175a06623f2",
-      "bytes": 493,
-      "contentProperty": "--ymcc-content-cca74ba56056e1a1"
+      "sha256": "f61d051eb10bc222abbff1cf1258fc93190492b635047301dd39b18760afb9a9",
+      "bytes": 569,
+      "contentProperty": "--ymcc-content-90f396696a4ea6ac"
     },
     {
       "path": "NEX-85 Keyboard/focus/green.css",
-      "sha256": "d07b73a0832521716dab4ccdab158447400f7f5a4fbd6beaa2e9e423ea7b914c",
-      "bytes": 493,
-      "contentProperty": "--ymcc-content-a4d89b2ad877d2fb"
+      "sha256": "f55ed0bbc5b6ab93eb60c69362acebeb41b55d996be567c36caa494ee746a63c",
+      "bytes": 569,
+      "contentProperty": "--ymcc-content-1454736d28a77f36"
     },
     {
       "path": "NEX-85 Keyboard/focus/purple.css",
-      "sha256": "85f2439cf6da0f2b6356eeb3173539d0f98a88c0db9402e2bb82e2d66cd93466",
-      "bytes": 493,
-      "contentProperty": "--ymcc-content-398eeda46728459a"
+      "sha256": "1100381fccdccf5e7b08c45495b0626a2cd976104b82b74ad14372fd1314c553",
+      "bytes": 569,
+      "contentProperty": "--ymcc-content-30b10f80bdb7d635"
     },
     {
       "path": "NEX-85 Keyboard/focus/red.css",
-      "sha256": "54b561b41c7be56a474a4355b91773b7d5f8709dd005fe118a4ff6f243b32024",
-      "bytes": 493,
-      "contentProperty": "--ymcc-content-8d0d62970e1ebdb4"
+      "sha256": "94cdede08a193f2c934881bf44c380cc33312b20e24495058f2cb015f22b1e51",
+      "bytes": 569,
+      "contentProperty": "--ymcc-content-07764f5b34174c0c"
     },
     {
       "path": "NEX-85 Keyboard/focus/teal.css",
-      "sha256": "91802d33387e3815eaee0761eddc571ed843d0657500560ada14b4454f790a2b",
-      "bytes": 493,
-      "contentProperty": "--ymcc-content-a908b4a63c2d30de"
+      "sha256": "55e556e2a7f2481972e1c13ee26401e46e10f5f8cccf8b7d45d9c1f774bd7c75",
+      "bytes": 569,
+      "contentProperty": "--ymcc-content-f97cafb08c5f96c5"
     },
     {
       "path": "NEX-85 Keyboard/focus/yellow.css",
-      "sha256": "4249bdb9026a93a44559743212b7529e2470030f53f322f361b0efffd5cecf94",
-      "bytes": 493,
-      "contentProperty": "--ymcc-content-5164d2c4d4d1863b"
+      "sha256": "f81f144cad8ec6d46e27c452e44d0edc5ea82cf3158b01f5d8c412bd9cd638f9",
+      "bytes": 569,
+      "contentProperty": "--ymcc-content-a3778c4dd589593c"
     },
     {
       "path": "NEX-85 Keyboard/mode/dark.css",
-      "sha256": "e21242388d753089c737501b38503a56c74f0a313c23d719a582ea87a240648c",
-      "bytes": 3394,
-      "contentProperty": "--ymcc-content-e75a07f1f4c73e3f"
+      "sha256": "36c7c7029b60ff9f0ca97368ddb365b5efa1aa7d5a2c761f6db50e43b92aba1e",
+      "bytes": 4135,
+      "contentProperty": "--ymcc-content-86dfc51c09657f35"
     },
     {
       "path": "NEX-85 Keyboard/mode/light.css",
-      "sha256": "7e685989693519c4bd9ba1578bc54e2db26011fc53e12ab2727bd17077d69c03",
-      "bytes": 3394,
-      "contentProperty": "--ymcc-content-62078046ab6e82ab"
+      "sha256": "2ae60bd88cb7777d7dad11b3f12a6d48b66402d3b9b52657fba24dbc33e2bd00",
+      "bytes": 4135,
+      "contentProperty": "--ymcc-content-db0118b35a0400d4"
     },
     {
       "path": "NEX-85 Keyboard/shared.css",
-      "sha256": "d9a50d607e619a3e740f86913e6b5d4952d74210af9dd9ff5bc1eb0bf9133024",
-      "bytes": 2233,
-      "contentProperty": "--ymcc-content-ff6f71d896bba082"
+      "sha256": "ffd08f026fdf91711092d78a1b0bbb5fc8844e9b84017f332dca0f26c9cca359",
+      "bytes": 2462,
+      "contentProperty": "--ymcc-content-b72e331cefeb0d8f"
     },
     {
       "path": "NEX-85 Keyboard/theme.json",
@@ -304,9 +304,9 @@
     },
     {
       "path": "Round/hide-outline.css",
-      "sha256": "5d849be86d8bd99c47d18a540c17fc8389908d6cff6bd89c5ea087c94a8a58b0",
-      "bytes": 380,
-      "contentProperty": "--ymcc-content-dfae17a5b51279d1"
+      "sha256": "730097c765f5d76b549796fe8ac01fa2cc28db0f1007ba80b32b85fc2040f326",
+      "bytes": 400,
+      "contentProperty": "--ymcc-content-a177a769fa152c1f"
     },
     {
       "path": "Round/intensity/10px.css",
@@ -351,15 +351,15 @@
     },
     {
       "path": "Round/round-outline.css",
-      "sha256": "2b1add1190f6997429f540fdee2ed9af2a1a6a5d649ade0296664418b076d526",
-      "bytes": 3130,
-      "contentProperty": "--ymcc-content-9b7cf28bbbc5e67d"
+      "sha256": "51c7a05cc1a65775dee2ce4be61b35b36ce27f44d1448a0493e0d829cd2e6e3b",
+      "bytes": 3418,
+      "contentProperty": "--ymcc-content-42823c45bea5e002"
     },
     {
       "path": "Round/shared.css",
-      "sha256": "de2e6c4f6b1399ccc84054daed683425d6034968652af217055efa0b679008ee",
-      "bytes": 15085,
-      "contentProperty": "--ymcc-content-cb3b4b8dab818b30"
+      "sha256": "a5173502a87b9d96d101757fb55b7bd3f7c06945e28521aecd132b66530bf5d5",
+      "bytes": 16738,
+      "contentProperty": "--ymcc-content-b2197faa6986a2fd"
     },
     {
       "path": "Round/theme.json",
@@ -378,9 +378,9 @@
     },
     {
       "path": "YMCC Game Details/shared.css",
-      "sha256": "d7a9027e5b18e7c714c348bce1889779c360133238c188bbf397fb1d43a86ecb",
-      "bytes": 2325,
-      "contentProperty": "--ymcc-content-1600ea7e89521bab"
+      "sha256": "46f2d50cd5ee0250d32f198b2904f0b72f1d6965f957d6ad30c26a176808c243",
+      "bytes": 2591,
+      "contentProperty": "--ymcc-content-96be8c724831e952"
     }
   ],
   "renderContentProtocol": 1

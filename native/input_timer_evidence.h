@@ -34,7 +34,7 @@ struct alignas(8) Summary {
     bool ownerBindingKnown, callbacksDrainedProven, busCountProven, steamConsumptionProven;
     U64 ordinal, ownerBegins, createResults, killResults;
     U64 entered, exited, matchedLeaves, unmatchedLeaves;
-    U64 busCalled, busySkip, stopReturn, exceptionOrUnknown;
+    U64 busCalled, busySkip, stopReturn, coalesced, exceptionOrUnknown;
     // Accepted entries minus matched accepted leaves, NOT a drain/quiescence proof.
     // Lost leaves remain unresolved. maxInFlight has the same accounting scope.
     U64 inFlight, maxInFlight, clockRollbacks;
@@ -51,7 +51,7 @@ struct alignas(8) Owner {
 struct alignas(8) Group {
     unsigned timerId;
     U64 eventHandle, entered, exited, matchedLeaves, unmatchedLeaves;
-    U64 busCalled, busySkip, stopReturn, exceptionOrUnknown, inFlight, maxInFlight;
+    U64 busCalled, busySkip, stopReturn, coalesced, exceptionOrUnknown, inFlight, maxInFlight;
 };
 struct alignas(8) Trace {
     U64 ordinal, entryOrdinal, nowMs, entryMs, eventHandle, powerGeneration;
@@ -218,10 +218,11 @@ class Recorder {
             a.powerGeneration == b.powerGeneration && a.timerId == b.timerId && a.threadId == b.threadId &&
             a.stopObserved == b.stopObserved && a.recorder == b.recorder;
     }
-    static void outcome(unsigned value, U64& bus, U64& busy, U64& stop, U64& unknown) noexcept {
+    static void outcome(unsigned value, U64& bus, U64& busy, U64& stop, U64& coalesced, U64& unknown) noexcept {
         if (value == 1) ++bus;
         else if (value == 2) ++busy;
         else if (value == 3) ++stop;
+        else if (value == 5) ++coalesced;
         else ++unknown;
     }
 public:
@@ -284,12 +285,12 @@ public:
         if (matched) { ++data_.summary.matchedLeaves; --data_.summary.inFlight; }
         else ++data_.summary.unmatchedLeaves;
         outcome(value, data_.summary.busCalled, data_.summary.busySkip,
-            data_.summary.stopReturn, data_.summary.exceptionOrUnknown);
+            data_.summary.stopReturn, data_.summary.coalesced, data_.summary.exceptionOrUnknown);
         if (Group* group = groupSlot(token.timerId, token.eventHandle, false)) {
             ++group->exited;
             if (matched) { ++group->matchedLeaves; --group->inFlight; }
             else ++group->unmatchedLeaves;
-            outcome(value, group->busCalled, group->busySkip, group->stopReturn, group->exceptionOrUnknown);
+            outcome(value, group->busCalled, group->busySkip, group->stopReturn, group->coalesced, group->exceptionOrUnknown);
         }
         Trace row{};
         row.ordinal = ++data_.summary.ordinal; row.entryOrdinal = token.ordinal; row.type = TraceKind::exit;
@@ -343,7 +344,7 @@ inline nlohmann::json snapshotJson(const Snapshot& snapshot) {
     j["accountingComplete"] = s.accountingComplete; j["inFlightKnown"] = s.inFlightKnown;
     j["counts"] = {{"ordinal",s.ordinal},{"ownerBegins",s.ownerBegins},{"createResults",s.createResults},{"killResults",s.killResults},
         {"entered",s.entered},{"exited",s.exited},{"matchedLeaves",s.matchedLeaves},{"unmatchedLeaves",s.unmatchedLeaves},
-        {"busCalled",s.busCalled},{"busySkip",s.busySkip},{"stopReturn",s.stopReturn},{"exceptionOrUnknown",s.exceptionOrUnknown},
+        {"busCalled",s.busCalled},{"busySkip",s.busySkip},{"stopReturn",s.stopReturn},{"coalesced",s.coalesced},{"exceptionOrUnknown",s.exceptionOrUnknown},
         {"inFlight",s.inFlight},{"maxInFlight",s.maxInFlight},{"clockRollbacks",s.clockRollbacks},
         {"activeCount",s.activeCount},{"ownerCount",s.ownerCount},{"groupCount",s.groupCount},
         {"ownerCapacityDrop",s.ownerCapacityDrop},{"groupCapacityDrop",s.groupCapacityDrop},{"activeCapacityDrop",s.activeCapacityDrop},
@@ -361,7 +362,7 @@ inline nlohmann::json snapshotJson(const Snapshot& snapshot) {
     for (unsigned i=0; i<s.groupCount; ++i) { const auto& g=snapshot.groups[i];
         j["groups"].push_back({{"timerId",g.timerId},{"eventHandle",g.eventHandle},{"entered",g.entered},{"exited",g.exited},
             {"matchedLeaves",g.matchedLeaves},{"unmatchedLeaves",g.unmatchedLeaves},{"busCalled",g.busCalled},
-            {"busySkip",g.busySkip},{"stopReturn",g.stopReturn},{"exceptionOrUnknown",g.exceptionOrUnknown},
+            {"busySkip",g.busySkip},{"stopReturn",g.stopReturn},{"coalesced",g.coalesced},{"exceptionOrUnknown",g.exceptionOrUnknown},
             {"inFlight",g.inFlight},{"maxInFlight",g.maxInFlight},{"inFlightKnown",s.inFlightKnown}});
     }
     auto traceJson = [](const Trace& t) -> Json {

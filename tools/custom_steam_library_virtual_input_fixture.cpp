@@ -14,6 +14,8 @@
 #include <vector>
 #include "json.hpp"
 #include "dsu_frame.h"
+#include "touch_haptic_dispatch.h"
+#include "presentation_power_scope.h"
 #include "sleep_power_observation.h"
 #include "controller_persona.h"
 #include "gamepad_ui_gate_evidence.h"
@@ -69,7 +71,20 @@ static BOOL fixtureIsVisible(HWND window) { return fixtureIsWindow(window) && fi
 static BOOL fixtureIsIconic(HWND window) { return fixtureIsWindow(window) && fixture(window)->iconic; }
 static HWND fixtureForeground() { ++foregroundReads; return foregroundWindow; }
 static HWND fixtureAncestor(HWND window, UINT) { return window ? fixture(window)->root : nullptr; }
+static unsigned classNameReads = 0;
+static bool classAtomUnavailable = false, classAtomCollision = false;
+static UINT fixtureClassNameId(const wchar_t* name) {
+    if (_wcsicmp(name,L"QQ")==0) return 0xC310;
+    return _wcsicmp(name,L"YeManSteamLibraryWorkspace")==0 ? 0xC311 : 0xC312;
+}
+static ULONG_PTR fixtureClassAtom(HWND window, int index) {
+    if(index!=GCW_ATOM || !fixtureIsWindow(window))return 0;
+    if(window==mainHandle)return 0xC310;
+    if(classAtomUnavailable || !fixture(window)->windowClass)return 0;
+    return classAtomCollision ? 0xC311 : fixtureClassNameId(fixture(window)->windowClass);
+}
 static int fixtureClassName(HWND window, wchar_t* name, int size) {
+    ++classNameReads;
     if (!fixtureIsWindow(window) || !fixture(window)->windowClass) return 0;
     const auto text = fixture(window)->windowClass;
     const int count = (std::min)(static_cast<int>(std::wcslen(text)), size - 1);
@@ -147,6 +162,9 @@ static int fixtureNameEnum(HWND,PROPENUMPROCEXW,LPARAM){return -1;}
 #define IsWindowVisible fixtureIsVisible
 #define IsIconic fixtureIsIconic
 #define GetForegroundWindow fixtureForeground
+#define RegisterWindowMessageW fixtureClassNameId
+#undef GetClassLongPtrW
+#define GetClassLongPtrW fixtureClassAtom
 #define GetClassNameW fixtureClassName
 #define GetAncestor fixtureAncestor
 #define FindWindowW fixtureFindWindow
@@ -225,7 +243,7 @@ static std::vector<std::string> childActions, parentActions;
 //__PRODUCTION_UI_SAMPLE__
 static void gamepadObserveUiGate(ymcc::logging::UiInputGate, WORD) noexcept {}
 static void gamepadEmitUiAction(const char* action, bool repeat = false, ULONGLONG heldMs = 0,
-                               const UiActionSharedHidSample& = {}) {
+                               const UiActionSharedHidSample& = {}, const ymcc::touchhaptic::SourceToken* = nullptr) {
     if (!gamepadUiInputEligible()) return;
     if (customSteamLibraryChildForeground()) {
         if (const auto semantic = customSteamLibrarySemanticAction(action)) childActions.push_back(semantic);
@@ -258,7 +276,9 @@ static bool fixtureDsuPublishForDemand(std::uint64_t ticket, ymcc::dsu::Frame&& 
 // Source metadata is a controlled seam in this focus-only regression. Actual
 // source retirement and producer admission run in dsu_motion_selftest.mjs.
 static uint64_t currentPowerGeneration(){return 1;}
-static ymcc::input::frameSubmission::Sample inputHostFrameSubmissionSample(const void*){return {};}
+struct FixtureReadBinding {};
+static FixtureReadBinding inputCapturePublishedReadBinding(const void*){return {};}
+static ymcc::input::frameSubmission::Sample inputHostFrameSubmissionSample(const void*,const FixtureReadBinding*){return {};}
 static ymcc::dsu::Admission inputCaptureDsuFrameCurrent(const ymcc::dsu::Frame& f,uint64_t) noexcept {return {f.live,f.live&&f.motionReady};}
 struct FixtureDsuSensor {std::atomic<uint64_t> activeBindingGeneration{1};};
 static const auto windowsMotionSensorOwner=std::make_shared<FixtureDsuSensor>();
@@ -344,6 +364,7 @@ static void reset() {
     processDenied = processQueryFailed = physicalRelease = false;
     g_webviewReady = directFocusAllowed = altFocusAllowed = altInsertionSucceeds = true;
     altInserted = false; foregroundAttempts = altAttempts = windowRestores = 0;
+    classNameReads=0;classAtomUnavailable=classAtomCollision=false;
     foregroundReads = findWindowCalls = windowPropertyReads = 0;duringImageQuery={}; processOpens = imageQueries = processCloses = 0;
     g_domainLogEnabled[1].store(false);
     fixtureController.moves = 0; g_ctrl = &fixtureController;
@@ -370,7 +391,7 @@ static void useChild() {
 }
 static void sample(WORD buttons, ULONGLONG now) {
     g_curPad.wButtons = buttons;
-    gamepadProcessUiInput(buttons, now, {}); g_prevW = buttons;
+    gamepadProcessUiInput(buttons, now, {0,0,fixturePublicPower()}); g_prevW = buttons;
 }
 static FocusFrameContent liveFrame() {
     FocusFrameContent frame; frame.buttons = XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X;
@@ -384,6 +405,7 @@ static FocusFrameContent liveFrame() {
 }
 int main(int argc,char** argv) {
 #ifdef YMCC_WINDOW_PROPERTY_NAMES
+    customSteamLibraryInitClassAtom(mainHandle);
     propertyNameHolder.owner=propertyNameHolder.parentPid=0;
     if(!g_customSteamLibraryPropertyNames.attach(propertyNameHolderHandle))throw std::runtime_error("test property-name holder not attached");
 #endif
@@ -566,9 +588,23 @@ int main(int argc,char** argv) {
         useChild();foregroundWindow=otherHandle;
         g_customSteamLibraryInputPhase.store(static_cast<int>(CustomSteamLibraryInputPhase::active));
         for(int i=0;i<2000;++i)check(!customSteamLibraryInputSuppressed(),"Unrelated class claimed input");
+        check(classNameReads==0,"Known unrelated class repeated name queries");
+        classAtomCollision=true;
+        check(!customSteamLibraryInputSuppressed()&&classNameReads==1,"Class atom alone bypassed the name check");
+        classAtomCollision=false;classAtomUnavailable=true;
+        check(!customSteamLibraryInputSuppressed()&&classNameReads==2,"Missing atom did not fall back to class name");
         check(windowPropertyReads==0&&findWindowCalls==0&&processOpens==0,"Unrelated class read live ownership");
         check(g_customSteamLibraryInputPhase.load()==static_cast<int>(CustomSteamLibraryInputPhase::disabled)&&
             g_customSteamLibraryInputDeadline.load()==0,"Unrelated class left stale input phase or deadline");
+    });
+    test("unverified-class-atoms-keep-name-and-owner-checks", [] {
+        useChild();
+        const auto before = g_customSteamLibraryClassAtom.exchange(0);
+        customSteamLibraryInitClassAtom(otherHandle);
+        const auto unverified = g_customSteamLibraryClassAtom.load();
+        const bool admitted = customSteamLibraryInputSuppressed();
+        g_customSteamLibraryClassAtom.store(before);
+        check(!unverified && admitted && classNameReads == 1,"Unverified class mapping skipped name or owner checks");
     });
     test("library-class-keeps-late-properties-and-class-query-fallback", [] {
         useChild();childWindow.windowClass=L"yemansteamlibraryworkspace";
@@ -578,6 +614,8 @@ int main(int argc,char** argv) {
         check(!customSteamLibraryInputSuppressed(),"Window without a parent claimed input");
         childWindow.parentPid=42;
         check(customSteamLibraryInputSuppressed(),"Late owner properties did not take effect");
+        classAtomUnavailable=true;
+        check(customSteamLibraryInputSuppressed(),"Missing class atom lost current owner");
         childWindow.windowClass=nullptr;
         check(customSteamLibraryInputSuppressed(),"Failed class lookup lost valid ownership");
         childWindow.owner=0;
@@ -657,36 +695,45 @@ int main(int argc,char** argv) {
         foregroundWindow = otherHandle;
         check(!customSteamLibraryInputSuppressed(), "Unrelated window unexpectedly owns input");
         const auto before = foregroundReads;
-        for (int i = 0; i != 32; ++i) gamepadProcessUiInput(0, fixtureTick + i * 50, {}, true);
+        for (int i = 0; i != 32; ++i) gamepadProcessUiInput(0, fixtureTick + i * 50, {0,0,fixturePublicPower()}, true);
         check(foregroundReads == before && parentActions.empty() && childActions.empty(), "Idle samples revisited ownership or emitted an action");
-        gamepadProcessUiInput(0, fixtureTick + 1600, {});
+        gamepadProcessUiInput(0, fixtureTick + 1600, {0,0,fixturePublicPower()});
         check(foregroundReads > before, "Ordinary admission must still query ownership without the settled proof");
     });
     test("settled-disconnected-ui-keeps-diagnostics", [] {
         foregroundWindow = otherHandle;
         g_domainLogEnabled[1].store(true);
         const auto before = foregroundReads;
-        gamepadProcessUiInput(0, fixtureTick, {}, true);
+        gamepadProcessUiInput(0, fixtureTick, {0,0,fixturePublicPower()}, true);
         check(foregroundReads > before, "Diagnostic sample skipped its real admission gate");
     });
-    test("settled-disconnected-ui-keeps-delayed-shoulder-and-release", [] {
+    test("power-change-retires-deferred-shoulder", [] {
+        sample(0, fixtureTick);
         g_uiShoulderPending = XINPUT_GAMEPAD_LEFT_SHOULDER;
         g_uiShoulderPendingTick = fixtureTick;
-        gamepadProcessUiInput(0, fixtureTick + GP_UI_SHOULDER_DECISION_MS, {}, true);
+        auto changed=fixturePublicPower();++changed.suspendSerial;
+        gamepadProcessUiInput(0, fixtureTick + GP_UI_SHOULDER_DECISION_MS, {0,0,changed}, true);
+        check(!g_uiShoulderPending && parentActions.empty(),"Retained a deferred action across suspend");
+    });
+    test("settled-disconnected-ui-keeps-delayed-shoulder-and-release", [] {
+        sample(0, fixtureTick);
+        g_uiShoulderPending = XINPUT_GAMEPAD_LEFT_SHOULDER;
+        g_uiShoulderPendingTick = fixtureTick;
+        gamepadProcessUiInput(0, fixtureTick + GP_UI_SHOULDER_DECISION_MS, {0,0,fixturePublicPower()}, true);
         check(g_uiShoulderPending == 0 && parentActions == std::vector<std::string>{"page-prev"}, "Lost the deferred shoulder action");
         g_uiStartPending = true;
         g_prevW = XINPUT_GAMEPAD_START;
-        gamepadProcessUiInput(0, fixtureTick + 100, {}, true);
+        gamepadProcessUiInput(0, fixtureTick + 100, {0,0,fixturePublicPower()}, true);
         check(!g_uiStartPending && parentActions == std::vector<std::string>{"page-prev", "debug"}, "Lost the pending release action");
     });
     test("settled-disconnected-ui-keeps-axis-and-trigger-recovery", [] {
         g_curPad.sThumbLX = GP_UI_THUMB_THRESHOLD;
         g_curPad.bLeftTrigger = XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
-        gamepadProcessUiInput(0, fixtureTick, {}, true);
+        gamepadProcessUiInput(0, fixtureTick, {0,0,fixturePublicPower()}, true);
         check(parentActions == std::vector<std::string>{"slider-decrease", "nav-right"}, "Discarded analog activity when no live source was reported");
         g_curPad = {};
         const auto before = foregroundReads;
-        gamepadProcessUiInput(0, fixtureTick + 50, {}, true);
+        gamepadProcessUiInput(0, fixtureTick + 50, {0,0,fixturePublicPower()}, true);
         check(foregroundReads > before && g_uiNavX == 0 && g_uiNavLastEmitTick == 0 &&
             g_uiSliderTriggerDirection == 0 && g_uiSliderTriggerLastEmitTick == 0, "Neutral transition failed to retire repeat state");
     });

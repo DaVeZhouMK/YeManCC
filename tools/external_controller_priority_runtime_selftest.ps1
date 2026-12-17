@@ -19,10 +19,15 @@ if (-not $jsonHeader) { throw 'Bundled json.hpp missing' }
 $inputs += $jsonHeader
 $hashes = @($inputs | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash })
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
-    if ($repo -match '^(?<workspace>.+)[\\/]Mainline[\\/]YeManCC-source[\\/]YeManCC$') {
-        $OutputRoot = Join-Path $Matches['workspace'] 'Testing\YMCC\Workspace'
-    } else {
-        $OutputRoot = [IO.Path]::GetTempPath()
+    # Standalone launches own one temporary build. Parent runners supply their own evidence root.
+    . (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+    Invoke-YmccControllerFixture -Kind 'runtime' -ToolsDirectory $PSScriptRoot -Options $PSBoundParameters
+    return
+}
+# The parent runner may use a source mirror and a separate private temp directory.
+foreach ($ownedPath in @($OutputRoot,$env:TEMP,$env:TMP)) {
+    if (!$ownedPath -or ![IO.Path]::GetFullPath($ownedPath).StartsWith('G:\YeManCC-Work\',[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'FIXTURE_STORAGE_OUTPUT_ESCAPE'
     }
 }
 $output = Join-Path ([IO.Path]::GetFullPath($OutputRoot)) ('standalone-' + [guid]::NewGuid().ToString('N'))

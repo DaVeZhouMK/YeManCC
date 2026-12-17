@@ -1,3 +1,9 @@
+static json requestUnifiedCalibration(){
+    const auto power=fixtureReadSharedPower();
+    return inputCaptureControllerCalibrationRequest(std::make_shared<const PowerPolicyWriteScope>(json{
+        {"powerScope",json::array({power.generation,power.suspendSerial,power.observedNotificationSequence})},
+        {"powerPublicationRevision",power.publicationRevision}}));
+}
 static void unifiedProviderProtocol() {
     const char* names[]={"LegionGoTablet","LegionGoTablet2","LegionGoSZ1","LegionGoSZ2"};
     for(unsigned n=0;n<4;++n){
@@ -76,14 +82,14 @@ static void unifiedColdCalibration() {
         reset(800+model);g_machineIdentity.deviceClass=std::string("HandheldCompanion.Devices.")+models[model];
         if(model>=2){g_hidHidePhysicalIdentity.vendorId=0x1A86;g_hidHidePhysicalIdentity.productId=0xE310;}
         const auto originalEpoch=epoch();const auto requested=clockMs;
-        const auto ack=inputCaptureControllerCalibrationRequest();CHECK(ack.value("ok",false));
+        const auto ack=requestUnifiedCalibration();CHECK(ack.value("ok",false));
         if(!ack.value("ok",false))continue;
         const auto id=ack.value("requestId",uint64_t(0));CHECK(id!=0);CHECK(ack.value("initializingSource",false));CHECK(ack.at("pollWindowMs")==8500);
         CHECK(g_controllerCalibrationRequest&&g_controllerCalibrationRequest->awaitingSource);CHECK(g_controllerCalibrationHasRequest.load());
         const auto selected=inputCaptureControllerCalibrationSelectedKey();CHECK(selected.has_value());
         if(selected)CHECK(inputCaptureControllerCalibrationIntentCurrent(*selected,clockMs));
         CHECK(inputCaptureControllerCalibrationStatus().at("status")=="calibrating");
-        CHECK(!inputCaptureControllerCalibrationRequest().value("ok",true));CHECK(g_controllerCalibrationRequest&&g_controllerCalibrationRequest->id==id);
+        CHECK(!requestUnifiedCalibration().value("ok",true));CHECK(g_controllerCalibrationRequest&&g_controllerCalibrationRequest->id==id);
         clockMs=requested+3400;
         CHECK(!inputCaptureLegionMotion(std::nullopt,{},static_cast<double>(clockMs)/1000.0));
         CHECK(g_controllerCalibrationHasRequest.load());CHECK(epoch()==originalEpoch);CHECK(createCalls==0&&processCalls==0);
@@ -100,7 +106,7 @@ static void unifiedColdCalibration() {
         }CHECK(saved);
         // A second explicit cold request must not survive its source-wait bound.
         inputCaptureLegionMotionSessionRevoke();g_legionMotion.revoke();++clockMs;
-        const auto timeout=inputCaptureControllerCalibrationRequest();CHECK(timeout.value("ok",false));
+        const auto timeout=requestUnifiedCalibration();CHECK(timeout.value("ok",false));
         if(timeout.value("ok",false)){
             const auto before=clockMs;clockMs=before+3500;
             CHECK(!inputCaptureControllerCalibrationWaitingForSource(clockMs));
@@ -108,11 +114,11 @@ static void unifiedColdCalibration() {
             CHECK(!g_controllerCalibrationHasRequest.load());CHECK(!g_controllerCalibrationRequest);
         }
         // A source switch ends the old request; it cannot authorize the new unit.
-        ++clockMs;const auto oldSource=inputCaptureControllerCalibrationRequest();CHECK(oldSource.value("ok",false));
+        ++clockMs;const auto oldSource=requestUnifiedCalibration();CHECK(oldSource.value("ok",false));
         selectPhysical(physical("USB\\COLD-REPLACEMENT"));
         CHECK(!inputCaptureControllerCalibrationWaitingForSource(clockMs));
         (void)inputCaptureLegionMotion(std::nullopt,{},static_cast<double>(clockMs)/1000.0);CHECK(!g_controllerCalibrationHasRequest.load());
-        g_inputCaptureReady=false;CHECK(!inputCaptureControllerCalibrationRequest().value("ok",true));
+        g_inputCaptureReady=false;CHECK(!requestUnifiedCalibration().value("ok",true));
         CHECK(!g_controllerCalibrationHasRequest.load());g_inputCaptureReady=true;
     }
 }

@@ -7,23 +7,39 @@ import { spawnSync } from 'node:child_process';
 
 const root = process.cwd().replaceAll('\\', '/');
 const sourceRoot = path.resolve(process.env.YMCC_SNAPSHOT_ENVELOPE_SOURCE || root).replaceAll('\\', '/');
-const out = path.resolve(process.env.YMCC_SNAPSHOT_ENVELOPE_OUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/snapshot-envelope-direct-selftest').replaceAll('\\', '/');
+import {withHwinfoFixtureOutput,resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+import {bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
+import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+await withHwinfoFixtureOutput(process.env.YMCC_SNAPSHOT_ENVELOPE_OUT,'snapshot-envelope',(out)=>{
+ if(fs.readdirSync(out).length||/[%"\r\n]/.test(out))throw Error('Fresh ordinary fixture output required');
+ const env=bootFixtureChildEnvironment(out);
 const baseline = path.resolve(process.env.YMCC_SNAPSHOT_ENVELOPE_BEFORE || root + '/tools/fixtures/monitor_snapshot_envelope_before_20261017.inc');
-fs.mkdirSync(out, { recursive: true });
-const main = fs.readFileSync(sourceRoot + '/native/main.cpp', 'utf8');
+
+const main = fs.readFileSync(resolveHwinfoInput(sourceRoot + '/native/main.cpp'), 'utf8');
 function extract(begin, end) {
     const a = main.indexOf(begin), b = main.indexOf(end, a);
     assert(a >= 0 && b > a, begin);
     return main.slice(a, b);
 }
-const before = fs.readFileSync(baseline, 'utf8');
+const before = fs.readFileSync(resolveHwinfoInput(baseline), 'utf8');
 const after = extract('static json monitorSnapshotServeFn(', 'static bool nativeMonitorOutputsExist();');
 const state = extract('struct MonitorSnapshotState {', '\n};') + '\n};';
-const pulse = extract('static void monitorHudPulseTick()', 'static ymcc::desktophud::Carrier g_desktopMonitorHud;');
+const pulse = extract('static void monitorHudPulseRetire(', '#include "radial_touch_hold.h"');
+assert(pulse.includes('static bool monitorHudPulseCurrent()')&&pulse.includes('static void monitorHudPulseTick()'));
+const legacyCompact = `
+static json monitorSnapshotServeFn(bool compactIdle){
+    auto result=monitorSnapshotServeFn();
+    if(compactIdle&&!g_nativeMonitorTop&&!g_nativeMonitorFps&&!g_monitorSnapshot.valid){
+        result.erase("topActive");result.erase("fpsActive");result.erase("hwDown");
+    }
+    return result;
+}`;
 const declarations = `
 static std::mutex g_monitorSnapshotMx, g_nativeMonitorMx;
 static MonitorSnapshotState g_monitorSnapshot;
 static bool g_nativeMonitorTop = false, g_nativeMonitorFps = false;
+static bool g_nativeMonitorFileSystem=true,g_nativeMonitorFileSystemExplicit=false;
+static std::shared_ptr<const PowerPolicyWriteScope> g_monitorHudPulsePower;
 static std::atomic<unsigned long long> g_monitorRelayEpoch{0}, g_monitorSnapshotServes{0}, g_monitorSnapshotOversizeDrops{0};
 static unsigned long long session = 1;
 static unsigned long long nativeMonitorSessionId() { return session; }
@@ -46,6 +62,17 @@ const code = String.raw`
 #include <limits>
 #include <mutex>
 #include <new>
+#include <memory>
+#include <utility>
+#include "${sourceRoot}/native/sleep_power_state.h"
+struct PowerPolicyWriteScope {bool ready=true;bool current()const{return ready;}};
+static int remainingChecks=-1;
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&){
+    if(remainingChecks<0)return true;
+    if(!remainingChecks)return false;
+    --remainingChecks;
+    return true;
+}
 #include <random>
 #include <string>
 #include <string_view>
@@ -74,12 +101,12 @@ static UINT_PTR fakeSetTimer(HWND, UINT_PTR id, UINT interval, TIMERPROC) { if (
 static void ipc_emit(const char* name, const json& event) { if (effects) { effects->eventName = name; effects->event = event; } sink += unsigned(event.size()); }
 // The transport itself is covered by monitor_pulse_transport_selftest; this
 // fixture captures only event values and cadence for the unchanged pulse logic.
-static void ipc_emit_monitor_hud_pulse(json event) { ipc_emit("monitor.hudPulse", event); }
+template<class Check>static void ipc_emit_monitor_hud_pulse(json event,Check current) { if(current())ipc_emit("monitor.hudPulse", event); }
 #define GetTickCount64() fakeTick
 #define KillTimer fakeKillTimer
 #define SetTimer fakeSetTimer
 ${state}
-${side('before', before)}
+${side('before', before+legacyCompact)}
 ${side('after', after)}
 #undef GetTickCount64
 #undef KillTimer
@@ -152,6 +179,7 @@ static void compareServe(const MonitorSnapshotState& s, bool top, bool fps, unsi
     ++serveComparisons;
 }
 static json capturePulse(bool current, bool fast, ULONGLONG deadline, const std::string& nonce, UINT interval) {
+    before::g_monitorHudPulsePower=after::g_monitorHudPulsePower=std::make_shared<PowerPolicyWriteScope>();
     Effects capture; effects = &capture;
     json result;
     if (current) {
@@ -175,13 +203,12 @@ static void comparePulse(const MonitorSnapshotState& s, bool top, bool fps, bool
     check(sameCache(s, before::g_monitorSnapshot) && sameCache(s, after::g_monitorSnapshot), "pulse never moves or rewrites shared cache");
     const bool alive = !nonce.empty() && fakeTick < deadline;
     check(before::g_monitorSnapshotServes == countA + (alive ? 1 : 0) && after::g_monitorSnapshotServes == countB + (alive ? 1 : 0), "expired lease does not serve a snapshot");
-    if (!alive) {
-        check(b["kill"] == 1 && b["set"] == 0 && b["nonce"] == "" && b["fast"] == false && b["event"].is_null(), "lease expiry silently disables pulse and fast request");
-    } else {
-        const bool curve = s.valid && s.fpsText.size() <= 16384 && s.fpsText.find("\"frameTimeSource\":\"rtss-current-frame\"") != std::string::npos;
-        const bool fresh = fast && curve && fps && s.collectedAt > 0 && s.collectedAt <= nowMs && nowMs - s.collectedAt < 6000;
-        const UINT expected = fresh ? 200 : 1000;
-        check(b["kill"] == 0 && b["interval"] == expected && b["set"] == (interval == expected ? 0 : 1), "200 ms/1000 ms cadence and timer rearming remain exact");
+    check(b["set"]==0 && b["interval"]==interval && b["fast"]==fast,"pulse must not change timer cadence");
+    if(nonce.empty()){
+        check(b["kill"]==0&&b["event"].is_null(),"absent nonce is inert");
+    }else if(!alive){
+        check(b["kill"]==1&&b["nonce"]==""&&b["event"]["expired"]==true&&b["event"]["nonce"]==nonce&&b["event"]["snapshot"].is_null(),"expired lease withdraws its previous snapshot");
+    }else{
         check(b["nonce"] == nonce && b["fast"] == fast && b["eventName"] == "monitor.hudPulse" && b["event"]["nonce"] == nonce, "live event retains the current lease owner");
         if (s.valid) check(b["event"]["snapshot"]["collectedAt"] == s.collectedAt, "pulse cannot renew an old producer timestamp");
     }
@@ -196,6 +223,36 @@ template<class F> static json measure(F fn) {
 }
 int main(int argc, char** argv) {
     check(argc == 2 || argc == 3, "output path and optional replay supplied");
+    // Reject both an already invalid scope and a loss during serialization.
+    for(int permitted : {0,1}){
+        const auto saved=seed();
+        install(saved,true,true);
+        remainingChecks=permitted;
+        const auto stale=after::monitorSnapshotServeFn();
+        check(!stale.at("available").get<bool>() && stale.at("hwDown").get<bool>(),"revoked snapshot unavailable");
+        for(auto field : {"collectedAt","heartbeatAt","hwinfoOkAt","snapshotOversize","top","fps"})
+            check(!stale.contains(field),"revoked snapshot leaked data");
+        check(sameCache(saved,after::g_monitorSnapshot),"revocation preserves cached source");
+        remainingChecks=-1;
+    }
+    for(bool top : {false,true})for(bool requested : {false,true}){
+        install(seed(),top,true);
+        after::g_nativeMonitorFileSystemExplicit=true;
+        after::g_nativeMonitorFileSystem=requested;
+        check(after::monitorSnapshotServeFn().at("fileSystemActive")==bool(top&&requested),"filesystem requires top mode");
+        after::g_nativeMonitorFileSystemExplicit=false;
+    }
+    {
+        after::g_monitorHudPulsePower=std::make_shared<PowerPolicyWriteScope>(PowerPolicyWriteScope{false});
+        after::g_monitorHudPulseNonce="retired";
+        after::g_monitorHudPulseDeadline=fakeTick+1;
+        auto prior=after::g_monitorSnapshotServes.load();
+        Effects capture;effects=&capture;
+        after::monitorHudPulseTick();effects=nullptr;
+        check(capture.kill==1 && !capture.set && capture.event.is_null() &&
+              after::g_monitorHudPulseNonce.empty() && after::g_monitorSnapshotServes==prior,
+              "revoked lease does not emit or read the cache");
+    }
     std::vector<MonitorSnapshotState> packetCases;
     const std::array<std::size_t, 10> lengths{0, 1, 15, 16, 1024, 8192, 8193, 16383, 16384, 16385};
     for (bool valid : {false, true}) for (auto top : lengths) for (auto fps : lengths) {
@@ -255,6 +312,7 @@ int main(int argc, char** argv) {
         install(s, true, true);
         const auto serveA = measure([] { auto response = before::monitorSnapshotServeFn(); sink += unsigned(response.size()); });
         const auto serveB = measure([] { auto response = after::monitorSnapshotServeFn(); sink += unsigned(response.size()); });
+        before::g_monitorHudPulsePower=after::g_monitorHudPulsePower=std::make_shared<PowerPolicyWriteScope>();
         before::g_monitorHudPulseNonce = after::g_monitorHudPulseNonce = "snapshot-envelope-lease";
         before::g_monitorHudPulseDeadline = after::g_monitorHudPulseDeadline = 12000;
         before::g_monitorHudPulseInterval = after::g_monitorHudPulseInterval = 200;
@@ -267,24 +325,25 @@ int main(int argc, char** argv) {
         work.push_back({{"case", kind}, {"serve", {{"before", serveA}, {"after", serveB}}}, {"pulse", {{"before", pulseA}, {"after", pulseB}}}});
     }
     json result = {{"ok", true}, {"assertions", assertions}, {"serveComparisons", serveComparisons}, {"pulseComparisons", pulseComparisons}, {"replay", replay}, {"operations", work},
-        {"scope", "Actual complete before/current snapshot serve and actual current native HUD pulse with inert lease/clock/timer/event hooks. Exact output bytes, ownership, caps, counters and cadence. Allocation work includes temporary/result destruction; no hardware APIs, IPC serialization/transport cost, process CPU percentage or timing benchmark."}};
+        {"scope", "Original direct serve and current snapshot serve. Historical pulse input uses a compact idle projection. Current pulse, simulated power and inert clock, timer and event hooks. Allocation work includes temporary/result destruction; no hardware APIs, IPC serialization/transport cost, process CPU percentage or timing benchmark."}};
     std::ofstream(argv[1]) << result.dump(2);
     std::cout << result.dump(2) << '\n';
 }
 `;
 fs.writeFileSync(out + '/snapshot-envelope.cpp', code);
+if(/[%\x22\r\n]/.test(process.env.YMCC_SNAPSHOT_ENVELOPE_REPLAY||''))throw Error('Invalid replay path');
 const batch = out + '/compile-run.bat';
 fs.writeFileSync(batch, [
     '@echo off',
-    'call "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat" >nul',
+    calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat'),
     'if errorlevel 1 exit /b %ERRORLEVEL%',
     `cl /nologo /std:c++20 /utf-8 /EHsc /W4 /MT /O2 "${out}/snapshot-envelope.cpp" /Fo"${out}/snapshot-envelope.obj" /Fe"${out}/snapshot-envelope.exe"`,
     'if errorlevel 1 exit /b %ERRORLEVEL%',
-    `"${out}/snapshot-envelope.exe" "${out}/RESULT.json"${process.env.YMCC_SNAPSHOT_ENVELOPE_REPLAY ? ' "' + path.resolve(process.env.YMCC_SNAPSHOT_ENVELOPE_REPLAY).replaceAll('\\', '/') + '"' : ''}`,
+    `"${out}/snapshot-envelope.exe" "${out}/RESULT.json"${process.env.YMCC_SNAPSHOT_ENVELOPE_REPLAY ? ' "' + resolveHwinfoInput(process.env.YMCC_SNAPSHOT_ENVELOPE_REPLAY).replaceAll('\\', '/') + '"' : ''}`,
     'exit /b %ERRORLEVEL%', ''
 ].join('\r\n'));
 const run = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '""' + batch + '""'], {
-    windowsHide: true, windowsVerbatimArguments: true, encoding: 'utf8', timeout: 60000, maxBuffer: 4e6
+    cwd:out,env,windowsHide: true, windowsVerbatimArguments: true, encoding: 'utf8', timeout: 60000, maxBuffer: 4e6
 });
 fs.writeFileSync(out + '/COMPILE-RUN.log', (run.stdout || '') + (run.stderr || ''));
 assert.equal(run.status, 0, (run.stdout || '') + (run.stderr || ''));
@@ -297,3 +356,4 @@ fs.writeFileSync(out + '/SOURCE-PINS.json', JSON.stringify({
 const result = JSON.parse(fs.readFileSync(out + '/RESULT.json', 'utf8'));
 assert(result.ok);
 console.log(JSON.stringify({ ok: result.ok, assertions: result.assertions, serveComparisons: result.serveComparisons, pulseComparisons: result.pulseComparisons, replay: result.replay, operations: result.operations }, null, 2));
+});

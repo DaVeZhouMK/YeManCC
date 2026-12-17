@@ -191,6 +191,8 @@ export class MirrorClient {
   private verifiedRun: string | null = null;
   private visible = false;
   private snapshotDemandEpoch = 0;
+  // History for the existing unsubscribe diagnostic only. Never grants readiness.
+  private demandHadQamCommit = false;
   private readonly defaultVisibilityOwner = {};
   private readonly visibleOwners = new Set<object>();
   private readonly intentOwners = new Set<object>();
@@ -300,6 +302,9 @@ export class MirrorClient {
     const copy=structuredClone(state);
     if(source==='panel-mount')this.panelMounts.set(copy,state);
     return copy;
+  }
+  observeQamCommit(binding: Bootstrap, receipt: number | undefined): void {
+    if(this.snapshotWanted() && this.isCurrentQamReadyReceipt(binding,receipt))this.demandHadQamCommit=true;
   }
   isCurrentQamReadyReceipt(binding: Bootstrap, receipt: number | undefined): boolean {
     return receipt!==undefined && !this.disposed && this.socket?.readyState===1 &&
@@ -633,6 +638,8 @@ export class MirrorClient {
     const wanted=this.snapshotWanted();
     if(wanted===wasWanted)return;
     const demandEpoch=++this.snapshotDemandEpoch;
+    const hadCommit=this.demandHadQamCommit;
+    this.demandHadQamCommit=false;
     if(wanted){
       // A quiet passive socket has no deadline to notice a missed binding
       // event. Reconcile at demand start rather than stranding the opening.
@@ -645,7 +652,7 @@ export class MirrorClient {
       }
     }else if(!this.passive){this.disconnect('侧栏已隐藏',undefined,undefined,'demand-ended');if(this.bootstrapWaiters.size)this.recoverConnection();}
     else {
-      this.pauseSnapshotDemand('demand-stop');
+      this.pauseSnapshotDemand('demand-stop',hadCommit);
       // Sending the pause may synchronously deliver a reopened panel's view.
       if(this.snapshotDemandEpoch===demandEpoch)this.publish({snapshot:null});
     }
@@ -764,6 +771,7 @@ export class MirrorClient {
     if(opening&&this.visibleOwners.delete(opening))this.visible=this.visibleOwners.size>0;
     this.operationError=null;this.endConnectionHealth();
     ++this.epoch;
+    this.demandHadQamCommit=false;
     this.clearRetry();
     if (this.connectDeadline !== null) { this.deps.cancel(this.connectDeadline.timer); this.connectDeadline = null; }
     this.clearSnapshotDeadline();this.clearWallpaperDeadline();
@@ -886,7 +894,7 @@ export class MirrorClient {
     this.disconnect('YMCC 状态响应超时；正在重新连接，不重放未确认操作',undefined,'snapshot-timeout','snapshot-deadline');
     this.recoverConnection();
   }
-  private pauseSnapshotDemand(requestSource:SnapshotRequestSource){
+  private pauseSnapshotDemand(requestSource:SnapshotRequestSource,hadCommit=false){
     this.clearSnapshotDeadline();
     const socket=this.socket;
     // CONNECTING has not sent demand. Let the open handler use current demand
@@ -899,7 +907,7 @@ export class MirrorClient {
     // newer hide. Check again at the actual send, including on the same socket.
     const stillHidden=()=>!this.disposed&&this.socket===socket&&this.epoch===epoch&&
       this.snapshotDemandEpoch===demand&&!this.snapshotWanted();
-    if(this.sendPassive({command:'snapshot',runId:this.binding.runId,subscribe:false,requestSource},stillHidden))return;
+    if(this.sendPassive({command:'snapshot',runId:this.binding.runId,subscribe:false,requestSource,...(hadCommit?{qamHadReadyCommit:true}:{})},stillHidden))return;
     // A missing or changed binding can reject the pause before sendPassive
     // reaches the socket. Retire only the still-hidden transport we observed.
     if(!stillHidden())return;

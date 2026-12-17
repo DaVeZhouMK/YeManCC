@@ -176,6 +176,29 @@ class FieldAudit(unittest.TestCase):
         for changes in (dict(pid=21), dict(writerProcessCreation100ns=str(BASE+1)), dict(powerGeneration=7)):
             self.assertEqual(edges(**changes), [])
 
+    def test_neptune_independent_of_slots_and_idle_is_not_a_wake(self):
+        report = dict(writerPid=20, writerProcessCreation100ns=str(BASE), generation=8,
+                      currentPowerGeneration=8, observations=[])
+        source = dict(event="virtual-ui-output", pid=20, writerProcessCreation100ns=str(BASE),
+                      powerGeneration=8, powerLifecycle="ready", inputSource="neptune-hid", sourceLive=True)
+        def read(**changes):
+            return self.run_audit(receipts=[("wake-recovery-current.json", report),
+                ("native-lifecycle.log", source | changes),
+                ("virtual-gamepad.log", dict(writerPid=20, writerProcessCreation100ns=str(BASE),
+                 generation=8, event="wake-truth-snapshot", connectedMask=0))])["currentControllerVisibilityDiagnostics"]
+        self.assertEqual(read()["xinputSnapshots"], {"empty": 1})
+        self.assertEqual(read()["neptuneUiSamples"], {"live": 1})
+        self.assertEqual(read(sourceLive=1)["neptuneUiSamples"], {"unknown": 1})
+        for changes in (dict(pid=21), dict(writerProcessCreation100ns=str(BASE+1)), dict(powerGeneration=7),
+                        dict(powerLifecycle="suspended"), dict(inputSource="xinput"), dict(event="ps5-ui-output")):
+            self.assertEqual(read(**changes)["neptuneUiSamples"], {})
+        report.update(generation=0, phase="idle")
+        result = read()
+        self.assertEqual(result["idleNeptuneUiSamples"], {"live": 1})
+        self.assertEqual(result["state"], "unavailable")
+        self.assertFalse(result["gameInputProven"])
+        self.assertNotIn("neptuneUiSamples", result)
+
     def test_controller_visibility_same_writer_generation(self):
         report = dict(writerPid=20, writerProcessCreation100ns=str(BASE), generation=8,
                       observations=[dict(controllerCount=0, inputControllers=[], controllerListValid=True),
@@ -379,6 +402,52 @@ class FieldAudit(unittest.TestCase):
             with self.subTest(rows=rows, receipt=receipt):
                 report = self.run_audit(*rows, operation=operation, receipts=receipt)
                 self.assertIsNone(report["staticWakeDelayAtExport"])
+
+    def test_override_journal_without_current_scan_cannot_claim_a_write_or_writer(self):
+        failure = dict(scope="global-software-snapshot", kind="software", phase="scan-observe",
+                       error="global-software-snapshot: override-name-evidence-ambiguous-or-mismatched",
+                       coverage="UNKNOWN", planned=768, visited=1, unvisited=767, affected=768,
+                       queryAttempts=1, writeFailuresClaimed=False, firstAffectedKey="private")
+        journal = dict(owner="ymcc.static-wake.v1", schema=1, enabled=True, scanInProgress=False,
+                       lastScanEpoch=1797485427, scanErrors=[failure])
+        def read(**changes):
+            return self.run_audit(receipts=[("journal-v1.json", journal | changes)])
+        result = read()
+        self.assertEqual(result["staticWakeScanDiagnostics"]["recorded"], 0)
+        summary = result["staticWakeOverrideJournal"]
+        self.assertEqual(summary["affected"], 768)
+        self.assertFalse(summary["writeFailuresClaimed"])
+        self.assertNotIn("firstAffectedKey", summary)
+        safe = dict(section="DRIVER", reason="duplicate-caller", line=3, nonAscii=True,
+                    registryNames=1, matchedRows=1)
+        failure["nameMismatchV1"] = dict(safe, caller="private")
+        self.assertEqual(read()["staticWakeOverrideJournal"]["nameMismatchV1"], safe)
+        for changes in (dict(scanErrors=[failure, failure]), dict(scanInProgress=True),
+                        dict(scanErrors=[dict(failure, affected=767)]), dict(schema=True),
+                        dict(scanErrors=[dict(failure, visited=True)])):
+            self.assertIsNone(read(**changes)["staticWakeOverrideJournal"])
+
+    def test_partial_override_scan_requires_global_failure_and_filters_private_data(self):
+        (start, legacy), _ = static_wake_chains()
+        reason = "override-name-evidence-ambiguous-or-mismatched"
+        status = dict(enabled=True, phase="partial", failed=1, restorePending=0,
+                      lastError="global-software-snapshot: " + reason)
+        loads = dict(stoppedOnGlobalFailure=True, firstFailure=reason, loadAttempts=1)
+        snapshot = {}
+        detail = dict(ok=False, status=status, operationEvidence=dict(action="scan", softwareSnapshot=loads,
+                      workTimingV1=dict(softwareSnapshot=snapshot)))
+        def read():
+            return self.run_audit(start, dict(legacy, details=detail))["staticWakeScanDiagnostics"]["recent"]
+        self.assertEqual(read()[0]["outcome"], "scan-partial-override-name-mismatch")
+        self.assertNotIn("nameMismatchV1", read()[0])
+        safe = dict(section="PROCESS", reason="no-registry-match", line=2, nonAscii=False,
+                    registryNames=0, matchedRows=0)
+        snapshot["nameMismatchV1"] = dict(safe, caller="private.exe")
+        self.assertEqual(read()[0]["nameMismatchV1"], safe)
+        snapshot["nameMismatchV1"]["line"] = True
+        self.assertNotIn("nameMismatchV1", read()[0])
+        loads["stoppedOnGlobalFailure"] = False
+        self.assertEqual(read(), [])
 
     def test_static_wake_reports_applied_without_treating_retained_counts_as_writes(self):
         (start, legacy), _ = static_wake_chains()
@@ -1511,6 +1580,18 @@ class FieldAudit(unittest.TestCase):
                 result = self.run_audit(*facts)
                 self.assertEqual(result["wakeDuringRetryCallWindowCorrelations"], [])
 
+    def test_sender_clock_orders_wake_only_with_valid_receipt(self):
+        for stamp, relation in ((BASE+6, "before"), (BASE+5, "equal"), (BASE+4, "after"),
+                                (BASE+2, None), (BASE+21, None), (True, None), (None, None)):
+            with self.subTest(stamp=stamp):
+                sender = route()
+                sender["details"]["attempts"][0]["apiCall"]["beforeCallFileTime"] = stamp
+                result = self.run_audit(wake(1, BASE+5), sender)
+                match, = result["wakeDuringRetryCallWindowCorrelations"]
+                self.assertEqual(match.get("wakeRelativeToBeforeCallSample"), relation)
+                self.assertEqual(match.get("beforeCall100ns"), str(stamp) if relation else None)
+                self.assertEqual(result["findings"], [])
+
     def test_late_journal_wake_requires_unambiguous_same_intent_call(self):
         late = wake(seq=3)
         for evidence in ((wake(seq=3, when=BASE + 3), route()),
@@ -1828,6 +1909,77 @@ class FieldAudit(unittest.TestCase):
                       (wake, returned, row(11, 'unrelated', {}))):
             with self.subTest(facts=facts):
                 self.assertEqual(episode(*facts)['state'], 'NOT_ESTABLISHED')
+
+    def test_controller_episode_counts_keep_independent_writer_and_generation(self):
+        counts = dict(empty=3, nonempty=2, unknown=1, emptyWhileYmccForeground=2, emptyWhileGameForeground=1)
+        def sample(**changes):
+            return dict(row(8, "sleep-recovery-automatic-result", dict(generation=7,
+                        controllerObservationsV1=counts | changes)), writerPowerGeneration=7)
+        def episodes(*items):
+            return self.run_audit(*items)["controllerEpisodeDiagnostics"]
+        old = dict(sample(), writerPid=21)
+        result = episodes(sample(), old, old)
+        self.assertEqual({r["writerPid"] for r in result}, {20, 21})
+        self.assertEqual(len(result), 2)
+        self.assertTrue(all(r["observations"] == counts and not r["gameInputProven"] for r in result))
+        self.assertEqual(episodes(sample(), row(8, "conflict", {})), [])
+        self.assertEqual(episodes(old, row(8, "conflict", {}, pid=21)), [])
+        self.assertEqual(episodes(dict(sample(), writerPowerGeneration=8)), [])
+        for invalid in (dict(empty=True), dict(nonempty=49), dict(unknown=-1), dict(emptyWhileGameForeground=2)):
+            self.assertEqual(episodes(sample(**invalid)), [])
+
+    def test_three_wakes_survive_rotation_and_pid_reuse(self):
+        def episode(seq, gen, count, born=BASE):
+            counts = dict(empty=count, nonempty=4-count, unknown=0,
+                          emptyWhileYmccForeground=count, emptyWhileGameForeground=0)
+            return dict(row(seq, "sleep-recovery-automatic-result", dict(
+                generation=gen, controllerObservationsV1=counts), birth=born), writerPowerGeneration=gen)
+        first, second, third = [episode(100+n, 7+n, n) for n in range(3)]
+        previous_owner = episode(101, 8, 4, BASE-1)
+        result = self.run_audit(second, third, previous=(previous_owner, first, second))
+        rows = result["controllerEpisodeDiagnostics"]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual({(r["writerProcessCreation100ns"], r["generation"]): r["observations"]["empty"]
+                          for r in rows}, {(str(BASE), 7): 0, (str(BASE), 8): 1,
+                                           (str(BASE), 9): 2, (str(BASE-1), 8): 4})
+        disputed = self.run_audit(second, third, previous=(previous_owner, first, episode(101, 8, 3)))
+        self.assertEqual({(r["writerProcessCreation100ns"], r["generation"])
+                          for r in disputed["controllerEpisodeDiagnostics"]},
+                         {(str(BASE), 7), (str(BASE), 9), (str(BASE-1), 8)})
+
+    def test_s4_tail_requires_matching_control_and_residency(self):
+        def fact(seq, event, **detail):
+            return dict(row(seq, event, detail), writerPowerGeneration=8)
+        stamp = "2026-12-15 22:08:05.626"
+        facts = [
+            fact(1, "s4-wake-message", callbackGeneration=8, eventFileTime100ns=BASE+1, sleepRetryActive=False),
+            fact(2, "shared-ready-gate-committed", generation=8, originalWakeFileTime100ns=BASE+1,
+                 readyReceiptOrigin="kernel-s4-107", fanOnly=False, source="native.resume-ready", mandatoryEvidence=True),
+            fact(3, "kernel-power-506", originalFileTime100ns=str(BASE+2), bootId=1,
+                 scenarioInstanceIdV2=17, reason=20, entryAdmission="control-suspend"),
+            fact(4, "kernel-power", eventId=506, callbackGeneration=8, originalFileTime100ns=str(BASE+2), reason=20),
+            fact(5, "kernel-power", eventId=507, callbackGeneration=8, originalFileTime100ns=str(BASE+3),
+                 fileTime=stamp, reason=1, continuingTransition=False, residencyParsed=True),
+            fact(6, "s0-low-power-residency", generation=8, fileTime=stamp,
+                 raw=dict(BootId="1", ScenarioInstanceIdV2="17", SleepDurationInUs="0",
+                          DurationInUs="170274", IsCsSessionInProgressOnExit="false"))]
+        def review(rows):
+            return self.run_audit(*rows)["postS4NoSleepPairs"]
+        self.assertEqual(review(facts)[0]["scenarioInstanceIdV2"], "17")
+        for i, change in [(1, dict(fanOnly=True)), (2, dict(bootId=2)), (2, dict(scenarioInstanceIdV2=None)),
+                          (2, dict(entryAdmission="display-only")), (3, dict(originalFileTime100ns=str(BASE+1))),
+                          (4, dict(continuingTransition=True)), (5, dict(fileTime="unrelated")),
+                          (5, dict(raw=dict(facts[5]["details"]["raw"], SleepDurationInUs="1")))]:
+            altered = facts.copy()
+            altered[i] = dict(facts[i], details=facts[i]["details"] | change)
+            self.assertEqual(review(altered), [])
+        for change in (dict(writerPid=21), dict(writerPowerGeneration=9), dict(writerProcessCreation100ns=str(BASE-1))):
+            self.assertEqual(review(facts[:2]+[dict(facts[2], **change)]+facts[3:]), [])
+        self.assertEqual(review(facts+[fact(3, "conflict")]), [])
+        self.assertEqual(review(facts+[dict(facts[5], writerSequence=7)]), [])
+        later = fact(7, "kernel-power-506", entryAdmission="display-only", reason=12)
+        self.assertEqual(review(facts+[later]), review(facts))
+        self.assertEqual(review(facts[:-1]+[later, dict(facts[5], writerSequence=8)]), [])
 
     def test_s4_ready_requires_original_wake_and_same_writer_generation(self):
         payload = availability()[1]

@@ -155,7 +155,9 @@ async function addProfile(event: MouseEvent) {
       return;
     }
     if (permit?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
-    const owner = await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest:permit?.current});
+    const ownsRestore = () => getSettingsGeneration() === target.generation && permit?.current() !== false;
+    if (!ownsRestore()) return;
+    const owner = await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest:ownsRestore});
     await confirmPower();
     if (permit?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
     if (ownsRead()) {
@@ -306,7 +308,9 @@ async function confirmRemoval(accepted: () => boolean) {
   const release = tryAcquireQuickAction('top-custom-profile-remove');
   if (!release) { removalError.value = '已有其它快捷操作正在执行，请稍候'; return; }
   busy.value = true; removalError.value = '';
-  const ownsDialog = () => activePresentation(presentation) && removal.value === request;
+  const sameSettings = () => getSettingsGeneration() === request.target.generation;
+  const ownsRestore = () => sameSettings() && request.power?.current() !== false;
+  const ownsDialog = () => sameSettings() && activePresentation(presentation) && removal.value === request;
   const ownsRead = () => ownsDialog() && request.power?.current() !== false;
   const confirmPower = async () => {
     if (request.power && !await confirmSharedPowerPublication(request.power))
@@ -329,8 +333,10 @@ async function confirmRemoval(accepted: () => boolean) {
       removal.value = null;
     }
     if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
-    const owner = await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest: request.power?.current});
+    if (!sameSettings()) return;
+    const owner = await restorePerformanceScheduleIfConfigured(undefined, {ownsPowerRequest: ownsRestore});
     await confirmPower();
+    if (!sameSettings()) return;
     if (request.power?.current() === false) throw new Error('电源状态已变化，等待唤醒调度');
     restoreConfirmed = true;
     if (activePresentation(presentation)) {
@@ -341,7 +347,7 @@ async function confirmRemoval(accepted: () => boolean) {
       emit('changed');
     }
   } catch (error) {
-    if (activePresentation(presentation)) {
+    if (sameSettings() && activePresentation(presentation)) {
       if (deleted) announce('', `专属配置已删除，恢复全局性能调度未完成：${(error as Error).message}`);
       else if (ownsDialog()) removalError.value = `删除专属失败：${(error as Error).message}`;
     }
@@ -349,7 +355,7 @@ async function confirmRemoval(accepted: () => boolean) {
     if (deleted && removal.value === request) removal.value = null;
     busy.value = false;
     release();
-    if (returnFocus && restoreConfirmed) focusGlobalMode(presentation, request.power?.current);
+    if (returnFocus && restoreConfirmed) focusGlobalMode(presentation, ownsRestore);
   }
 }
 watch([() => props.open, key, () => props.game?.pid, () => props.game?.processCreated,

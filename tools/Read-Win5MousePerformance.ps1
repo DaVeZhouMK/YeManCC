@@ -10,6 +10,7 @@ param(
     [switch]$IncludeRouteCounters,
     [switch]$IncludeFseRecovery,
     [switch]$IncludeSummonRecovery,
+    [switch]$IncludeExternalGapRecovery,
     [switch]$IncludeExactRequests
 )
 $ErrorActionPreference='Stop'
@@ -561,6 +562,45 @@ function Read-FseExternalPriorityWindow($Exit,$Markers,$PriorityRows,$MouseRows)
         firstPending=if($pending.Count){$pending[0]};lastPending=if($pending.Count){$pending[-1]}}
 }
 
+function Read-ExternalGapRecovery($Zip,[string[]]$Names,$OutputEvidence) {
+    $foreign=0;$unqualified=0
+    $markers=@(foreach($entry in (Read-Event $Zip $Names 'desktop-mouse-external-gap-recovery' -WithLocation)){
+        $row=$entry.row
+        if(!(Is-UInt $row.pid) -or !$row.pid){++$unqualified;continue}
+        if(!(Same-Writer $row)){++$foreign;continue}
+        if($row.stage -isnot [string] -or $row.stage -cne 'same-pad-retry-submitted' -or
+           !(Is-UInt $row.powerGeneration) -or !$row.powerGeneration -or
+           !(Is-UInt $row.requestStartedTick) -or !$row.requestStartedTick -or
+           !(Is-UInt $row.successorStartedTick) -or $row.successorStartedTick -le $row.requestStartedTick){
+            ++$unqualified;continue
+        }
+        [pscustomobject]@{member=$entry.member;line=$entry.line;powerGeneration=$row.powerGeneration;
+            requestStartedTick=$row.requestStartedTick;successorStartedTick=$row.successorStartedTick}
+    })
+    $episodes=@(foreach($group in ($markers | Group-Object -Property powerGeneration,successorStartedTick)){
+        $first=$group.Group[0]
+        $moves=@($OutputEvidence.samples | Where-Object {
+            $_.requestTickMs -eq $first.successorStartedTick -and $_.requestPowerGeneration -eq $first.powerGeneration
+        })
+        $episode=[ordered]@{powerGeneration=$first.powerGeneration;successorStartedTick=$first.successorStartedTick;
+            rows=@($group.Group);status='RETRY_SUBMITTED'}
+        if($group.Count -ne 1 -or $moves.Count -gt 1){$episode.status='AMBIGUOUS'}
+        elseif($moves.Count -eq 1){
+            $move=$moves[0]
+            $episode.status=if($move.afterExportStarted){'OUTPUT_AFTER_EXPORT_START'}
+                elseif($move.archivedClaim.status -ceq 'MATCHED'){'OUTPUT_WITH_CLAIM'}
+                else{'OUTPUT_WITHOUT_VERIFIED_CLAIM'}
+            $episode['claimStatus']=$move.archivedClaim.status
+            $episode['submittedTickMs']=$move.submittedTickMs
+            $episode['retryToSubmitMs']=$move.requestToSubmitMs
+        }
+        $episode
+    })
+    [ordered]@{status=if($markers.Count){'MATCHED_MARKERS'}else{'NO_MATCHED_MARKERS'};
+        scope='Same writer, successor tick and direct request power. Missing output is inconclusive. Submission cannot prove visible motion or application response.';
+        foreignRows=$foreign;unqualifiedRows=$unqualified;episodes=$episodes}
+}
+
 function Read-FseRecovery($Zip,[string[]]$Names,$MouseRows,$OutputEvidence) {
     $foreign=0;$unqualified=0
     $markers=@(foreach($entry in (Read-Event $Zip $Names 'desktop-mouse-fse-recovery' -WithLocation)){
@@ -770,6 +810,7 @@ try {
     if($IncludeRouteCounters){$report['routeCounters']=Read-RouteCounters $availability.desktopMouseRouteEvidence $op $exportTick}
     if($IncludeFseRecovery){$report['fseRecovery']=Read-FseRecovery $log $lifecycleNames $cycles $report.firstMouseOutput}
     if($IncludeSummonRecovery){$report['summonRecovery']=Read-SummonRecovery $log $lifecycleNames $exportTick}
+    if($IncludeExternalGapRecovery){$report['externalGapRecovery']=Read-ExternalGapRecovery $log $lifecycleNames $report.firstMouseOutput}
     if($IncludeExactRequests){$report['exactRequests']=Read-ExactRequests $cycles $exportTick}
     $report | ConvertTo-Json -Depth 7
 } finally {$log.Dispose()}

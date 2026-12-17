@@ -180,6 +180,13 @@ export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferenc
     // template or overwrite edits to the other bank.
     const edited=normalized.ymccTemplate??'A';
     const banks={...saved.ymccTemplates,[edited]:structuredClone(normalized.ymcc)};
+    // A queued style write may now target the inactive bank. Compare against
+    // that bank's revision before selecting the visible template.
+    const last=saved.ymccTemplates?.[edited];
+    if(last&&(last.dragRevision??0)>(normalized.ymcc.dragRevision??0)){
+      const placement=admitHudDragPlacement(last);
+      if(placement)banks[edited]={...normalized.ymcc,dragX:last.dragX,dragY:last.dragY,...placement};
+    }
     // A reset remains authoritative even after selecting the other bank.
     if((saved.ymccTemplateResets?.[edited]??0)>(normalized.ymccTemplateResets?.[edited]??0))banks[edited]=structuredClone(saved.ymccTemplates![edited]!);
     const resets:Partial<Record<HudTemplateId,number>>={};
@@ -189,10 +196,6 @@ export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferenc
       const selected=saved.ymccTemplate??'A';
       normalized={...normalized,ymccTemplate:selected,ymccTemplateRevision:saved.ymccTemplateRevision,ymcc:banks[selected]!,ymccTemplates:banks};
     }else normalized={...normalized,ymcc:banks[edited]!,ymccTemplates:banks};
-    // A queued slider edit cannot move the HUD back over a newer native drag.
-    if((saved.ymcc.dragRevision??0)>(normalized.ymcc.dragRevision??0)){
-      const p=admitHudDragPlacement(saved.ymcc);if(p)normalized={...normalized,ymcc:{...normalized.ymcc,...p}};
-    }
     if((saved.gamepadStatusPosition?.revision??0)>(normalized.gamepadStatusPosition?.revision??0))
       normalized={...normalized,gamepadStatusPosition:saved.gamepadStatusPosition};
     normalized=normalizeMonitorOutput(normalized);

@@ -609,6 +609,25 @@ const HUD_SCALAR_LIMITS: Partial<Record<HudMetricId, readonly [number, number]>>
   cpuClock:[0,10],gpuClock:[0,10],batteryPower:[-250,250],batteryTime:[0,10080],
   fps:[0,1000000],fps1:[0,1000000],frametime:[0,10000],
 };
+// Compile the fixed metric rules once. Every packet still supplies its own values and deadlines.
+const hudAdmissionRules = HUD_METRICS.map(({id}) => {
+  const frame = id === 'fps' || id === 'fps1' || id === 'frametime';
+  let bounds = HUD_SCALAR_LIMITS[id];
+  let deadline: 'hardware' | 'fileSystem' | 'fan' | 'fpsLimit' | undefined;
+  switch (id) {
+    case 'cpuVoltage': case 'gpuVoltage': bounds = [.05, 3]; deadline = 'hardware'; break;
+    case 'ramUsage': case 'vramUsage': bounds = [0, 100]; deadline = 'hardware'; break;
+    case 'vramUsed': case 'vramTotal': case 'vramAvailable':
+    case 'ramUsed': case 'ramTotal': case 'ramAvailable': bounds = [0, 1e9 / 1024]; deadline = 'hardware'; break;
+    case 'netDown': case 'netUp': bounds = [0, 1e6]; deadline = 'hardware'; break;
+    case 'diskRead': case 'diskWrite': bounds = [0, 1e6]; deadline = 'fileSystem'; break;
+    case 'cpuUsage': case 'gpuUsage': case 'batteryPercent': bounds = [0, 100]; break;
+    case 'fanSpeed': bounds = [0, 100]; deadline = 'fan'; break;
+    case 'fpsLimit': bounds = [0, 1e6]; deadline = 'fpsLimit'; break;
+  }
+  return { id, frame, deadline, min: bounds?.[0] ?? -Infinity, max: bounds?.[1] ?? Infinity,
+    strictMin: id === 'frametime', strictMax: id === 'cpuPower' || id === 'gpuPower' };
+});
 // Bounded packet admission shared by the real child and offline render benchmark.
 // Caller verifies source/token/sequence; no acquisition or data fabrication here.
 // Protocol admission produces a fully immutable plain packet, including owned
@@ -623,25 +642,17 @@ export function boundedHudData(data: HudData, stale = data.stale): HudData {
   if (rejectFrames && freshUntil) {
     delete freshUntil.fps; delete freshUntil.fps1; delete freshUntil.frametime;
   }
-  for (const metric of HUD_METRICS) {
-    if (rejectFrames && (metric.id === 'fps' || metric.id === 'fps1' || metric.id === 'frametime')) { values[metric.id] = null; continue; }
-    const value = data.values?.[metric.id];
-    const limits = HUD_SCALAR_LIMITS[metric.id];
-    if (limits && (typeof value !== 'number' || !Number.isFinite(value) || value < limits[0] || value > limits[1]
-      || ((metric.id === 'cpuPower' || metric.id === 'gpuPower') && value === limits[1]) || (metric.id === 'frametime' && value === 0))) {
-      values[metric.id] = null; continue;
+  for (const rule of hudAdmissionRules) {
+    const { id } = rule;
+    if (rejectFrames && rule.frame) { values[id] = null; continue; }
+    const value = data.values?.[id];
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      values[id] = id === 'clock' && typeof value === 'string' ? value.slice(0, 16) : null;
+      continue;
     }
-    if (metric.id === 'cpuVoltage' || metric.id === 'gpuVoltage') { values[metric.id] = typeof value === 'number' && Number.isFinite(value) && value >= .05 && value <= 3 && (data.source === 'fixture' || freshUntil?.hardware !== undefined) ? value : null; continue; }
-    if (metric.id === 'ramUsage' || metric.id === 'vramUsage') { values[metric.id]=typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=100&&(data.source==='fixture'||freshUntil?.hardware!==undefined)?value:null;continue; }
-    if (['vramUsed','vramTotal','vramAvailable','ramUsed','ramTotal','ramAvailable','netDown','netUp','diskRead','diskWrite'].includes(metric.id)) {
-      const disk=metric.id==='diskRead'||metric.id==='diskWrite';const net=metric.id==='netDown'||metric.id==='netUp';
-      values[metric.id]=typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=(disk||net?1e6:1e9/1024)&&(data.source==='fixture'||freshUntil?.[disk?'fileSystem':'hardware']!==undefined)?value:null;continue;
-    }
-    if (['cpuUsage','gpuUsage','batteryPercent'].includes(metric.id)) { values[metric.id]=typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=100?value:null;continue; }
-    if (metric.id === 'fanSpeed') { values[metric.id] = typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 && (data.source === 'fixture' || freshUntil?.fan !== undefined) ? value : null; continue; }
-    if (metric.id === 'fpsLimit') { values[metric.id] = typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1000000 && (data.source === 'fixture' || freshUntil?.fpsLimit !== undefined) ? value : null; continue; }
-    values[metric.id] = typeof value === 'number' && Number.isFinite(value) ? value :
-      metric.id === 'clock' && typeof value === 'string' ? value.slice(0, 16) : null;
+    values[id] = value < rule.min || value > rule.max ||
+      (rule.strictMin && value === rule.min) || (rule.strictMax && value === rule.max) ||
+      (rule.deadline && data.source !== 'fixture' && freshUntil?.[rule.deadline] === undefined) ? null : value;
   }
   if (values.batteryTime !== null && (typeof values.batteryPower !== 'number' || values.batteryPower >= -.05)) values.batteryTime = null;
   const peak = data.values?.cpuPeak;

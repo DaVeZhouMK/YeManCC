@@ -10,7 +10,7 @@ export function archiveEnvironment(owner,env=process.env){
 }
 
 export function writeFailureArchive(dest,data,io=fs){
- assert(path.basename(dest)==='failure.zip'&&Buffer.isBuffer(data)&&data.length>0&&data.length<=16*1024*1024);
+ assert((path.basename(dest)==='failure.zip'||(path.basename(path.dirname(dest))==='browser-failures'&&/^[A-F0-9]{64}\.zip$/.test(path.basename(dest))))&&Buffer.isBuffer(data)&&data.length>0&&data.length<=16*1024*1024);
  const fd=io.openSync(dest,'wx');
  let created;
  try{
@@ -37,15 +37,32 @@ export function writeFailureArchive(dest,data,io=fs){
 
 // Count only sibling scratch runs while the caller holds the storage reservation.
 export function checkScratchBudget(current,family,io=fs){
- const pattern=family==='boot'?/^hwinfo-boot-[a-z0-9]{6}$/i:/^hwinfo-committed-delivery-[a-z0-9]{6}$/i;
- const label=family==='boot'?'BOOT':'COMMITTED';
- assert(['boot','committed-delivery'].includes(family)&&pattern.test(path.basename(current)),'INVALID_SCRATCH_FAMILY');
+ const browser=family==='browser';
+ const pattern=browser?/^boot-file-ui-[a-z0-9]{6}$/i:family==='boot'?/^hwinfo-boot-[a-z0-9]{6}$/i:/^hwinfo-committed-delivery-[a-z0-9]{6}$/i;
+ const label=browser?'BROWSER':family==='boot'?'BOOT':'COMMITTED';
+ assert(['boot','committed-delivery','browser'].includes(family)&&pattern.test(path.basename(current)),'INVALID_SCRATCH_FAMILY');
  const parent=path.dirname(current);
  let runs=0,entries=0,bytes=0;
  const pending=[];
  for(const name of io.readdirSync(parent)){
+  if(browser&&name.toLowerCase()==='browser-failures'){
+   const store=path.join(parent,name);
+   const stat=io.lstatSync(store);
+   if(stat.isSymbolicLink()||!stat.isDirectory())throw Error('BROWSER_FAILURE_LINK: '+store);
+   const children=io.readdirSync(store);
+   if((runs+=children.length)>=64)throw Error('BROWSER_FAILURE_RUN_LIMIT: '+parent);
+   entries+=children.length;
+   for(const child of children){
+    if(!/^[A-F0-9]{64}\.zip$/.test(child))throw Error('BROWSER_FAILURE_INVALID_FILE');
+    const item=path.join(store,child),file=io.lstatSync(item);
+    if(file.isSymbolicLink()||!file.isFile()||file.nlink!==1)throw Error('BROWSER_FAILURE_LINK: '+item);
+    bytes+=file.size;
+    if(bytes>112*1024*1024)throw Error('BROWSER_FAILURE_BYTE_LIMIT: '+parent);
+   }
+   continue;
+  }
   if(!pattern.test(name)||name===path.basename(current))continue;
-  if(++runs>=16)throw Error(label+'_FAILURE_RUN_LIMIT: '+parent);
+  if(++runs>=(browser?64:16))throw Error(label+'_FAILURE_RUN_LIMIT: '+parent);
   pending.push(path.join(parent,name));
  }
  while(pending.length){

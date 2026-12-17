@@ -17785,7 +17785,7 @@
     "battery": {
       "schemaVersion": 1,
       "ruleDocument": "native/BatteryHost/battery-routes.json",
-      "ruleDocumentSha256": "a94b922143e00db1a9ec598a54e8b4d4bd2d0e62342a5d4b7b85474716df7219",
+      "ruleDocumentSha256": "ab8962055ba5f589f6ebf62a4bf04d0a9eee6cf11c18ddf10cac335adddf4c64",
       "registeredRules": 49,
       "frozenModelRules": 36,
       "reviewedExtensionRules": 13,
@@ -18830,6 +18830,15 @@
           "firmwareGate": {
             "kind": "exact-board-firmware",
             "pairs": [
+              {
+                "boardId": 6,
+                "firmware": 45104,
+                "boardProduct": "Jupiter",
+                "biosVersions": [
+                  "F7A0119",
+                  "F7A0120"
+                ]
+              },
               {
                 "boardId": 10,
                 "firmware": 45104
@@ -20208,7 +20217,7 @@
         },
         {
           "file": "native/BatteryHost/Providers.cs",
-          "sha256": "4a0fe0376aef7adeda12575a532c83008d99112f68884df9185cafa8656b22e8"
+          "sha256": "37da4c522ea48094c03ed386e33a9c5e79100bccadeacf77893a8f09793e7208"
         },
         {
           "file": "native/BatteryHost/MsiWmi.cs",
@@ -20236,7 +20245,7 @@
         },
         {
           "file": "tools/lib/hc_battery_catalog.mjs",
-          "sha256": "44698a3a640f54e6aeb9412d68b84fb2150c0d58973909a4e38bf549d385c024"
+          "sha256": "b9c86a61fbe422d57b305b3cf8a8e313e0d2f2eef304c398df5a03e60cd46196"
         },
         {
           "file": "native/BatteryHost/SuperXUmaChargeReader.cs",
@@ -20260,11 +20269,11 @@
         },
         {
           "file": "native/BatteryHost/Program.cs",
-          "sha256": "886a526699984069222b95f0e30df404c55b41a9ef389d459361e4f501b09300"
+          "sha256": "eacb947b7c194e6fb3c40468557c382ba279b8790bfa7e87683228004d411414"
         },
         {
           "file": "native/BatteryHost/InProcessEntry.cs",
-          "sha256": "5266b8f773ac232e103a2b2a4c81a7607e9b8d4d5dac004b25a17dd65b8cc5e7"
+          "sha256": "dfb8317327dd2193f57e511337548d80484ca8cce6107b6968b436de711c67e7"
         },
         {
           "file": "native/BatteryHost/HostDomainRouter.cs",
@@ -20283,7 +20292,7 @@
           "sha256": "5c0f9ae26f1b01233d0ffee78dc7831df2bf2447dacbbea7145f8a321617371a"
         }
       ],
-      "catalogSha256": "6e01bf485dac813af26b6ef932529107c352eec4e0f61dc21f64c455ef4f7a4a"
+      "catalogSha256": "2ca59f6628127b469b23e02c7afd32a3af35c3b29d079ef8f7a30f9d73e32055"
     },
     "motion": {
       "schemaVersion": 1,

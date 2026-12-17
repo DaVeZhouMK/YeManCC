@@ -140,7 +140,7 @@ static void virtualAdaptationObserveRecord(const char* event,const json& detail)
                 sample["terminalEvidenceScope"]="first-result-shape;positive-closingRequestId-scoped-by-cached-writer;absent-operation-id-unknown;not-complete-stop-timeline-or-physical-return";
             }
             return sample;
-        });
+        },&detail);
     }catch(...){g_virtualAdaptationStepBuildFailures.fetch_add(1,std::memory_order_relaxed);}
 }
 static void virtualAdaptationFrameReceipt(const ymcc::virtualAdaptation::FrameStamp& stamp,const json& frame,const std::string& wireText,

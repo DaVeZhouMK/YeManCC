@@ -314,6 +314,30 @@ static void queuedForegroundObserverCases(){
         need(s.handles.empty(),"queued-image-reuse-releases-all-leases");
     }
     resetWorld();
+    {
+        using ymcc::mousePolicy::ObservedGameImage;
+        const auto birth=s.processes[0].birth;
+        const ObservedGameImage game{101,birth,LR"(Q:\FixtureOnly\Game.EXE)"};
+        ForegroundObserver observer;
+        s.failImage=true;
+        const auto shared=observer.observe(false,true,hwnd(10),101,{},game);
+        need(allowed(shared)&&shared.created==birth&&observer.imageIdentity()->decoded==LR"(q:\fixtureonly\game.exe)"&&
+             s.calls.image==0&&s.calls.open==1&&s.calls.times==1&&s.calls.session==1&&s.calls.ownSession==1,
+             "queued-scanner-path-skips-image-query-only-after-process-and-session-checks");
+        observer.reset();
+        s.failSession=true;
+        need(denied(observer.observe(false,true,hwnd(10),101,{},game))&&s.calls.image==0&&s.handles.empty(),
+             "queued-scanner-path-cannot-bypass-session-denial");
+        s.failSession=false;
+        ++s.processes[0].birth;
+        need(denied(observer.observe(false,true,hwnd(10),101,{},game))&&s.calls.image==1&&s.handles.empty(),
+             "queued-stale-scanner-path-fails-closed-on-image-read-failure");
+        s.failImage=false;
+        const auto renewed=observer.observe(false,true,hwnd(10),101,{},game);
+        need(allowed(renewed)&&renewed.created!=birth&&renewed.explorer&&s.calls.image==2,
+             "queued-recycled-scanner-pid-uses-new-process-image");
+    }
+    resetWorld();
 }
 static void foregroundObserverCases(){
     using ymcc::mousePolicy::Context;using ymcc::mousePolicy::ForegroundObserver;

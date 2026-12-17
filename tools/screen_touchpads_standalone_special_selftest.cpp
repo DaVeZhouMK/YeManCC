@@ -33,7 +33,7 @@ static DWORD windowThread(HWND window,DWORD* pid){
     if(window==a){*pid=aPid;return 301;}
     if(window==b){*pid=202;return 302;}
     if(window==steam){*pid=203;return 303;}
-    if(window==button){*pid=204;return 304;}
+    if(window==button){*pid=GetCurrentProcessId();return 304;}
     *pid=0;return 0;
 }
 }
@@ -57,6 +57,47 @@ static bool recordAction(StandaloneAction action,UINT_PTR generation,const Scree
     if(acceptAction && !deferAction)standaloneFinish(generation,StandaloneStatus::Accepted);
     return acceptAction;
 }
+#include "steam_qam_followup.h"
+
+// Deliver stale results after a second press. Exercise the real ticket state
+// with simulated power transitions and no Steam, hardware, or OS timer.
+template<class Check> static void checkQuickAccessTicketRaces(Check check) {
+    namespace q=ymcc::qamfollowup;
+    using namespace ymcc::sleeppower;
+    using Source=NativeSteamQamOrigin::Source;
+    static SharedPowerV1 power;
+    static unsigned submissions=0;
+    power={};power.generation=1;power.flags=kKnown|kHardwareAllowed;
+    q::admitted=[](const q::Ticket& ticket){return samePowerRevocation(ticket.powerScope,power);};
+    q::submit=[](const q::Ticket&,const char*,bool){++submissions;return true;};
+    for(auto source:{Source::Foreground,Source::SteamMain,Source::YmccGame,Source::YmccIdle})
+    for(bool deck:{false,true})for(unsigned wakes=0;wakes<=2;++wakes)
+    for(const std::string action:{"abandon","busy","delivered","retry"}){
+        NativeSteamQamOrigin origin{};
+        origin.source=source;origin.edgeTime=10000;origin.edgeTick=GetTickCount64();
+        q::begin(nullptr,deck,power.generation,&power,origin);
+        const auto old=q::snapshot();
+        bool ok=q::valid(old)&&!q::timerOwner;
+        for(unsigned i=0;i<wakes;++i){
+            ++power.generation;++power.suspendSerial;++power.observedNotificationSequence;
+            ok=ok&&!q::valid(old);
+        }
+        q::begin(nullptr,deck,power.generation,&power,origin);
+        const auto current=q::snapshot();
+        ok=ok&&current.generation!=old.generation&&!q::valid(old);
+        if(action=="abandon")q::abandon(old);
+        else if(action=="busy")q::complete(old,{{"ok",false},{"reason","live-busy"},{"mutated",false}},true);
+        else if(action=="delivered")q::complete(old,{{"ok",true},{"keyDelivered",true}},true);
+        else q::launch(old,"menu.qam.retry",true);
+        ok=ok&&q::valid(current)&&!q::pending.load();
+        q::launch(current,"menu.qam.retry",true);
+        ok=ok&&!q::pending.load()&&!submissions&&!q::timerOwner;
+        q::complete(current,{{"ok",false},{"mutated",false},{"reason","steam-qam-main-edge-expired"}},true);
+        check(std::string("qam-ticket-")+origin.sourceName()+(deck?"-deck-":"-touch-")+
+            std::to_string(wakes)+"-wakes-"+action,ok&&!q::valid(current)&&!q::pending.load());
+    }
+    q::cancel();q::admitted=nullptr;q::submit=nullptr;
+}
 template<class Check> static void checkQuickAccessPress(const Config& cfg,Check check) {
     using namespace screenPressFixture;
     using namespace ymcc::sleeppower;
@@ -71,7 +112,7 @@ template<class Check> static void checkQuickAccessPress(const Config& cfg,Check 
         press.origin.window=foreground;press.origin.edgeTick=GetTickCount64();press.origin.edgeTime=100;
         if(activation.button && activation.button==foreground){
             press.origin.window=activation.previous;
-            press.origin.touchButton=activation.button;press.origin.touchButtonPid=204;
+            press.origin.touchButton=activation.button;press.origin.touchButtonPid=GetCurrentProcessId();
             press.origin.touchButtonActivated=activation.tick;press.origin.touchButtonLimit=kMenuSignalMaxMs;
         }
         press.origin.windowThread=windowThread(press.origin.window,&press.origin.windowPid);
@@ -119,6 +160,50 @@ template<class Check> static void checkQuickAccessPress(const Config& cfg,Check 
     check("qam-down-origin-expired-contact-does-not-poison-next",submits==prior&&quickAccessPress.origin.window==b&&buttonContacts[2]==812);
     edge(812,2);
     check("qam-down-origin-reclaimed-current-up-once",submits==prior+1&&qualified==3&&submitted.origin.window==b&&!quickAccessPress.generation);
+    const auto oldButton=buttonWindows[2];buttonWindows[2]=button;
+    const auto late=[&](UINT32 id,QuickAccessActivation notice,bool expected){
+        foreground=a;edge(id,0);
+        const auto captured=quickAccessPress.origin;
+        const auto count=qualified;
+        foreground=button;notice.tick=GetTickCount64();quickAccessActivation=notice;edge(id,2);
+        return qualified==count+unsigned(expected)&&submitted.origin.window==a&&
+            submitted.origin.edgeTick==captured.edgeTick&&submitted.origin.edgeTime==captured.edgeTime&&
+            submitted.origin.touchButton==(expected?button:nullptr)&&!quickAccessActivation.button;
+    };
+    check("qam-button-activation-after-down",late(813,{button,a,201,301,0,101},true));
+    check("qam-late-button-wrong-thread",late(814,{button,a,201,302,0,101},false));
+    check("qam-late-button-wrong-process",late(815,{button,a,202,301,0,101},false));
+    check("qam-late-button-wrong-window",late(816,{button,b,202,302,0,101},false));
+    check("qam-late-button-old-edge",late(817,{button,a,201,301,0,99},false));
+    check("qam-late-button-other-button",late(818,{steam,a,201,301,0,101},false));
+    const auto reclaim=[&](UINT32 id,int offset,bool expected){
+        foreground=b;edge(id,0);
+        const auto expiry=GetTickCount64()-10;
+        menuSignalExpires[1].store(expiry);
+        foreground=button;quickAccessActivation={button,a,201,301,expiry+offset,101};
+        const auto priorSubmits=submits;
+        edge(id+1,0);edge(id,2);
+        const bool retained=buttonContacts[2]==id+1&&submits==priorSubmits;
+        edge(id+1,2);
+        return retained&&submits==priorSubmits+1&&!quickAccessActivation.button&&
+            submitted.origin.window==(expected?a:button)&&submitted.origin.touchButton==(expected?button:nullptr);
+    };
+    check("qam-reclaim-preserves-new-activation",reclaim(820,1,true));
+    check("qam-reclaim-discards-old-activation",reclaim(822,-1,false));
+    check("qam-reclaim-discards-ambiguous-tick",reclaim(824,0,false));
+    for(UINT32 id:{826u,827u,828u}){
+        foreground=b;edge(id,0);
+        const auto before=submits;
+        menuSignalExpires[1].store(GetTickCount64()-10);
+        quickAccessActivation={button,a,201,301,GetTickCount64(),101};
+        if(id==826)handleButtonCaptureLoss(2,id);
+        else if(id==827)handleButtonCaptureLoss(2,0,true);
+        else edge(id,2,true,true);
+        check(id==826?"qam-expired-capture-loss-clears-activation":
+              id==827?"qam-expired-cancel-all-clears-activation":"qam-expired-cancel-up-clears-activation",
+              before==submits&&!quickAccessActivation.button&&!buttonContacts[2]&&!quickAccessPress.generation);
+    }
+    buttonWindows[2]=oldButton;
     quickAccessCapture=nullptr;standaloneSubmit=recordAction;active=false;
 }
 template<class Check> static void checkStandalonePowerPress(Check check) {
@@ -287,12 +372,17 @@ int main(int argc,char** argv) {
         std::ofstream out(argv[1]);out<<result.dump(2);std::cout<<result.dump()<<'\n';return result["ok"]==true?0:1;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    dryRun=true;
     Json result=selfTest();auto& cases=result["cases"];
     auto check=[&](const std::string& name,bool ok){cases.push_back({{"name",name},{"ok",ok}});};
+    checkQuickAccessTicketRaces(check);
     const DWORD gdiBefore=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
     Config cfg=profileDefault(0);dryRun=true;setContext("disabled",false);
     initialize(GetModuleHandleW(nullptr),nullptr,cfg,0);refresh();pump();
-    check("off-default-has-no-special-windows",!buttonsVisible());
+    auto visibleKey=[](int i){return buttonWindows[i]&&IsWindowVisible(buttonWindows[i]);};
+    check("default-steam-pair-and-independent-summon",visibleKey(0)&&visibleKey(1)&&visibleKey(2));
+    cfg.standaloneSpecialMode=StandaloneSpecialMode::Off;configure(cfg,0);pump();
+    check("off-hides-special-pair-and-keeps-summon",visibleKey(0)&&!visibleKey(1)&&!visibleKey(2));
     for(auto mode:{StandaloneSpecialMode::SteamDeck,StandaloneSpecialMode::PS5}) {
         const std::string name=standaloneSpecialName(mode);
         cfg.standaloneSpecialMode=mode;configure(cfg,0);pump();
@@ -312,7 +402,7 @@ int main(int argc,char** argv) {
         check(name+"-switch-profile-clears-held-special",screenButtonMask.load()==0);
         setContext("disabled",false);configure(cfg,0);pump();
         cfg.standaloneSpecialMode=StandaloneSpecialMode::Off;configure(cfg,0);pump();
-        check(name+"-select-off-hides-both-pairs-and-clears-contact",!buttonsVisible() && screenButtonMask.load()==0 && !buttonContacts[1] && !buttonContacts[2]);
+        check(name+"-select-off-hides-both-pairs-and-clears-contact",visibleKey(0) && !visibleKey(1) && !visibleKey(2) && screenButtonMask.load()==0 && !buttonContacts[1] && !buttonContacts[2]);
     }
     standaloneSubmit=recordAction;
     auto click=[&](int index,UINT32 id=301) {buttonEvent(index,id,0,20,20,80,60);buttonEvent(index,id,2,20,20,80,60);};
@@ -354,14 +444,19 @@ int main(int argc,char** argv) {
         check(name+"-queue-failure-visible-without-virtual-output",state()["standaloneSpecialStatus"]=="action-queue-unavailable" && state()["ok"]==true && buttonSnapshot()==0 && !snapshot().present);
         click(1);check(name+"-next-success-clears-previous-action-error",standaloneStatus.load()==StandaloneStatus::Accepted);
     }
-    for(const char* persona:{"steamdeck","dualsense-edge"}) {
-        const int profile=profileIndex(persona);setContext(persona,true);configure(profileDefault(profile),profile);pump();
+    for(const char* persona:{"steamdeck","dualsense-edge"}) for(bool useDefault:{true,false}) {
+        const int profile=profileIndex(persona);setContext(persona,true);
+        auto selected=profileDefault(profile);
+        if(!useDefault)selected.standaloneSpecialMode=StandaloneSpecialMode::PS5;
+        configure(selected,profile);pump();
+        const auto route=std::string(persona)+(useDefault?"-default":"-ps5");
         for(int index:{1,2}) {
             const auto before=dispatched.size();buttonEvent(index,901,0,20,20,80,60);
-            const bool direct=profile==1;
-            check(std::string(persona)+"-menu-DOWN-uses-selected-route-"+std::to_string(index),buttonSnapshot()==(direct?0u:(1u<<(index-1))));
+            const bool direct=useDefault||profile==1;
+            check(route+"-menu-DOWN-uses-selected-route-"+std::to_string(index),buttonSnapshot()==(direct?0u:(1u<<(index-1))));
             buttonEvent(index,901,2,20,20,80,60);
-            check(std::string(persona)+"-menu-UP-uses-selected-route-"+std::to_string(index),buttonSnapshot()==0 && dispatched.size()==before+(direct?1u:0u));
+            check(route+"-menu-UP-uses-selected-route-"+std::to_string(index),buttonSnapshot()==0 && dispatched.size()==before+(direct?1u:0u)&&
+                (!direct||dispatched.back()==(index==1?StandaloneAction::SteamMainMenu:StandaloneAction::SteamQuickAccess)));
         }
     }
     for(bool quick:{false,true})for(UINT accepted=0;accepted<=4;accepted++) {

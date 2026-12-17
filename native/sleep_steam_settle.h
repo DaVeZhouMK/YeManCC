@@ -60,7 +60,7 @@ inline Json clientBindingStamp(const Json& client) {
         {"processVerified",client.value("processVerified",Json())},{"accountKnown",client.value("accountKnown",Json())}};
 }
 struct SettleWindow {
-    std::uint64_t stableSince=0,lastElapsed=0;unsigned samples=0;
+    std::uint64_t stableSince=0,lastElapsed=0;unsigned samples=0,stableSamples=0;
     bool ready=false;Json stamp;std::string reason="steam-wake-observation-pending";
     bool observe(const Json& report,std::uint64_t elapsed) {
         ++samples;reason=settleReason(report);
@@ -77,13 +77,16 @@ struct SettleWindow {
         Json next={{"game",report.value("game",Json::object())},{"client",clientBindingStamp(report.value("steamClient",Json::object()))},
             {"controllers",std::move(controllers)},{"configs",std::move(configs)},
             {"focus",context.value("focus",Json::object())},{"continue",report.value("continueRecovery",Json::object())}};
-        if(!good||!ready||next!=stamp||elapsed<lastElapsed)stableSince=elapsed;
+        if(!good||!ready||next!=stamp||elapsed<lastElapsed){
+            stableSince=elapsed;
+            stableSamples=good?1u:0u;
+        }else if(elapsed>lastElapsed)++stableSamples;
         stamp=std::move(next);ready=good;lastElapsed=elapsed;
-        return good&&samples>=3&&elapsed>=kWakeObserveMinimumMs&&elapsed>=stableSince&&elapsed-stableSince>=kWakeStableMs;
+        return good&&stableSamples>=3&&elapsed>=kWakeObserveMinimumMs&&elapsed>=stableSince&&elapsed-stableSince>=kWakeStableMs;
     }
     Json summary() const {return {{"minimumObserveMs",kWakeObserveMinimumMs},{"maxObserveMs",kWakeObserveLimitMs},
         {"minimumFinalizeMs",kWakeFinalizeMinimumMs},{"stableWindowMs",kWakeStableMs},{"pollMs",kWakePollMs},{"samples",samples},{"lastElapsedMs",lastElapsed},
-        {"stableSinceMs",stableSince},{"contextReady",ready},{"pendingReason",reason},
+        {"stableSinceMs",stableSince},{"stableSamples",stableSamples},{"contextReady",ready},{"pendingReason",reason},
         {"gameInputVerified",false},{"continueButtonVerified",false}};}
 };
 }

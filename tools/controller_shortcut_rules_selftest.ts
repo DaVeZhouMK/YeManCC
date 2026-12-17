@@ -5,6 +5,7 @@ import {
   NATIVE_DEFAULT_SHORTCUTS,
   actionById,
   isControllerShortcutActionVisible,
+  isEmbeddedGuide,
   defaultParameters,
   formatControllerShortcutInputs,
   highlightedGamepadButtons,
@@ -114,6 +115,35 @@ const rogNative = {
     { keyId: 'lib', label: 'LIB', backIndex: 0, triggerCapability: 'full', physicalForm: 'hid-button' },
   ],
 };
+const embeddedKeys = ['gpd-menu', 'onex-xbox-guide', 'rog-xbox-guide'];
+for (const code of embeddedKeys) {
+  const key = { source: 'oem' as const, code };
+  const rule = { ...oemPress, id: code, inputs: [key] };
+  const catalog = normalizeOemKeysSnapshot({ supported: true, familyId: 'test', keys: [
+    { keyId: code, label: code, physicalForm: 'embedded', captureImplemented: true, triggerCapability: 'click-only' },
+  ] });
+  if (!isEmbeddedGuide(key) || isEmbeddedGuide({ source: 'controller', code })) throw new Error('Guide namespace');
+  if (validateControllerShortcutRules([rule],catalog).length ||
+      readControllerShortcutRules({shortcutRules:[rule]})[0]?.inputs[0]?.code !== code) throw new Error('Guide rule reload ' + code);
+  for (const trigger of ['hold','repeat','release','double'] as const)
+    if (!validateControllerShortcutRules([{ ...rule, trigger }],catalog).length) throw new Error('invalid Guide trigger ' + trigger);
+  if (!validateControllerShortcutRules([{...rule,inputs:[key,{source:'controller',code:'a'}]}],catalog).length ||
+      !validateControllerShortcutRules([rule,{...rule,id:'dup'}],catalog).length) throw new Error('compound or duplicate Guide');
+  for (const other of embeddedKeys.filter(id => id !== code))
+    if (!validateControllerShortcutRules([{ ...rule,inputs:[{...key,code:other}] }],catalog).length) throw new Error('foreign Guide ' + other);
+}
+for (const code of ['special','special2']) {
+  const key = { source: 'oem' as const, code };
+  const catalog = normalizeOemKeysSnapshot({ supported: true, familyId:'valve-steam-deck', keys: [
+    { keyId:code, label:code, triggerCapability:'full', physicalForm:'embedded', captureImplemented:true, captureRoute:'neptune-hid' },
+  ] });
+  for (const trigger of ['press','hold','double','repeat','release'] as const) {
+    const rule = { ...oemPress, id: code, inputs: [key], trigger };
+    if (isEmbeddedGuide(key) || validateControllerShortcutRules([rule],catalog).length ||
+        readControllerShortcutRules({shortcutRules:[rule]})[0]?.inputs[0]?.code !== code) throw new Error('Deck trigger or reload ' + trigger);
+  }
+}
+console.log('Dedicated Guide and Neptune rules: PASS');
 const rogSnapshot = normalizeOemKeysSnapshot(rogNative);
 if (!rogSnapshot.supported || rogSnapshot.familyId !== 'asus-rog-ally-x' || rogSnapshot.keys.length !== 5) throw new Error('rog catalog normalization failed');
 // 背部键 backIndex 保留 1/2；非背部键 backIndex=0（native 语义）统一归一为 null

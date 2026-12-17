@@ -12,6 +12,7 @@ let listener: (event: {data: any}) => void = () => {};
 const calls: {id:number;cmd:string;args:any}[] = [];
 const sha = 'A'.repeat(64);
 let injectedDownloadFailure = false;
+let manifestFailure = '';
 let injectedInstallFailure = '';
 let seenResumeBytes = 0;
 const cachedReadyCase = process.argv.includes('--settings-cached-ready');
@@ -48,7 +49,7 @@ win.chrome = {webview:{
         phase:'downloading',stage:'download',operationId:'old-operation',version:fixtureUpdateVersion,sha256:sha,
         downloadedBytes:4096,totalBytes:8192,resumedBytes:4096,percent:50,
       }}});
-      else if(request.cmd === 'app.checkUpdate') listener({data:{id:request.id,result:{version:fixtureUpdateVersion,sha256:sha}}});
+      else if(request.cmd === 'app.checkUpdate') listener({data:manifestFailure ? {id:request.id,error:manifestFailure} : {id:request.id,result:{version:fixtureUpdateVersion,sha256:sha}}});
       else if(request.cmd === 'app.downloadUpdate') {
         listener({data:{event:'update.progress',data:{operationId:request.args.operationId,phase:'downloading',
           stage:'download',downloadedBytes:6144,totalBytes:8192,resumedBytes:4096,speedBps:2048}}});
@@ -318,6 +319,29 @@ check('saved interrupted download remains retryable after manager restart',()=>{
   assert.equal(manager.updateSnapshot.phase,'interrupted');assert.equal(manager.updateInfo.value?.version,fixtureUpdateVersion);
   assert.equal(manager.updateSnapshot.downloadedBytes,4096);assert.equal(manager.updateSnapshot.sha256,sha);
 });
+if(process.argv.includes('--manifest-failover')){
+  for(const error of ['UPDATE_MANIFEST_UNAVAILABLE','HTTP request failed (WinHTTP 12002, phase=send)',
+      'HTTP request failed (WinHTTP 12030, phase=send)','UPDATE_MANIFEST_STALE','UPDATE_MANIFEST_INVALID','UPDATE_MANIFEST_CONFLICT']){
+    manifestFailure=error;
+    assert.equal(await manager.checkForUpdate(fixtureCurrentVersion),false);
+    check('readable error, preserved target '+error,()=>{
+      assert.equal(manager.updateSnapshot.phase,'failed');
+      assert.match(manager.updateSnapshot.error,/UNAVAILABLE|WinHTTP/.test(error)?/切换网络/:/版本信息无效或不一致/);
+      assert.doesNotMatch(manager.updateSnapshot.error,/WinHTTP|UPDATE_MANIFEST/);
+      assert.equal(manager.updateInfo.value?.sha256,sha);
+    });
+  }
+  manifestFailure='';
+  assert.equal(await manager.checkForUpdate(fixtureCurrentVersion),true);
+  check('fresh retry clears error without launching a download',()=>{
+    assert.equal(manager.updateSnapshot.phase,'available');
+    assert.equal(manager.updateSnapshot.error,'');
+    assert.equal(calls.filter(x=>x.cmd==='app.checkUpdate').length,7);
+    assert(!calls.some(x=>['app.downloadUpdate','app.installUpdate'].includes(x.cmd)));
+  });
+  console.log('MANIFEST_UI_OK checks='+checks);
+  process.exit(0);
+}
 for(const phase of ['checking','downloading','validating','installing'] as const){
   manager.updateSnapshot.phase=phase;const prior=calls.length;
   await manager.checkForUpdate(fixtureCurrentVersion);

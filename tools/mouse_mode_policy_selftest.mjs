@@ -67,6 +67,11 @@ for(const variant of selected==='desktop-speed'?['Checked','Optimized','desktop-
  const holdEnd=holdTail<0?-1:holdStart+holdTail;
  assert.ok(holdStart>=0&&holdEnd>holdStart,'Missing actual legacy hold branch');
  fs.writeFileSync(path.join(dir,'mouse_legacy_hold_consumer.inc'),main.slice(holdStart,holdEnd));
+ const sliderStart=main.indexOf('struct ShortcutSliderHold {');
+ const sliderEnd='static ShortcutSliderHold s_tdpSliderHold, s_brightnessSliderHold;';
+ const sliderStop=main.indexOf(sliderEnd,sliderStart);
+ assert.ok(sliderStart>=0&&sliderStop>sliderStart,'Missing slider hold declarations');
+ fs.writeFileSync(path.join(dir,'mouse_slider_hold.inc'),main.slice(sliderStart,sliderStop+sliderEnd.length));
  fs.writeFileSync(path.join(dir,'mouse_auto_rules_consumer.inc'),['mouseConfigPowerExpired','mouseAutoRulesParse','mouseAutoRulesSnapshot','mouseAutoRulesSet'].map(name=>extract(main,name).code).join('\n'));
  fs.copyFileSync(path.join(root,'native/mouse_mode_application_rules.h'),path.join(dir,'mouse_mode_application_rules.h'));
  const runtime=inherited?(variant==='Checked'?'/MTd':'/MT'):(variant==='Checked'?'/MDd':'/MD');

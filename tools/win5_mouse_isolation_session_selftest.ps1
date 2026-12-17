@@ -5,8 +5,16 @@ param(
 )
 $ErrorActionPreference='Stop'
 $workspace='G:\YeManCC-Work'
-$managedRun=!$PSBoundParameters.ContainsKey('OutputDirectory')
-if($managedRun){$OutputDirectory=Join-Path $workspace 'Testing\YMCC\Workspace\Win5MouseSessionSelfTest-current'}
+if(!$PSBoundParameters.ContainsKey('OutputDirectory')){
+    . (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+    $packageInput=(Resolve-Path -LiteralPath $VerifiedPackage).ProviderPath
+    $entryScript=$PSCommandPath
+    Invoke-YmccWorkspaceFixture -Prefix 'win5-mouse' -ToolsDirectory $PSScriptRoot -SingleScratch -Action {
+        param($scratch)
+        & $entryScript -VerifiedPackage $packageInput -OutputDirectory (Join-Path $scratch 'session')
+    }
+    return
+}
 if([string]::IsNullOrWhiteSpace($OutputDirectory)){throw 'OutputDirectory must not be empty.'}
 $OutputDirectory=[IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($OutputDirectory,(Get-Location).ProviderPath))
 if(!$OutputDirectory.StartsWith($workspace+'\',[StringComparison]::OrdinalIgnoreCase) -or
@@ -40,7 +48,28 @@ $package=Join-Path $OutputDirectory 'package'
 $offline=Join-Path $package 'Offline'
 $crossing=Join-Path $offline 'Crossing'
 $null=New-Item -ItemType Directory -Path $crossing -Force
-Copy-Item -LiteralPath (Join-Path $VerifiedPackage 'Offline/Read-Win5MouseLog.ps1') -Destination $offline
+if([IO.Path]::GetFullPath($VerifiedPackage,(Get-Location).ProviderPath) -ieq (Join-Path $workspace '模拟夹具-唯一保留\恢复.zip')){
+    $archive=Get-Item -LiteralPath $VerifiedPackage -Force
+    Assert-PlainOutputPath $archive.Directory
+    if(($archive.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $archive.Length -gt 16MB){throw 'Unsafe recovery archive'}
+    $source=[IO.Compression.ZipFile]::OpenRead($archive.FullName)
+    try{
+        $member='Deliverables/YMCC-Win5-MouseReturn-Diagnostic-20261206/Offline/Read-Win5MouseLog.ps1'
+        $entries=@($source.Entries | Where-Object FullName -CEQ $member)
+        if($entries.Count -ne 1 -or $entries[0].Length -ne 7120){throw 'Missing or invalid Win5 reader'}
+        $data=[byte[]]::new(7120)
+        $stream=$entries[0].Open()
+        try{
+            $stream.ReadExactly($data,0,$data.Length)
+            if($stream.ReadByte() -ne -1 -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)) -cne
+                '84EB7400ED72EDD00B24A7B0299A31D5D398A2C53DDE9F104E4B4D77C838EAB9'){throw 'Win5 reader identity changed'}
+        }finally{$stream.Dispose()}
+    }finally{$source.Dispose()}
+    $target=[IO.File]::Open((Join-Path $offline 'Read-Win5MouseLog.ps1'),'CreateNew','Write','None')
+    try{$target.Write($data)}finally{$target.Dispose()}
+}else{
+    Copy-Item -LiteralPath (Join-Path $VerifiedPackage 'Offline/Read-Win5MouseLog.ps1') -Destination $offline
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Read-Win5MouseCrossing.ps1') -Destination $crossing
 $build='a'*64
 $hash='B'*64
@@ -422,22 +451,5 @@ $total=$cases.Count+$exitCases.Count+1
 } finally {
     $env:TEMP=$oldTemp
     $env:TMP=$oldTmp
-}
-if($managedRun){
-    $run=Get-Item -LiteralPath $OutputDirectory -Force
-    Assert-PlainOutputPath $run
-    if($run.FullName -ine (Join-Path $workspace 'Testing\YMCC\Workspace\Win5MouseSessionSelfTest-current')){
-        throw "Unexpected scratch path; not removing: $($run.FullName)"
-    }
-    $pending=[Collections.Generic.Stack[IO.DirectoryInfo]]::new()
-    $pending.Push($run)
-    while($pending.Count){
-        foreach($item in Get-ChildItem -LiteralPath ($pending.Pop().FullName) -Force){
-            if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "Scratch contains a reparse point; not removing: $($item.FullName)"}
-            if($item.PSIsContainer){$pending.Push($item)}
-        }
-    }
-    Remove-Item -LiteralPath $run.FullName -Recurse
-    if(Test-Path -LiteralPath $OutputDirectory){throw "Successful fixture left scratch behind: $OutputDirectory"}
 }
 "WIN5_MOUSE_ISOLATION_SESSION_SELFTEST PASS ($total/$total; no controller I/O)"

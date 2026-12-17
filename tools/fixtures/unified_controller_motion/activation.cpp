@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include "deps/json/json.hpp"
+#include "native/sleep_power_state.h"
 using json=nlohmann::json;
 static int checks=0,failures=0;
 #define CHECK(x) do{++checks;if(!(x)){++failures;std::printf("FAIL line=%d %s\n",__LINE__,#x);}}while(0)
@@ -74,6 +75,13 @@ static ULONGLONG fakeTick(){return clockMs;}
 #include "native/legion_motion_activation_win32.h"
 #include "native/controller_motion_processor.h"
 #include "capabilities/HcControllerMotionCapabilityCatalog.h"
+// Isolate the publication reader. Request admission still runs the production guard.
+class PowerPolicyWriteScope {
+    bool valid;
+public:
+    explicit PowerPolicyWriteScope(bool current):valid(current){}
+    bool publicationCurrent() const noexcept{return valid;}
+};
 #include "production-types.h"
 enum class YmccFamily{Unknown,LenovoLegionGo};
 static struct{YmccFamily family=YmccFamily::LenovoLegionGo;std::string deviceClass;}g_machineIdentity;
@@ -130,7 +138,11 @@ static void runModel(const char* model,bool goS,unsigned ordinal){
     pump(20);CHECK(writes.empty());
     g_controllerCalibrationHasRequest.store(true);pump(3);CHECK(writes.empty()); // An orphan flag grants no device write.
     const ymcc::controller_motion::Key calibrationKey{owner.motionPhysicalIdentity,powerGeneration,g_hidResolveCacheGeneration.load(),g_legionMotionCaptureEpoch.load(),0};
-    g_controllerCalibrationRequest=ControllerCalibrationRequest{calibrationKey,11,clockMs,true};
+    g_controllerCalibrationRequest=ControllerCalibrationRequest{calibrationKey,11,clockMs,true,nullptr};
+    pump(3);CHECK(writes.empty());
+    g_controllerCalibrationRequest->power=std::make_shared<const PowerPolicyWriteScope>(false);
+    pump(3);CHECK(writes.empty());
+    g_controllerCalibrationRequest->power=std::make_shared<const PowerPolicyWriteScope>(true);
     g_controllerCalibrationRequest->key.physicalIdentity="retired-request-source";pump(3);CHECK(writes.empty());
     g_controllerCalibrationRequest->key=calibrationKey;pump(8);verifyPackets(0,goS);
     CHECK(owner.activation.inspect().phase==ymcc::legion_activation::Phase::Complete);CHECK(!owner.activationOutstanding.load());CHECK(outputs.empty()&&events.empty());

@@ -29,7 +29,8 @@ struct PageState {
     bool mainSurface=true,mainSession=true,mainIdentityRead=true;
     HANDLE mainProcess=nullptr;
     std::string mainRoute;
-    bool foregroundScanRejected=false;
+    enum class Scan { Ok, Rejected, NameUnavailable, Unavailable };
+    Scan foregroundScan=Scan::Ok;
     bool foregroundLeavesDuringScan=false;
     PageChange selection=PageChange::None,thread=PageChange::None,focus=PageChange::None;
     unsigned focusCalls=0,buttonCalls=0,keys=0,otherCalls=0,publicationWaits=0;
@@ -85,7 +86,10 @@ static json pageShortcutRow(unsigned host,PageShortcutRegistration registration)
     default:return pageBrowserRow(host,pageShortcutApp,pageType2(pageShortcutApp));
     }
 }
-static json pageShortcutHelperRow(const PageState& s){return pageShortcutRow(1600u,s.helperRegistration);}
+static json pageShortcutHelperRow(const PageState& s){
+    if(s.native&&pageInitialOverlap(s.initial))return pageBrowserRow(1600u,pageNativeApp,pageNativeApp);
+    return pageShortcutRow(1600u,s.helperRegistration);
+}
 static json pageHeldRow(const PageState& s){
     return s.splitTracker||!s.native?pageShortcutRow(1000u,s.heldRegistration):
         pageBrowserRow(1000u,pageNativeApp,pageNativeApp);
@@ -342,8 +346,8 @@ static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source sou
     const auto finishWithContext=[&](json result){result["presentation"]=presentation;return result;};
 #include "page-origin.inc"
     if(!actionCurrent())return cancelled();
-    enum class NativeOnePidResult { Ok, Rejected };
-    const auto scan=s.foregroundScanRejected?NativeOnePidResult::Rejected:NativeOnePidResult::Ok;
+    using NativeOnePidResult=PageState::Scan;
+    const auto scan=s.foregroundScan;
     if(s.foregroundLeavesDuringScan)s.foreground=s.foreign;
     const auto targetCurrent=originCurrent;
 #include "page-scan-verdict.inc"
@@ -557,19 +561,75 @@ static int menuNativePageFixture(int argc,char**argv){
     struct Owner{HANDLE h;~Owner(){::CloseHandle(h);}} owner{output};
     using Source=NativeSteamQamOrigin::Source;
     json rows=json::array();bool ok=true;
+    const auto homeSelection=[](PageState& s)->json{
+        pageState=&s;
+        using Source=NativeSteamQamOrigin::Source;
+        const NativeSteamQamOrigin* origin=nullptr;
+        const bool pageQam=false,negative=false,existingOnly=false,probePublication=false,
+            publicationPaused=false,freshAssociation=false;
+        const auto pageGestureFresh=[](){return false;};
+        const unsigned relativeApp=0;
+        const struct {DWORD pid=500;ULONGLONG created=9;} game;
+        facts::TrackerIdentity tracker{pageNativeApp,pageNativeApp};
+        PageProcess lease;auto* process=&lease;
+        json request={{"operation","menu.button"},{"menu","main"}},publication;
+        json read={{"menuGameBrowsers",s.initial==PageInitial::OldAndHeld?
+            json::array({pageShortcutHelperRow(s),pageHeldRow(s)}):json::array({pageHeldRow(s),pageShortcutHelperRow(s)})}};
+        struct Observation {
+            HostRowObservationKind kind{};
+            std::optional<DWORD> requestedHostPid,browserId,reportedAppid;
+            int inspection=0;bool acceptedByOriginal=false;
+        };
+        struct {std::size_t used=0;std::array<Observation,16> rows{};} hostSelection;
+        const auto current=[&]{return process->current();};
+        const auto cancelled=[](){return json();};
+#include "page-gate.inc"
+#include "page-host-select.inc"
+        if(matches!=1||!host||chosen.value("hostPid",0u)!=1000u||lockedNativeQam)return nullptr;
+#include "page-older-wire.inc"
+        s.olderPinnedAtDispatch=!s.olderPin.expired();
+        return request;
+    };
+    for(const auto initial:{PageInitial::OldAndHeld,PageInitial::HeldAndOld}){
+        PageState s;s.initial=initial;s.helperCreated=8;
+        const auto request=homeSelection(s);pageState=nullptr;
+        const bool pass=s.hostInspections==2&&s.olderPinnedAtDispatch&&s.olderPin.expired()&&
+            request==json{{"operation","menu.button"},{"menu","main"},
+                {"menuGameOlderBrowser",{{"hostPid",1600u},{"browserId",1612u},{"hostCreated","8"}}}};
+        rows.push_back({{"name",initial==PageInitial::OldAndHeld?"home-launcher-first-wire":"home-game-first-wire"},
+            {"ok",pass},{"request",request}});ok=ok&&pass;
+    }
+    const auto homeGate=[&](const char* name,json request,facts::TrackerIdentity tracker,bool expected){
+        const bool pass=nativeHomeButton(request,tracker)==expected;
+        rows.push_back({{"name",name},{"ok",pass}});ok=ok&&pass;
+    };
+    const facts::TrackerIdentity nativeId{292030u,292030u};
+    json home={{"operation","menu.button"},{"menu","main"}};
+    homeGate("home-exact-native",home,nativeId,true);
+    homeGate("home-shortcut",home,{pageShortcutApp,pageType2(pageShortcutApp)},false);
+    homeGate("home-wrong-id",home,{292030u,1091500u},false);
+    homeGate("home-inspect",{{"operation","menu.inspect"},{"menu","main"}},nativeId,false);
+    homeGate("home-quick-access",{{"operation","menu.button"},{"menu","quick-access"}},nativeId,false);
+    home["qamRoute"]="game";homeGate("home-rejects-qam-route",home,nativeId,false);
     const auto mainCheck=[&](const char* name,PageState s,Source source,bool lease,unsigned calls,unsigned keys,const char* reason){
         if(lease)s.mainProcess=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         const bool leaseReady=!lease||s.mainProcess;
         const auto result=menuNativeMainExercise(s,source);
-        const bool pass=leaseReady&&s.mainRoute==(calls?"steam-main":"")&&s.buttonCalls==calls&&s.keys==keys&&
+        const bool edgeOk=!calls?s.wire.is_null():
+            s.wire==json{{"issuedAt",10000+(s.now-100)+s.preciseWallOffset/10000},{"deadline",13000}};
+        const bool pass=edgeOk&&leaseReady&&s.mainRoute==(calls?"steam-main":"")&&s.buttonCalls==calls&&s.keys==keys&&
             !s.otherCalls&&!s.firstReads&&!s.browserReads&&!s.focusCalls&&
             result.value("ok",false)==(keys==1)&&result.value("mutated",false)==(keys==1)&&
             result.value("requestDispatched",false)==(keys==1)&&result.value("reason",std::string{})==reason;
         ok&=pass;
         rows.push_back({{"name",name},{"ok",pass},{"buttonCalls",s.buttonCalls},{"keys",s.keys},
-            {"otherCalls",s.otherCalls},{"route",s.mainRoute},{"result",result}});
+            {"otherCalls",s.otherCalls},{"route",s.mainRoute},{"wire",s.wire},{"result",result}});
     };
     mainCheck("steam-main-held-process-sends-once",{},Source::SteamMain,true,1,1,"");
+    mainCheck("steam-main-late-queue-preserves-edge",{.now=2881},Source::SteamMain,true,1,1,"");
+    mainCheck("ymcc-idle-wall-advance-preserves-edge",{.preciseWallOffset=29000000},Source::YmccIdle,false,1,1,"");
+    mainCheck("steam-main-wall-expired-no-transport",{.preciseWallOffset=30010000},Source::SteamMain,true,0,0,"steam-qam-main-edge-expired");
+    mainCheck("steam-main-wall-rollback-no-transport",{.preciseWallOffset=-10000},Source::SteamMain,true,0,0,"steam-qam-main-edge-expired");
     mainCheck("steam-main-missing-process-never-sends",{},Source::SteamMain,false,1,0,"transport-gate-revoked");
     mainCheck("steam-main-process-exit-revokes",{.mainChange=PageMainChange::ProcessExit},Source::SteamMain,true,1,0,"transport-gate-revoked");
     mainCheck("steam-main-surface-loss-revokes",{.mainChange=PageMainChange::SurfaceLost},Source::SteamMain,true,1,0,"transport-gate-revoked");
@@ -611,11 +671,17 @@ static int menuNativePageFixture(int argc,char**argv){
             (s.initial!=PageInitial::OldAndOther||s.olderPinsProduced==1);
         const bool negativeEvidenceOK=!s.negative||(!s.probe&&s.hostInspections==0&&
             (!s.matchingCardHelper||s.negativeBrowserRows==json::array({pageBrowserRow(1600u,pageShortcutApp,pageType2(pageShortcutApp))})));
-        const bool targetVetoOK=(!s.foregroundScanRejected&&!s.foregroundLeavesDuringScan&&std::string_view(reason)!="steam-menu-game-script-target-excluded")||(!s.firstReads&&!s.probe&&s.hostInspections==0&&s.preciseReads==0&&!result.value("mutated",true)&&!result.value("requestDispatched",true));
+        const char* expectedScan=s.foregroundScan==PageState::Scan::Rejected?"rejected":
+            s.foregroundScan==PageState::Scan::NameUnavailable?"name-unavailable":"unavailable";
+        const bool scanVerdictOK=s.foregroundLeavesDuringScan||s.foregroundScan==PageState::Scan::Ok?
+            !result.value("menuTarget",json::object()).contains("foregroundScan"):
+            result.value("menuTarget",json::object())==json{{"foregroundScan",expectedScan},{"buttonDispatch","not-invoked"}}&&
+            result.value("stage",std::string())=="menu-game-target-selection";
+        const bool targetVetoOK=(s.foregroundScan==PageState::Scan::Ok&&!s.foregroundLeavesDuringScan&&std::string_view(reason)!="steam-menu-game-script-target-excluded")||(!s.firstReads&&!s.probe&&s.hostInspections==0&&s.preciseReads==0&&!result.value("mutated",true)&&!result.value("requestDispatched",true));
         const bool diagnosticOK=!std::string_view(name).starts_with("cold-tracked-pending-host-")||
             (browserReads?s.foreignRecheckDiagnosticPresent&&s.foreignRecheckDiagnostic.is_number_unsigned()&&
                 s.foreignRecheckDiagnostic==1u:!s.foreignRecheckDiagnosticPresent);
-        const bool pass=diagnosticOK&&targetVetoOK&&negativeEvidenceOK&&failureRecorded&&overlapEvidenceOK&&olderPinCorrect&&s.locked==gate&&s.focusCalls==focus&&s.buttonCalls==calls&&s.keys==keys&&s.otherCalls==0&&
+        const bool pass=scanVerdictOK&&diagnosticOK&&targetVetoOK&&negativeEvidenceOK&&failureRecorded&&overlapEvidenceOK&&olderPinCorrect&&s.locked==gate&&s.focusCalls==focus&&s.buttonCalls==calls&&s.keys==keys&&s.otherCalls==0&&
             s.publicationWaits==waits&&s.pauseBeforeFocus==pausedBeforeFocus&&(!coldProbe||s.probe)&&(!calls||s.wire.is_object())&&
             (!exactWire||(s.preciseReads==1&&s.coarseReads==0&&s.wire==json{{"issuedAt",pageEdgeUnixMs},
                 {"deadline",pageEdgeUnixMs+ymcc::screenpads::kMenuSignalMaxMs}}))&&
@@ -636,7 +702,10 @@ static int menuNativePageFixture(int argc,char**argv){
     };
     check("page-presents-then-sends-once",{},Source::YmccGame,true,1,1,1,"");
     check("foreground-still-sends-once",{},Source::Foreground,true,0,1,1,"");
-    check("9950-foreground-not-game-never-dispatches",{.foregroundScanRejected=true},Source::Foreground,false,0,0,0,"steam-menu-game-target-unavailable");
+    check("foreground-name-unavailable",{.foregroundScan=PageState::Scan::NameUnavailable},Source::Foreground,false,0,0,0,"steam-menu-game-target-unavailable");
+    check("foreground-process-unavailable",{.foregroundScan=PageState::Scan::Unavailable},Source::Foreground,false,0,0,0,"steam-menu-game-target-unavailable");
+    check("foreground-changed-overrides-scan",{.foregroundScan=PageState::Scan::Rejected,.foregroundLeavesDuringScan=true},Source::Foreground,false,0,0,0,"steam-menu-game-origin-changed");
+    check("9950-foreground-not-game-never-dispatches",{.foregroundScan=PageState::Scan::Rejected},Source::Foreground,false,0,0,0,"steam-menu-game-target-unavailable");
     check("foreground-leaves-during-single-pid-scan",{.foregroundLeavesDuringScan=true},Source::Foreground,false,0,0,0,"steam-menu-game-origin-changed");
     constexpr const char* scriptVeto="steam-menu-game-script-target-excluded";
     check("9950-delayed-bat-real-foreground-sends-once",{.native=false,.shortcut=false,.image=LR"(D:\Probe\QamProbe.exe)"},Source::Foreground,false,0,1,1,"");
@@ -701,6 +770,9 @@ static int menuNativePageFixture(int argc,char**argv){
     check("cold-type2-unpublished-old-helper-page-cannot-take-focus",{.native=false,.shortcut=false,.pending=true,.browser=PageBrowser::ArrivesBesideMatchingHelper,.initial=PageInitial::SameCardHelper,.freshAssociation=true,.unpublishedUi=true,.helperCreated=8},Source::YmccGame,false,0,0,0,"steam-menu-game-overlay-not-unique",0,true);
     check("cold-type2-unverified-helper-blocks-recheck",{.native=false,.shortcut=false,.browser=PageBrowser::ArrivesBesideMatchingHelper,.initial=PageInitial::SameCardHelper,.runningBeforeBrowser=true},Source::Foreground,false,0,0,0,"steam-menu-game-overlay-not-unique",0,true,false,0);
     check("cold-type2-equal-helper-birth-blocks-recheck",{.native=false,.shortcut=false,.browser=PageBrowser::ArrivesBesideMatchingHelper,.initial=PageInitial::SameCardHelper,.runningBeforeBrowser=true,.helperCreated=9},Source::Foreground,false,0,0,0,"steam-menu-game-overlay-not-unique",0,true,false,0);
+    check("native-launcher-before-game",{.shortcut=false,.initial=PageInitial::OldAndHeld,.helperCreated=8},Source::Foreground,true,0,1,1,"");
+    check("native-launcher-after-game",{.shortcut=false,.initial=PageInitial::HeldAndOld,.helperCreated=8},Source::Foreground,true,0,1,1,"");
+    check("native-equal-birth-no-proof",{.shortcut=false,.initial=PageInitial::HeldAndOld,.helperCreated=9},Source::Foreground,true,0,1,1,"");
     check("first-read-old-helper-before-held-exact",{.native=false,.shortcut=false,.initial=PageInitial::OldAndHeld,.helperCreated=8},Source::Foreground,false,0,1,1,"");
     check("first-read-old-helper-after-held-exact",{.native=false,.shortcut=false,.initial=PageInitial::HeldAndOld,.helperCreated=8},Source::Foreground,false,0,1,1,"");
     using Reg=PageShortcutRegistration;

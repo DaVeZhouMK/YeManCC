@@ -84,6 +84,45 @@ inline unsigned armedParserTests() {
     unsigned checks=0;
     const auto expect=[&](bool ok,const char* name){++checks;if(!ok)throw std::runtime_error(std::string("STATIC_WAKE_CHECK_FAILED: ")+name);};
     using namespace ymcc::staticwake::native;
+    {
+        InventoryPropertyProbe probe;
+        InventoryPropertyProbe::Descriptions cache;
+        SP_DEVINFO_DATA data{};data.DevInst=42;
+        Node first,second,strict;
+        std::string error;
+        expect(probe.inventoryDevice(nullptr,data,first,error,&cache)&&
+               probe.inventoryDevice(nullptr,data,second,error,&cache)&&
+               first.labels==second.labels&&probe.keys==3&&probe.localized==1&&cache.size()==1,
+               "one discovery can reuse only a stable indirect description");
+        expect(probe.inventoryDevice(nullptr,data,strict,error)&&strict.labels==first.labels&&
+               probe.keys==3&&probe.localized==2,"strict reads still localize independently");
+        expect(probe.cycleReads==2 && probe.collectionReadPace.recoveries==1,
+               "only a discovery cache miss measures and defers later reads");
+        probe.rawKey.clear();
+        expect(probe.inventoryDevice(nullptr,data,strict,error,&cache)&&probe.localized==3&&cache.size()==1,
+               "unavailable indirect key falls back to a fresh label");
+        probe.keys=0;probe.rawKey=L"@other";probe.changedKey=L"@changed";
+        expect(probe.inventoryDevice(nullptr,data,strict,error,&cache)&&probe.localized==4&&cache.size()==1,
+               "changed description during lookup cannot seed reuse");
+    }
+    for(unsigned fail:{1U,2U}){
+        InventoryPropertyProbe probe;
+        probe.failCycle=fail;
+        InventoryPropertyProbe::Descriptions cache;
+        SP_DEVINFO_DATA data{};data.DevInst=42;
+        Node node;std::string error;
+        expect(probe.inventoryDevice(nullptr,data,node,error,&cache)&&cache.size()==1&&
+               probe.collectionReadPace.recoveries==0,"unavailable cycle measurement leaves discovery unchanged");
+    }
+    for(unsigned stop:{5U,6U,7U}){
+        InventoryPropertyProbe probe;
+        InventoryPropertyProbe::Descriptions cache;
+        SP_DEVINFO_DATA data{};data.DevInst=42;
+        Node device;std::string error;
+        probe.cancelAfter=stop;
+        expect(!probe.inventoryDevice(nullptr,data,device,error,&cache)&&probe.reads==stop&&cache.empty(),
+               "discovery cancellation during description lookup cannot seed later reads");
+    }
     for(unsigned stop:{0U,1U,2U,3U,4U,5U}) {
         InventoryPropertyProbe probe;
         probe.cancelAfter=stop;
@@ -182,6 +221,25 @@ inline unsigned armedParserTests() {
         expect(!refreshDeviceTarget(cache,100,"known device","usb\\physical",inventory,failedArmed,error)&&
             error=="armed-query-failed","a failed armed query never returns a confirmed node");
     }
+    {
+        const std::string bom="\xEF\xBB\xBF";
+        std::string decoded,error;
+        std::set<std::string> names;
+        expect(decode(bom+"known device\r\n",decoded)&&parseArmed(decoded,inv,names,error)&&
+            names==std::set<std::string>{"known device"},"UTF8 signature does not hide first armed device");
+        expect(decode(bom+"NONE\r\n",decoded)&&parseArmed(decoded,inv,names,error)&&names.empty(),
+            "signed UTF8 empty marker uses the same inventory check");
+        expect(decode(bom+bom+"known device",decoded)&&!parseArmed(decoded,inv,names,error),
+            "a second signature is still part of the label");
+        expect(!decode(bom+"\xFF",decoded),"explicit UTF8 cannot fall back to OEM for invalid bytes");
+        expect(!decode(std::string("\0NONE",5),decoded),"leading NUL cannot erase the output");
+        expect(decode(std::string("\xFF\0N\0",4),decoded)&&decoded=="\xC3\xBFN",
+            "unsigned UTF16LE leading U+00FF is label data");
+        expect(decode(std::string("\xFF\xFE" "N\0O\0N\0E\0\0\0",12),decoded)&&decoded=="NONE",
+            "signed UTF16LE accepts one terminal NUL");
+        expect(!decode(std::string("\xFF\xFE" "A\0\0\0B\0",8),decoded),"UTF16LE refuses embedded NUL");
+        expect(!decode(std::string("\xFF\xFE\0\xD8",4),decoded),"UTF16LE refuses unpaired surrogate");
+    }
     for(const std::string marker:{std::string("NONE"),std::string("\xE6\x97\xA0")}) {
         std::set<std::string> names={"stale"};std::string error;
         expect(parseArmed(marker,inv,names,error)&&names.empty(),"actual armed parser accepts supported single empty marker without inventory collision");
@@ -211,6 +269,15 @@ inline unsigned armedParserTests() {
         rejection("known\tdevice","wake-armed-invalid-label-format");
         rejection(std::string("\xff",1),"wake-armed-invalid-utf8");
         rejection("known device\nprivate device","wake-armed-label-not-in-inventory");
+        rejection("known device\nKnown Device (001)","wake-armed-numbered-label-base-known");
+        rejection("unknown (001)","wake-armed-label-not-in-inventory");
+        rejection("known device ()","wake-armed-label-not-in-inventory");
+        rejection("known device (A)","wake-armed-label-not-in-inventory");
+        Inventory numbered=inv;
+        numbered.nodes.front().labels.insert(L"known device (001)");
+        std::set<std::string> names;std::string error;
+        expect(parseArmed("Known Device (001)",numbered,names,error)&&
+            names==std::set<std::string>{"known device (001)"},"real numbered labels retain their exact identity");
     }
     {
         Inventory aliases=inv;
@@ -294,6 +361,62 @@ inline unsigned run() {
     const auto expect=[&](bool ok,const char* name){++checks;if(!ok)throw std::runtime_error(std::string("STATIC_WAKE_CHECK_FAILED: ")+name);};
     const auto software=item("PROCESS\nexample.exe","software",Json::array({"AWAYMODE","DISPLAY","SYSTEM"}));
     const auto device=item("device\nusb-id","devices",false);
+    {
+        Memory m;m.add(device,true);
+        ymcc::staticwake::native::ProgressEncoding cached;
+        unsigned reused=0;
+        auto ports=m.ports();
+        const auto write=ports.persist;
+        ports.persist=[&](const Json& next,std::string& error){
+            cached={};return write(next,error);
+        };
+        ports.persistScanProgress=[&](const Json& next,std::string& error){
+            if(!cached.entries.empty())++reused;
+            const auto bytes=cached.dump(next);
+            expect(bytes==next.dump(),"progress encoding preserves all recovery entries and history");
+            const bool saved=write(Json::parse(bytes),error);
+            if(!saved||!next.at("scanInProgress").get<bool>())cached={};
+            return saved;
+        };
+        unsigned tails=0;
+        ports.persistScanTail=[&](const Json& next,std::string& error){
+            ++tails;
+            auto pending=std::exchange(cached,{});
+            const auto bytes=pending.dump(next,true);
+            expect(bytes==next.dump(),"tail encoding matches every ownership transition");
+            if(!write(Json::parse(bytes),error))return false;
+            cached=std::move(pending);return true;
+        };
+        expect(Policy(ports).scan()["ok"]==true&&m.writes==1&&tails>=2,"initial encoded scan applies once");
+        m.disk["extra\"\nfield"]="value\\\n";
+        expect(Policy(ports).scan()["ok"]==true&&m.writes==1,"retained encoded scan avoids duplicate mutation");
+        expect(Policy(ports).restore()["ok"]==true&&m.current.at("device\nusb-id")==true,"encoded scan restores original baseline");
+        expect(Policy(ports).scan()["ok"]==true&&!m.disk["history"].empty()&&reused>=3,
+               "reopening preserves closed ownership history across progress saves");
+        const auto baseline=m.disk["entries"];
+        const auto history=m.disk["history"];
+        m.failSaveAt=m.saves+2;
+        expect(Policy(ports).scan()["ok"]==false&&m.disk["scanInProgress"]==true&&
+               m.disk["entries"]==baseline&&m.disk["history"]==history&&cached.entries.empty(),
+               "failed progress replacement retains prior durable ownership and drops cached bytes");
+        const auto writes=m.writes;
+        expect(Policy(ports).restore()["ok"]==true&&m.writes==writes+1&&m.current.at("device\nusb-id")==true,
+               "restart after failed progress replacement restores the device exactly once");
+        expect(Policy(ports).restore()["ok"]==true&&m.writes==writes+1,
+               "a second OFF after restart cannot replay the device write");
+        m.add(software,Json::array());
+        const auto prior=tails;
+        expect(Policy(ports).scan()["ok"]==true&&tails>=prior+4,"reopened scan appends and commits multiple entries");
+        m.current[device.at("key").get<std::string>()]=true;
+        const auto beforeExternal=m.writes;
+        const auto external=Policy(ports).scan();
+        expect(external["ok"]==false&&m.disk["entries"][0]["stage"]=="external-change"&&
+               m.writes==beforeExternal&&m.current.at(device.at("key").get<std::string>())==true,
+               "non-tail edits invalidate the previous prefix before finishing");
+        const auto off=Policy(ports).restore();
+        expect(off["status"]["restorePending"]==0&&m.writes==beforeExternal+1&&
+               m.current.at(device.at("key").get<std::string>())==true,"OFF after non-tail edit preserves external baseline");
+    }
     for(unsigned variant:{0U,1U,2U,3U,4U,5U,6U,7U,8U,9U,10U}) {
         Memory m;
         auto original=device;
@@ -619,6 +742,34 @@ inline unsigned run() {
         expect(result["status"]["software"]==1&&result["status"]["devices"]==1&&result["status"]["timers"]==2,"independent confirmed category counts");
         expect(result["status"]["protectedDevices"]==1,"protected devices counted separately");
         expect(result["status"]["lastScanEpoch"]==m.epoch,"scan records epoch");
+        {
+            Memory copy;copy.disk=m.disk;
+            auto compare=[&](bool valid) {
+                Json document;
+                const auto summary=Policy::loadStatus(copy.ports(),&document);
+                expect(summary==Policy(copy.ports()).status(false),"one-pass summary matches independent status");
+                expect(valid?document==copy.disk:document.is_null(),"only a fully validated document can be handed to scan");
+            };
+            compare(true);
+            auto& rows=copy.disk["entries"];
+            const auto first=rows.front();
+            auto& row=rows.front();
+            row.erase("everApplied");
+            for(const auto field:{"","before","error2","everApplied2","key2","kind2","target2"})row[field]=42;
+            compare(true);
+            row["everApplied"]=1;compare(false);
+            row["everApplied"]=false;compare(true);
+            while(row.size()<33)row["extension"+std::to_string(row.size())]=true;
+            compare(true);
+            row.erase("expected");compare(false);
+            row=first;
+            rows[0]["error"]="earlier";rows[1]["error"]="latest";
+            rows[1]["owned"]=true;rows[1]["stage"]="retry-pending";
+            compare(true);
+            copy.disk["scanInProgress"]=true;compare(true);
+            rows.back()["key"]=rows.front()["key"];compare(false);
+            expect(copy.reads==0&&copy.writes==0&&copy.saves==0,"status summaries never perform device IO or persist");
+        }
         expect(m.disk["entries"][0]["baseline"]==Json::array({"DISPLAY"}),"preexisting software baseline preserved");
         expect(m.disk["entries"][1]["baseline"]==true,"device baseline persisted");
         expect(m.disk["entries"][2]["baseline"]==1&&m.disk["entries"][3]["baseline"]==2,"distinct AC DC baselines");
@@ -1172,6 +1323,33 @@ inline unsigned run() {
     }
     // Same production circuit/cache consumed by explicit global-failure ports.
     // Slow loads advance the clock inside the loader, including >= original TTL.
+    for(const unsigned delay:std::vector<unsigned>{0,999,1000,2500}) {
+        Memory m;for(unsigned i=0;i<68;++i)m.add(item("slow"+std::to_string(i),"software",software["expected"]),Json::array());
+        m.readStep=delay;m.failReadAt=1;auto ports=m.snapshotPorts(true);
+        const Json mismatch={{"reason","duplicate-caller"},{"line",3},{"section","PROCESS"},
+            {"nonAscii",false},{"registryNames",1},{"matchedRows",1}};
+        if(delay==999)ports.softwareSnapshotFailure=[&](ymcc::staticwake::SoftwareSnapshotFailure& failure){
+            if(!m.softwareCircuit.failure(failure))return false;
+            failure.error="override-name-evidence-ambiguous-or-mismatched";
+            failure.nameMismatch=mismatch;
+            return true;
+        };
+        Policy p(ports);const auto r=p.scan();
+        expect(r["ok"]==false&&r["status"]["phase"]=="partial"&&m.writes==0,"global snapshot failure cannot be reported as applied or authorize writes");
+        expect(m.softwareLoads==1&&m.reads==1&&m.observations==1,"one slow global failure stops all remaining software reads in this operation");
+        expect(m.disk["scanErrors"].size()==1&&m.saves==5,"one global failure is aggregated once without per-caller journal flushes");
+        const auto& error=m.disk["scanErrors"][0];
+        expect(delay==999?error.at("nameMismatchV1")==mismatch:!error.contains("nameMismatchV1"),
+            "only the failing override snapshot retains its classification in the existing journal");
+        expect(error["scope"]=="global-software-snapshot"&&error["queryAttempts"]==1&&error["planned"]==68,"global snapshot scope and actual query attempts are distinct from candidate failures");
+        expect(error["affected"]==68&&error["visited"]==1&&error["unvisited"]==67&&error["coverage"]=="UNKNOWN"&&!error["writeFailuresClaimed"].get<bool>(),"global aggregate truthfully labels affected and unvisited coverage UNKNOWN");
+        expect(r["status"]["failed"]==1&&r["status"]["software"]==0&&!m.disk["scanInProgress"].get<bool>(),"completed partial has one failure record and no fictional successful software entries");
+        m.tick+=100000;Json value;std::string why;auto stillSameOperation=m.snapshotPorts(true);
+        expect(!stillSameOperation.read(m.candidates[0],value,why)&&m.softwareLoads==1,"TTL expiration does not reopen a tripped global circuit inside the operation");
+        // Fresh new Policy calls beginOperation; old partial journal is preserved.
+        m.readStep=0;Policy retry(m.snapshotPorts(true));
+        expect(retry.scan()["ok"]==true&&m.writes==68&&m.disk["scanErrors"].empty(),"next independent scan retries global snapshot and can recover normally");
+    }
     {
         Memory m;
         m.add(item("shared","devices",false),false);
@@ -1190,22 +1368,6 @@ inline unsigned run() {
                errors[3]["error"]=="invalid-or-duplicate-candidate","duplicate errors stay in candidate order across circuit stop");
         expect(errors[2]["firstAffectedKey"]=="second"&&errors[2]["planned"]==2&&errors[2]["visited"]==1&&errors[2]["unvisited"]==1,
                "distinct software coverage counts a key also held by a device");
-    }
-    for(const unsigned delay:std::vector<unsigned>{0,999,1000,2500}) {
-        Memory m;for(unsigned i=0;i<68;++i)m.add(item("slow"+std::to_string(i),"software",software["expected"]),Json::array());
-        m.readStep=delay;m.failReadAt=1;Policy p(m.snapshotPorts(true));const auto r=p.scan();
-        expect(r["ok"]==false&&r["status"]["phase"]=="partial"&&m.writes==0,"global snapshot failure cannot be reported as applied or authorize writes");
-        expect(m.softwareLoads==1&&m.reads==1&&m.observations==1,"one slow global failure stops all remaining software reads in this operation");
-        expect(m.disk["scanErrors"].size()==1&&m.saves==5,"one global failure is aggregated once without per-caller journal flushes");
-        const auto& error=m.disk["scanErrors"][0];
-        expect(error["scope"]=="global-software-snapshot"&&error["queryAttempts"]==1&&error["planned"]==68,"global snapshot scope and actual query attempts are distinct from candidate failures");
-        expect(error["affected"]==68&&error["visited"]==1&&error["unvisited"]==67&&error["coverage"]=="UNKNOWN"&&!error["writeFailuresClaimed"].get<bool>(),"global aggregate truthfully labels affected and unvisited coverage UNKNOWN");
-        expect(r["status"]["failed"]==1&&r["status"]["software"]==0&&!m.disk["scanInProgress"].get<bool>(),"completed partial has one failure record and no fictional successful software entries");
-        m.tick+=100000;Json value;std::string why;auto stillSameOperation=m.snapshotPorts(true);
-        expect(!stillSameOperation.read(m.candidates[0],value,why)&&m.softwareLoads==1,"TTL expiration does not reopen a tripped global circuit inside the operation");
-        // Fresh new Policy calls beginOperation; old partial journal is preserved.
-        m.readStep=0;Policy retry(m.snapshotPorts(true));
-        expect(retry.scan()["ok"]==true&&m.writes==68&&m.disk["scanErrors"].empty(),"next independent scan retries global snapshot and can recover normally");
     }
     for(const unsigned delay:std::vector<unsigned>{0,999,1000,2500}) {
         Memory m;for(unsigned i=0;i<68;++i)m.add(item("success"+std::to_string(i),"software",software["expected"]),software["expected"]);
@@ -1337,14 +1499,26 @@ inline unsigned circuitEvidenceTests() {
             result.at("DRIVER\n驱动abc")==Json::array({"SYSTEM"}),
             "mixed-case aliases and Unicode preserve flag-like suffixes in confirmed names");
         const auto previous=result;
+        Json mismatch;
         callers.insert("SERVICE\nagent");
-        expect(!parseOverrides(mixed,result,error,&callers,allowed)&&
+        expect(!parseOverrides(mixed,result,error,&callers,allowed,&mismatch)&&
+            mismatch.at("reason")=="multiple-prefixes"&&mismatch.at("section")=="SERVICE"&&
             error=="override-name-evidence-ambiguous-or-mismatched"&&result==previous,
             "two legal prefix lengths must reject the whole snapshot without replacing prior results");
         callers={"PROCESS\nmixed.exe"};
         expect(!parseOverrides("[PROCESS]\nMixed.exe SYSTEM\nMIXED.EXE DISPLAY\n[SERVICE]\n[DRIVER]",
-            result,error,&callers,allowed)&&error=="override-name-evidence-ambiguous-or-mismatched"&&result==previous,
+            result,error,&callers,allowed,&mismatch)&&mismatch.at("reason")=="duplicate-caller"&&
+            error=="override-name-evidence-ambiguous-or-mismatched"&&result==previous,
             "case-equivalent duplicates cannot overwrite the first caller");
+        expect(!parseOverrides("[PROCESS]\n未知.exe SYSTEM",result,error,&callers,allowed,&mismatch)&&
+            mismatch==Json{{"reason","no-registry-match"},{"section","PROCESS"},{"line",2},
+                {"registryNames",1},{"matchedRows",0},{"nonAscii",true}}&&result==previous,
+            "name mismatch emits only bounded evidence, never a caller path");
+        expect(!parseOverrides("[PROCESS]\nMixed.exe OTHER",result,error,&callers,allowed,&mismatch)&&
+            mismatch.at("reason")=="no-recognized-flag"&&result==previous,
+            "unknown override flag cannot authorize mutation");
+        expect(parseOverrides("[PROCESS]\nMixed.exe SYSTEM\n[SERVICE]\n[DRIVER]",result,error,&callers,allowed,&mismatch)&&
+            mismatch.is_null()&&result.size()==1,"new valid snapshot clears stale mismatch evidence");
     }
     // Same compiled consumer: evidence counts loader invocations, including
     // caller validation, never powercfg child processes or verified coverage.
@@ -1448,7 +1622,7 @@ struct SnapshotTimingProbe {
     bool command(std::initializer_list<const wchar_t*>,std::string&,std::string&){operationMemory->tick+=7;return !failCommand;}
     bool time(std::string&) const {return true;}
     template<class Check> bool parseOverrides(const std::string&,std::map<std::string,Json>&,std::string&,
-                                             std::unordered_set<std::string>*,Check){
+                                             std::unordered_set<std::string>*,Check,Json*){
         operationMemory->tick+=3;return true;
     }
 #include "static_wake_timing_binding.inc"

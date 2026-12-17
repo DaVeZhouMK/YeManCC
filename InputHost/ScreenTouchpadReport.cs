@@ -285,6 +285,31 @@ internal static partial class Program
         var codec=assembly.GetType("HIDMaestro.Internal.VendorBlobCodec")!;
         var encoder=Activator.CreateInstance(assembly.GetType("HIDMaestro.Internal.VendorBlobCodec+EncoderState")!,true)!;
         var encode=codec.GetMethod("EncodeInput",BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic)!;
+        // Both encoders share BuildSteamDeckState. Check each rear key against
+        // the physical NCInput layout as well, including releases on a reused buffer.
+        var rearEncoder=Activator.CreateInstance(encoder.GetType(),true)!;
+        var rearReport=new byte[64];
+        var padReport=new byte[64];
+        uint rearCounter=0;
+        for(int rearMask=0;rearMask<16;rearMask++)
+        foreach(int bits in new[]{rearMask,0})
+        {
+            var frame=e with {BackButtons=bits};
+            var state=BuildSteamDeckState(profile,frame);
+            var axes=state.Axes!;
+            encode.Invoke(null,new object[]{spec,state,axes[HMAxis.X],axes[HMAxis.Y],axes[HMAxis.Rx],
+                axes[HMAxis.Ry],axes[HMAxis.Z],axes[HMAxis.Rz],rearReport,rearEncoder});
+            var raw=BuildSteamDeckScreenPadReport(profile,frame,++rearCounter,padReport);
+            // L5 and R5 occupy byte 9 bit 7 and byte 10 bit 0. L4/R4 are in byte 13.
+            ulong expected=((ulong)(bits&3)<<15)|((ulong)((bits>>2)&3)<<41);
+            if(BinaryPrimitives.ReadUInt64LittleEndian(rearReport.AsSpan(8))!=expected ||
+                BinaryPrimitives.ReadUInt64LittleEndian(raw.AsSpan(8))!=expected)
+            {
+                Console.WriteLine($"Deck rear mismatch mask={bits} SDK={Convert.ToHexString(rearReport.AsSpan(8,8))} raw={Convert.ToHexString(raw.AsSpan(8,8))}");
+                return false;
+            }
+        }
+        Console.WriteLine("Deck rear OK 16 combinations and 16 releases on stock and touchpad reports");
         var random=new Random(20261007);var golden=new byte[64];
         for(uint i=1;i<=512;i++)
         {

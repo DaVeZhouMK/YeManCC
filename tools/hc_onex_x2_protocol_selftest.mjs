@@ -1,6 +1,7 @@
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 // Offline pure-header regression. Does not enumerate HID, construct HC, or run
 // application/Host/driver/power operations. All generated files stay in OneXProtocol.
-// node tools/hc_onex_x2_protocol_selftest.mjs [--out <OneXProtocol child>] [--vcvars <local batch>]
+// node tools/hc_onex_x2_protocol_selftest.mjs [--out <fresh Sim/Temp or Sim/Runs child>] [--vcvars <local batch>]
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,29 +10,13 @@ import { deriveOracle, cppOracle, sha } from './fixtures/hc_onex_x2_protocol/ora
 
 const runner = fileURLToPath(import.meta.url), repo = path.resolve(path.dirname(runner), '..');
 const fixtures = path.join(repo, 'tools/fixtures/hc_onex_x2_protocol');
-let workspace = repo;
-while (!fs.existsSync(path.join(workspace, 'Docs/Research/PcCapabilities-HC-CTW-20261014/upstream/source-manifest.json'))) {
-  const next = path.dirname(workspace); if (next === workspace) throw Error('Fixed local HC inputs unavailable'); workspace = next;
-}
+const workspace=path.resolve(repo,'../../..');
 const options = {}, args = process.argv.slice(2);
 for (let i=0; i<args.length; ++i) {
   if (['--out','--vcvars'].includes(args[i]) && args[i+1]) options[args[i].slice(2)] = args[++i];
   else throw Error(`Unknown/incomplete argument ${args[i]}`);
 }
-let validation = path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/OneXProtocol');
-const out = path.resolve(options.out || path.join(validation,new Date().toISOString().replace(/[:.]/g,'-')));
-const inside = (base,target) => {const relative=path.relative(base,target);return relative==='' || (!path.isAbsolute(relative) && relative!=='..' && !relative.startsWith(`..${path.sep}`));};
-const coreEvidence=path.join(workspace,'Testing/YMCC/Evidence');
-if(inside(coreEvidence,out)&&out!==coreEvidence)validation=coreEvidence;
-if (!inside(validation,out)) throw Error('Output must stay under OneXProtocol or Testing/YMCC/Evidence');
-// Resolve existing parents before creating output, so junctions cannot redirect it.
-fs.mkdirSync(validation,{recursive:true});
-const realRoot=fs.realpathSync(validation);
-if (!inside(path.resolve(validation),realRoot)) throw Error('Validation root was redirected');
-let parent=out;
-while (!fs.existsSync(parent)) parent=path.dirname(parent);
-if (!inside(realRoot,fs.realpathSync(parent))) throw Error('Output parent was redirected');
-fs.mkdirSync(out,{recursive:true});
+await withMotionOutput(workspace,options.out,async (out,retained)=>{
 if (fs.existsSync(path.join(out,'source-bindings.json'))) throw Error('Choose a fresh output directory to preserve earlier evidence');
 const receipt={schemaVersion:1,status:'running',startedAt:new Date().toISOString(),scope:'pure protocol header only',
   hardwareIo:false,network:false,hcConstructed:false,runtimeEnabled:false,configurations:[],mutations:[]};
@@ -68,7 +53,7 @@ try {
   const o=deriveOracle(workspace,fixtures);
   receipt.inputs.push(...o.upgrades.map(({path,sha256})=>({path,sha256})));
   receipt.upstreamOverrides=o.upgrades;
-  receipt.upstream={commit:o.commit,manifestSha256:o.manifestSha256,treeSha256:o.treeSha256,sourcePinsSha256:o.sourcePinsSha256,files:o.provenance};
+  receipt.upstream={inputOrigin:o.inputOrigin,commit:o.commit,manifestSha256:o.manifestSha256,treeSha256:o.treeSha256,sourcePinsSha256:o.sourcePinsSha256,files:o.provenance};
   receipt.oracleSha256=sha(JSON.stringify(o));
   fs.writeFileSync(path.join(out,'expectations.json'),JSON.stringify(o,null,2)+'\n');
   fs.writeFileSync(path.join(out,'oracle.generated.h'),cppOracle(o));
@@ -85,7 +70,7 @@ try {
   if(!fs.existsSync(vcvars)||/[\r\n"%]/.test(vcvars))throw Error('Local MSVC environment batch unavailable/unsupported');
   const envCmd=path.join(out,'compiler-environment.cmd');
   if(/[&|<>^%\r\n"]/.test(envCmd))throw Error('Unsupported batch path characters');
-  fs.writeFileSync(envCmd,`@echo off\r\ncall "${vcvars}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\nset\r\n`);
+  fs.writeFileSync(envCmd,calibrationToolchainPreamble(vcvars)+'set\r\n');
   const envResult=spawnSync(process.env.ComSpec || 'cmd.exe',['/d','/c',envCmd],{encoding:'utf8',windowsHide:true,timeout:30000});
   if(envResult.error||envResult.status!==0)throw Error('Local MSVC environment setup failed');
   const env={...process.env};
@@ -139,8 +124,9 @@ try {
   if(outcomes.some(r=>r.status==='rejected'))throw Error('At least one mutation lacked compiled semantic rejection');
   for(const input of receipt.inputs) if(sha(fs.readFileSync(input.path))!==input.sha256)throw Error(`Input changed during validation: ${input.path}`);
   receipt.status='pass';receipt.finishedAt=new Date().toISOString();save();
-  console.log(`Four semantic mutations rejected. Evidence: ${path.join(out,'source-bindings.json')}`);
+  console.log('Four semantic mutations rejected.');if(retained)console.log(`Evidence: ${path.join(out,'source-bindings.json')}`);
 } catch(error) {
   receipt.status='fail';receipt.error=error.message;receipt.finishedAt=new Date().toISOString();save();
   console.error(error.stack || error.message);process.exitCode=1;
 }
+});

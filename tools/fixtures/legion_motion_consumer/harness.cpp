@@ -110,11 +110,24 @@ static std::string inputCaptureCalibrationJsonPath() { ++calibrationPathCalls; r
 static void inputCaptureQueueSample(const json& row) { trace.push_back(row); }
 
 enum class PowerLifecycle { Ready, Suspending, Suspended, Resuming };
-enum class YmccFamily { Unknown, LenovoLegionGo, RogAlly, MsiClaw, Gpd };
+enum class YmccFamily { Unknown, LenovoLegionGo, RogAlly, MsiClaw, Gpd, ValveSteamDeck };
+enum class OemChordProfileId { OneXX2MiniPro=1 };
+static std::atomic<int> g_oemBackProfileId{0};
+static std::atomic<std::uint64_t> g_xinputTopologyEpoch{0}, g_xinputSlotIdentityEpoch{0};
+namespace ymcc::capabilities::deck { constexpr char motionProvider[]="unused-deck-provider"; }
 struct Machine { YmccFamily family = YmccFamily::LenovoLegionGo;
     std::string deviceClass = "HandheldCompanion.Devices.LegionGoTablet";
     bool attempted = false, resolved = true; };
 static Machine g_machineIdentity;
+namespace ymcc::neptune_source {
+    static unsigned resumeInvalidations=0;
+    static bool testingDeckResume=false;
+    static bool chassis(){return g_machineIdentity.family==YmccFamily::ValveSteamDeck;}
+    static void invalidate(){
+        if(testingDeckResume&&chassis()){++resumeInvalidations;return;}
+        if(chassis())throw std::logic_error("unexpected Deck invalidation in Legion fixture");
+    }
+}
 static std::atomic<std::uint64_t> g_powerGeneration{7}, g_hidResolveCacheGeneration{11}, g_legionMotionCaptureEpoch{1};
 static std::atomic<unsigned> g_legionMotionSensorIndex{0};
 static std::uint64_t g_legionMotionSelectionRevision = 0;
@@ -166,10 +179,12 @@ static std::vector<json> lifecycle;
 static BOOL RegisterRawInputDevices(const RAWINPUTDEVICE* devices, UINT count, UINT size) {
     CHECK(devices != nullptr && size == sizeof(RAWINPUTDEVICE));
     const bool vendor = count == 1 && devices && devices[0].usUsagePage == 0xFFA0;
-    CHECK(vendor || count == 3 || count == 2);
+    const bool deck = ymcc::neptune_source::testingDeckResume && count == 1 &&
+        devices && devices[0].usUsagePage == 0xffff && devices[0].usUsage == 1;
+    CHECK(vendor || deck || count == 3 || count == 2);
     registrations.push_back({std::vector<RAWINPUTDEVICE>(devices,devices+count),size,
         g_legionMotionCaptureEpoch.load(),g_legionRawInputSubscribed.load()});
-    const bool ok = vendor ? vendorRegistrationResult : count == 2 ? keyboardRegistrationResult : baseRegistrationResult;
+    const bool ok = (vendor || deck) ? vendorRegistrationResult : count == 2 ? keyboardRegistrationResult : baseRegistrationResult;
     rawInputLastError = ok ? ERROR_SUCCESS : vendor ? DWORD{87} : count == 2 ? DWORD{56} : DWORD{55};
     return ok ? 1 : 0;
 }
@@ -288,7 +303,7 @@ static bool inputHostFrameSharedPowerCurrent(InputFrameSubmission& frame) noexce
      !sp::samePowerObservationBoundary(frame.sourcePower,frame.powerScope->power()))){frame.rejected=true;frame.reason=fsb::Verdict::SourceRetired;return false;}
  return true;}
 static sp::RevocationMirrors::Registration observeSharedPowerRevocation(const sp::SharedPowerV1& value) noexcept{return g_sharedPowerRevocations.observe(&readSharedSystemPower,value);}
-static void refreshPowerPublication() noexcept{frameCurrent.power+=1;}
+[[maybe_unused]] static void refreshPowerPublication() noexcept{frameCurrent.power+=1;}
 static thread_local const void* t_inputHostOneXStartWrite=nullptr;
 static bool inputHostOneXStartCurrent(){return false;}
 static bool inputHostOneXStartMayIssue(){return false;}
@@ -911,6 +926,23 @@ static void registrationRetirementAndRecovery() {
     }
 }
 static void registrationKeepsBaseChannelIndependent() {
+    // Execute the same resume registration and its one gamepad-only retry on Deck.
+    const auto originalMachine=g_machineIdentity;
+    g_machineIdentity.family=YmccFamily::ValveSteamDeck;
+    ymcc::neptune_source::testingDeckResume=true;
+    ymcc::neptune_source::resumeInvalidations=0;
+    baseRegistrationResult=keyboardRegistrationResult=true;
+    vendorRegistrationResult=false;
+    registrations.clear();existingTimerCalls=0;
+    CHECK(!gamepadRegisterRawInput());
+    CHECK(g_rawInputRegistered && registrations.size()==3 && existingTimerCalls==1);
+    CHECK(!gamepadRegisterRawInput(true));
+    CHECK(g_rawInputRegistered && registrations.size()==5 && existingTimerCalls==1);
+    vendorRegistrationResult=true;
+    CHECK(gamepadRegisterRawInput(true));
+    CHECK(ymcc::neptune_source::resumeInvalidations==3 && registrations.size()==7 && existingTimerCalls==1);
+    ymcc::neptune_source::testingDeckResume=false;
+    g_machineIdentity=originalMachine;
     for (const auto dedicated : {true,false}) for (const auto background : {true,false})
     for (const auto baseOk : {true,false}) for (const auto keyboardOk : {true,false}) for (const auto vendorOk : {true,false}) {
         fixtureSinkAvailable=dedicated;g_inputEdgeHooksWanted.store(background);

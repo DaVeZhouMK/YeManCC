@@ -391,8 +391,12 @@ internal sealed class DeckProvider : IChargeProvider,IChargeWriteAdmission
     readonly Map map;readonly Unmap unmap;
     public bool CanReadLimit=>true;
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern SafeFileHandle CreateFile(string name,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
-    public DeckProvider(string powerRoot)
+    readonly bool reviewedJupiter;
+    public DeckProvider(string powerRoot,Identity? identity)
     {
+        // Steam Deck Tools #170 / #171 report MCBL on LCD rev 6 for these two BIOS versions.
+        reviewedJupiter=identity is not null && string.Equals(identity.BoardProduct.Trim(),"Jupiter",StringComparison.OrdinalIgnoreCase)
+            && identity.Bios.Trim() is "F7A0119" or "F7A0120";
         // Refuse to load an auto-installing legacy library when its driver is absent.
         using var driver=CreateFile(@"\\.\inpoutx64",0xc0000000,3,IntPtr.Zero,3,0,IntPtr.Zero);
         if(driver.IsInvalid)throw new IOException("Steam Deck 电池驱动不可用");
@@ -409,13 +413,26 @@ internal sealed class DeckProvider : IChargeProvider,IChargeWriteAdmission
     void CheckFirmware()
     {
         int board=ReadByte(0xfe7003bd),fw=ReadByte(0xfe700c4c)|(ReadByte(0xfe700c4d)<<8);
-        if(!(board==10&&fw==0xb030||board==5&&new[]{0x1010,0x1050,0x1090,0x1100}.Contains(fw)))throw new IOException("此 Steam Deck 板号或固件尚未适配");
+
+        if(board==6&&!reviewedJupiter)throw new IOException("Steam Deck 06 仅支持 Jupiter F7A0119/F7A0120");
+        if(!(board==6&&fw==0xb030||board==10&&fw==0xb030||board==5&&new[]{0x1010,0x1050,0x1090,0x1100}.Contains(fw)))throw new IOException("此 Steam Deck 板号或固件尚未适配");
     }
-    public Reading Read(){CheckFirmware();int raw=ReadByte(0xfe700b9f);if(raw<40||raw>100)throw new IOException("电池固件返回未知上限");return new(raw,raw);}
+    public Reading Read()
+    {
+        CheckFirmware();
+        int raw=ReadByte(0xfe700b9f);
+        // MCBL is a byte. The user-selectable minimum is not a read validity test.
+        // Keep zero in the compare-before-write fence, without claiming a percentage
+        // or allowing an unknown limit to trigger unattended restore.
+        TraceLog.Write("deck-charge-mcbl",new {raw,valid=raw<=100,limitKnown=raw is >0 and <=100});
+        if(raw>100)throw new IOException($"Steam Deck 充电上限读数异常 (0x{raw:X2})");
+        return new(raw==0?null:raw,raw);
+    }
     public void Write(int value,Reading before)=>Write(value,before,static ()=>{});
     public void Write(int value,Reading before,Action requireAvailable)
     {
         var now=Read();if(now.Raw!=before.Raw)throw new IOException("充电设置已改变，请重新读取");
+        if(value is < 40 or > 100)throw new ArgumentOutOfRangeException(nameof(value));
         var ptr=map(new IntPtr(0xfe700b9f),1,out var handle);if(ptr==IntPtr.Zero)throw new IOException("电池固件写入失败");
         try{requireAvailable();Marshal.WriteByte(ptr,(byte)value);}finally{unmap(handle,ptr);}
     }
@@ -423,10 +440,10 @@ internal sealed class DeckProvider : IChargeProvider,IChargeWriteAdmission
 }
 internal static class Providers
 {
-    public static IChargeProvider Open(Route route,string powerRoot)=>route.RouteId switch
+    public static IChargeProvider Open(Route route,string powerRoot,Identity identity)=>route.RouteId switch
     {
         "asus-ally-acpi"=>new AsusProvider(),"lenovo-go-conservation"=>new LenovoProvider(),"msi-claw-wmi"=>new MsiProvider(),"msi-claw-cg3em-ap"=>new MsiApProvider(),
-        "valve-deck-firmware"=>new DeckProvider(powerRoot),"oxp3-wmi-ec"=>new Oxp3WmiProvider(),"oxp-superx-dual-ec"=>new SuperXChargeProvider(),
+        "valve-deck-firmware"=>new DeckProvider(powerRoot,identity),"oxp3-wmi-ec"=>new Oxp3WmiProvider(),"oxp-superx-dual-ec"=>new SuperXChargeProvider(),
         GpdChargeProvider.RouteId=>new GpdChargeProvider(route),_=>new EcProvider(route)
     };
 }

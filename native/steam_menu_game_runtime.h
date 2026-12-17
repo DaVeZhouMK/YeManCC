@@ -104,6 +104,10 @@ static bool menuRegistrationCandidate(const facts::TrackerIdentity& tracker,bool
     return (lockedNativeQam&&facts::fullShortcutIdentity(id)&&(id>>32)==app)||
         registeredPair(tracker.appid,tracker.fullGameId,app,id);
 }
+static bool nativeHomeButton(const json& request,const facts::TrackerIdentity& tracker) {
+    return facts::nativeTrackerIdentity(tracker)&&request.value("operation",json())=="menu.button"&&
+        request.value("menu",json())=="main"&&!request.contains("qamRoute");
+}
 static bool sameCardOverlayRegistration(const facts::TrackerIdentity& tracker,
     std::uint32_t app,std::uint64_t id) noexcept {
     if(!facts::fullShortcutIdentity(tracker.fullGameId)||(tracker.fullGameId>>32)!=tracker.appid)return false;
@@ -280,6 +284,12 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
                 (origin->source==Source::YmccIdle||(origin->steamBirth==identity->session.created&&
                  origin->steamMainProcess&&nativeSteamQamMainSurface(origin->window)&&
                  WaitForSingleObject(origin->steamMainProcess.get(),0)==WAIT_TIMEOUT));};
+            // Preserve the original gesture across CDP queuing and first-plugin wait.
+            FILETIME wall{};GetSystemTimePreciseAsFileTime(&wall);
+            const auto stamp=(static_cast<std::uint64_t>(wall.dwHighDateTime)<<32)|wall.dwLowDateTime;
+            const auto edge=menuGestureWire(origin->edgeTime,origin->edgeTick,stamp,GetTickCount64(),ymcc::screenpads::kMenuSignalMaxMs);
+            if(!edge)return earlyRefusal("steam-qam-main-edge-expired");
+            request["qamEdge"]={{"issuedAt",edge->issuedAt},{"deadline",edge->deadline}};
             request["qamRoute"]="steam-main";
             return steamLiveRequest(account,request,mainCurrent,mainCurrent);
         }
@@ -306,8 +316,16 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
     // Foreground B never borrows global A's selection generation or identity.
     const auto scan=nativeScanGameOnePid(foreground,L"",excludes,whitelist,configured,&selected);
     if(!targetCurrent())return origin?earlyRefusal("steam-menu-game-origin-changed"):original();
-    if(scan!=NativeOnePidResult::Ok)
-        return origin?earlyRefusal("steam-menu-game-target-unavailable","menu-game-target-selection"):original();
+    if(scan!=NativeOnePidResult::Ok){
+        if(!origin)return original();
+        auto result=earlyRefusal("steam-menu-game-target-unavailable","menu-game-target-selection");
+        // Preserve the scanner's verdict only. Rejected also covers exited processes.
+        const char* verdict=scan==NativeOnePidResult::Rejected?"rejected":
+            scan==NativeOnePidResult::NameUnavailable?"name-unavailable":"unavailable";
+        try{result["menuTarget"]={{"foregroundScan",verdict},{"buttonDispatch","not-invoked"}};}
+        catch(...){} // Optional diagnostics cannot change the refusal.
+        return result;
+    }
     if(scriptMenuTarget(selected.path))return earlyRefusal("steam-menu-game-script-target-excluded");
     if(origin&&!origin->matchesGameInstance(selected.pid,selected.processCreated))
         return earlyRefusal("steam-menu-game-origin-instance-changed");
@@ -538,6 +556,11 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
         olderRow=nullptr;
         olderInstance.reset();
         olderBrowserCount=0;
+        // A launcher can leave a second overlay for the same Steam AppID.
+        // Pin only for exclusion during this foreground gesture, never as a receiver.
+        const bool pinOlderNative=read["menuGameBrowsers"].size()>1&&
+            ((probePublication&&lockedNativeQam&&origin->source==Source::Foreground)||
+             (!origin&&!negative&&nativeHomeButton(request,tracker)));
         const bool pinOlderShortcut=probePublication&&origin->source==Source::Foreground&&
             facts::fullShortcutIdentity(tracker.fullGameId)&&
             (read["menuGameBrowsers"].size()>1||freshUnpublishedUi);
@@ -561,7 +584,8 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
             const facts::TrackerIdentity expected=existingOnly?facts::TrackerIdentity{static_cast<std::uint32_t>(app),id}:tracker;
             if(existingOnly?(!exactGameId(expected.appid,id)):
                 !menuRegistrationCandidate(tracker,lockedNativeQam,static_cast<std::uint32_t>(app),id))continue;
-            const bool pinOlder=pinOlderShortcut&&sameCardOverlayRegistration(tracker,static_cast<std::uint32_t>(app),id);
+            const bool pinOlder=(pinOlderNative&&app==tracker.appid&&id==tracker.fullGameId)||
+                (pinOlderShortcut&&sameCardOverlayRegistration(tracker,static_cast<std::uint32_t>(app),id));
             auto candidate=process->inspectHost(static_cast<DWORD>(pid),expected,
                 facts::ReportedRegistration{static_cast<std::uint32_t>(app),id},lockedNativeQam,pinOlder);
             hostObservation.kind=HostRowObservationKind::Inspected;

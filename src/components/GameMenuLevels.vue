@@ -11,12 +11,12 @@ import {invoke} from '@/bridge/ipc'
 import {captureSharedPowerPublicationPermit} from '@/bridge/powerLifecycleState'
 import Slider from './Slider.vue'
 import { EDIT_LARGE_STEP, EDIT_REPEAT_BASE_MS, PERFORMANCE_EDIT_REPEAT_RATE } from '@/gamepad/sliderRepeat'
-const rows=ref(['display.brightness','system.volume'].map((action,i)=>({
- action,label:i?'音量':'亮度',source:'',draft:0,value:0,busy:false,key:''
-})))
+import { brightnessBusy, brightnessDraft, brightnessView, brightnessEditScope, cancelBrightnessEdit, commitBrightness, refreshBrightness, showBrightness } from '@/bridge/menuBrightness'
+onBeforeUnmount(showBrightness())
+const volume=ref({action:'system.volume',label:'音量',source:'',draft:0,value:0,busy:false,key:''})
 let alive=true
 type Receipt={ok:boolean;source:string;value:number}
-async function transact(r:typeof rows.value[number],value?:number){
+async function transact(r:typeof volume.value,value?:number){
  if(!alive||r.busy)return
  const power=captureSharedPowerPublicationPermit()
  if(!power||value!==undefined&&(!r.source||r.key!==power.operationKey)){
@@ -30,7 +30,7 @@ async function transact(r:typeof rows.value[number],value?:number){
   r.source=result.source;r.draft=r.value=result.value;r.key=power.operationKey
  }catch{r.source=''}finally{r.busy=false}
 }
-onMounted(()=>rows.value.forEach(row=>void transact(row)))
+onMounted(()=>void transact(volume.value))
 onBeforeUnmount(()=>{alive=false})
 </script>
 <template>
@@ -39,11 +39,18 @@ onBeforeUnmount(()=>{alive=false})
   <div>刷新率<Dropdown width="100%" aria-label="刷新率" :options="rates" :model-value="menuChoice.hz" :disabled="menuBusy||!menuScreen" :commit="(v,ok)=>chooseDisplay({...menuChoice,hz:Number(v)},ok)"/></div>
  </div>
  <small v-if="menuError" role="status">{{menuError}}</small>
- <div v-for="(r,i) in rows" :key="r.action" class="menu-level" :data-gp-game-row="i?'volume':'brightness'">
-  <Slider v-if="r.source" v-model="r.draft" :label="r.label" :disabled="r.busy" :min="0" :max="100" :step="1"
+ <div class="menu-level brightness" data-gp-game-row="brightness" data-gp-slider-draft @gp:slider-edit-cancel="cancelBrightnessEdit">
+  <Slider v-if="brightnessView" :key="brightnessView.identity+brightnessView.dedicated+brightnessView.source" v-model="brightnessDraft"
+    :label="brightnessView.dedicated?'专属亮度':'全局亮度'" :edit-scope="brightnessEditScope" :disabled="brightnessBusy" :min="0" :max="100" :step="1"
     :accelerate="true" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :repeat-rate-percent="PERFORMANCE_EDIT_REPEAT_RATE"
-    :repeat-large-step="EDIT_LARGE_STEP" :value-text="r.draft+'%'" @commit="v=>transact(r,v)"/>
-  <button v-else type="button" :disabled="r.busy" @click="transact(r)">{{r.label}} · {{r.busy?'读取中':'重试'}}</button>
+    :repeat-large-step="EDIT_LARGE_STEP" :value-text="brightnessDraft+'%'" @commit="commitBrightness"/>
+  <button v-else type="button" :disabled="brightnessBusy" @click="refreshBrightness()">亮度 · {{brightnessBusy?'读取中':'重试'}}</button>
+ </div>
+ <div class="menu-level" data-gp-game-row="volume">
+  <Slider v-if="volume.source" v-model="volume.draft" :label="volume.label" :disabled="volume.busy" :min="0" :max="100" :step="1"
+    :accelerate="true" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :repeat-rate-percent="PERFORMANCE_EDIT_REPEAT_RATE"
+    :repeat-large-step="EDIT_LARGE_STEP" :value-text="volume.draft+'%'" @commit="v=>transact(volume,v)"/>
+  <button v-else type="button" :disabled="volume.busy" @click="transact(volume)">{{volume.label}} · {{volume.busy?'读取中':'重试'}}</button>
  </div>
 </template>
 <style scoped>
@@ -55,4 +62,5 @@ onBeforeUnmount(()=>{alive=false})
 .menu-level :deep(.slider-val){grid-column:3;grid-row:1;text-align:right;font-size:14px}
 .menu-level :deep(.slider-track-wrap){grid-column:2;grid-row:1}
 .menu-level button{background:var(--bg-input);border:1px solid var(--console-line);color:var(--text-dim);width:100%;border-radius:7px;padding:7px}
+.menu-level.brightness :deep(.slider){grid-template-columns:76px minmax(0,1fr) 52px}
 </style>

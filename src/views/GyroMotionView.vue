@@ -344,6 +344,10 @@ const gyroOrientation = ref<{w:number;x:number;y:number;z:number} | null>(null);
 // 同域），不做角度/3D/四元数——直接显示陀螺仪在摇杆 2D 空间的贡献。
 // 传感器连接状态：收到 gyro.telemetry 即为已连接；连续 ~1s 无事件回退为未连接。
 const gyroConnected = ref(false);
+const deckBuiltIn = ref(false);
+const deckRawZero = ref(false);
+const deckMotionLabel = computed(() => deckRawZero.value ? '原始六轴全零' :
+  gyroConnected.value ? '有读数' : '等待读数');
 let gyroConnectedTimer: ReturnType<typeof window.setTimeout> | null = null;
 let lastSensorEvidenceAt = Number.NEGATIVE_INFINITY;
 let gyroConnectedDeadline = Number.NEGATIVE_INFINITY;
@@ -353,6 +357,7 @@ function clearGyroConnection(): void {
   if (gyroConnectedTimer !== null) window.clearTimeout(gyroConnectedTimer);
   gyroConnectedTimer = null;
   lastSensorEvidenceAt = gyroConnectedDeadline = Number.NEGATIVE_INFINITY;
+  deckRawZero.value = false;
   gyroConnected.value = false;
 }
 function expireGyroConnection(epoch: number): void {
@@ -362,16 +367,18 @@ function expireGyroConnection(epoch: number): void {
   if (remaining > 0) {
     gyroConnectedTimer = window.setTimeout(() => expireGyroConnection(epoch), remaining);
   } else {
+    deckRawZero.value = false;
     gyroConnected.value = false;
   }
 }
-function noteGyroConnected(receivedAt: number): void {
+function noteGyroConnected(receivedAt: number, rawZero = false): void {
   gyroConnectedDeadline = receivedAt + 1000;
   if (gyroConnectedDeadline <= performance.now()) {
     clearGyroConnection();
     return;
   }
-  gyroConnected.value = true;
+  deckRawZero.value = rawZero;
+  gyroConnected.value = !rawZero;
   // Extend the deadline, not one new timeout per telemetry frame. The live
   // timer rechecks that deadline, preserving the original one-second expiry.
   if (gyroConnectedTimer === null) {
@@ -1067,6 +1074,7 @@ function telemetry(event: Event): void {
   gyroPresentation.push(detail, receivedAt);
 }
 function hasGyroSensorEvidence(detail: NonNullable<ReturnType<typeof normalizeGyroTelemetry>>): boolean {
+  if (detail.neptuneBuiltIn) return detail.sensorPresent === true;
   const g = detail.gyro;
   const a = detail.accel ?? { x: 0, y: 0, z: 0 };
   return detail.sensorPresent === true || detail.gamepadMotionPlane !== undefined
@@ -1074,6 +1082,7 @@ function hasGyroSensorEvidence(detail: NonNullable<ReturnType<typeof normalizeGy
     || Math.abs(a.x) + Math.abs(a.y) + Math.abs(a.z) > 0.5;
 }
 function applyTelemetry(detail: NonNullable<ReturnType<typeof normalizeGyroTelemetry>>, _receivedAt: number): void {
+  deckBuiltIn.value = detail.neptuneBuiltIn === true;
   // Connection badge must be real sensor evidence, not "any frame arrived": the
   // native layer posts a gyro.telemetry frame even when no default gyrometer is
   // present (all-zero sample). A Windows sensor binding receipt is the primary
@@ -1081,7 +1090,12 @@ function applyTelemetry(detail: NonNullable<ReturnType<typeof normalizeGyroTelem
   // external/SMBios IMU lanes that bypass the WinRT default sensor.
   // The last proven receipt can have arrived while cached/hidden. Its original
   // time, not the time of this replay, controls connection expiry.
-  if (Number.isFinite(lastSensorEvidenceAt)) noteGyroConnected(lastSensorEvidenceAt);
+  if (detail.neptuneBuiltIn) {
+    lastSensorEvidenceAt = Number.NEGATIVE_INFINITY;
+    if (detail.sensorPresent) noteGyroConnected(_receivedAt);
+    else if (detail.neptuneRawCurrent) noteGyroConnected(_receivedAt, true);
+    else clearGyroConnection();
+  } else if (Number.isFinite(lastSensorEvidenceAt)) noteGyroConnected(lastSensorEvidenceAt);
   if (sampleSequence.value === detail.sequence && sampleTimestamp.value === detail.timestampUtc) return;
   if (!previewPointerDown) { gyroAxes.value = detail.gyro; gyroOrientation.value = detail.orientation ?? detail.gamepadMotionPlane?.orientation ?? null; } // 拖拽中冻结页面级 XYZ 刷新
   // Consume the native admitted gyro contribution. Do not reimplement the gyro
@@ -1714,7 +1728,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
     <header v-if="!simulationOpen" class="gyro-page-heading">
       <h1>陀螺仪</h1>
       <div class="gyro-heading-status" role="status" aria-live="polite" aria-atomic="true">
-        <span class="gyro-virtual-status" :class="{ on: gyroConnected }"><i aria-hidden="true"/>陀螺仪信号{{gyroConnected ? '有' : '无'}}</span>
+        <span class="gyro-virtual-status" :class="{ on: gyroConnected }"><i aria-hidden="true"/>{{ deckBuiltIn ? 'Steam Deck 内置陀螺仪 · ' + deckMotionLabel : (gyroConnected ? '陀螺仪信号有' : '陀螺仪信号无') }}</span>
         <span class="gyro-virtual-status" :class="virtualControllerStatus.tone" :title="virtualControllerStatus.detail"><i aria-hidden="true"/>{{virtualControllerStatus.text}}</span>
       </div>
       <button type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" data-key-feedback-own-cue :disabled="!virtualControllerReady" :title="virtualControllerStatus.detail" @click="openSimulation"><InlineIcon v-if="virtualControllerReady" name="play"/>{{virtualControllerReady ? '模拟陀螺仪' : virtualControllerStatus.tone === 'pending' ? '等待手柄就绪' : virtualControllerStatus.tone === 'warning' ? '虚拟手柄不可用' : '未启用虚拟手柄'}}</button>
@@ -1735,7 +1749,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
             data-key-feedback-own-cue
             @click="toggleGyroPower"
           >
-            <span>陀螺仪</span><small><i v-if="gyroPowerState === 'warning'" aria-hidden="true"/>{{gyroPowerLabel}}</small>
+            <span>{{ deckBuiltIn ? '体感映射' : '陀螺仪' }}</span><small><i v-if="gyroPowerState === 'warning'" aria-hidden="true"/>{{gyroPowerLabel}}</small>
           </button>
           <button
             type="button"
@@ -1762,7 +1776,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
 
     <section class="card gyro-workflow-card" aria-label="陀螺仪预览、输入和输出">
       <h3 class="card-title"><InlineIcon name="rotate" /> 陀螺仪控制</h3>
-      <GyroInputOutputPreview :persona="virtualPersona" :trigger="motionTrigger" :mode="motionMode" :aiming-trigger="aimingSightsTrigger" :input-label="motionInputOptions.find(option=>option.value===motionInput)?.label || motionInput" :output-stick="outputStick" :output-axis="outputAxis" :steam="preset==='steam'" :motion="stickPreviewMotion" :receiving="gyroConnected && gyroPowerState === 'on' && stickPreviewAdmitted && stickPreviewTarget===outputStick" :sample-received-at="stickPreviewReceivedAt" :output-shape="outputShape" :axes="gyroAxes" :connected="gyroConnected" :power="gyroPowerState === 'warning' ? 'off' : gyroPowerState === 'pending' ? 'unknown' : gyroPowerState" :calibration="calibUiStatus" :calibration-text="calibStatusText" :calibration-error="calibError" />
+      <GyroInputOutputPreview :persona="virtualPersona" :trigger="motionTrigger" :mode="motionMode" :aiming-trigger="aimingSightsTrigger" :input-label="motionInputOptions.find(option=>option.value===motionInput)?.label || motionInput" :output-stick="outputStick" :output-axis="outputAxis" :steam="preset==='steam'" :motion="stickPreviewMotion" :receiving="gyroConnected && gyroPowerState === 'on' && stickPreviewAdmitted && stickPreviewTarget===outputStick" :sample-received-at="stickPreviewReceivedAt" :output-shape="outputShape" :axes="gyroAxes" :raw-zero="deckBuiltIn && deckRawZero" :connected="gyroConnected" :power="gyroPowerState === 'warning' ? 'off' : gyroPowerState === 'pending' ? 'unknown' : gyroPowerState" :calibration="calibUiStatus" :calibration-text="calibStatusText" :calibration-error="calibError" />
       <div class="gyro-workflow-section gyro-input-section">
         <h4>输入</h4>
         <div v-if="preset !== 'steam'" class="gyro-trigger-fields">

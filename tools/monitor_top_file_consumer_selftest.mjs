@@ -3,12 +3,17 @@ import {execFileSync} from 'node:child_process';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {importBootMemoryModule} from './boot_modes_fixture/harness.mjs';
-import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {importMonitorBundle,withMonitorModelOutput,monitorMemoryTemp} from './fixtures/hwinfo_fixture_output.mjs';
+import {archiveEnvironment,archivePowerShell} from './fixtures/fixture_failure_budget.mjs';
 
 const root=process.cwd();
-await withHwinfoFixtureOutput(undefined,'top-file',async temp=>{
-for(const key of ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'])process.env[key]=temp;
+// Let the producer release its independent storage lock before the consumer starts.
+const lines=execFileSync(archivePowerShell,['-NoProfile','-NonInteractive','-File',
+  'tools/monitor_top_temperature_selftest.ps1','-EmitPackets'],{
+  env:archiveEnvironment(monitorMemoryTemp()),encoding:'utf8',windowsHide:true,timeout:30000,
+}).split(/\r?\n/);
+await withMonitorModelOutput(undefined,'top-file',async ()=>{
+
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const sources=['monitorData','monitorHudModel','monitorHudFreshness','monitorTopProjection','monitorSnapshotSignals','desktopHudProtocol','monitorHudProtocol'];
 const mocks={
@@ -20,11 +25,9 @@ const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:sources.ma
   b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:undefined);
   b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));
 }}]});
-const m=await importBootMemoryModule('top-file',bundle.outputFiles[0].contents);
+const m=await importMonitorBundle(bundle,'top-file');
 
 const noIO=()=>{throw Error('Unexpected timer')};
-const lines=execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
-  'tools/monitor_top_temperature_selftest.ps1','-EmitPackets'],{encoding:'utf8',windowsHide:true}).split(/\r?\n/);
 let count=0;
 for(const line of lines.filter(value=>value.startsWith('PACKET '))){
   const [,stamp,raw]=line.match(/^PACKET (\d+) (.+)$/);

@@ -1272,13 +1272,22 @@ static int identityNetworkProbe(const fs::path& root,const fs::path& self,const 
     check(q.delay()==0&&q.document().at("jobs").at(key).at("attempts")==0,"explicit retry blocked by automatic recovery protection");
    }
   }
-  for(const bool pokopia:{true,false}){
-   const auto folder=root/(pokopia?L"pokopia-legacy":L"origami-legacy");
-   const auto game=folder/(pokopia?L"Pok\u00e9mon Pokopia":L"Paper Mario The Origami King");
-   const auto exe=pokopia?game/L"runtime"/L"pkp.exe":game/L"origamirecomp.exe";
+  namespace console=custom_steam_library::console_video;
+  check(!console::matchLocalGame("Pokemon Lets Go Pikachu","LetsGoRecomp")&&
+        !console::matchLocalGame("Pokemon Lets Go","LetsGoRecomp")&&
+        !console::matchLocalGame("Pokemon Lets Go Eevee","ryujinx")&&
+        console::letsGoEevee.requireSavedDirectory,"shared launcher alone must not prove the edition");
+  for(const auto& [subdir,title,relative,expected]:{
+       std::tuple{L"pokopia-legacy",L"Pok\u00e9mon Pokopia",L"runtime/pkp.exe","pokemon-pokopia-nintendo-gallery-1"},
+       std::tuple{L"origami-legacy",L"Paper Mario The Origami King",L"origamirecomp.exe","paper-mario-origami-king-nintendo-gallery-1"},
+       std::tuple{L"eevee-legacy",L"Pokemon Lets Go Eevee",L"LetsGoRecomp.exe","pokemon-lets-go-eevee-nintendo-gallery-1"}}){
+   const auto folder=root/subdir;
+   const auto game=folder/title;
+   const auto exe=(game/relative).make_preferred();
    fs::create_directories(exe.parent_path());std::ofstream(exe)<<"owned inert target";
    std::ofstream(exe.parent_path()/L"console-fixture")<<"legacy";
-   const auto expected=pokopia?"pokemon-pokopia-nintendo-gallery-1":"paper-mario-origami-king-nintendo-gallery-1";
+   const bool pokopia=exe.stem()==L"pkp";
+   check(console::candidates(utf8(title)).at("candidates").at(0).at("id")==expected,"wrong gallery candidate");
    Queue q(folder/L"data");Store store(q.root());
    auto target=row(exe,1);target["gameDirectory"]=utf8(game.wstring());
    target["name"]=pokopia?utf8(L"Pok\u00c3\u00a9mon Pokopia PC"):utf8(game.filename().wstring());
@@ -1692,7 +1701,7 @@ int wmain(int argc,wchar_t** argv){try{
   const auto bin=fs::absolute(argv[0]).parent_path(),root=bin.parent_path(),output=fs::path(argv[3]);
   const auto* offer=custom_steam_library::console_video::byId(utf8(argv[2]));
   if(!offer||(offer->id!="unicorn-overlord-playstation-preview"&&offer->id!="pokemon-pokopia-nintendo-gallery-1"&&
-       offer->id!="paper-mario-origami-king-nintendo-gallery-1")||!output.lexically_normal().wstring().starts_with(root.wstring()+L"\\"))return 12;
+       offer->id!="paper-mario-origami-king-nintendo-gallery-1"&&offer->id!="pokemon-lets-go-eevee-nintendo-gallery-1")||!output.lexically_normal().wstring().starts_with(root.wstring()+L"\\"))return 12;
   std::ofstream(bin/L"console-download-witness")<<"owned child";
   const auto scenario=output.parent_path().parent_path().parent_path().parent_path().parent_path().filename();
   if(scenario==L"local-download-exit"||scenario==L"shortcut-download-exit")return 13;
@@ -1723,7 +1732,7 @@ int wmain(int argc,wchar_t** argv){try{
   wchar_t retryOwner[64]{};GetEnvironmentVariableW(L"YEMAN_MEDIA_IDENTITY_RETRY_OWNER",retryOwner,64);
   fs::create_directories(output);std::ofstream(output.parent_path()/L"helpers.jsonl",std::ios::app)<<Json({{"pid",GetCurrentProcessId()},{"mode",utf8(argv[2])},{"exe",utf8(exe.wstring())},{"retryOwner",utf8(retryOwner)},{"configuredRoot",utf8(custom_steam_library::configuredDataRoot().wstring())}}).dump()<<"\n";
   if(stem=="hang")Sleep(30000);
-  if((stem=="Unicorn Overlord"||stem=="pkp"||stem=="origamirecomp")&&fs::exists(exe.parent_path()/L"console-fixture")){
+  if((stem=="Unicorn Overlord"||stem=="pkp"||stem=="origamirecomp"||stem=="LetsGoRecomp")&&fs::exists(exe.parent_path()/L"console-fixture")){
    std::ifstream config(exe.parent_path()/L"console-fixture");std::string mode;config>>mode;
    const bool refresh=argc==5&&std::wstring_view(argv[4])==L"--refresh-steam-search-inventory";
    if(refresh!=(mode!="ready"))return 12;

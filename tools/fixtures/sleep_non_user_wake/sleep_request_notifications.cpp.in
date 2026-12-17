@@ -260,7 +260,15 @@ static void run(const char* name,const std::function<void()>& prepare,bool allow
     const auto observed=g_sleepPowerDispatch.observedSequence();const auto gen=fixtureGeneration.load();
     const auto intentBefore=staged ? 0ULL : g_sgTask.retryKind==SgRetryKind::SleepTimeout
         ? sgSleepTimeoutOriginalIntent() : g_sgLastPowerButtonSleepIntentFileTime.load();
-    const auto result=sgRequestSystemSleep(ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode::Sleep,staged);
+    g_sgInternalSleepRequest={};
+    ymcc::sleeppower::SharedPowerV1 preparation;
+    const bool owned=std::string_view(name)=="owned-retry-call-clock";
+    if(owned){
+        expect(ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,preparation),"owned-original-observation");
+        g_sgInternalSleepRequest={g_sgTask.retryKind,1,nowFile,observed};
+    }
+    const auto result=sgRequestSystemSleep(ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode::Sleep,staged,
+        owned?&preparation:nullptr,gen,observed,owned?intentBefore:0);
     if(injectStage=="shared-read-after-button-action"||injectStage=="entry-final-action-recheck"||
        injectStage=="preflight-clock"||injectStage=="entry-final-quick-clock"||injectStage=="before-call-clock"||
        injectStage=="second-route-capability-read"||injectStage=="api-return")
@@ -303,6 +311,8 @@ static void run(const char* name,const std::function<void()>& prepare,bool allow
         expect(logged.at("preflightFileTime")==receipt.preflightFileTime&&logged.at("returnedFileTime")==receipt.returnedFileTime,"identity-retains-existing-api-time-witness");
         expect(logged.at("beforeCallFileTime")==receipt.beforeCallFileTime&&receipt.beforeCallFileTime!=0,
                "receipt-preserves-api-entry-clock");
+        if(owned)expect(g_sgInternalSleepRequest.wakeFloor()==receipt.beforeCallFileTime,
+            "wake-floor-and-call-receipt-share-the-final-checked-clock");
         if(advanceCallClock)expect(receipt.preflightFileTime<receipt.beforeCallFileTime&&
             receipt.beforeCallFileTime==apiEntryClock&&apiEntryClock<receipt.returnedFileTime,
             "api-entry-clock-distinct-from-preflight-and-return");
@@ -345,6 +355,7 @@ int main(int argc,char** argv){
     test("suspending-original-retry",[]{g_powerLifecycle=PowerLifecycle::Suspending;},true);
     test("suspended-original-retry",[]{},true);
     test("suspended-call-clock",[]{advanceCallClock=true;},true);
+    test("owned-retry-call-clock",[]{advanceCallClock=true;},true);
     test("entry-before-call-conflicting-button",[]{g_sgTask.retryEntryFileTime=originalIntent;injectStage="before-call-clock";injectAction="conflicting-button";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});
     test("entry-before-call-duplicate-button",[]{g_sgTask.retryEntryFileTime=originalIntent;injectStage="before-call-clock";injectAction="duplicate-button";},true);
     test("unexpected-final-conflicting-button",[]{g_sgTask.retryKind=SgRetryKind::UnexpectedWake;g_sgTask.retryEntryFileTime=originalIntent;injectStage="shared-read-after-button-action";injectAction="conflicting-button";},false,false,0,ExpectedRoute{ERROR_CANCELLED,{std::nullopt}});

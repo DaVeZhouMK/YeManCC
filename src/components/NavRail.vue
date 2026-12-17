@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { prefs as appearance } from '@/locale/render';
 import { ROUTES } from '@/router';
 import { radialTestingEnabled } from '@/radial/testingState';
 import { isNavigationFailure, useRouter, useRoute } from 'vue-router';
@@ -102,7 +103,7 @@ function queueRailFit(force=false):void {
     updateRailFit(requested);
   });
 }
-watch(()=>visibleRoutes.value.length,()=>queueRailFit(true),{flush:'post'});
+watch([()=>visibleRoutes.value.length,()=>appearance.size,()=>appearance.font,()=>appearance.lang],()=>updateRailFit(true),{flush:'post'});
 onMounted(()=>{
   railMounted=true;updateRailFit(true);
   railObserver=new ResizeObserver(()=>queueRailFit());

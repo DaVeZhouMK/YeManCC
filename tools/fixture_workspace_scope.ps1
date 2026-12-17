@@ -49,7 +49,10 @@ function Invoke-YmccWorkspaceFixture {
     $root = Join-Path $workspace 'Mainline\YeManCC-source\YeManCC'
     if ($ToolsDirectory -ine (Join-Path $root 'tools')) { throw 'Run this fixture from the sole workspace mainline' }
     Assert-YmccFixturePlainDirectory $ToolsDirectory
-    $base = Join-Path $workspace 'Temp'
+    . (Join-Path $ToolsDirectory 'ymcc_sim\optimization\fixture-storage.ps1')
+    $fixturePolicy = Get-FixtureStoragePolicy
+    $managedOutput = [bool]$env:YMCC_SIM_MANAGED_RUN
+    $base = if ($managedOutput) { Get-FixtureScratchParent } else { Join-Path $fixturePolicy.root 'Temp' }
     $ephemeral = !$OutputDirectory
     $slot = Join-Path $base ($Prefix + '-scratch')
     if ($ephemeral) {
@@ -60,13 +63,26 @@ function Invoke-YmccWorkspaceFixture {
         throw 'Unsupported fixture output path spelling'
     }
     $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\')
-    $admitted = @($base, (Join-Path $workspace 'Build'), (Join-Path $workspace 'Testing\YMCC\Evidence'))
+    $admitted = @($base)
+    if (!$managedOutput) { $admitted += (Join-Path $fixturePolicy.root 'Runs') }
     if (!($admitted | Where-Object { $OutputDirectory.StartsWith($_ + '\', [StringComparison]::OrdinalIgnoreCase) })) {
-        throw 'Fixture output must be under workspace Temp, Build or Testing\YMCC\Evidence'
+        throw 'FIXTURE_STORAGE_OUTPUT_ESCAPE: use Sim Temp, Runs or the current managed run'
     }
     if ($SingleScratch -and !$ephemeral -and ($OutputDirectory -ieq $slot -or
             $OutputDirectory.StartsWith($slot + '\', [StringComparison]::OrdinalIgnoreCase))) {
         throw 'Explicit evidence cannot use the reserved fixture scratch slot'
+    }
+    $storageGate = $null
+    $storageHeld = $false
+    try {
+    if (!$managedOutput) {
+        $storageGate = [Threading.Mutex]::new($false,(Get-FixtureWriterMutexName))
+        try { $storageHeld = $storageGate.WaitOne(0) } catch [Threading.AbandonedMutexException] { $storageHeld = $true }
+        if (!$storageHeld -or (Get-FixtureStandalonePresence) -ne 'absent') { throw 'FIXTURE_STORAGE_BUSY' }
+        $admission = Get-FixtureStorageStatus -ScratchProfile standalone-output
+        if (!$admission.canReserveRun) { throw ('FIXTURE_STORAGE_RESERVATION_DENIED: ' + $admission.blockedBy) }
+        $fixturePolicy = $admission.policy
+        $null = Get-FixtureScratchParent
     }
     Assert-YmccFixturePlainDirectory (Split-Path -Parent $OutputDirectory)
     if ($SingleScratch -and $ephemeral -and (Test-Path -LiteralPath $slot)) {
@@ -91,7 +107,16 @@ function Invoke-YmccWorkspaceFixture {
         }
         Push-Location -LiteralPath $OutputDirectory
         $pushed = $true
-        & $Action $OutputDirectory
+        try {
+            & $Action $OutputDirectory
+        } finally {
+            Assert-YmccFixturePlainDirectory $OutputDirectory
+            $observed = Measure-FixtureTree $OutputDirectory $fixturePolicy.runEntries
+            if ($observed.skippedLinks) { throw 'FIXTURE_STORAGE_UNSAFE_DIRECTORY' }
+            if ($observed.entries + 1 -gt $fixturePolicy.runEntries) { throw 'FIXTURE_STORAGE_RUN_ENTRIES' }
+            if ($observed.bytes -gt $fixturePolicy.runBytes) { throw 'FIXTURE_STORAGE_RUN_BYTES' }
+            if ([IO.DriveInfo]::new('G:\').AvailableFreeSpace -lt $fixturePolicy.minimumFreeBytes) { throw 'FIXTURE_STORAGE_FREE_SPACE' }
+        }
         if (!$ephemeral) { Write-Output "Evidence: $OutputDirectory" }
     } finally {
         if ($pushed) { Pop-Location }
@@ -110,5 +135,61 @@ function Invoke-YmccWorkspaceFixture {
             if (Test-Path -LiteralPath $OutputDirectory) { throw 'Fixture scratch still exists' }
             Write-Output "YMCC_FIXTURE_CLEANUP_OK: $OutputDirectory"
         }
+    }
+    } finally {
+        if ($storageHeld) { $storageGate.ReleaseMutex() }
+        if ($storageGate) { $storageGate.Dispose() }
+    }
+}
+
+function Invoke-YmccFixtureCompiler([Parameter(Mandatory)][string[]]$CompilerArguments) {
+    Invoke-YmccFixtureCompilerEnvironment {
+        & $compiler @CompilerArguments
+        if ($LASTEXITCODE -ne 0) { throw "Workspace fixture compilation failed: $LASTEXITCODE" }
+    }
+}
+
+function Invoke-YmccFixtureCompilerEnvironment([Parameter(Mandatory)][scriptblock]$CompilerAction) {
+    $sdk = Get-FixtureNativeToolchain
+    if ($sdk.missingOrRedirected.Count) { throw 'Incomplete workspace SDK for native fixture' }
+    $previous = @{}
+    $compiler = Join-Path $sdk.selected 'vc\bin\Hostx64\x64\cl.exe'
+    $includes = @('vc\include','sdk\Include\10.0.26100.0\ucrt','sdk\Include\10.0.26100.0\shared','sdk\Include\10.0.26100.0\um','sdk\Include\10.0.26100.0\winrt')
+    $libraries = @('vc\lib\x64','sdk\Lib\10.0.26100.0\ucrt\x64','sdk\Lib\10.0.26100.0\um\x64')
+    foreach ($folder in ($includes+$libraries)) { Assert-YmccFixturePlainDirectory (Join-Path $sdk.selected $folder) }
+    try {
+        foreach ($name in 'Path','Include','Lib') { $previous[$name] = [Environment]::GetEnvironmentVariable($name) }
+        $env:Path = (Split-Path -Parent $compiler) + ';' + (Join-Path $env:SystemRoot 'System32')
+        $env:Include = ($includes | ForEach-Object { Join-Path $sdk.selected $_ }) -join ';'
+        $env:Lib = ($libraries | ForEach-Object { Join-Path $sdk.selected $_ }) -join ';'
+        & $CompilerAction
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if($null -eq $previous[$name]) { [Environment]::SetEnvironmentVariable($name,[NullString]::Value) }
+            else { [Environment]::SetEnvironmentVariable($name,$previous[$name]) }
+        }
+    }
+}
+
+function Invoke-YmccControllerFixture {
+    param(
+        [ValidateSet('policy','ledger','runtime')][string]$Kind,
+        [string]$ToolsDirectory,
+        [hashtable]$Options
+    )
+    $entryScript = Join-Path $ToolsDirectory "external_controller_priority_${Kind}_selftest.ps1"
+    Invoke-YmccWorkspaceFixture -ToolsDirectory $ToolsDirectory -Prefix "pad-$Kind" -SingleScratch -Action {
+        param($scratchRoot)
+        $entryOptions = @{} + $Options
+        $entryOptions.OutputRoot = $scratchRoot
+        Invoke-YmccFixtureCompilerEnvironment {
+            & $entryScript @entryOptions
+        }
+        $receiptFiles = @(Get-ChildItem -LiteralPath $scratchRoot -Filter 'standalone-*' -Directory |
+            ForEach-Object { Join-Path $_.FullName 'verification-summary.txt' })
+        if ($receiptFiles.Count -ne 1) { throw 'Missing standalone receipt' }
+        $profiles = @(Get-Content -LiteralPath $receiptFiles[0] | Where-Object { $_ -match '^profile=' })
+        if ($profiles.Count -ne 2) { throw 'Incomplete standalone profile receipts' }
+        $profiles
     }
 }

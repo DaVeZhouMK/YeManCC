@@ -21,7 +21,7 @@ function Get-TrainerSteamIdentity([string]$ExecutablePath) {
     if($matches.Count -eq 1){return $matches[0]}
     return $null
 }
-function Resolve-TrainerIdentity([string]$GameName,[string]$ExecutablePath,[string]$DatabasePath,$Record,[string]$CustomLibraryRoot='D:\YeMan\CustomSteamLibrary\data',[int]$GameProcessId=0,[string]$GameProcessCreated='') {
+function Resolve-TrainerIdentity([string]$GameName,[string]$ExecutablePath,[string]$DatabasePath,$Record,[string]$CustomLibraryRoot='',[int]$GameProcessId=0,[string]$GameProcessCreated='') {
     if($ExecutablePath -and -not [IO.File]::Exists($ExecutablePath)){throw '游戏 EXE 已不存在，未自动准备修改器'}
     if($GameProcessId -gt 0 -or $GameProcessCreated){Assert-TrainerSharedGameTarget $ExecutablePath $GameProcessId $GameProcessCreated|Out-Null}
     $result=@{aliases=@();method='exact-title';steamAppId='';manifestPath=''}
@@ -38,6 +38,7 @@ function Resolve-TrainerIdentity([string]$GameName,[string]$ExecutablePath,[stri
     # An unselected candidate in a shared parent must not veto this verified live PID/path/birth.
     $live=Get-TrainerSharedTargetIdentity $GameName $ExecutablePath $GameProcessId $GameProcessCreated $DatabasePath
     if($live){return $live}
+    if (-not $CustomLibraryRoot) { $CustomLibraryRoot=Get-TrainerDefaultLibraryRoot }
     $custom=Get-TrainerCustomLibraryIdentity $ExecutablePath $CustomLibraryRoot
     if($custom){
         if($custom.appId -in @('228980','223850','993090')){throw '该游戏库身份是工具程序，未自动准备修改器'}

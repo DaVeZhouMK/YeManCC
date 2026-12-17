@@ -785,7 +785,13 @@ static void inputHostSwitchVerificationMaintenanceLocked() {
             appendNativeLifecycleLog("input-host-switch-verification",detail);}catch(...){}
     }
     // Time passing never substitutes for actual inspection or completed cleanup.
-    if (view.verificationRemainingMs || expectedPause || busyLocked()) return;
+    const bool lateDeckProof=view.verificationRemainingMs && healthy &&
+        ymcc::VirtualStartProtection::lateNeptuneWindow(view) &&
+        acceptedSource.source.route==ymcc::input::recoveryHealth::Route::Neptune &&
+        observation.requestId==view.requestId && !observation.knownFaultChecks &&
+        observation.healthyChecks>=2 && observation.firstHealthy.powerGeneration==currentPowerGeneration() &&
+        observation.lastHealthy.elapsedMs>=observation.firstHealthy.elapsedMs+5000;
+    if ((view.verificationRemainingMs && !lateDeckProof) || expectedPause || busyLocked()) return;
     const auto inspected=g_virtualStartProtection.view(inputHostStartProtectionNow());
     if (inspected.requestId!=view.requestId || !inspected.verificationPending) return;
     const char* outcome = "failure";
@@ -811,7 +817,8 @@ static void inputHostSwitchVerificationMaintenanceLocked() {
     if (current.requestId != view.requestId || current.persona != view.persona ||
             current.candidateOutcome != inspected.candidateOutcome ||
             inputHostConfiguredPersona() != view.persona) return;
-    if (!g_virtualStartProtection.finishVerification(view.requestId,outcome,inputHostStartProtectionNow())) return;
+    if (!g_virtualStartProtection.finishVerification(view.requestId,outcome,inputHostStartProtectionNow(),lateDeckProof)) return;
+    if(lateDeckProof)reason="neptune-current-source-verified-before-admission-expiry";
     auto expected=view.requestId;
     g_inputHostSwitchVerificationPending.compare_exchange_strong(expected,0,std::memory_order_acq_rel);
     finishRogOffSignalLocked(current,std::strcmp(outcome,"success")==0);

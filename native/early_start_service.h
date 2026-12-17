@@ -102,7 +102,30 @@ public:
 inline nlohmann::json asJson(const State& state) {
     return {{"known",state.known},{"installed",state.installed},{"automatic",state.known&&state.startType==SERVICE_AUTO_START},{"running",state.known&&state.status==SERVICE_RUNNING},{"startType",state.startType},{"state",state.status},{"win32Error",state.error}};
 }
-inline nlohmann::json read(){WindowsPorts ports;return asJson(ports.read());}
+template<class Probe> inline bool filesPresentWith(const State& state,Probe probe) {
+    if(!state.known||!state.installed)return false;
+    const auto& path=state.binaryPath;
+    if(_wcsicmp(path.c_str(),L"C:\\EarlyStart\\EarlyStart.exe") &&
+       _wcsicmp(path.c_str(),L"\"C:\\EarlyStart\\EarlyStart.exe\""))return false;
+    return probe(L"C:\\EarlyStart",true) && probe(L"C:\\EarlyStart\\EarlyStart.exe",false) &&
+           probe(L"C:\\EarlyStart\\Cassia.dll",false);
+}
+inline bool filesPresent(const State& state) {
+    return filesPresentWith(state,[](const wchar_t* file,bool directory){
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if(!GetFileAttributesExW(file,GetFileExInfoStandard,&data) ||
+           (data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+        if(directory)return (data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
+        return !(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) && (data.nFileSizeHigh||data.nFileSizeLow);
+    });
+}
+inline bool available() {
+    WindowsPorts ports;return filesPresent(ports.read());
+}
+inline nlohmann::json read(){
+    WindowsPorts ports;const auto state=ports.read();auto result=asJson(state);
+    result["filesPresent"]=filesPresent(state);return result;
+}
 template<class Ports> nlohmann::json repairWith(Ports& ports,const std::function<bool()>& current={}){const auto result=ensure(ports,current);auto json=asJson(result.state);json["ok"]=result.ok;json["changed"]=result.changed;json["reason"]=result.reason;return json;}
 inline nlohmann::json repair(){WindowsPorts ports;return repairWith(ports);}
 }

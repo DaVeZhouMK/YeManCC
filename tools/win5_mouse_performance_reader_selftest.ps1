@@ -475,6 +475,27 @@ Check ($directMatch.firstMouseOutput.samples[0].archivedClaim.status -ceq 'MATCH
 $directMismatch=& $reader -LogZip (New-Log 'direct-mismatch.zip' $build -Route (New-Route @($directMove)) -MoreContexts @((Claim-Context 10 10))) -PackageZip $package | ConvertFrom-Json
 Check ($directMismatch.firstMouseOutput.samples[0].requestPowerGeneration -eq 9 -and
     $directMismatch.firstMouseOutput.samples[0].archivedClaim.status -ceq 'UNQUALIFIED_CLAIM') 'do not join a context from another power to a direct sample'
+$gap=@{event='desktop-mouse-external-gap-recovery';stage='same-pad-retry-submitted';pid=800;
+    writerProcessCreation100ns=$birth;powerGeneration=9;requestStartedTick=1200;successorStartedTick=3300}
+$foreignGap=$gap.Clone();$foreignGap.writerProcessCreation100ns='123'
+$reverseGap=$gap.Clone();$reverseGap.requestStartedTick=3300
+$otherGap=$gap.Clone();$otherGap.powerGeneration=10
+$gapZip=New-Log 'gap.zip' $build -MoreContexts @($match,$gap,$foreignGap,$reverseGap,$otherGap) -Route (New-Route @($directMove))
+$gapReport=(& $reader -LogZip $gapZip -PackageZip $package -IncludeExternalGapRecovery | ConvertFrom-Json).externalGapRecovery
+Check ($gapReport.foreignRows -eq 1 -and $gapReport.unqualifiedRows -eq 1 -and $gapReport.episodes.Count -eq 2) 'exclude foreign and reversed retries'
+$confirmed=$gapReport.episodes | Where-Object powerGeneration -eq 9
+Check ($confirmed.status -ceq 'OUTPUT_WITH_CLAIM' -and $confirmed.retryToSubmitMs -eq 1690) 'exact retry and direct movement with corroborating claim'
+Check (($gapReport.episodes | Where-Object powerGeneration -eq 10).status -ceq 'RETRY_SUBMITTED') 'same tick in a different power cannot prove output'
+foreach($case in 'ambiguous','legacy','missing','rotated','after'){
+    $rows=if($case -eq 'ambiguous'){@($gap,$gap)}else{@($gap)}
+    $route=if($case -eq 'legacy'){New-Route @($inTime)}elseif($case -eq 'after'){
+        $late=$directMove.Clone();$late.submittedTickMs=5020;New-Route @($late)
+    }elseif($case -ne 'missing'){New-Route @($directMove)}
+    $archive=New-Log "gap-$case.zip" $build -MoreContexts @($rows) -Route $route
+    $episode=(& $reader -LogZip $archive -PackageZip $package -IncludeExternalGapRecovery | ConvertFrom-Json).externalGapRecovery.episodes[0]
+    $expected=@{ambiguous='AMBIGUOUS';legacy='RETRY_SUBMITTED';missing='RETRY_SUBMITTED';rotated='OUTPUT_WITHOUT_VERIFIED_CLAIM';after='OUTPUT_AFTER_EXPORT_START'}
+    Check ($episode.status -ceq $expected[$case]) "external recovery $case"
+}
 $wrongDirectPower=$directMove.Clone();$wrongDirectPower.requestPowerGeneration='9'
 $zeroDirectPower=$directMove.Clone();$zeroDirectPower.requestPowerGeneration=0
 $missingPower=Claim-Context 10;$missingPower.Remove('desktopIsolationRequestPower')

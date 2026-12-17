@@ -4,7 +4,9 @@ static void vendorPacket(BYTE id,bool down,size_t bytes=65,uint64_t generation=0
  std::vector<BYTE> packet(bytes,0);const size_t offset=bytes==64?0:1;
  packet[offset]=kOnexBackBtnCmd;packet[offset+1]=kOnexBackFrame;
  packet[offset+6]=id;packet[offset+12]=down?1:0;packet[bytes-2]=kOnexBackFrame;
- onexBackParse(packet.data(),packet.size(),generation?generation:g_onexBack.actionGeneration);
+ ymcc::sleeppower::SharedPowerV1 power;
+ if(!captureSharedPowerLifecycle(power))throw std::logic_error("vendor fixture power unavailable");
+ onexBackParse(packet.data(),packet.size(),generation?generation:g_onexBack.actionGeneration,&power);
 }
 static void vendorNeutral(){nativeKeyboardShortcutsEvaluate(0,g_curPad,GetTickCount64());}
 static void vendorRule(uint64_t mask,const std::string& id="vendor-action"){
@@ -72,6 +74,18 @@ int main(){
    vendorBegin();vendorRule(bit);vendorNeutral();vendorPacket(id,false);nativeOemProducerDrain();vendorPacket(id,true);nativeOemProducerDrain();
    check(actionJobs.size()==1,"current source admitted before cancellation "+label);
    oemProducerCancel(OemProducerId::OneX,g_onexBack.actionGeneration);actionDrain();check(traceSize()==0,"cancelled generation cannot reach keyboard leaf "+label);
+   // The same producer generation can survive an intervening power transition.
+   vendorBegin();vendorRule(bit);vendorNeutral();vendorPacket(id,true);
+   check(g_oemProducerEdgeCount==1,"power test owns one queued DOWN "+label);
+   ++fixturePower;nativeOemProducerDrain();
+   check(g_oemProducerEdgeCount==0,"retired power receipt drained "+label);
+   vendorExpectSilent(label+" old publication before drain");
+   vendorBegin();vendorRule(bit);vendorNeutral();vendorPacket(id,true);nativeOemProducerDrain();
+   check(actionJobs.size()==1,"fresh power admits serial job "+label);
+   ++fixturePower;actionDrain();
+   vendorExpectSilent(label+" old publication after admission");
+   vendorBegin();vendorRule(bit);vendorNeutral();vendorPacket(id,true);vendorPacket(id,false);
+   nativeOemProducerDrain();vendorExpectPair(label+" fresh input after power replacement");
    // Rule epoch and recording ownership retain the same cancellation boundary.
    for(const bool recording:{false,true}){
     vendorBegin();vendorRule(bit);vendorNeutral();vendorPacket(id,false);nativeOemProducerDrain();vendorPacket(id,true);
@@ -86,9 +100,11 @@ int main(){
   // Snapshot sources keep their original first-held suppression. This is a
   // semantic regression check on the same evaluator, not a GPD hardware claim.
   oemProducerCancel(OemProducerId::OneX,g_onexBack.actionGeneration);g_oemKeyMaskHid=0;g_nativeKeyboardShortcuts.clear();
+  ymcc::sleeppower::SharedPowerV1 snapshotPower;
+  check(captureSharedPowerLifecycle(snapshotPower),"snapshot power available");
   const auto snapshot=oemProducerBegin(OemProducerId::Gpd);vendorRule(kOemBitL4);vendorNeutral();
-  oemProducerPublish(OemProducerId::Gpd,snapshot,kOemBitL4);nativeOemProducerDrain();vendorExpectSilent(model+" snapshot first held remains disarmed");
-  oemProducerPublish(OemProducerId::Gpd,snapshot,0);nativeOemProducerDrain();oemProducerPublish(OemProducerId::Gpd,snapshot,kOemBitL4);nativeOemProducerDrain();oemProducerPublish(OemProducerId::Gpd,snapshot,0);nativeOemProducerDrain();vendorExpectPair(model+" snapshot actual release then press");
+  oemProducerPublish(OemProducerId::Gpd,snapshot,kOemBitL4,UINT64_MAX,&snapshotPower);nativeOemProducerDrain();vendorExpectSilent(model+" snapshot first held remains disarmed");
+  oemProducerPublish(OemProducerId::Gpd,snapshot,0,UINT64_MAX,&snapshotPower);nativeOemProducerDrain();oemProducerPublish(OemProducerId::Gpd,snapshot,kOemBitL4,UINT64_MAX,&snapshotPower);nativeOemProducerDrain();oemProducerPublish(OemProducerId::Gpd,snapshot,0,UINT64_MAX,&snapshotPower);nativeOemProducerDrain();vendorExpectPair(model+" snapshot actual release then press");
   oemProducerCancel(OemProducerId::Gpd,snapshot);
   coverage.push_back({{"model",model},{"vendorOperations",buttons.size()},{"role21",descriptor.role21Orange?"orange":"special"}});
  }

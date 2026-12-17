@@ -24,7 +24,7 @@ struct OVERLAPPED{std::uintptr_t Internal=0,InternalHigh=0;DWORD Offset=0,Offset
 constexpr BOOL TRUE=1,FALSE=0;constexpr DWORD ERROR_SUCCESS=0,ERROR_ACCESS_DENIED=5,ERROR_SEM_TIMEOUT=121,ERROR_TIMEOUT=1460,ERROR_INVALID_HANDLE=6,ERROR_NOT_ENOUGH_MEMORY=8,ERROR_INVALID_DATA=13,ERROR_GEN_FAILURE=31,ERROR_INVALID_PARAMETER=87,ERROR_BROKEN_PIPE=109,ERROR_BUSY=170,ERROR_PIPE_BUSY=231,ERROR_NO_DATA=232,ERROR_PIPE_NOT_CONNECTED=233,ERROR_MORE_DATA=234,ERROR_PIPE_CONNECTED=535,ERROR_OPERATION_ABORTED=995,ERROR_IO_PENDING=997,ERROR_IO_INCOMPLETE=996,ERROR_SHUTDOWN_IN_PROGRESS=1115,ERROR_ARITHMETIC_OVERFLOW=534;
 constexpr DWORD WAIT_OBJECT_0=0,WAIT_TIMEOUT=258,WAIT_FAILED=0xffffffffu,INFINITE=0xffffffffu,DUPLICATE_SAME_ACCESS=2;constexpr int CSTR_EQUAL=2;
 constexpr DWORD EVENT_MODIFY_STATE=0x0002,SYNCHRONIZE=0x00100000;
-inline ULONGLONG tick=1000;inline ULONGLONG GetTickCount64(){return tick;}
+inline ULONGLONG fixtureTick=1000;inline ULONGLONG GetTickCount64(){return fixtureTick;}
 namespace fake {
 inline DWORD error=0;inline unsigned nextEndpoint=0,creates=0,closes=0,writes=0,reads=0,connects=0,cancels=0,resets=0,duplicateClosesWhilePending=0;
 inline std::vector<std::unique_ptr<FakeHandle>> handles;
@@ -50,18 +50,18 @@ inline void completePending(DWORD completion=ERROR_SUCCESS){for(auto&[ov,o]:oper
 inline void queueWait(unsigned count,DWORD milliseconds,DWORD advance,const std::function<void()>& action={},DWORD failure=ERROR_SUCCESS){waitSteps.push_back({count,milliseconds,advance,action,failure});}
 inline DWORD ready(unsigned count,const HANDLE* values){for(unsigned i=0;i<count;++i){auto h=values[i];require(h&&!h->closed,"wait on closed");if(h->event){if(*h->signal)return WAIT_OBJECT_0+i;}else if(!livePending(h))return WAIT_OBJECT_0+i;}return WAIT_TIMEOUT;}
 inline DWORD wait(unsigned count,const HANDLE* values,DWORD milliseconds){
- const ULONGLONG begin=tick;DWORD result=ready(count,values);
+ const ULONGLONG begin=fixtureTick;DWORD result=ready(count,values);
  // Zero-time observations never consume a scheduled blocking interleave.
  if(count==1&&milliseconds==0&&values[0]==failedProbe){error=ERROR_ACCESS_DENIED;result=WAIT_FAILED;}
  else if(result==WAIT_TIMEOUT&&milliseconds!=0){
   if(!waitSteps.empty()){
    auto step=std::move(waitSteps.front());waitSteps.pop_front();
-   waitMismatch=waitMismatch||step.count!=count||step.milliseconds!=milliseconds;tick+=step.advance;
+   waitMismatch=waitMismatch||step.count!=count||step.milliseconds!=milliseconds;fixtureTick+=step.advance;
    if(step.action)step.action();
    if(step.failure){error=step.failure;result=WAIT_FAILED;}else result=ready(count,values);
-  }else{require(milliseconds!=INFINITE,"unbounded unscripted fixture wait");tick+=milliseconds;}
+  }else{require(milliseconds!=INFINITE,"unbounded unscripted fixture wait");fixtureTick+=milliseconds;}
  }
- waits.push_back({count,milliseconds,result,begin,tick});return result;
+ waits.push_back({count,milliseconds,result,begin,fixtureTick});return result;
 }
 inline unsigned blockingWaitCount(unsigned count){unsigned result=0;for(const auto& w:waits)result+=w.count==count&&w.milliseconds!=0;return result;}
 inline std::vector<DWORD> blockingBudgets(){std::vector<DWORD> result;for(const auto& w:waits)if(w.milliseconds!=0)result.push_back(w.milliseconds);return result;}

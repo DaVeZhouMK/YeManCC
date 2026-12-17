@@ -57,6 +57,7 @@ try {
         processStates=$null
         physicalInputWitnesses=$null
         deckOutputWitnesses=$null
+        sameFrameSlots=$null
         inputOutputCorrelationProven=$false
         stateSource=if($summary){'export-summary'}else{'owner-logs'}
         steamConsumptionProven=$false
@@ -89,6 +90,14 @@ try {
         }
     }
     if(!$summary -and !$stats.miniOwnerRows){throw 'No X2 Mini Pro owner in export process'}
+    if($null -ne $summary.miniRear.sameFrameSlots){
+        $stats.sameFrameSlots=[ordered]@{}
+        foreach($field in 'mappedMissingFromFrame','frameMissingFromEffective','mappedAndAccepted','mappedAndRejected'){
+            $v=$summary.miniRear.sameFrameSlots.$field
+            if(($v -isnot [int] -and $v -isnot [long]) -or $v -lt 0 -or $v -gt 3){throw "Invalid slot mask: $field"}
+            $stats.sameFrameSlots[$field]=@(if($v -band 1){'L5'};if($v -band 2){'R5'})
+        }
+    }
     if($bits.Count){
         # An OEM mapping can contribute to a Deck slot independently of M1/M2.
         # These sets have neither event order nor a per-press join key.

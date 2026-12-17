@@ -231,6 +231,8 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
   if(guardedGlobal)env.YMCC_SIM_GLOBAL_DISPATCH_DEADLINE_MS=String(childDeadline);
   if(forwarding?.effectiveEpochMs!=null)env[caseDeadlineName]=String(forwarding.effectiveEpochMs);
   const watch=managed?['-WatchFixtureStorage']:[];
+  if(managed && !originalDomain && process.env.YMCC_SIM_DISPOSABLE_PLAN==='1' &&
+     args[args.lastIndexOf('--mode')+1]==='plan' && !args.includes('--bug-plan'))watch.push('-WatchPlanStorage');
   return runProcess(powershell,['-NoLogo','-NoProfile','-NonInteractive','-File',helper,'-ProgramPath',executable,'-ArgumentsPath',argumentsFile,'-DeadlineEpochMs',String(context.deadlineEpochMs),'-CleanupReserveMs',String(cleanupReserveMs),'-DeadlineReceiptPath',guardReceipt,...watch],{cwd:repoRoot,env,timeoutMs:Math.max(1,Math.floor(budgetMs-(performance.now()-started))),boundTimedOutOutput:true});
  };
  const processResult=await launch();

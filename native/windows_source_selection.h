@@ -131,9 +131,12 @@ inline bool unchanged(const ActiveSource& original,const ActiveSource& current) 
         original.policy==current.policy&&sameAuthority(original.authority,current.authority)&&
         sameAuthority(original.captureAuthority,current.captureAuthority)&&sameCaptureLease(original.captureLease,current.captureLease)&&sameRoute(original,current);
 }
-inline bool frameCurrent(const ActiveSource& source,std::uint64_t now,std::uint64_t minimumReceipt=0) {
-    if(!live(source)||!source.frame||source.pair.gyroId.empty()||source.pair.accelId.empty())return false;
-    const auto& frame=*source.frame;
+// Validate a freshly assembled frame without copying the active source or
+// replacing its previous frame. The caller retains both for this check.
+inline bool validateFrame(const ActiveSource& source,const LiveFrame* candidate,
+                          std::uint64_t now,std::uint64_t minimumReceipt=0) {
+    if(!live(source)||!candidate||source.pair.gyroId.empty()||source.pair.accelId.empty())return false;
+    const auto& frame=*candidate;
     if(source.captureLease){if(!source.captureLease->load(std::memory_order_acquire))return false;}
     else if(source.policy==TransformPolicy::ExplicitCurrentModel)return false;
     if(source.policy==TransformPolicy::ExplicitCurrentModel&&(!frame.captureScope||!frame.captureAuthority))return false;
@@ -161,6 +164,9 @@ inline bool frameCurrent(const ActiveSource& source,std::uint64_t now,std::uint6
         }
     }
     return same(frame.values[0].provider,frame.values[1].provider);
+}
+inline bool frameCurrent(const ActiveSource& source,std::uint64_t now,std::uint64_t minimumReceipt=0) {
+    return validateFrame(source,source.frame?&*source.frame:nullptr,now,minimumReceipt);
 }
 struct PreparedSource {
     CaptureLease captureLease;

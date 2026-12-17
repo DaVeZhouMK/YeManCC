@@ -234,15 +234,26 @@ inline std::optional<bool> acquisition(const std::wstring&powerControl,Acquisiti
     const auto read=readAcquisition(powerControl);if(observation)*observation=read;return read.snapshotPolling;
 }
 inline std::wstring registryString(HKEY parent,const wchar_t*value){DWORD type=0,size=0;auto r=RegQueryValueExW(parent,value,nullptr,&type,nullptr,&size);if(r==ERROR_FILE_NOT_FOUND)return {};if(r!=ERROR_SUCCESS||type!=REG_SZ||size>65536||size%2)return {};std::wstring s(size/2,L'\0');if(RegQueryValueExW(parent,value,nullptr,&type,reinterpret_cast<BYTE*>(s.data()),&size)!=ERROR_SUCCESS)return {};while(!s.empty()&&s.back()==L'\0')s.pop_back();if(s.find(L'\0')!=std::wstring::npos)return {};return s;}
+inline std::wstring registeredHwinfoPath(){
+    for(auto hive:{HKEY_LOCAL_MACHINE,HKEY_CURRENT_USER})for(auto view:{KEY_WOW64_64KEY,KEY_WOW64_32KEY}){
+        Key app;
+        if(RegOpenKeyExW(hive,L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\HWiNFO64.exe",0,KEY_QUERY_VALUE|view,&app.h)!=ERROR_SUCCESS)continue;
+        auto path=trim(registryString(app.h,L""));
+        if(path.size()>=2&&path.front()==L'"'&&path.back()==L'"')path=path.substr(1,path.size()-2);
+        if(executablePathValid(path))return path;
+    }
+    return {};
+}
 inline std::wstring resolve(const std::wstring& explicitPath){
     if(!explicitPath.empty()){if(!executablePathValid(explicitPath))throw Error(2,"The explicit HWiNFO64.exe path is invalid or missing");return fs::absolute(explicitPath).lexically_normal().wstring();}
     for(auto pid:processes()){Handle p(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid));if(p){auto path=imagePath(p.h);if(executablePathValid(path))return path;}}
     for(const auto* name:{L"ProgramFiles",L"ProgramFiles(x86)",L"LOCALAPPDATA"}){const auto base=env(name);if(base.empty())continue;auto candidate=(fs::path(base)/L"HWiNFO64"/L"HWiNFO64.exe").wstring();if(executablePathValid(candidate))return candidate;}
+    if(auto path=registeredHwinfoPath();!path.empty())return path;
     for(auto hive:{HKEY_LOCAL_MACHINE,HKEY_CURRENT_USER})for(auto view:{KEY_WOW64_64KEY,KEY_WOW64_32KEY}){
         Key uninstall;if(RegOpenKeyExW(hive,L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",0,KEY_READ|view,&uninstall.h)!=ERROR_SUCCESS)continue;
         for(DWORD i=0;i<4096;++i){wchar_t name[512];DWORD length=512;const auto r=RegEnumKeyExW(uninstall.h,i,name,&length,nullptr,nullptr,nullptr,nullptr);if(r==ERROR_NO_MORE_ITEMS)break;if(r!=ERROR_SUCCESS)continue;Key app;if(RegOpenKeyExW(uninstall.h,name,0,KEY_READ|view,&app.h)!=ERROR_SUCCESS)continue;if(lower(registryString(app.h,L"DisplayName")).find(L"hwinfo")==std::wstring::npos)continue;
             const auto directory=registryString(app.h,L"InstallLocation");if(!directory.empty()){auto p=(fs::path(directory)/L"HWiNFO64.exe").wstring();if(executablePathValid(p))return p;}
-            auto icon=registryString(app.h,L"DisplayIcon");const auto comma=icon.find(L',');if(comma!=std::wstring::npos)icon.erase(comma);icon=trim(icon);if(icon.size()>=2&&icon.front()==L'"'&&icon.back()==L'"')icon=icon.substr(1,icon.size()-2);if(executablePathValid(icon))return icon;
+            auto icon=registryString(app.h,L"DisplayIcon");const auto comma=icon.rfind(L',');if(comma!=std::wstring::npos&&icon.find_first_not_of(L" -0123456789",comma+1)==std::wstring::npos)icon.erase(comma);icon=trim(icon);if(icon.size()>=2&&icon.front()==L'"'&&icon.back()==L'"')icon=icon.substr(1,icon.size()-2);if(executablePathValid(icon))return icon;
         }
     }return {};
 }
@@ -574,7 +585,7 @@ inline std::wstring settingsPath(const std::wstring& candidate={}){
         const auto exe=(fs::path(base)/L"HWiNFO64"/L"HWiNFO64.exe").wstring();
         if(executablePathValid(exe))return exe;
     }
-    return {};
+    return registeredHwinfoPath();
 }
 inline bool policyB850m(){
     Key key;const auto rc=RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"HARDWARE\\DESCRIPTION\\System\\BIOS",0,KEY_QUERY_VALUE,&key.h);

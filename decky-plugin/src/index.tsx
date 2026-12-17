@@ -32,6 +32,17 @@ export default function createYmccPlugin() {
 const React = SP_REACT;
 const panelStyle=typeof __YMCC_DECKY_PANEL_STYLE__==='string'?__YMCC_DECKY_PANEL_STYLE__:'grouped';
 const { PanelSection, PanelSectionRow, SliderField, DropdownItem, ToggleField, ButtonItem } = DFL;
+// A missing Decky focus export must not abort React's entire panel commit.
+// Keep native focus when available. Only local HTML controls use click/Enter.
+const fallbackFocus=DFL.Focusable?undefined:React.forwardRef?.((props:any,ref:any)=>{
+  const {onActivate,onCancel,focusable,preferredFocus,'flow-children':flow,...dom}=props;
+  if(onCancel)dom.onKeyDown=(event:any)=>{
+    if(!event.defaultPrevented&&event.key==='Escape')onCancel(event);
+  };
+  if(!onActivate)return <div {...dom} ref={ref}/>;
+  return <button {...dom} type="button" ref={ref} disabled={focusable===false||props['aria-disabled']===true}
+    onClick={onActivate}/>;
+});
 if (typeof useQuickAccessVisible !== 'function') throw new Error('YMCC QAM 可见性需要 Decky API 2；未启动镜像连接');
 if (!SliderField || !DropdownItem || !ToggleField) throw new Error('YMCC 需要 Steam 原生调节控件；未启动镜像连接');
 let dismounted=false;
@@ -118,6 +129,7 @@ const directContent = <Content />;
 // Steam centers QAM SVG icons with native dimensions/margins; a text span skips that rule.
 // Keep the Y outline centered in its viewBox and leave the tab height to Steam.
 const consoleIcon = <svg aria-label="野蛮系统控制台" role="img" viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
+  <style>{'[role="tablist"][aria-orientation="vertical"] > #quickaccess_tab_100019 { order: -1; }'}</style>
   <path d="M4.5 4H8L12 10.5L16 4H19.5L13.5 13.25V20H10.5V13.25Z" />
 </svg>;
 let placement:ReturnType<typeof installConsoleTab>|undefined;
@@ -162,12 +174,16 @@ function sameMenuSource(a:MirrorSnapshot,b:MirrorSnapshot,key:string):boolean {
     JSON.stringify(a.performance?.controls.find(c=>c.key==='powerScheme'))===JSON.stringify(b.performance?.controls.find(c=>c.key==='powerScheme'));
   return JSON.stringify(menuField(a,key))===JSON.stringify(menuField(b,key));
 }
-function Content() {
+function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(observed:boolean):void}}={}) {
   const intentsRef=React.useRef(null) as {current:ContentIntents|null};
   if(!intentsRef.current)intentsRef.current=createContentIntents();
   const intents=intentsRef.current;
   const performanceChoice=intents.performance,fanChoice=intents.fan;
-  const visible = useQuickAccessVisible();
+  const observedVisible = useQuickAccessVisible();
+  const visible = qamVisibility?.read()??observedVisible;
+  React.useLayoutEffect(()=>{
+    if(qamVisibility&&observedVisible!==visible)qamVisibility.reconcile(observedVisible);
+  },[qamVisibility,observedVisible,visible]);
   const [state, setState] = React.useState(():ClientState => visible ? client.snapshot('panel-mount') : {connected:false,snapshot:null,notice:'',busy:false});
   const [performancePending, setPerformancePending] = React.useState(() => performanceChoice.snapshot());
   const [frameDraft, setFrameDraft] = React.useState(null as number|null);
@@ -256,6 +272,8 @@ function Content() {
     if(dismounted||!visible||!panelRun||root?.isConnected!==true)return;
     const owner=visibilityOwner.current;
     committedQamPanels.set(owner,{runId:panelRun,readyReceipt:panelReadyReceipt,root});
+    const binding=window.__YMCC_DECKY_MIRROR__;
+    if(binding?.runId===panelRun&&panelReadyReceipt!==undefined)client.observeQamCommit(binding,panelReadyReceipt);
     return()=>{committedQamPanels.delete(owner);};
   },[visible,panelRun,panelReadyReceipt]);
   React.useEffect(()=>{if(!visible){frameStart.current=null;setFrameDraft(null);}else if(!sameFrameSource(frameStart.current,snapshot))setFrameDraft(null);},[snapshot?.revision,snapshot?.powerSource,snapshot?.game?.identity,visible]);
@@ -267,17 +285,37 @@ function Content() {
     const element=tdpEntryElement.current,host=element?.ownerDocument?.defaultView;
     if(typeof host?.requestAnimationFrame!=='function'||typeof host?.cancelAnimationFrame!=='function')return;
     let active=true;
-    const frame=host.requestAnimationFrame(()=>{
+    const focusEntry=()=>{
       if(!active||!ownsPerformanceInteraction()||performancePageToken.focusClaimed||menu.current)return;
       const node=tdpEntryNav.current;
       // Other tabs can remain mounted. Only our actually displayed TDP owns
       // entry focus; a native ref disappearing during reload grants nothing.
-      if(!element.isConnected||!element.getClientRects().length||typeof node?.TakeFocus!=='function')return;
+      if(!element.isConnected||!element.getClientRects().length)return;
       const bounds=element.getBoundingClientRect(),style=host.getComputedStyle(element);
       if(bounds.width<=0||bounds.height<=0||style.visibility==='hidden'||style.visibility==='collapse')return;
+      const doc=element.ownerDocument;
+      const fromTab=()=>doc.activeElement?.id==='quickaccess_tab_100019'&&doc.activeElement.getAttribute('aria-selected')==='true';
+      const restored=()=>doc.visibilityState==='hidden'&&sidebarRoot.current?.contains(doc.activeElement)&&
+        doc.getElementById('quickaccess_tab_100019')?.getAttribute('aria-selected')==='true';
+      if(typeof node?.TakeFocus!=='function'&&!fromTab()&&!restored())return;
       performancePageToken.focusClaimed=true;
-      try{node.TakeFocus();}catch{/* Unknown native focus keeps Steam's default. */}
-    });
+      try{node?.TakeFocus?.();}catch{/* v4 may not expose the navigation ref. */}
+      if(fromTab()||(restored()&&!element.contains(doc.activeElement)))element.querySelector('[role="slider"]:not([aria-disabled="true"])')?.focus({preventScroll:true});
+    };
+    // Steam can show the QAM texture while Chromium suspends this document's frames.
+    // Steam restores a remembered child on reopen, too. Wait once for its
+    // navigation pass, respecting any user input claimed during this opening.
+    const doc=element.ownerDocument;
+    if(doc.visibilityState==='hidden'&&typeof window.setTimeout==='function'){
+      const timer=window.setTimeout(()=>{
+        const tab=doc.getElementById('quickaccess_tab_100019');
+        if(tab?.getAttribute('aria-selected')!=='true'||(doc.activeElement!==tab&&
+           !sidebarRoot.current?.contains(doc.activeElement)))return;
+        focusEntry();
+      },180);
+      return()=>{active=false;window.clearTimeout(timer);};
+    }
+    const frame=host.requestAnimationFrame(focusEntry);
     return()=>{active=false;host.cancelAnimationFrame(frame);};
   },[performancePageToken,canFocusTdp,snapshot?.performance?.sourceRevision]);
   // Fan intent goes to its own power-aware owner even while shared recovery waits.
@@ -347,10 +385,10 @@ function Content() {
   // strings were corrupted during an export. Values and support gates stay live.
   const choiceLabels=(key:string,choices:Choice[])=>choices.map(o=>key==='gyroPreset'?{...o,label:DECKY_GYRO_CHOICES.find(c=>c.data===o.data)?.label??o.label}:key==='speedFactor'&&/^(0\.5|0\.8|1|1\.2|1\.5|2|4|8)$/.test(o.data)?{...o,label:o.data+'×'}:o);
   const renderDropdown=(key:string,label:string)=>{
-    const data=menuField(snapshot,key)??(key==='speedFactor'?{value:'1',choices:[{data:'1',label:'1×'}],supported:false}:undefined);if(!data)return <PanelSectionRow key={key}><AnchoredDropdown label={smallLabel(label)} selectedOption="unavailable" rgOptions={[{data:'unavailable',label:'暂无游戏'}]} opened={false} disabled={true} onMenuWillOpen={()=>false} onCancel={()=>{}} onChange={()=>{}}/></PanelSectionRow>;
+    const data=menuField(snapshot,key)??(key==='speedFactor'?{value:'1',choices:[{data:'1',label:'1×'}],supported:false}:undefined);if(!data)return <PanelSectionRow key={key}><AnchoredDropdown fallbackFocus={fallbackFocus} label={smallLabel(label)} selectedOption="unavailable" rgOptions={[{data:'unavailable',label:'暂无游戏'}]} opened={false} disabled={true} onMenuWillOpen={()=>false} onCancel={()=>{}} onChange={()=>{}}/></PanelSectionRow>;
     const owned=menu.current?.field===key?menu.current:null;
     const speedWaiting=key==='speedFactor' && owned && menu.current?.selecting===true;
-    return <PanelSectionRow key={key}><AnchoredDropdown label={smallLabel(speedWaiting ? '游戏变速 · 等待确认' : label)} selectedOption={data.value} rgOptions={choiceLabels(key,data.choices)}
+    return <PanelSectionRow key={key}><AnchoredDropdown fallbackFocus={fallbackFocus} label={smallLabel(speedWaiting ? '游戏变速 · 等待确认' : label)} selectedOption={data.value} rgOptions={choiceLabels(key,data.choices)}
       opened={menuActive && !!owned && !owned.selecting} disabled={!!owned?.selecting || !!performancePending || !!fanPending || key==='padPersona'&&snapshot?.virtualController?.locked===true || (disabled && !owned)||!data.supported || !menuAllowed(snapshot,menuCommand(key,snapshot)) || key==='gyroPreset'&&menuField(snapshot,'gyroEnabled')?.value!=='on'}
       onMenuWillOpen={(show:()=>void)=>openMenu(key,show)} onCancel={()=>cancelMenu(owned)} onChange={(option:{data:string})=>selectMenu(key,option,owned)}/>
       {key==='padPersona'&&snapshot?.virtualController&&<div className="ymcc-controller-status" role="status" title={snapshot.virtualController.detail}>{snapshot.virtualController.text}</div>}
@@ -428,10 +466,10 @@ function Content() {
 .ymcc-panel-minimal .ymcc-fan-labels [data-selected=true]{color:#dce6ee;}
 `}</style>
     <PanelSection>
-      <GameProfileControls snapshot={snapshot} disabled={disabled} pending={!!performancePending||!!fanPending||frameDraft!==null} change={(value,owned)=>{if(ownsPerformanceInteraction()&&!disabled&&!performancePending&&!fanPending&&frameDraft===null)void client.mutate('game.setField',{field:'profile',value},owned).catch(()=>{});}}/>
+      <GameProfileControls fallbackFocus={fallbackFocus} snapshot={snapshot} disabled={disabled} pending={!!performancePending||!!fanPending||frameDraft!==null} change={(value,owned)=>{if(ownsPerformanceInteraction()&&!disabled&&!performancePending&&!fanPending&&frameDraft===null)void client.mutate('game.setField',{field:'profile',value},owned).catch(()=>{});}}/>
       {heading('性能调度')}
       {/* YMCC requires a standalone power-scheme transaction; do not batch it with delayed slider edits. */}
-      {snapshot?.performance ? <PerformanceControls menus={performanceMenus} entryElementRef={tdpEntryElement} entryNavRef={tdpEntryNav} begin={()=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction())performanceChoice.begin();}} end={()=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction())performanceChoice.end();}} view={snapshot.performance} disabled={disabled||!snapshot.actions?.performance} draft={performancePending?.patch??{}} status={performancePending?.phase==='confirming'?'等待状态确认…':performancePending?.phase==='applying'?'正在应用…':performancePending?'松开后 2 秒应用':''} change={(field,value)=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction()&&!disabled&&snapshot){fanChoice.cancel();if(field==='powerScheme'){if(performanceChoice.hasWork())return;void client.mutate('performance.setControls',{patch:{powerScheme:value}},snapshot).catch(()=>{});}else performanceChoice.choose(field,value,snapshot);}}}/> : unavailable('性能调度待读取')}
+      {snapshot?.performance ? <PerformanceControls fallbackFocus={fallbackFocus} menus={performanceMenus} entryElementRef={tdpEntryElement} entryNavRef={tdpEntryNav} begin={()=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction())performanceChoice.begin();}} end={()=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction())performanceChoice.end();}} view={snapshot.performance} disabled={disabled||!snapshot.actions?.performance} draft={performancePending?.patch??{}} status={performancePending?.phase==='confirming'?'等待状态确认…':performancePending?.phase==='applying'?'正在应用…':performancePending?'松开后 2 秒应用':''} change={(field,value)=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction()&&!disabled&&snapshot){fanChoice.cancel();if(field==='powerScheme'){if(performanceChoice.hasWork())return;void client.mutate('performance.setControls',{patch:{powerScheme:value}},snapshot).catch(()=>{});}else performanceChoice.choose(field,value,snapshot);}}}/> : unavailable('性能调度待读取')}
       
       {heading('画面与散热')}
       {frameSetting && side && <PanelSectionRow><SliderField className="ymcc-decky-slider" label={<span className="ymcc-performance-label"><span>{frameLabel}</span><span>{frameSetting.fps===0?'不锁帧':`${frameDraft??frameSetting.fps} FPS`}</span></span>}
@@ -547,7 +585,7 @@ try {
   window.addEventListener('ymcc-decky-bootstrap',bootstrapListener);
   window.addEventListener('ymcc-decky-connection-check',qamConnectionListener);
   startBootstrapReconcile();
-  placement=installConsoleTab(DFL,window,directContent,consoleIcon);
+  placement=installConsoleTab(DFL,window,directContent,consoleIcon,React.cloneElement);
   directConsoleInstalled=placement.active;
   const plugin={alwaysRender:true,name:'野蛮系统控制台',titleView:<></>,content:directConsoleInstalled?null:directContent,
     icon:consoleIcon,onDismount:()=>dismount()};

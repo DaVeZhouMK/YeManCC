@@ -511,7 +511,7 @@ static bool sgDeferModernResume(const ymcc::sleeppower::Dispatch::Receipt& recei
         request.kind==SgRetryKind::EntryFailure && request.dispatchFileTime>origin &&
         request.dispatchTick && suspend && suspend.type==PBT_APMSUSPEND &&
         suspend.tick>=request.dispatchTick && suspend.tick<=receiptTick &&
-        suspend.fileTime100ns>=request.dispatchFileTime && suspend.fileTime100ns<=now
+        suspend.fileTime100ns>=request.wakeFloor() && suspend.fileTime100ns<=now
         ? suspend.fileTime100ns : 0;
     const bool entryClassification=(g_sgRetryEntryFailure||g_sgRetrySleepTimeout) && origin && now>=origin &&
         (now-origin<=SG_S0_ENTRY_FAILURE_WINDOW_MS*10000ULL||retrySuspendBoundary||sgSleepTimeoutObservationHeld(generation));
@@ -699,7 +699,8 @@ static bool sgIgnorePowerReturnBeforeCurrentIntent(const ymcc::sleeppower::Dispa
     const bool observedBeforeAttempt=ownsAttempt&&receipt.sequence&&
         receipt.sequence<=request.notificationSequenceAtDispatch;
     const bool beforeAttempt=observedBeforeAttempt||
-        (ownsAttempt&&receipt.tick&&receipt.tick<request.dispatchTick);
+        (ownsAttempt&&receipt.tick&&receipt.tick<request.dispatchTick)||
+        (ownsAttempt&&receipt.fileTime100ns&&receipt.fileTime100ns<request.callFileTime);
     // The dispatched attempt can outlive both the original guard and the timeout.
     const bool missingForwardTime=receipt.callback&&
         ((protectsOriginal&&(!receipt.tick||(queryRejected&&!receipt.fileTime100ns)))||

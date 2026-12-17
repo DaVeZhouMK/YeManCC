@@ -496,6 +496,32 @@ inline void writeDescriptorCategory(std::ostream& output,std::string_view text){
     output.put('"');
 }
 
+// Count rejected offers at the same lock boundary as the reservation.
+// Only these fixed labels enter the snapshot, never paths or device IDs.
+inline constexpr std::array<std::string_view,13> sdReservationOrigins{
+    "device-tree-change","raw-input-device-change","visibility-apply","visibility-restore",
+    "host-clear","host-recreate","host-start","power-resume","standby-intent","window-procedure",
+    "unclassified","not-reported","invalid"};
+using SdReservationCounts=std::array<unsigned long long,sdReservationOrigins.size()>;
+struct VirtualFullDrops {
+    SdReservationCounts sdPhysical{};
+    unsigned long long otherPhysical=0,releaseReceipt=0,otherStep=0,submit=0,sdk=0,other=0;
+};
+inline size_t sdReservationOrigin(const Json* detail){
+    if(!detail || !detail->is_object())return 11;
+    const auto notice=detail->find("sourceGenerationNotification");
+    const auto internal=detail->find("sourceGenerationInvalidationV1");
+    const bool external=notice!=detail->end();
+    if(internal==detail->end() && !external)return 11;
+    if(internal!=detail->end() && external)return 12;
+    const auto& value=external?*notice:*internal;
+    if(value.is_string()){
+        const std::string_view label=value.get_ref<const std::string&>();
+        for(size_t i=external?0:2;i<(external?2u:11u);++i)if(label==sdReservationOrigins[i])return i;
+    }
+    return 12;
+}
+
 template<size_t Capacity> class BasicFacts {
     // Two immutable rejected descriptors only. The original offer still fails;
     // publishing these never queues, retries or rebuilds its first sample.
@@ -551,6 +577,49 @@ template<size_t Capacity> class BasicFacts {
     std::mutex mx_;
     std::atomic<unsigned long long> busyDrops_{0};
     unsigned long long capacityDrops_=0;
+    unsigned long long sdReservedDrops_=0;
+    SdReservationCounts sdOrigins_{};
+    VirtualFullDrops fullDrops_{};
+    // Leave the last 64 slots available to new paths and other witnesses.
+    // The ordinary lifecycle stream still records each generation.
+    bool capacityReachedLocked(const Json& model,const Json& identity,const std::string& category,const Json* detail) {
+        if(known_==Capacity){
+            if constexpr(Capacity==512){
+                if(category=="virtual-submit-first-witness")++fullDrops_.submit;
+                else if(category=="virtual-sdk-first-witness")++fullDrops_.sdk;
+                else if(category=="virtual-step-witness"){
+                    const auto event=identity.find("event");
+                    if(event!=identity.end() && *event=="physical-controller-identity"){
+                        const auto family=model.find("family");
+                        if(family!=model.end() && *family=="valve-steam-deck")
+                            ++fullDrops_.sdPhysical[sdReservationOrigin(detail)];
+                        else ++fullDrops_.otherPhysical;
+                    }else if(event!=identity.end() && *event=="input-host-release-receipt")
+                        ++fullDrops_.releaseReceipt;
+                    else ++fullDrops_.otherStep;
+                }else ++fullDrops_.other;
+            }
+            return true;
+        }
+        if constexpr(Capacity==512){
+            if(known_<448 || category!="virtual-step-witness" || !model.is_object() || !identity.is_object())return false;
+            const auto family=model.find("family"),event=identity.find("event"),path=identity.find("sourcePath");
+            if(family==model.end() || *family!="valve-steam-deck" || event==identity.end() ||
+               *event!="physical-controller-identity" || path==identity.end() || !path->is_string() ||
+               path->get_ref<const std::string&>().empty())return false;
+            for(size_t i=0;i<known_;++i){
+                const auto& prior=slots_[i].value;
+                if(prior.category!=category || !prior.identity.is_object())continue;
+                const auto oldEvent=prior.identity.find("event"),oldPath=prior.identity.find("sourcePath");
+                if(oldEvent!=prior.identity.end() && *oldEvent==*event && oldPath!=prior.identity.end() &&
+                   *oldPath==*path && prior.model==model){
+                    ++sdOrigins_[sdReservationOrigin(detail)];
+                    ++sdReservedDrops_;return true;
+                }
+            }
+        }
+        return false;
+    }
     std::size_t known_=0; // Slots are append-only; committed facts remain known.
     std::atomic<unsigned> pending_{0};
     bool knownLocked(const Json& model,const Json& identity,const std::string& category) const {
@@ -565,22 +634,33 @@ public:
     struct ExportSnapshot {
         std::array<ExportView,Capacity> entries{};
         size_t known=0;bool available=false;
-        unsigned long long busyDrops=0,capacityDrops=0;
+        unsigned long long busyDrops=0,capacityDrops=0,sdReservedDrops=0;
+        SdReservationCounts sdOrigins{};
+        VirtualFullDrops fullDrops{};
     };
     ExportSnapshot snapshotForExport() {
         ExportSnapshot result;
         std::unique_lock<std::mutex> lock(mx_,std::try_to_lock);
         if(!lock)return result;
         result.available=true;result.known=known_;
+        result.sdReservedDrops=sdReservedDrops_;
+        result.sdOrigins=sdOrigins_;
+        result.fullDrops=fullDrops_;
         result.busyDrops=busyDrops_.load(std::memory_order_relaxed);result.capacityDrops=capacityDrops_;
         for(size_t i=0;i<known_;++i)result.entries[i]={&slots_[i].value,slots_[i].phase,slots_[i].journalOutcome};
         return result;
     }
-    void offer(Fact value) {
+    void offer(Fact value,const Json* detail=nullptr) {
         std::unique_lock<std::mutex> lock(mx_,std::try_to_lock);
         if(!lock){busyDrops_.fetch_add(1,std::memory_order_relaxed);retainRejected(std::move(value.model),std::move(value.identity),std::move(value.category),0);return;}
         if(knownLocked(value.model,value.identity,value.category))return;
-        if(known_==Capacity){++capacityDrops_;retainRejected(std::move(value.model),std::move(value.identity),std::move(value.category),1);return;}
+        if constexpr(Capacity==512){
+            if(!detail && known_>=448 && value.sample.is_object()){
+                const auto producer=value.sample.find("producer");
+                if(producer!=value.sample.end())detail=&*producer;
+            }
+        }
+        if(capacityReachedLocked(value.model,value.identity,value.category,detail)){++capacityDrops_;retainRejected(std::move(value.model),std::move(value.identity),std::move(value.category),1);return;}
         auto& slot=slots_[known_];
         slot.value=std::move(value);slot.value.capturedAt=GetTickCount64();slot.phase=1;++known_;
         pending_.fetch_add(1,std::memory_order_release);
@@ -588,14 +668,14 @@ public:
     // The duplicate fast path avoids building a full first sample. A busy
     // precheck falls through to the original nonblocking offer; it is not a drop.
     // Build outside the mutex; offer rechecks identity/capacity after a race.
-    template<class BuildSample> void offerLazy(Json model,Json identity,std::string category,BuildSample&& build) {
+    template<class BuildSample> void offerLazy(Json model,Json identity,std::string category,BuildSample&& build,const Json* detail=nullptr) {
         {std::unique_lock<std::mutex> lock(mx_,std::try_to_lock);
             if(lock){
                 if(knownLocked(model,identity,category))return;
-                if(known_==Capacity){++capacityDrops_;retainRejected(std::move(model),std::move(identity),std::move(category),1);return;}
+                if(capacityReachedLocked(model,identity,category,detail)){++capacityDrops_;retainRejected(std::move(model),std::move(identity),std::move(category),1);return;}
             }
         }
-        offer({std::move(model),std::move(identity),std::forward<BuildSample>(build)(),std::move(category)});
+        offer({std::move(model),std::move(identity),std::forward<BuildSample>(build)(),std::move(category)},detail);
     }
     bool take(size_t& index,Fact& value){
         std::unique_lock<std::mutex> lock(mx_,std::try_to_lock);if(!lock)return false;
@@ -613,6 +693,7 @@ public:
         {std::lock_guard<std::mutex> lock(mx_);result=Json::object();
             const auto busy=busyDrops_.load(std::memory_order_relaxed);
             result["capacity"]=Capacity;result["knownFacts"]=known_;result["pendingFacts"]=pending_.load(std::memory_order_acquire);
+            if constexpr(Capacity==512)result["sdReservedCapacityDropsV1"]=sdReservedDrops_;
             result["boundedDrops"]=busy+capacityDrops_;result["busyDrops"]=busy;result["capacityDrops"]=capacityDrops_;
             result["dropScope"]="offer-attempts;busy-is-not-capacity;repeated-dropped-types-may-repeat";result["eviction"]=false;
         }

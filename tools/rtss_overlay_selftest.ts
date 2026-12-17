@@ -42,7 +42,7 @@ let rtssReloadAdmission: null | ((args:any)=>Promise<boolean>) = null;
 let rtssAtomicAdmission: typeof rtssReloadAdmission = null;
 let exactEnableFiles = false;
 const exclusionProfiles = new Map<string, string>();
-const exclusionNames = ['NieRAutomata.exe.cfg','NieRAutomataCompat.exe.cfg'];
+const exclusionNames = ['NieRAutomata.exe.cfg','NieRAutomataCompat.exe.cfg','YeManCC.exe.cfg','msedgewebview2.exe.cfg'];
 const exclusionFile = (name: string, directory = dir) => `${directory}\\Profiles\\${name}`;
 const exclusionText = '[Hooking]\r\nEnableHooking=0\r\n';
 let excludeReply: ((directory: string) => {ok:boolean;error?:string;exclusionVerifiedMask?:number;exclusionCommittedMask?:number}) | undefined;
@@ -142,7 +142,7 @@ let rtssOwnerWireContext:any;let rtssOwnerNativeWireChecks=0;
               if(exclusionProfiles.get(exclusionFile(name,directory))!==exclusionText)committed|=1<<i;
               exclusionProfiles.set(exclusionFile(name,directory),exclusionText);
             });
-            result={ok:true,exclusionCommittedMask:committed,exclusionVerifiedMask:3}; break;
+            result={ok:true,exclusionCommittedMask:committed,exclusionVerifiedMask:15}; break;
           }
           case 'rtss.start':
             if (startReply) { result = startReply; break; }
@@ -1565,7 +1565,8 @@ async function main() {
       const preparations=startupCalls.filter(c=>c.cmd==='rtss.prepareOverlay');
       assert.equal(preparations.length,1);
       assert.equal(preparations[0].args.powerPublicationRevision,firstReady+2);
-      assert(!startupCalls.some(c=>['rtss.start','rtss.loadOverlay','rtss.reloadProfiles'].includes(c.cmd)));
+      assert(!startupCalls.some(c=>['rtss.start','rtss.loadOverlay'].includes(c.cmd)));
+      assert.deepEqual(startupCalls.filter(c=>c.cmd==='rtss.reloadProfiles').map(c=>c.args.powerPublicationRevision),[firstReady+2]);
       console.log('RTSS startup discovery rejoins successor Ready before provisioning');
     } finally {rtssOwnerReplyHook=null;}
     const committedStart=calls.length;
@@ -1583,6 +1584,7 @@ async function main() {
       assert.deepEqual(sent.map(x=>x.cmd),['rtss.prepareOverlay']);
       assert.deepEqual(sent[0].args.powerScope,[1,0,0]);
       assert(sent[0].args.powerPublicationRevision<sharedPower.publicationRevision);
+      exclusionProfiles.delete(exclusionFile('msedgewebview2.exe.cfg')); // simulate drift during sleep
       const fresh=calls.length;
       assert.deepEqual(await setOverlayLayout('L',4),{mode:'live'});
       const next=calls.slice(fresh).filter(c=>['rtss.prepareOverlay','rtss.loadOverlay','rtss.setOsdVisible'].includes(c.cmd));
@@ -1872,6 +1874,12 @@ async function main() {
   failPrepare = false;
   const beforeStartup = text;
   assert.equal(await ensureRtssOverlayInstalled(), true, 'startup provisions bridge independently of monitoring toggle');
+  const recoveryStart = calls.length;
+  exclusionProfiles.delete(exclusionFile('msedgewebview2.exe.cfg'));
+  exclusionProfiles.set(exclusionFile('YeManCC.exe.cfg'),'[Hooking]\r\nEnableHooking=1\r\n');
+  assert.equal(await ensureRtssOverlayInstalled(),true);
+  assert.deepEqual(calls.slice(recoveryStart).filter(c=>['rtss.prepareExclusions','rtss.reloadProfiles','rtss.start'].includes(c.cmd)).map(c=>c.cmd),['rtss.prepareExclusions','rtss.reloadProfiles']);
+  for(const name of exclusionNames) assert.equal(exclusionProfiles.get(exclusionFile(name)),exclusionText);
   assert.equal(text, beforeStartup, 'startup installation preserves selected Layout');
   const startupPrepare = calls.find(c => c.cmd === 'rtss.prepareOverlay');
   assert.deepEqual(startupPrepare?.args, {dir, powerControlDir: 'C:\\TestYMCC\\PowerControl',powerScope:[1,0,0],powerPublicationRevision:1});

@@ -284,7 +284,19 @@ static void checkFocusSubmitEvidence(const fspath::path& root) {
         focusSink::writeLog("info","before-all-clear");
         appendDomainLog("virtual","before-all-clear",json::object());
     }
+    appendDomainLog("virtual","before-clear-active",json::object());
+    appendDomainLog("virtual","input-idle-window",json::object());
+    const auto history=epochs/L"virtual-gamepad-samples.log.1";
+    std::ofstream(history,std::ios::binary)<<"{}\n";
+    const auto eventsBefore=g_domainLogStreams[1].evidenceSnapshot();
+    const auto samplesBefore=g_domainLogStreams[4].evidenceSnapshot();
     const auto clear=focusSink::deleteCurrent(fixturePermit(json::object()));
+    const auto eventsAfter=g_domainLogStreams[1].evidenceSnapshot();
+    const auto samplesAfter=g_domainLogStreams[4].evidenceSnapshot();
+    check("delete-current-records-both-active-boundaries",
+          eventsAfter.activeDeletes==eventsBefore.activeDeletes+1&&eventsAfter.acceptedAtDelete==eventsBefore.acceptedLines&&
+          samplesAfter.activeDeletes==samplesBefore.activeDeletes+1&&samplesAfter.acceptedAtDelete==samplesBefore.acceptedLines&&
+          !fspath::exists(epochs/L"virtual-gamepad-samples.log")&&fspath::file_size(history)==3);
     check("epoch-delete-current-restored",clear.at("ok")==true&&clear.at("restored")==true&&domainLogEnabled("virtual"));
     check("epoch-all-clear-no-old-files",drain()&&!fspath::exists(epochs/L"native-lifecycle.log")&&
         !fspath::exists(epochs/L"app.log")&&!fspath::exists(epochs/L"focus-trace.log")&&

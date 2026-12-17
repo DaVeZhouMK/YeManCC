@@ -95,6 +95,7 @@ const snapshotVersion=snapshotVersionEnabled?between('actual snapshot version','
 const inactiveOwner=extract('inputCaptureInactiveHostFrameOwner');
 const inactiveFrame=extract('inputCaptureInactiveHostFrame');
 const snapshotAt=main.indexOf(snapshot);
+const protectionClocks=main.includes('static void inputHostRefreshProtectionClocks(')?extract('inputHostRefreshProtectionClocks'):'';
 const protectionJson=main.includes('static json inputHostStartProtectionJson(')?extract('inputHostStartProtectionJson'):'';
 // Exact disjoint presentation slices. Independent recovery-health continuity
 // producer is executed by its own source-exact verifier, not stubbed here.
@@ -253,6 +254,7 @@ ${getPersona}
 ${matchedDeckState}
 ${setter.includes('gamepadStatusPersonaChanged')?'namespace ymcc::monitorgamepad { constexpr unsigned kPaintMessage=1; static unsigned personaAppearance(std::string_view,bool){return 0;} }\nstatic std::atomic<unsigned> g_gamepadStatusPersonaAppearance{0};\nstatic void* g_hwnd=nullptr;\nstatic void PostMessageW(void*,unsigned,unsigned,unsigned) {} // Overlay paint is outside this fixture.':''}
 ${refreshMatch}
+${protectionClocks}
 ${protectionJson}
 ${protectionSnapshot}
 ${getRequest}
@@ -469,6 +471,25 @@ static void reset(){g_psEndpointOwnership.clear();std::destroy_at(&g_virtualStar
 static void dead(){mockAlive=g_inputHostPrepared=g_inputHostNeutralized=g_inputHostActive=false;}
 static void test(const char* id,const std::function<void()>& body){static const std::vector<std::string> selected=${JSON.stringify(selectedCases).replace('[','{').replace(']','}')};if(!selected.empty()&&std::find(selected.begin(),selected.end(),std::string(id))==selected.end())return;reset();const unsigned before=assertions;try{body();cases.push_back({{"id",id},{"passed",true},{"assertions",assertions-before}});}catch(const std::exception& e){++failed;cases.push_back({{"id",id},{"passed",false},{"assertions",assertions-before},{"error",e.what()}});}}
 int main(){
+ test("locked-clock-refresh-retains-shape",[]{
+  const auto receipt=g_virtualStartProtection.admit("elite",mockTick);
+  require(receipt.accepted,"real start request");
+  const auto begin=mockTick;
+  for(unsigned offset:{0u,1u,999u,1000u,1001u,2999u,4500u,9999u}){
+   mockTick=begin+offset;
+   const auto view=g_virtualStartProtection.view(mockTick);
+   const auto start=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+   auto observed=virtualOutputRuntimeSnapshot(false,mockSourceWindow).at("startProtection");
+   const auto end=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+   const auto expiry=observed.at("expiresAtUnixMs").get<std::uint64_t>();
+   require(view.locked && expiry>=static_cast<std::uint64_t>(start)+view.remainingMs && expiry<=static_cast<std::uint64_t>(end)+view.remainingMs,"fresh exact transport deadline");
+   auto expected=inputHostStartProtectionJson(view);
+   expected.at("expiresAtUnixMs")=expiry;
+   require(observed==expected,"cached protection matches complete fresh serialization");
+   require(observed.at("cycleElapsedMs")==offset/1000*1000 && observed.at("elapsedMs")==offset/1000*1000,"rounded elapsed time");
+   require(observed.at("remainingMs")==((view.remainingMs+999)/1000)*1000,"rounded countdown");
+  }
+ });
  test("claim-handoff",[]{dead();g_inputHostLifecycleWorkRequested.store(true);std::vector<json> observed;g_inputHostLifecycleWorkRequested.afterExchange=[&]{observed.push_back(snap());};g_inputHostLifecycleWorkInFlight.afterExchange=[&]{observed.push_back(snap());};claimProduction();g_inputHostLifecycleWorkRequested.afterExchange={};g_inputHostLifecycleWorkInFlight.afterExchange={};require(!observed.empty(),"handoff interception executed");for(const auto& s:observed)require(s["switchPending"]==true&&s["state"]=="starting","handoff never exposes false terminal");require(ownerAtDispatch,"work ownership retained up to fixture dispatch boundary");require(!g_inputHostLifecycleWorkRequested.load()&&!g_inputHostLifecycleWorkInFlight.load(),"actual claim guard releases owner on fixture scope completion");require(g_inputHostPresentationWorkGeneration.load()==1,"one actual attempt generation");});
  test("nested-claim-retains-owner-and-queued-request",[]{g_inputHostLifecycleWorkRequested.store(true);g_inputHostLifecycleWorkInFlight.store(true);claimProduction();require(g_inputHostLifecycleWorkRequested.load()&&g_inputHostLifecycleWorkInFlight.load(),"nested owner cannot consume work");require(g_inputHostPresentationWorkGeneration.load()==0,"nested claim is no new attempt");});
  test("idle-claim-read-only",[]{const auto r=g_inputHostLifecycleWorkRequested.exchanges,f=g_inputHostLifecycleWorkInFlight.exchanges;for(int i=0;i<1000;++i)claimProduction();require(g_inputHostLifecycleWorkRequested.exchanges==r&&g_inputHostLifecycleWorkInFlight.exchanges==f,"idle has no atomic exchange");require(g_inputHostPresentationWorkGeneration.load()==0,"idle does not rotate work generation");});
@@ -577,6 +598,15 @@ int main(){
  test("confirmed-target-retires-old-wait",[]{dead();admissionProduction();mockAlive=g_inputHostPrepared=g_inputHostNeutralized=g_inputHostActive=true;require(snap()["state"]=="active","matching admitted target settles presentation");require(!waiting(),"positive target confirmation clears wait");g_inputHostTransportFault=true;require(snap()["reason"]=="transport-fault","later fault not hidden by retired wait");});
  test("terminal-fault-hold-wins",[]{dead();admissionProduction();g_inputHostFaultHoldsStart.store(true);const auto s=snap();require(s["reason"]=="backend-fault-hold"&&s["switchPending"]==false,"explicit terminal fault never hidden");});
  test("terminal-fallback-wins",[]{dead();admissionProduction();g_inputHostRecoveryFallbackState.store(3);const auto s=snap();require(s["reason"]=="physical-fallback"&&s["switchPending"]==false,"terminal fallback never hidden");});
+ test("off-quarantined-release-stays-pending",[]{
+  configureProduction("disabled",false);dead();
+  g_inputHostReleaseQuarantined=true;
+  const auto pending=snap();
+  require(pending["physicalReturnPending"]==true&&pending["state"]=="recovering","OFF still owes controller return after a failed virtual release");
+  g_inputHostReleaseQuarantined=false;
+  const auto complete=snap();
+  require(complete["physicalReturnPending"]==false&&complete["state"]=="disabled","same host returns to OFF when quarantine clears");
+ });
  test("existing-lifecycle-and-release-pending",[]{dead();g_inputHostReleaseQuarantined=true;require(snap()["switchPending"]==true,"release remains pending");g_inputHostReleaseQuarantined=false;g_inputHostRecoveryPending.store(true);require(snap()["state"]=="recovering","recovery remains distinct");});
  test("msi-off-return-unconfirmed-unchanged",[]{configureProduction("disabled",false);mockMsi=true;g_msiOwnedReturnWorking.store(true);g_msiOwnedReturnFailed.store(true);require(snap(false)["reason"]=="physical-return-pending","active return precedes old failure");g_msiOwnedReturnWorking.store(false);require(snap(false)["reason"]=="physical-return-unconfirmed","settled unconfirmed preserved");});
  test("hid-and-locked-xbox-admission-not-changed",[]{configureProduction("steamdeck",true);dead();admissionProduction();require(queueCalls==1&&!waiting(),"HID source-less allowance unchanged");reset();dead();g_xinputPhysicalSourceLocked=true;admissionProduction();require(queueCalls==1&&!waiting(),"locked Xbox source-less allowance unchanged");reset();dead();g_msiDinputRouteDinputArmed.store(true);admissionProduction();require(queueCalls==1&&!waiting(),"managed route allowance unchanged");});
@@ -641,7 +671,12 @@ int main(){
   }
   const auto request=g_virtualStartProtection.admit("elite",mockTick);require(request.accepted,"active request is real native object");(void)snap();
   allocationRequests=allocationBytes=0;trackAlloc=true;for(int i=0;i<8;++i)(void)virtualOutputRuntimeSnapshot(true,mockSourceWindow);trackAlloc=false;
-  require(allocationRequests>0,"active request keeps fresh uncached transport deadline formatting");
+  const auto refreshAllocations=allocationRequests;
+  allocationRequests=allocationBytes=0;trackAlloc=true;
+  for(int i=0;i<8;++i)(void)inputHostStartProtectionJson(g_virtualStartProtection.view(mockTick));
+  trackAlloc=false;
+  require(allocationRequests>0 && refreshAllocations==0,"active request refresh avoids rebuilding the full protection object");
+  statusConstructionReceipts.push_back({{"activeRefreshCalls",8},{"cachedAllocations",refreshAllocations},{"fullAllocations",allocationRequests}});
   const auto current=snap();require(current["startProtection"]["locked"]==true&&current["startProtection"]["requestId"]==request.requestId,"cache cannot conceal an active request");
 });
 
@@ -738,7 +773,7 @@ for(const profile of selectedProfiles){
    assert(clock.test(source));source=source.replace(clock,line=>line.replace(term,'view.elapsedMs'));
   }
   if(variant==='omit-early-protection'){
-   const field=/\{"startProtection",inputHostStartProtection(?:Snapshot\(\)|Json\(protection\))\},/g;
+   const field=/\{"startProtection",inputHostStartProtection(?:Snapshot\(\)|Json\(protection\))\},|external\.emplace\("startProtection", inputHostStartProtectionSnapshot\(\)\);/g;
    assert.equal([...source.matchAll(field)].length,2);source=source.replace(field,'');
   }
   if(variant==='raw-inspection-clock'){

@@ -172,6 +172,16 @@ function commitScheduleMode(value: string | number, accepted: () => void) {
     accepted(); // Dropdown confirms only after the new draft value reaches its model.
 }
 const scheduleModeSelection = { commit: commitScheduleMode, selectionCue: 'InnerTabs' } as const;
+// An unconfirmed launch choice must not look like a saved OFF switch.
+const launchChoices = computed(() => [
+    { value: 'unset', label: '未设置（开机跳过）' },
+    { value: 'on', label: props.module === 'steamDecky' ? '启用' : '启动' },
+    { value: 'off', label: props.module === 'steamDecky' ? '停用' : '不启动' },
+]);
+function selectLaunch(value: string | number) {
+    if (value === 'unset' || value === 'on' || value === 'off')
+        set('enabled', value === 'unset' ? null : value === 'on');
+}
 function changePowerScheme(event: MouseEvent, value: typeof CONTROL_POWER_SCHEMES[number]['value']) {
     if (!performanceManual.value || props.disabled || powerScheme.value === value) return;
     const bank = side.value;
@@ -284,7 +294,13 @@ onBeforeUnmount(() => {
    <button v-for="option in CONTROL_POWER_SCHEMES" :key="option.value" :aria-pressed="powerScheme===option.value" :disabled="disabled" data-key-feedback-own-cue @click="changePowerScheme($event,option.value)">{{option.value==='yeman'?'野蛮系统电源':option.label}}</button>
   </div>
   <div class="boot-field" :style="field.path === 'desktopMousePreset' ? { gridColumn: '2' } : undefined" :data-field="module+'.'+field.path">
-   <Toggle v-if="field.type==='toggle'" :model-value="get(field.path)===true" :label="field.label" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/>
+   <label v-if="field.path==='enabled' && (module==='steamDecky'||module==='frameGeneration')">
+    <span>{{module==='steamDecky'?'Decky 开机操作':'小黄鸭开机联动'}}</span>
+    <Dropdown :aria-label="module==='steamDecky'?'Decky 开机操作':'小黄鸭开机联动'" :options="launchChoices"
+      :model-value="data.enabled===true?'on':data.enabled===false?'off':'unset'"
+      :disabled="disabled||field.disabled" @update:model-value="selectLaunch"/>
+   </label>
+   <Toggle v-else-if="field.type==='toggle'" :model-value="get(field.path)===true" :label="field.label" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/>
    <Slider v-else-if="field.type==='range'" :model-value="typeof get(field.path)==='number'?get(field.path):field.min" :label="field.label" :min="field.min" :max="field.max" :step="field.step" :unit="field.unit" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/>
    <label v-else><span>{{field.label}}</span><Dropdown :model-value="get(field.path)??''" :options="field.options||[]" :aria-label="field.label" :disabled="disabled||field.disabled" v-bind="field.path==='controls.'+side+'.mode' ? scheduleModeSelection : undefined" @update:model-value="set(field.path,$event)"/></label>
   </div>

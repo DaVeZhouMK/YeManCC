@@ -20,6 +20,7 @@ static ULONGLONG fixtureGetTickCount64();
 #include "game_feedback_receipt.h"
 #include "windows_motion_submission.h"
 #include "legion_motion_source.h"
+#include "neptune_gamepad.h"
 #include "msi_virtual_report_diagnostic.h"
 #include "input_host_shared_power.h"
 #include "input_host_compact_frame_reply.h"

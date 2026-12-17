@@ -2,9 +2,11 @@
 // YMCC hub -> HUD model -> both wire protocols -> display expiry/preview owner.
 // Uses injected time and replies, never another monitor/device collector.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
+import {readMonitorRecoveryInput} from './fixtures/monitor_recovery_input.mjs';
+import {resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
 const root=path.resolve(import.meta.dirname,'..');
 const workspace=fs.realpathSync(path.resolve(root,'../../..'));
-const evidence=fs.realpathSync(path.resolve(process.env.YMCC_FPS_AUDIT_OUT||path.join(workspace,'Build/Tasks/YMCC-Steam-HUD-Probe/fps-limit-log-audit-20261012')));
+const evidence=path.resolve(process.env.YMCC_FPS_AUDIT_OUT||path.join(workspace,'Build/Tasks/YMCC-Steam-HUD-Probe/fps-limit-log-audit-20261012'));
 const relative=path.relative(workspace,evidence);
 assert(!path.isAbsolute(relative)&&relative.split(path.sep)[0]!=='..','FPS evidence must stay inside the workspace');
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
@@ -74,7 +76,14 @@ await test('fractional cap timestamps cannot keep an otherwise empty display fre
  assert.equal(m.hudValue(m.hudFromUniformSnapshot(altered,now),'fpsLimit'),'—');
  assert.equal(m.monitorSnapshotHasFreshData(altered,now),false);
 });
-if(fs.existsSync(nativeFile))await test('extracted actual native publisher cap fixtures enter unified hub and both carriers',()=>{const inputs=JSON.parse(fs.readFileSync(nativeFile,'utf8'));for(const input of inputs){const h=harness();h.setNow(1700000000000);const v=h.hub.admitDisplayPublication(pub(h.now(),input.top));assert(v);const data=m.hudFromUniformSnapshot(v,h.now());for(const d of [data,...wires(data,h.now())])assert.equal(m.hudValue(d,'fpsLimit'),input.expected);}});else throw Error('Build/run extracted native FPS publisher fixtures first; no hand-written substitute accepted.');
+function readSample(file,key){
+ if(!process.env.YMCC_FPS_AUDIT_OUT && (process.env.YMCC_SIM_RECOVERY_ONLY==='1'||!fs.existsSync(file)))
+  return JSON.parse(readMonitorRecoveryInput(key).toString('utf8'));
+ const source=resolveHwinfoInput(file);
+ assert(fs.statSync(source).size<=1024*1024,'Oversized FPS sample');
+ return JSON.parse(fs.readFileSync(source,'utf8'));
+}
+await test('extracted actual native publisher cap fixtures enter unified hub and both carriers',()=>{const inputs=readSample(nativeFile,'limit');for(const input of inputs){const h=harness();h.setNow(1700000000000);const v=h.hub.admitDisplayPublication(pub(h.now(),input.top));assert(v);const data=m.hudFromUniformSnapshot(v,h.now());for(const d of [data,...wires(data,h.now())])assert.equal(m.hudValue(d,'fpsLimit'),input.expected);}});
 const observed=path.join(evidence,'CURRENT-GLOBAL-NATIVE.json');
-if(fs.existsSync(observed))await test('recorded native Global observation through unified consumer and both wires (read only)',()=>{const input=JSON.parse(fs.readFileSync(observed,'utf8'));assert(input.valid);const h=harness();h.setNow(input.observedAt);const v=h.hub.admitDisplayPublication(pub(h.now(),input.top));assert(v);const data=m.hudFromUniformSnapshot(v,h.now());const expected=input.top.fpsLimit===0?'不限':String(input.top.fpsLimit);for(const d of [data,...wires(data,h.now())])assert.equal(m.hudValue(d,'fpsLimit'),expected);});
+if(!process.env.YMCC_FPS_AUDIT_OUT||fs.existsSync(observed))await test('recorded native Global observation through unified consumer and both wires (read only)',()=>{const input=readSample(observed,'global');assert(input.valid);const h=harness();h.setNow(input.observedAt);const v=h.hub.admitDisplayPublication(pub(h.now(),input.top));assert(v);const data=m.hudFromUniformSnapshot(v,h.now());const expected=input.top.fpsLimit===0?'不限':String(input.top.fpsLimit);for(const d of [data,...wires(data,h.now())])assert.equal(m.hudValue(d,'fpsLimit'),expected);});
 const report={ok:cases.every(c=>c.ok),passed:cases.filter(c=>c.ok).length,failed:cases.filter(c=>!c.ok).length,cases,scope:'Actual production publisher fixtures/hub/model/wire/expiry/preview-owner; injected replies and time, no game/native-window proof.'};console.log(JSON.stringify(report,null,2));if(!report.ok)process.exitCode=1;

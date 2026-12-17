@@ -1372,12 +1372,43 @@ def _send_mp1(p, cmd, arg0, cfg, tries=300):
     """MP1 邮箱快捷入口 (向后兼容)。内部调用 _send_mailbox(transport='mp1')。"""
     return _send_mailbox(p, cmd, arg0, cfg, "mp1", tries)
 
+def _vangogh_limits(p, cfg, limits):
+    # RyzenAdj set_stapm_limit uses the secondary mailbox as an alternative.
+    # Only an explicit unknown-command response can authorize that retry.
+    global _TDP_OBSERVATION_LAST
+    steps = []
+    def issue(window, transport, cmd, mw):
+        diag = {}
+        status = _send_mailbox(p, cmd, int(mw), cfg, transport, diagnostics=diag)
+        failure = diag.get("failure", {})
+        steps.append(dict(window=window, transport=transport, command=cmd,
+                          requestedMw=int(mw), status=status, failure=failure))
+        return status, failure.get("origin") == "firmware_response"
+
+    accepted = []
+    for window, mw in zip(("stapm", "fast", "slow"), limits):
+        status, answered = issue(window, "mp1", cfg[window], mw)
+        if window == "stapm" and answered and status == 0xFE:
+            status, answered = issue(window, cfg["mirror_transport"], cfg["mirror_stapm"], mw)
+        if status == 1:
+            accepted.append(window)
+    observation = dict(vendor="amd", family=cfg["tag"], steps=steps, acceptedWindows=accepted,
+                       hardwareCommandReturned=all(s["status"] == 1 or s["failure"].get("origin") == "firmware_response" for s in steps),
+                       verificationScope="mailbox-status-only", readbackState="unavailable",
+                       readbackMatched="not-observed")
+    _TDP_OBSERVATION_LAST = observation
+    log("YMCC_TDP_OBSERVATION", json.dumps(observation, separators=(",", ":")))
+    return 0 if len(accepted) == 3 else 6
+
+
 def _amd_set_mp1(p, cfg, stapm_mw, fast_mw, slow_mw):
     """对明确声明为 MP1/STAPM feature 的家族写入；状态非 1 或 transport 异常均失败。"""
     if cfg.get("power_feature") not in ("stapm_ppt", "desktop_ppt") or cfg.get("transport") != "mp1" or not cfg.get("tdp_supported", False):
         log("  [family] %s 不是已验证的 MP1 power feature, 禁止套用该写入器" % cfg["name"])
         return 6
     fail = 0
+    if cfg is FAM_APU_VANGOGH:
+        return _vangogh_limits(p, cfg, (stapm_mw, fast_mw, slow_mw))
     for cmd, name, val in ((cfg["stapm"], "stapm", stapm_mw),
                            (cfg["fast"],  "fast",  fast_mw),
                            (cfg["slow"],  "slow",  slow_mw)):

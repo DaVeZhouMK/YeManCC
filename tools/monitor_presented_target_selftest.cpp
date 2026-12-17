@@ -85,6 +85,146 @@ int main(int argc,char**argv){
  auto check=[&](const std::string& name,bool ok){cases.push_back({{"name",name},{"ok",ok}});if(!ok)std::cerr<<name<<'\n';};
  auto parse=[&](std::vector<BYTE>&b,ymcc::monitorparse::Reuse<NativeMonitorHw>* reuse=nullptr,std::wstring_view target={}){NativeMonitorHw hw;bool unstable=false;const bool ok=monitorParseHWiNFOView(b.data(),b.size(),hw,unstable,false,reuse,target);if(!ok||unstable)throw std::runtime_error("valid target fixture rejected");return hw;};
  auto correct=targetBuffer("PresentMon [Cyberpunk2077.exe]");auto hw=parse(correct);
+#ifdef YMCC_CHECK_LIVE_BACKGROUND
+ {
+  using namespace ymcc::monitorpresented;
+  unsigned polls=0,rejected=0,positive=0,controls=0;
+  std::uint64_t last=0;
+  bool clean=true;
+  for(unsigned i=0;i<7;++i){
+   if(i)Sleep(1000);
+   HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,L"Global\\HWiNFO_SENS_SM2");
+   if(!map)break;
+   const auto view=static_cast<const BYTE*>(MapViewOfFile(map,FILE_MAP_READ,0,0,0));
+   CloseHandle(map);
+   if(!view)break;
+   MEMORY_BASIC_INFORMATION info{};
+   NativeMonitorHw live;
+   bool unstable=false;
+   const bool read=VirtualQuery(view,&info,sizeof info)&&monitorParseHWiNFOView(view,info.RegionSize,live,unstable,false,nullptr,L"",false);
+   UnmapViewOfFile(view);
+   if(!read||unstable||!live.sharedOk||live.producerPollTime<=last)continue;
+   FILETIME stamp{};
+   GetSystemTimeAsFileTime(&stamp);
+   const auto at=(((std::uint64_t(stamp.dwHighDateTime)<<32)|stamp.dwLowDateTime)-116444736000000000ULL)/10000ULL;
+   if(live.producerPollTime*1000ULL>at||at-live.producerPollTime*1000ULL>=monitorFreshnessThresholdMs(live.producerPeriodMs))continue;
+   ++polls;
+   last=live.producerPollTime;
+   if(live.fps<1&&live.displayedFps<1)continue;
+   // Positive control uses the same live rows with only the captions simulated.
+   // Never change the read-only mapping or publish to the installed application.
+   if(live.fps>=1&&live.displayedFps>=1&&live.fpsSensorIndex==live.displayedSensorIndex){
+    auto control=live;
+    constexpr char label[]="PresentMon [METAPHOR.exe]";
+    memcpy(control.fpsTargetCaption.data(),label,sizeof(label));
+    memcpy(control.displayedTargetCaption.data(),label,sizeof(label));
+    TargetGame simulated{1,99,L"metaphor"};
+    ymcc::monitorframe::Output output;
+    output.bind(simulated.pid,simulated.processCreated,at-10000);
+    targetOrdinary(output,control,simulated,at);
+    const auto packet=output.packet(at);
+    ++controls;
+    const auto expected=std::round((std::max)(live.fps,live.displayedFps)*10)/10;
+    if(packet.is_object()&&packet["fps"]==expected&&packet["fpsObservedAt"]==last*1000ULL)++positive;
+   }
+   for(auto name:{L"metaphor",L"javaw"}){
+    if((live.fps>=1&&match(live.fpsTargetCaption.data(),name)!=TargetMatch::Foreign)||
+       (live.displayedFps>=1&&match(live.displayedTargetCaption.data(),name)!=TargetMatch::Foreign))continue;
+    TargetGame simulated{1,99,name};
+    ymcc::monitorframe::Output output;
+    output.bind(simulated.pid,simulated.processCreated,at-10000);
+    if(!output.acceptsHardwarePoll(last,at))continue;
+    targetOrdinary(output,live,simulated,at);
+    clean=clean&&output.packetTextView(at).empty();
+    ++rejected;
+   }
+  }
+  check("live HW foreign averages leave simulated game output empty",clean&&polls>=2&&rejected>=4);
+  cases.back()["livePolls"]=polls;
+  cases.back()["foreignGamePairs"]=rejected;
+  check("live HW averages with simulated matching caption reach output at original observation time",positive==controls&&controls>=2);
+  cases.back()["matchedControlPolls"]=positive;
+ }
+#endif
+ {
+  TargetGame metaphor{17400,134418976254807334ULL,L"metaphor"};
+  auto table=targetBuffer("PresentMon [METAPHOR.exe]");
+  constexpr std::uint64_t at=1797424400000ULL;
+  targetPut(table,12,at/1000);
+  ymcc::monitorframe::Output session;
+  session.bind(metaphor.pid,metaphor.processCreated,at-3000);
+  targetOrdinary(session,parse(table,nullptr,metaphor.name),metaphor,at);
+  const auto packet=session.packet(at);
+  check("RC71L METAPHOR uppercase caption reaches the elected PID",packet.is_object()&&packet["pid"]==17400&&packet["fps"]==120);
+  cases.back()["rc71lWire"]=std::string(session.packetTextView(at));
+  targetPut(table,12,at/1000+3);
+  targetOrdinary(session,parse(table,nullptr,metaphor.name),metaphor,at+3000);
+  cases.back()["nextWire"]=std::string(session.packetTextView(at+3000));
+ }
+ {
+  // RC71L 2026-12-16: real Steam image and successive PIDs, synthetic readings.
+  const auto spire=LR"(c:\program files (x86)\steam\steamapps\common\slaythespire\jre\bin\javaw.exe)";
+  std::wstring image=spire;
+  DWORD pid=11984;
+  unsigned queries=0;
+  auto identify=[&](DWORD id,std::wstring* path,ULONGLONG* birth){
+   ++queries;*path=image;*birth=id+100;return true;
+  };
+  auto qualify=[&](TargetGame& g,const NativeMonitorHw& h){
+   return ymcc::monitorpresented::bindSpireDisplay(g,h.fpsTargetCaption.data(),h.displayedTargetCaption.data(),
+     [&]{return pid;},identify);
+  };
+  auto table=targetBuffer("PresentMon [javaw.exe]");
+  auto sample=parse(table);
+  TargetGame empty{0,0,L""};
+  check("no process lookup for elected game or unrelated HW caption",!qualify(game,sample)&&!qualify(empty,hw)&&queries==0);
+  image=LR"(C:\Program Files\Java\jre\bin\javaw.exe)";
+  check("unrelated Java runtime remains excluded",!qualify(empty,sample)&&!empty.pid);
+  image=spire;
+  unsigned reads=0;
+  check("foreground changes during identity read reject Java",!ymcc::monitorpresented::bindSpireDisplay(empty,
+      "", "PresentMon [javaw.exe]",[&]{return ++reads==1?pid:2896u;},identify)&&!empty.pid);
+  ymcc::monitorframe::Output session;
+  unsigned elapsed=0;
+  for(DWORD launch:{11984u,2896u}){
+   pid=launch;
+   TargetGame current=empty;
+   check("Steam bundled javaw binds for display "+std::to_string(pid),qualify(current,sample)&&current.pid==pid&&current.processCreated==pid+100);
+   session.bind(current.pid,current.processCreated,now+elapsed);
+   check("new JVM starts without predecessor frames",session.packet(now+elapsed).is_null());
+   elapsed+=3000;
+   targetPut(table,12,1700000000ULL+elapsed/1000);
+   sample=parse(table);
+   targetOrdinary(session,sample,current,now+elapsed);
+   const auto packet=session.packet(now+elapsed);
+   check("matching HW FPS reaches restarted JVM "+std::to_string(pid),packet.is_object()&&packet["fps"]==120&&packet["pid"]==pid);
+   cases.back()["rc71lWire"]=std::string(session.packetTextView(now+elapsed));
+   elapsed+=3000;
+   targetPut(table,12,1700000000ULL+elapsed/1000);
+   targetOrdinary(session,parse(table),current,now+elapsed);
+   cases.back()["nextWire"]=std::string(session.packetTextView(now+elapsed));
+   auto desktop=targetBuffer("PresentMon [dwm.exe]");
+   elapsed+=3000;
+   targetPut(desktop,12,1700000000ULL+elapsed/1000);
+   targetPut(desktop,48+12*268+284,97.);
+   const auto diverted=parse(desktop);
+   auto bridge=[&](DWORD previous,ULONGLONG birth){
+    TargetGame fresh=empty;
+    ymcc::monitorpresented::bindSpireDisplay(fresh,diverted.fpsTargetCaption.data(),"",
+        [&]{return pid;},identify,previous,birth);
+    return fresh;
+   };
+   auto held=bridge(pid,current.processCreated);
+   targetOrdinary(session,diverted,held,now+elapsed);
+   const auto kept=session.packet(now+elapsed);
+   check("Spire keeps the game average across one DWM poll without renewal",
+       kept.is_object()&&kept["fps"]==120&&kept["fpsObservedAt"]==now+elapsed-3000&&
+       session.packet(now+elapsed+3000).is_null());
+   check("Spire rejects foreground change and PID reuse during diversion",
+       !bridge(pid+1,current.processCreated).pid&&!bridge(pid,current.processCreated+1).pid);
+   session.bind(0,0,now+elapsed);
+  }
+ }
  {
   using namespace ymcc::monitorpresented;
   TargetGame bin{14720,99,L"13_sentinels_aegis_rim_real.bin"};
@@ -586,6 +726,37 @@ int main(int argc,char**argv){
     json::parse(sequence[3].get<std::string>())["fpsObservedAt"]==now+6000&&
     sequence[4]==""&&json::parse(sequence[5].get<std::string>())["fps"]==75);
   cases.back()["localAverageReplay"]=sequence;
+  // Two HW updates can share a seconds-resolution producer stamp at 500 ms.
+  auto fast=background;
+  targetPut(fast,44,500u);
+  ymcc::monitorparse::Reuse<NativeMonitorHw> fastCache;
+  fastCache.begin(1);
+  fastCache.bindSource(0);
+  ymcc::monitorframe::Output live;
+  live.bind(game.pid,game.processCreated,now-10000);
+  json fastWire=json::array();
+  bool values=true,deadlines=true;
+  for(unsigned i=0;i<1200;++i){
+   const bool away=i%20==10;
+   const char* label=away?"PresentMon [dwm.exe]":"PresentMon [Cyberpunk2077.exe]";
+   memset(fast.data()+captionOffset,0,128);
+   memcpy(fast.data()+captionOffset,label,strlen(label));
+   targetPut(fast,12,1700000000ULL+i/2);
+   targetPut(fast,rowStart+284,away?160.:(i%2?60.:61.));
+   targetPut(fast,displayedRow+284,away?159.:(i%2?62.:59.));
+   const auto at=now+i*500ULL;
+   targetOrdinary(live,parse(fast,&fastCache,game.name),game,at);
+   const auto packet=live.packet(at);
+   const auto stamp=now+(i-(away?1:0))/2*1000ULL;
+   values=values&&packet.is_object()&&packet["fps"]==(away||i%2?62:61);
+   deadlines=deadlines&&packet.is_object()&&packet["fpsObservedAt"]==stamp&&
+       packet["fpsValidUntil"]==stamp+ymcc::monitorframe::hardwareLifetimeMs(500);
+   if(i<40)fastWire.push_back(std::string(live.packetTextView(at)));
+  }
+  check("500 ms ten-minute replay retains game FPS across 60 single-poll DWM diversions",values);
+  check("500 ms same-second updates preserve deadlines and final silence expires",deadlines&&
+      live.packet(now+599000+ymcc::monitorframe::hardwareLifetimeMs(500)).is_null());
+  cases.back()["fastWire"]=fastWire;
  }
  const auto legacyRowsEnd=titleRows.size();
  add("Framerate Displayed (1%)","FPS",95,10);

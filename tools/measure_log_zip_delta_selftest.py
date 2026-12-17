@@ -42,6 +42,27 @@ class LogZipDeltaTests(unittest.TestCase):
                 directory.assert_not_called()
                 mkdtemp.assert_not_called()
 
+    def test_local_scratch_free_space_floor_before_allocation(self):
+        project = Path(__file__).absolute().parents[1]
+        workspace = output_scope.project_workspace(project)
+        if os.name != 'nt' or workspace != Path('G:/YeManCC-Work'):
+            self.skipTest('Local simulator free-space policy')
+        floor = 20 * 1024**3
+        with patch.object(output_scope.shutil, 'disk_usage') as usage, patch.object(output_scope.tempfile, 'mkdtemp') as allocate:
+            for remaining in (0, floor - 1, floor):
+                usage.return_value = SimpleNamespace(free=remaining)
+                with self.assertRaisesRegex(RuntimeError, 'FIXTURE_STORAGE_FREE_SPACE'):
+                    output_scope.fixture_temporary_directory(project, prefix='ymcc-log-floor-')
+                with self.assertRaisesRegex(RuntimeError, 'FIXTURE_STORAGE_FREE_SPACE'):
+                    output_scope.run_ephemeral(self, workspace, SimpleNamespace(), Path(__file__), 'ymcc-log-floor-')
+            usage.side_effect = OSError('volume unavailable')
+            with self.assertRaises(OSError):
+                output_scope.fixture_temporary_directory(project, prefix='ymcc-log-floor-')
+            allocate.assert_not_called()
+            usage.side_effect = None
+            usage.return_value = SimpleNamespace(free=floor + 1)
+            output_scope.require_scratch_space(workspace)
+
     def test_fixture_scratch_is_retired_on_failure(self):
         project = Path(__file__).absolute().parents[1]
         workspace = output_scope.project_workspace(project)
@@ -64,6 +85,8 @@ class LogZipDeltaTests(unittest.TestCase):
             self.assertTrue(allocated.is_relative_to(workspace))
             for key in ('TEMP', 'TMP', 'TMPDIR', 'ESBUILD_TEMP_DIR'):
                 self.assertEqual(Path(env[key]), allocated)
+            self.assertEqual(env['PYTHONDONTWRITEBYTECODE'], '1')
+            self.assertNotIn('PYTHONPYCACHEPREFIX', env)
             Path(command[-1]).mkdir()
             (Path(command[-1]) / 'fixture.txt').write_bytes(b'owned child output')
             return 7

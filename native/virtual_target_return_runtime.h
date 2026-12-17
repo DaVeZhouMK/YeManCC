@@ -23,6 +23,9 @@ struct Target {
     std::optional<ymcc::targetReturn::Obligation> pendingPsWitness;
     std::uint64_t eliteDispatchUtc=0,eliteDispatchPower=0,eliteDispatchIntent=0;
     bool eliteDispatchRecreate=false,eliteCaptureAttempted=false;
+    // Identity only. The physical journal is cleared before the final PnP
+    // check, so keep its onboard root on this exact target until retirement.
+    std::string neptuneReturnRoot;
 };
 struct Physical { ymcc::targetReturn::Origin origin; std::string journalId; };
 struct State {
@@ -905,6 +908,10 @@ static bool inputHostTargetReturnAfterPhysicalRestoreLocked(
                                 return left==right;
                             });
                     }),remaining.end());
+                    auto& journal=g_hidHideVisibilityJournal;
+                    if(remaining.empty() && !journal.inheritedNeptuneJournal.empty() &&
+                       journal.inheritedNeptuneJournal==item.journalId)
+                        journal.inheritedNeptunePathsCommitted=true;
                 }
                 note("physical-path-settled","exact-owned-path-readback-not-hidden",&item.origin,path.instanceId);
                 if(returnCurrent && !returnCurrent())return false;
@@ -982,6 +989,41 @@ struct InputHostRuntimeReturnPower {
             g_sleepPowerDispatch.observedSequence()==power.observedNotificationSequence;
     }
 };
+// The onboard Neptune has no physical XInput slot and shares its VID/PID
+// with a virtual Deck. Scope this exception to the retained local journal.
+static bool inputHostNeptuneJournalLocked(){
+    const auto& j=g_hidHideVisibilityJournal;
+    const auto& p=j.physical;
+    return j.active && p.resolved && j.physicalSources.size()==1 &&
+        ymcc::neptune_source::collection(p.vendorId,p.productId,p.usagePage,p.usage) &&
+        p.baseContainerDeviceInstanceId==j.physicalSources.front().baseContainerDeviceInstanceId &&
+        p.deviceInstanceId==j.physicalSources.front().deviceInstanceId &&
+        p.baseContainerDeviceInstanceId.starts_with("USB\\VID_28DE&PID_1205\\") &&
+        !hidHideIsVirtualIdentity(p.deviceInstanceId,p.baseContainerDeviceInstanceId) &&
+        ymcc::neptune_source::chassis();
+}
+static std::string_view inputHostRetainedNeptuneRootLocked(){
+    using namespace ymcc::inputHost::targetReturnRuntime;
+    if(g_hidHideVisibilityJournal.active){
+        if(inputHostNeptuneJournalLocked())return g_hidHideVisibilityJournal.physical.baseContainerDeviceInstanceId;
+        return {};
+    }
+    std::string_view root;
+    for(const auto& target:state.targets){
+        const auto& o=target.origin;
+        if(o.runId!=g_inputHostRunId || o.epoch!=g_inputHostEpoch)continue;
+        if(o.hostInstanceId!=g_inputHostHostInstanceId || o.targetId!=kInputHostTargetId ||
+           o.parent.pid!=GetCurrentProcessId() || !o.physicalRoot.empty() ||
+           (o.persona!="elite" && o.persona!="steamdeck") || target.neptuneReturnRoot.empty() ||
+           (!root.empty() && root!=target.neptuneReturnRoot))return {};
+        root=target.neptuneReturnRoot;
+    }
+    return root;
+}
+static auto inputHostRetainedReturnCensusLocked(){
+    const std::string root(inputHostRetainedNeptuneRootLocked());
+    return inputHostTargetReturnColdAbsence({},root);
+}
 static bool inputHostTargetReturnRuntimeQuarantineProofLocked(const std::string& runId,std::uint64_t epoch,
         InputHostRuntimeReturnStage stage,const InputHostRuntimeReturnPower& power) {
     const bool physicalReturned=stage==InputHostRuntimeReturnStage::AfterPhysicalRestore;
@@ -1047,12 +1089,20 @@ static bool inputHostTargetReturnRuntimeQuarantineProofLocked(const std::string&
             }))return current(); // Retained exact proof survives a denied commit; do not rescan it.
         // Include every supported virtual family even though these SD/Xbox
         // origins have no PS pin. Unknown, partial or present is never absent.
-        const auto absence=inputHostTargetReturnColdAbsence({});
+        const auto absence=inputHostRetainedReturnCensusLocked();
         if(!absence.absent() || !current()) {
             note(physicalReturned?"runtime-target-return-deferred":"runtime-target-pre-restore-deferred",ymcc::targetReturn::pnpAbsence::reasonName(absence.reason));
             return false;
         }
-        if(!physicalReturned)return current(); // The preflight never mutates or settles a responsibility.
+        if(!physicalReturned){
+            // Preserve the root only after a complete, current preflight.
+            // AfterPhysicalRestore must still re-enumerate and recheck the bus.
+            if(inputHostNeptuneJournalLocked()){
+                for(auto& target:state.targets)if(target.origin.runId==runId && target.origin.epoch==epoch)
+                    target.neptuneReturnRoot=g_hidHideVisibilityJournal.physical.baseContainerDeviceInstanceId;
+            }
+            return current();
+        }
         for(const auto& origin:targets) {
             if(!current())return false;
             const auto* record=state.session->record();if(!record)return false;
@@ -1094,24 +1144,64 @@ static bool inputHostTargetReturnAfterRuntimeQuarantineLocked(const std::string&
 // OFF return continuation only. This is a queue eligibility check, NOT endpoint
 // absence and NOT authority to clear quarantine. It reads the existing owner
 // journal/session only; the BUS must not enumerate PnP or query a process here.
+// A persona change transfers visibility responsibility, never the old
+// writer identity. Bind both the original hide and this exact new target.
+static bool inputHostInheritedNeptuneHideLocked(const ymcc::inputHost::targetReturnRuntime::Physical& item) {
+    using namespace ymcc::inputHost::targetReturnRuntime;
+    const auto& j=g_hidHideVisibilityJournal;
+    const auto& old=item.origin;
+    if(j.inheritedNeptuneJournal.empty() || item.journalId!=j.inheritedNeptuneJournal ||
+       !inputHostNeptuneJournalLocked() || old.runId!=item.journalId ||
+       old.physicalRoot!=j.physical.baseContainerDeviceInstanceId ||
+       old.parent.pid!=GetCurrentProcessId() || old.targetId!=kInputHostTargetId ||
+       old.hostInstanceId.empty() || old.hostInstanceId==g_inputHostHostInstanceId ||
+       j.transactionId!=g_inputHostRunId || inputHostBoundPersonaValue()!="elite")return false;
+    const auto* record=state.session->record();
+    if(!record)return false;
+    const auto group=std::find_if(record->obligations.begin(),record->obligations.end(),
+        [&](const auto& g){return duty::sameOrigin(g.origin,old);});
+    // The final path commit can race power revocation. Only this retained
+    // journal may finish without paths, after a fresh worker-side census.
+    if(j.hiddenByUs.empty()){
+        if(!j.inheritedNeptunePathsCommitted || group!=record->obligations.end())return false;
+    }else if(group==record->obligations.end() || group->paths.empty() ||
+       group->paths.size()!=j.hiddenByUs.size() ||
+       !std::all_of(group->paths.begin(),group->paths.end(),[&](const auto& p){
+           return (p.instanceId==old.physicalRoot || p.instanceId==j.physical.deviceInstanceId) &&
+               hidHideContainsPath(j.hiddenByUs,p.instanceId);
+       }))return false;
+    return std::any_of(state.targets.begin(),state.targets.end(),[&](const auto& target){
+        const auto& o=target.origin;
+        return o.runId==g_inputHostRunId && o.epoch==g_inputHostEpoch &&
+            o.hostInstanceId==g_inputHostHostInstanceId && o.persona=="elite" &&
+            o.targetId==kInputHostTargetId && o.physicalRoot.empty() &&
+            duty::detail::sameProcess(o.parent,old.parent);
+    });
+}
 static bool inputHostTargetReturnSdRestorePendingLocked() {
     using namespace ymcc::inputHost::targetReturnRuntime;
     if(!g_inputHostMx.ownedByCurrentThread() || !g_inputHostReleaseQuarantined ||
        g_inputHostProcess || g_inputHostPrimaryThread || g_inputHostActive ||
-       inputHostBoundPersonaValue()!="steamdeck" || g_inputHostRunId.empty() || !g_inputHostEpoch ||
-       g_inputHostHostInstanceId.empty() || !g_hidHideVisibilityJournal.active ||
+       g_inputHostRunId.empty() || !g_inputHostEpoch ||
+       g_inputHostHostInstanceId.empty() ||
        g_psEndpointOwnership.retirementRequired() || g_msiSteamDeckReleaseFence.required() ||
        g_msiSteamDeckReleaseDebt.required() ||
        g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) ||
        !state.session || !state.session->ready())return false;
     const auto* record=state.session->record();if(!record)return false;
     const auto& journal=g_hidHideVisibilityJournal;
+    const auto persona=inputHostBoundPersonaValue();
+    if(!journal.active)return (persona=="elite" || persona=="steamdeck") &&
+        !inputHostRetainedNeptuneRootLocked().empty();
+    if(persona!="steamdeck" && !(persona=="elite" && inputHostNeptuneJournalLocked()))return false;
     return std::any_of(state.physicals.begin(),state.physicals.end(),[&](const auto& item){
         const auto& origin=item.origin;
+        if(inputHostInheritedNeptuneHideLocked(item))return true;
         if(item.journalId!=journal.transactionId || origin.runId!=g_inputHostRunId ||
            origin.epoch!=g_inputHostEpoch || origin.hostInstanceId!=g_inputHostHostInstanceId ||
            origin.parent.pid!=GetCurrentProcessId() || origin.targetId!=kInputHostTargetId ||
-           origin.persona!="steamdeck" || origin.physicalRoot.empty())return false;
+           origin.persona!=persona || origin.physicalRoot.empty() ||
+           (inputHostNeptuneJournalLocked() && origin.physicalRoot!=journal.physical.baseContainerDeviceInstanceId))return false;
         const auto group=std::find_if(record->obligations.begin(),record->obligations.end(),[&](const auto& item){
             return duty::sameOrigin(item.origin,origin);
         });
@@ -1138,11 +1228,13 @@ static bool inputHostTargetReturnSdRestoreAbsenceLocked(
         const auto epoch=g_inputHostEpoch,intent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
         const auto journalId=g_hidHideVisibilityJournal.transactionId;
         const auto parent=inputHostTargetReturnCaptureOwner(GetCurrentProcess());if(!parent)return false;
+        const auto persona=inputHostBoundPersonaValue();
         bool exactPhysicalWriter=false;
         for(const auto& item:state.physicals) {
             const auto& origin=item.origin;
-            if(item.journalId!=journalId || origin.runId!=run || origin.epoch!=epoch ||
-               origin.hostInstanceId!=instance || origin.persona!="steamdeck")continue;
+            if((item.journalId!=journalId || origin.runId!=run || origin.epoch!=epoch ||
+               origin.hostInstanceId!=instance || origin.persona!=persona) &&
+               !inputHostInheritedNeptuneHideLocked(item))continue;
             if(!duty::detail::sameProcess(origin.parent,*parent) ||
                !physicalOriginWriterSettled(origin))return false;
             exactPhysicalWriter=true;
@@ -1160,7 +1252,7 @@ static bool inputHostTargetReturnSdRestoreAbsenceLocked(
            !inputHostTargetReturnBeforeRuntimeRestoreLocked(run,epoch) || !current())return false;
         // BeforeRuntimeRestore may succeed after an already-settled target. That
         // shortcut alone is not an absence observation, so keep this real census.
-        const auto absence=inputHostTargetReturnColdAbsence({});
+        const auto absence=inputHostRetainedReturnCensusLocked();
         return absence.absent() && current();
     }catch(...){return false;}
 }

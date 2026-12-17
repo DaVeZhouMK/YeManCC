@@ -680,6 +680,9 @@ static void trackerFreshSourceCases(const std::wstring& root,const std::wstring&
         finalLine->second.line==6&&finalLine->second.removed&&finalLine->second.pid==5);
     const auto gamePath=root+L"\\fresh-game.exe",helperPath=root+L"\\fresh-helper.exe";
     if(!CopyFileW(childPath.c_str(),gamePath.c_str(),TRUE)||!CopyFileW(childPath.c_str(),helperPath.c_str(),TRUE))throw std::runtime_error("fresh child copies");
+    const auto earlierPath=root+L"\\fresh-before-steam.exe";
+    if(!CopyFileW(childPath.c_str(),earlierPath.c_str(),TRUE))throw std::runtime_error("earlier child copy");
+    Child earlier(earlierPath);Sleep(15);
     Child steam(childPath);Sleep(15);Child gameChild(gamePath);Sleep(15);Child helper(helperPath);
     registry.root(root);registry.number(L"ActiveUser",42);registry.number(L"pid",steam.pi.dwProcessId);
     if(!g_steamSettingsObserver.start([](bool){},[]{return false;}))throw std::runtime_error("fresh Observer start");
@@ -707,6 +710,21 @@ static void trackerFreshSourceCases(const std::wstring& root,const std::wstring&
     }
     const auto facade=[&](TrackingScope requested=TrackingScope::RunningListAndProcess){return SteamGameLink::tracking(client,game,requested);};
     const auto before=fixtureFreshGameReads,consoleBefore=fixtureFreshConsoleReads;
+    // ROG 2026-12-16: vary only creation times on a qualified fixture identity.
+    auto historical=key->facts();
+    historical.selectedGame.birth=134419064087362252ULL;
+    historical.steam.birth=134419084236168165ULL;
+    freshCheck("rog-target-precedes-steam",!tracker_detail::validFact(historical));
+    historical.selectedGame.birth=historical.steam.birth;
+    freshCheck("equal-birth-allowed",tracker_detail::validFact(historical));
+    ++historical.selectedGame.birth;
+    freshCheck("later-birth-allowed",tracker_detail::validFact(historical));
+    SleepSteamRecovery::Game older{earlier.pi.dwProcessId,birth(earlier),earlierPath};
+    const auto rejected=SteamGameLink::tracking(client,older,TrackingScope::ProcessLifetime);
+    freshCheck("older-target-rejected-before-log-reads",older.created<client.created&&!rejected.complete&&
+        rejected.log.contains("sharedFresh")&&rejected.log["sharedFresh"].value("stage","")=="fact-key"&&
+        rejected.log["sharedFresh"].value("reason","")=="tracker-fact-key-unavailable"&&
+        fixtureFreshGameReads==before&&fixtureFreshConsoleReads==consoleBefore);
     auto first=facade();
     freshCheck("actual-gamelink-consumes-one-common-game-and-console-read",first.complete&&first.binding.status=="tracked"&&first.gameId==std::to_string(full)&&first.primary.value("originalAllowed",false)&&first.primary.value("nativePrimaryVerified",false)&&first.primary.value("trackedMemberCount",0)==2&&fixtureFreshGameReads==before+1&&fixtureFreshConsoleReads==consoleBefore+1);
     freshCheck("source-metadata-preserves-original-complete-tail-fields",first.log.value("available",false)&&!first.log.value("truncated",true)&&first.log.value("originalBytes",0ULL)==original.size()+other.size());

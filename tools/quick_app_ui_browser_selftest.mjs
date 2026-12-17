@@ -11,11 +11,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const req = createRequire(path.join(root, 'package.json'));
 const { build } = req('esbuild');
 const { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
-const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const flags=process.argv.slice(2);assert(flags.length<=1&&flags.every(v=>v==='--build-only'||v==='--scale-only'),'unknown QuickApp browser selection');
 import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
 await withBrowserFixtureOutput(process.env.YMCC_UI_BROWSER_OUT, async out => {
-const { chromium } = flags.includes('--build-only') ? {chromium:null} : createRequire(path.join(runtime, '_quick-app-ui-selftest.cjs'))('playwright');
+const {launchBootBrowser,workspaceChromium}=await import('./boot_modes_fixture/harness.mjs');
 const sourceHashes={};
 const pinSource=(file,bytes)=>{const key=path.relative(root,file).replaceAll('\\','/'),value=createHash('sha256').update(bytes).digest('hex');if(sourceHashes[key])assert.equal(sourceHashes[key],value,'source changed during QuickApp build: '+key);sourceHashes[key]=value;};
 pinSource(fileURLToPath(import.meta.url),fs.readFileSync(fileURLToPath(import.meta.url)));
@@ -30,9 +29,20 @@ for (const handler of ['onLaunchLs', 'onOptiScalerCurrent', 'onSpeedApply', 'onS
 }
 const styles = [];
 const mocks = {
+  'power-ipc':`export function on(){return ()=>{}}
+    export async function invoke(name){
+      if(name!=='power.lifecycle')throw Error('Unexpected power command '+name);
+      return {known:true,phase:'ready',generation:4,suspendSerial:6,observedNotificationSequence:9,publicationRevision:3,hardwareWritesAllowed:true,inputReady:true,resumeReady:true};
+    }`,
   'feedback-output': `export function emitNativeEvent(name,value){if(name==='keyFeedback.sound')window.__sounds.push(value);}`,
   'feedback-power': `export const getSharedPowerLifecycle=()=>({});export const sharedPowerWriteScope=()=>[3,2,10];`,
   '@/bridge/quickapp': `
+    export async function launchStandaloneLossless(check){
+      check();
+      const f=window.__fixture;
+      f.losslessLaunches=(f.losslessLaunches||0)+1;
+      return 'fixture';
+    }
     export const LS_PRIMARY='C:/fixture/LS.exe',OPTISCALER_CLIENT_DIR='C:/fixture/OPT',OPTISCALER_CLIENT_EXE='OPT.exe',OPTISCALER_CLIENT_URL='about:blank';
     export const getLosslessGameState=async()=>({enabled:false}),setLosslessScalingEnabled=async()=>({notice:'fixture'}),oneClickOptiScaler=async()=>{},dirnameOf=p=>p.slice(0,p.lastIndexOf('/')),
       optiscalerAnalyze=async()=>({}),optiConsoleInstalled=async()=>false,openOptiConsole=async()=>{};
@@ -60,7 +70,17 @@ const mocks = {
       const f=window.__fixture;(f.scaleWrites??=[]).push({root,path,name,value});await holdDisplay(name);
       if(f.scaleRefusal===name)return false;if(name==='LogPixels')f.logPixels=value;return true;
     };
-    export const display={getModes:async()=>structuredClone(window.__fixture.displayState??{current:'fixture',modes:[{id:'fixture',width:1920,height:1080,refresh:60,orientation:0}]}),setMode:async(m,options)=>{
+    export const display={getModes:async()=>{
+      const {getSharedPowerLifecycle,sharedPowerOperationKey}=await import('@/bridge/powerLifecycleState');
+      const origin=getSharedPowerLifecycle(),key=sharedPowerOperationKey(origin);
+      const powerPublicationRevision=origin?.publicationRevision;
+      const powerCurrent=()=>{
+        const live=getSharedPowerLifecycle();
+        return !!key && live?.known===true && !live.scopeReadbackPending &&
+          sharedPowerOperationKey(live)===key && live.publicationRevision===powerPublicationRevision;
+      };
+      return {powerCurrent,powerPublicationRevision,...structuredClone(window.__fixture.displayState??{known:true,current:'fixture',modes:[{id:'fixture',width:1920,height:1080,refresh:60,orientation:0}]})};
+    },setMode:async(m,options)=>{
       const f=window.__fixture;(f.displayWrites??=[]).push({mode:JSON.parse(JSON.stringify(m)),options:JSON.parse(JSON.stringify(options))});await holdDisplay('mode');
       const result=f.displayReply??{...m,ok:true,changed:true,preferenceSaved:!f.failDisplayPreference,preferenceReason:'开机全局显示偏好未保存'};
       if(f.displayState)f.displayState.current=result.id;return JSON.parse(JSON.stringify(result));
@@ -105,6 +125,7 @@ const bundle = await build({
   bundle: true, write: false, metafile:true, format: 'iife', platform: 'browser',loader:{'.svg':'dataurl','.png':'dataurl'},
   alias: { '@': path.join(root, 'src') }, define: { 'process.env.NODE_ENV': '"production"' },
   plugins: [{ name: 'quick-app-ui-fixture', setup(b) {
+    b.onResolve({filter:/^\.\/ipc$/},args=>args.importer.endsWith('powerLifecycleState.ts')?{path:'power-ipc',namespace:'fixture'}:null);
     b.onResolve({filter:/ipc|powerLifecycleState/},args=>args.importer.endsWith('keyFeedback.ts')?{path:args.path==='./ipc'?'feedback-output':'feedback-power',namespace:'fixture'}:null);
     b.onResolve({ filter: /.*/ }, args => {if(args.path==='./api'&&['settingsRepository.ts','quickAppFileIcons.ts'].some(name=>args.importer.endsWith(name)))return {path:'@/bridge/api',namespace:'fixture'};return args.path in mocks ? { path: args.path, namespace: 'fixture' } : null;});
     b.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: mocks[args.path], loader: 'ts', resolveDir: root }));
@@ -162,9 +183,10 @@ async function checkScaleOnly(page) {
   fs.writeFileSync(path.join(out,'scale-results.json'),JSON.stringify(report,null,2),{flag:'wx'});
   console.log(cases);
 }
-let browser;
+let browser,session;
 try {
-  browser = await chromium.launch({ headless: true, executablePath: process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
+  session=await launchBootBrowser(workspaceChromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});
+  browser=session.browser;
   const page = await browser.newPage();
   page.on('pageerror', error => errors.push(error.message));
   if(flags.includes('--scale-only'))await checkScaleOnly(page);
@@ -175,7 +197,8 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('.launch-card').length === 6);
     assert.equal(await page.locator('.quick-functions-card').count(), 0, 'Hidden quick-function card must not be mounted');
     assert.equal(await page.locator('.speed-grid').count(), 0, 'Hidden speed buttons must not be mounted');
-    assert.equal(await page.getByRole('button', { name: /小黄鸭|FSR4|XeSS|OPT自动导入/ }).count(), 0);
+    assert.equal(await page.locator('button').filter({ hasText: /小黄鸭|FSR4|XeSS|OPT自动导入/ }).count(), 0, 'Standalone Lossless Scaling and hidden quick functions must not be mounted');
+    assert.equal(await page.evaluate(() => window.__fixture.losslessLaunches ?? 0), 0);
     cases.push(`${width}x${height}: quick functions/game speed absent from DOM and keyboard/controller reachability`);
     const layout = await page.evaluate(() => {
       const apps = document.querySelector('.launch-apps-card'), music = [...document.querySelectorAll('.card-title')].find(n => n.textContent.includes('音乐播放'))?.closest('section');
@@ -186,7 +209,7 @@ try {
     assert.equal(await page.evaluate(() => window.__fixture.writes.length), 0, 'Reordering page must not overwrite user app list');
     cases.push(`${width}x${height}: six existing apps preserved above music, no load-time write/overflow`);
     const screenshot = path.join(out, `quick-app-${width}x${height}.png`);
-    await page.screenshot({ path: screenshot, fullPage: true }); screenshots.push(screenshot);
+    if(process.env.YMCC_UI_BROWSER_OUT){await page.screenshot({ path: screenshot, fullPage: true }); screenshots.push(screenshot);}
   }
   await page.setViewportSize({ width: 580, height: 800 });
   // Vue may retain the outgoing menu until its leave transition finishes.
@@ -351,7 +374,7 @@ try {
   },{legacyFile,legacySix});
   await page.waitForFunction(()=>document.querySelectorAll('.launch-card').length===6);
   assert.deepEqual(await page.evaluate(async()=> (await window.__repository.readSettingsSection('quickApps')).apps),legacySix);
-  assert.equal(await page.locator('.err-bar').count(),0);
+  assert.deepEqual(await page.locator('.err-bar').allTextContents(),[]);
   cases.push('Complete modern settings load independently of stale/unreadable legacy file');
 
   // Independent expected values captured from the user's updated five-app default,
@@ -408,7 +431,7 @@ try {
   assert.equal(await page.evaluate(() => window.__fixture.writes.length), 1);
   cases.push('Actual first run persists/displays all five presets once without an injected config');
   const defaultsScreenshot = path.join(out, 'quick-app-confirmed-defaults-580x800.png');
-  await page.screenshot({ path: defaultsScreenshot, fullPage: true }); screenshots.push(defaultsScreenshot);
+  if(process.env.YMCC_UI_BROWSER_OUT){await page.screenshot({ path: defaultsScreenshot, fullPage: true }); screenshots.push(defaultsScreenshot);}
   const restoreButton = page.getByRole('button', { name: '恢复默认', exact: true });
   assert.equal(await restoreButton.count(), 1);
   assert((await restoreButton.getAttribute('class')).includes('restore-default-btn'));
@@ -433,7 +456,7 @@ try {
   const gridBox = await page.locator('.launch-grid').boundingBox();
   assert(gridBox && gridBox.height > rowGeometry[0].height * 2, 'launch grid expands instead of clipping at two rows');
   const expandedScreenshot = path.join(out, 'quick-app-seven-apps-expanded.png');
-  await page.screenshot({ path: expandedScreenshot, fullPage: true }); screenshots.push(expandedScreenshot);
+  if(process.env.YMCC_UI_BROWSER_OUT){await page.screenshot({ path: expandedScreenshot, fullPage: true }); screenshots.push(expandedScreenshot);}
   cases.push('Adding a sixth and seventh app automatically creates more row space and remains visible');
 
   const beforeReset=await page.evaluate(()=>({disk:window.__fixture.files[window.__settingsFile],writes:window.__fixture.writes.length}));
@@ -443,7 +466,7 @@ try {
   assert.equal(await page.locator('.launch-card').count(),7);
   assert.deepEqual(await page.evaluate(()=>({disk:window.__fixture.files[window.__settingsFile],writes:window.__fixture.writes.length})),beforeReset);
   await page.waitForFunction(()=>getComputedStyle(document.querySelector('.fsr-confirm')).opacity==='1');
-  const resetShot=path.join(out,'quick-app-restore-default-confirm.png');await page.screenshot({path:resetShot});screenshots.push(resetShot);
+  const resetShot=path.join(out,'quick-app-restore-default-confirm.png');if(process.env.YMCC_UI_BROWSER_OUT){await page.screenshot({path:resetShot});screenshots.push(resetShot);}
   const resetActions=await resetDialog.locator('button').evaluateAll(nodes=>nodes.map(n=>{const r=n.getBoundingClientRect();return {text:n.textContent.trim(),left:r.left,top:r.top}}));
   assert.deepEqual(resetActions.map(b=>b.text),['取消','确认恢复']);assert(resetActions[1].left>resetActions[0].left&&Math.abs(resetActions[1].top-resetActions[0].top)<.5);
   await page.evaluate(()=>window.__gamepadAction('confirm'));await resetDialog.waitFor({state:'hidden'});
@@ -561,7 +584,7 @@ try {
   assert((await page.evaluate(()=>window.__fixture.maxActiveIcons))<=2);
   cases.push('File icon reads never exceed two concurrent jobs');
   const actualIconScreenshot=path.join(out,'quick-app-actual-file-icons.png');
-  await page.screenshot({path:actualIconScreenshot,fullPage:true});screenshots.push(actualIconScreenshot);
+  if(process.env.YMCC_UI_BROWSER_OUT){await page.screenshot({path:actualIconScreenshot,fullPage:true});screenshots.push(actualIconScreenshot);}
 
   const customReadsBefore=await page.evaluate(extra=>extra.slice(0,4).map(app=>window.__fixture.iconReads.filter(p=>p===app.path).length),extraIconApps);
   await page.evaluate(()=>window.__remountPage());
@@ -649,10 +672,10 @@ try {
     await releaseDisplay();await waitEnabled(resolution);
     await page.waitForFunction(()=>document.querySelector('.ok-bar')?.textContent.includes('1280'));
     await page.waitForFunction(()=>window.__sounds.length===1);assert.deepEqual(await displaySounds(),['DefaultOk']);
-    assert.deepEqual(await page.evaluate(()=>window.__fixture.displayWrites.at(-1).options),{fields:['resolution'],keepResolution:false});
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.displayWrites.at(-1).options),{fields:['resolution'],keepResolution:false,modesPublicationRevision:3});
     await refresh.click();await clearDisplaySounds();await page.getByRole('option',{name:'120Hz',exact:true}).click();await waitEnabled(refresh);
     await page.waitForFunction(()=>window.__sounds.length===1);assert.deepEqual(await displaySounds(),['DefaultOk']);
-    assert.deepEqual(await page.evaluate(()=>window.__fixture.displayWrites.at(-1).options),{fields:['hz'],keepResolution:true});
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.displayWrites.at(-1).options),{fields:['hz'],keepResolution:true,modesPublicationRevision:3});
     await page.evaluate(()=>window.__fixture.failDisplayPreference=true);await refresh.click();await clearDisplaySounds();await page.getByRole('option',{name:'60Hz',exact:true}).click();
     await page.waitForFunction(()=>document.querySelector('.err-bar')?.textContent.includes('开机全局显示偏好未保存'));
     assert.deepEqual(await displaySounds(),[]);
@@ -822,8 +845,7 @@ try {
   console.log(JSON.stringify(report, null, 2));
   }
 } finally {
-  if (browser) await browser.close();
-  await new Promise(resolve => server.close(resolve));
+  try{await session?.close();}finally{await new Promise(resolve=>server.close(resolve));}
 }
 });
 

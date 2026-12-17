@@ -8,17 +8,23 @@ export function pinBaselineBuild(out) {
   return pinBuild(out,'settings-baseline-native',['settings-baseline-native.obj']);
 }
 
+export function pinOemPreviewBuild(out) {
+  return pinBuild(out,'oem-native-fixture',['oem-native-fixture.obj']);
+}
+
 export function pinLogSnapshotBuild(out) {
   return pinBuild(out,'check',['check.obj']);
 }
 
 export function pinMonitorBuild(out,kind) {
+  if(kind==='reader'||kind==='publisher')return pinBuild(out,kind,[kind+'.obj'],kind+'-linked-artifacts.json');
+  if(kind==='fps1-native'||kind==='frame-native')return pinBuild(out,kind,[kind+'.obj']);
   if(kind==='target')return pinBuild(out,kind,['target.obj','monitor_lossless_window_selftest.obj']);
   if(kind==='producer-time')return pinBuild(out,kind,['producer-time.obj']);
   throw Error('Unsupported monitor build');
 }
 
-function pinBuild(out,program,names) {
+function pinBuild(out,program,names,receiptName='linked-artifacts.json') {
   const dir=fixtureOutputDirectory(out);
   const identity=file=>{
     const s=fs.lstatSync(file,{bigint:true});
@@ -40,7 +46,7 @@ function pinBuild(out,program,names) {
     releaseObject() {
       for(const obj of objects)check(obj);
       check(exe);
-      const record=bootFixtureOutputFile(dir,'linked-artifacts.json');
+      const record=bootFixtureOutputFile(dir,receiptName);
       const rows=objects.map(receipt);
       const artifacts=rows.length===1?{object:rows[0]}:{objects:rows};
       fs.writeFileSync(record,JSON.stringify({stage:'linked',...artifacts,executable:receipt(exe)})+'\n',{flag:'wx'});

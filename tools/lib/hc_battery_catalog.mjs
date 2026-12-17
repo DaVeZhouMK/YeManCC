@@ -144,7 +144,7 @@ const reviewedRouteSemantics=new Map([
  ['oxp-x1-intel-ec',[percent,40,ec(0,67)]],
  ['oxp-x2-mini-pro-direct-ec',[percent,50,{kind:'oxp-x2-mini-pro-field-firmware',bios:'0.22',ecMajor:0,ecMinor:12}]],
  ['oxp3-wmi-ec',[percent,40,overlayProbe]],
- ['valve-deck-firmware',[percent,40,{kind:'exact-board-firmware',pairs:[pair(10,0xb030),...[0x1010,0x1050,0x1090,0x1100].map(fw=>pair(5,fw))]}]],
+ ['valve-deck-firmware',[percent,40,{kind:'exact-board-firmware',pairs:[{...pair(6,0xb030),boardProduct:'Jupiter',biosVersions:['F7A0119','F7A0120']},pair(10,0xb030),...[0x1010,0x1050,0x1090,0x1100].map(fw=>pair(5,fw))]}]],
  ['gpd-win-mini-2025',[percent,60,{kind:'exact-reviewed-firmware',bios:'2.10',ecMajor:2,ecMinor:7}]],
  ['oxp-superx-dual-ec',[percent,75,overlayProbe]],
  [GPD_ROUTE,[percent,70,probe,GPD_CHOICES]],
@@ -218,6 +218,9 @@ export function buildReviewedBatteryRoutes({repo,policy=readBatteryPolicy({repo}
    identity:{manufacturers:['GPD'],field:'boardProduct',values,deviceClass:board.deviceClass},
    firmwareGate:probe,min:GPD_CHOICES[0],choices:GPD_CHOICES});
  }
+ // Steam Deck Tools issue 170 and PR 171: two tested Jupiter LCD BIOS versions.
+ const deck=rules.find(r=>r.route==='valve-deck-firmware');
+ deck.firmwareGate={...deck.firmwareGate,pairs:[{boardId:6,firmware:0xb030,boardProduct:'Jupiter',biosVersions:['F7A0119','F7A0120']},...deck.firmwareGate.pairs]};
  const routeCount=validateBatteryRouteSemantics(rules,policy.admittedProviderRoutes);
  return {rules,routeCount,research,x2,superx,bytes:Buffer.from(JSON.stringify(rules,null,2)+'\n','utf8')};
 }

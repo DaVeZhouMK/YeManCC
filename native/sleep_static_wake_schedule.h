@@ -9,7 +9,7 @@ inline constexpr bool kernelEntryCancelsDelay(std::uint64_t entry,std::uint64_t 
 }
 // Discovery collection/observation only: admit one read unit every 16 ms.
 // Commit from the actual admission time, never accumulate catch-up credits.
-// One wait covers the remaining gap; recheck cancellation before every read.
+// Check cancellation between bounded waits and before every read.
 // Strict readback, writes and restore do not use this pacer.
 struct CollectionReadPace {
     using U64=std::uint64_t;
@@ -17,7 +17,18 @@ struct CollectionReadPace {
     static constexpr U64 waitSliceMs=gapMs;
     U64 next=0,admitted=0,requestedWaitMs=0;
     U64 discoveryReads=0,discoveryWaitMs=0;
-    void reset(){next=0;admitted=0;requestedWaitMs=0;discoveryReads=0;discoveryWaitMs=0;}
+    // Separate a pair of costly localized descriptions that can otherwise
+    // land in the same one-second CPU peak. Charge only this worker's cycles.
+    static constexpr U64 costlyCycles=60000000, recoveryMs=512;
+    static constexpr unsigned maxRecoveries=2;
+    unsigned recoveries=0;
+    void afterDescription(U64 begin,U64 end) noexcept {
+        if(end<=begin || end-begin<=costlyCycles || recoveries>=maxRecoveries ||
+           next>std::numeric_limits<U64>::max()-recoveryMs)return;
+        next+=recoveryMs;
+        ++recoveries;
+    }
+    void reset(){next=0;recoveries=0;admitted=0;requestedWaitMs=0;discoveryReads=0;discoveryWaitMs=0;}
     void finishDiscovery() noexcept {
         discoveryReads=admitted;
         discoveryWaitMs=requestedWaitMs;

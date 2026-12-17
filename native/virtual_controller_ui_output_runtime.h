@@ -786,6 +786,8 @@ static FocusPlan focusIsolationPlanTick(bool sourceAdmitted) {
         plan.virtualUiHostEpoch = g_inputHostEpoch;
     }
     hostUsable = hostUsable && !inputHostLifecycleBusy() &&
+                 // Stop owns the retiring target's neutral. Never plan a BUS cleanup for its successor.
+                 g_inputHostRequestedPersonaMatchesBound.load(std::memory_order_acquire) &&
                  !g_inputHostFaultHoldsStart.load(std::memory_order_acquire) &&
                  g_inputReady.load(std::memory_order_acquire) && sgVirtualWriterAllowedNow() &&
                  !g_inputHostPowerAdmissionRevoked.load(std::memory_order_acquire);

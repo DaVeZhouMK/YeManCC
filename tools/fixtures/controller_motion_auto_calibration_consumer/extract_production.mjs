@@ -1,6 +1,6 @@
 // Exact production bodies; no broad whole-main or unrelated caller hash gate.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';
-import {extract,functions,structures} from '../legion_motion_consumer/extract_main.mjs';
+import {extract,freeze as freezeBase,verify as verifyBase} from '../legion_motion_consumer/extract_main.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 function region(text,symbol,code,kind='constant'){
  const i=text.indexOf(code);assert(i>=0&&i===text.lastIndexOf(code),'Missing/ambiguous '+symbol);
@@ -8,19 +8,9 @@ function region(text,symbol,code,kind='constant'){
 }
 export function freeze(repo,out){
  const bytes=fs.readFileSync(path.join(repo,'native/main.cpp')),text=bytes.toString('utf8');
- const entries=[...functions.map(s=>extract(text,s)),...structures.map(s=>extract(text,s,'struct'))];
- const constants=[];
- for(const [name,re]of [
-  ['kLegionBackPids',/^static const USHORT kLegionBackPids\[\] = \{[^}]+\};/gm],
-  ['kLegionSPids',/^static const USHORT kLegionSPids\[\] = \{[^}]+\};/gm],
-  ['GP_STATE_FALLBACK_TIMER_ID',/^#define GP_STATE_FALLBACK_TIMER_ID[^\r\n]*/gm],
-  ['kLegionGyroSide',/^static constexpr int kLegionGyroSide = \d+;/gm],
-  ['g_legionMotionEpochStartedAt',/^static std::atomic<(?:std::)?uint64_t> g_legionMotionEpochStartedAt\s*\{0\};/gm]]){
-  const m=[...text.matchAll(re)];assert.equal(m.length,1,name);constants.push(region(text,name,m[0][0]));
- }
- const start=text.indexOf('static std::mutex g_controllerCalibrationMx;');assert(start>=0);
- const declaration=/^static void inputCaptureControllerCalibrationAbort\(\)(?: noexcept)?;/m.exec(text.slice(start));assert(declaration);
- const registry=region(text,'controllerCalibrationRegistry',text.slice(start,start+declaration.index));constants.push(registry);
+ const base=freezeBase(repo,out);
+ assert.equal(base.binding.sourceSha256,sha(bytes),'Main changed during extraction');
+ const {entries,generated}=base;
  const advance=entries.find(e=>e.symbol==='inputCaptureControllerCalibrationAdvance').code;
  const owner=entries.find(e=>e.symbol==='inputCaptureLegionMotion').code;
  const refresh=extract(text,'inputCaptureRefreshRealStickSettings').code;
@@ -41,16 +31,12 @@ export function freeze(repo,out){
   region(text,'controller-steady-acquire-published-preference',steadyLoad,'source-only'),
   region(text,'controller-owner-evidence-acquire-published-preference',ownerLoad,'source-only'),
   region(text,'manual-invalidation-only-after-actual-request-snapshot',invalidation[0],'source-only')];
- const get=name=>constants.find(e=>e.symbol===name).code;
- const generated=registry.code+'\n'+declaration[0]+'\n'+constants.filter(e=>e!==registry).map(e=>e.code).join('\n')+'\n'+entries.filter(e=>e.kind==='function').map(e=>e.code).join('\n\n')+'\n';
- fs.writeFileSync(path.join(out,'main.source.snapshot.cpp'),bytes);
- fs.writeFileSync(path.join(out,'production_types.generated.h'),entries.filter(e=>e.kind==='struct'&&!e.symbol.endsWith('Scope')).map(e=>e.code).join('\n\n')+'\n');
- fs.writeFileSync(path.join(out,'production_scopes.generated.h'),entries.filter(e=>e.symbol.endsWith('Scope')).map(e=>e.code).join('\n\n')+'\n');
- fs.writeFileSync(path.join(out,'production_functions.generated.h'),generated);
- const binding={source:'native/main.cpp',sourceSha256:sha(bytes),sourceBytes:bytes.length,entries:[...entries,...constants].map(({code,...e})=>e),anchors,scope:'Verbatim functions/types/registry required by existing base harness compile; only new named automatic/manual scenarios execute. Whole main/Windows/Serial/UI/Host/reader not executed.'};
- fs.writeFileSync(path.join(out,'SOURCE-BINDINGS.json'),JSON.stringify(binding,null,2)+'\n');return {binding,entries:[...entries,...constants],anchors,generated};
+ const binding={...base.binding,automaticCalibrationAnchors:anchors};
+ fs.writeFileSync(path.join(out,'SOURCE-BINDINGS.json'),JSON.stringify(binding,null,2)+'\n');
+ return {binding,entries,anchors,generated,base};
 }
 export function verify(repo,frozen){
  const b=fs.readFileSync(path.join(repo,'native/main.cpp')),t=b.toString('utf8');
- return {methodsStable:frozen.entries.filter(e=>e.kind!=='constant').every(e=>extract(t,e.symbol,e.kind).sha256===e.sha256),constantsStable:frozen.entries.filter(e=>e.kind==='constant').every(e=>t.includes(e.code)),anchorsStable:frozen.anchors.every(e=>t.includes(e.code)),wholeMainDrifted:sha(b)!==frozen.binding.sourceSha256,currentMainSha256:sha(b)};
+ const checked=verifyBase(repo,frozen.base);
+ return {methodsStable:checked.selectedMethodsStable&&frozen.entries.filter(e=>e.kind!=='constant').every(e=>extract(t,e.symbol,e.kind).sha256===e.sha256),constantsStable:frozen.entries.filter(e=>e.kind==='constant').every(e=>t.includes(e.code)),anchorsStable:checked.anchorsStable&&frozen.anchors.every(e=>t.includes(e.code)),wholeMainDrifted:sha(b)!==frozen.binding.sourceSha256,currentMainSha256:sha(b)};
 }

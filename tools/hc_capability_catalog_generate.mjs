@@ -1,3 +1,4 @@
+import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {buildArtifactManifest,MANIFEST_FILE} from './hc_capability_catalog_integrity.mjs';
 import {buildControllerConfigurationArtifacts} from './lib/hc_controller_configuration_catalog.mjs';
 import {buildControllerFeedbackArtifacts} from './lib/hc_controller_feedback_catalog.mjs';
@@ -10,7 +11,7 @@ import {buildMotionArtifacts} from './lib/hc_motion_catalog.mjs';
 import {buildBatteryArtifacts} from './lib/hc_battery_catalog.mjs';
 import {buildLightingArtifacts} from './lib/hc_lighting_catalog.mjs';
 import fs from 'node:fs';
-import os from 'node:os';
+
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
@@ -21,7 +22,9 @@ const json=f=>JSON.parse(fs.readFileSync(f,'utf8').replace(/^\uFEFF/,''));
 const args=process.argv.slice(2);let check=false,out=null,generatedRoot=repo,lightingOnly=false,performanceOnly=false;
 for(let i=0;i<args.length;i++){if(args[i]==='--performance-only')performanceOnly=true;else if(args[i]==='--lighting-only')lightingOnly=true;else if(args[i]==='--check')check=true;else if(args[i]==='--out'&&args[i+1])out=path.resolve(args[++i]);else if(args[i]==='--generated-root'&&args[i+1])generatedRoot=path.resolve(args[++i]);else throw Error('Usage: [--check] [--lighting-only|--performance-only] [--out scratch-directory] [--generated-root output-root]');}
 if(lightingOnly&&performanceOnly)throw Error('SCOPED_GENERATION_MODES_CONFLICT');
-const scratch=out??fs.mkdtempSync(path.join(os.tmpdir(),'ymcc-hc-catalog-'));fs.mkdirSync(scratch,{recursive:true});
+const workspace=path.resolve(repo,'../../..');
+await withCalibrationRun(workspace,!out,async ephemeral=>{
+const scratch=out??ephemeral;fs.mkdirSync(scratch,{recursive:true});
 const baseDir=path.join(repo,'deps/handheldcompanion-runtime'),base=json(path.join(baseDir,'HC-BASELINE.json'));
 const sourceIndex=fs.readFileSync(path.join(baseDir,base.sourceFilesIndex));
 if(sha(sourceIndex)!==base.sourceFilesIndexSha256.toLowerCase())throw Error('FROZEN_SOURCE_INDEX_CHANGED');
@@ -36,8 +39,9 @@ const hcPath=path.join(runtimeRoot,'HandheldCompanion.dll'),hcHash=sha(fs.readFi
 if(hcHash!==manifest.files.find(f=>f.path==='HandheldCompanion.dll')?.sha256.toLowerCase())throw Error('UPSTREAM_HC_BINARY_CHANGED');
 const targets=path.join(scratch,'exclude-original-build.targets');
 fs.writeFileSync(targets,'<Project><Target Name="ExcludeOriginalWorkspaceOutputs" BeforeTargets="CoreCompile"><ItemGroup><Compile Remove="$(MSBuildProjectDirectory)/bin/**/*.cs"/><Compile Remove="$(MSBuildProjectDirectory)/obj/**/*.cs"/></ItemGroup></Target></Project>');
-const dotnet=process.env.DOTNET_ROOT?path.resolve(process.env.DOTNET_ROOT,process.platform==='win32'?'dotnet.exe':'dotnet'):'dotnet';
-function run(argv){const r=spawnSync(dotnet,argv,{cwd:repo,encoding:'utf8',windowsHide:true,timeout:120000,maxBuffer:4*1024*1024});if(r.status!==0)throw Error('CATALOG_EXTRACTOR_FAILED: '+(r.stdout??'')+(r.stderr??'')+(r.error??''));return r.stdout;}
+const dotnetRoot=ephemeral?path.join(workspace,'Environment/Toolchains/dotnet-sdk/10.0.400'):process.env.DOTNET_ROOT;
+const dotnet=dotnetRoot?path.resolve(dotnetRoot,process.platform==='win32'?'dotnet.exe':'dotnet'):'dotnet';
+function run(argv){const r=spawnSync(dotnet,argv,{cwd:repo,env:ephemeral?{...process.env,DOTNET_ROOT:dotnetRoot,DOTNET_CLI_TELEMETRY_OPTOUT:'1',DOTNET_CLI_USE_MSBUILD_SERVER:'0',UseSharedCompilation:'false',MSBUILDDISABLENODEREUSE:'1',DOTNET_GENERATE_ASPNET_CERTIFICATE:'false'}:process.env,encoding:'utf8',windowsHide:true,timeout:120000,maxBuffer:4*1024*1024});if(r.status!==0)throw Error('CATALOG_EXTRACTOR_FAILED: '+(r.stdout??'')+(r.stderr??'')+(r.error??''));return r.stdout;}
 run(['build','tools/PcCapabilityAudit/PcCapabilityAudit.csproj','--artifacts-path',path.join(scratch,'build'),'-p:CustomAfterMicrosoftCommonTargets='+targets,'--nologo','-v:q']);
 const dll=path.join(scratch,'build/bin/PcCapabilityAudit/debug/PcCapabilityAudit.dll'),inventoryPath=path.join(scratch,'inventory.json');
 run([dll,path.join(baseDir,'source/Devices'),inventoryPath,hcPath]);
@@ -98,7 +102,7 @@ if(performanceOnly){
  const proof=buildArtifactManifest({[file]:text});proof.scope='performance-metadata-only';
  fs.writeFileSync(path.join(scratch,MANIFEST_FILE),JSON.stringify(proof,null,2)+'\n');
  console.log(JSON.stringify({status:check?'CURRENT_PERFORMANCE_METADATA':'GENERATED_PERFORMANCE_METADATA',frozenRootClasses:catalog.devices.length,pinnedUpstreamClasses:102,runtimeConsumersAdded:0,tdpDomainRebuilt:false,hardwareIo:false,assemblyLoaded:false}));
- process.exit(0);
+ return;
 }
 const lighting=buildLightingArtifacts({repo,catalog,policy:json(path.join(repo,'capabilities/hc-lighting-policy.json')),main:mainBefore});
 // Scoped generation still authenticates/extracts the original frozen inventory.
@@ -146,7 +150,7 @@ if(lightingOnly){
  const proof=buildArtifactManifest(selected);proof.scope='lighting-only';
  fs.writeFileSync(path.join(scratch,MANIFEST_FILE),JSON.stringify(proof,null,2)+'\n');
  console.log(JSON.stringify({status:check?'CURRENT_LIGHTING':'GENERATED_LIGHTING',scope:'lighting-only',frozenRootClasses:catalog.devices.length,frozenLightingRows:lighting.metadata.rows.length,reviewedExtensions:lighting.metadata.extensionRows.length,hardwareIo:false,assemblyLoaded:false}));
- process.exit(0);
+ return;
 }
 const battery=buildBatteryArtifacts({repo,catalog});
 const motion=buildMotionArtifacts({repo,catalog});
@@ -162,3 +166,5 @@ if(!check&&generatedRoot===repo&&fs.readFileSync(mainPath,'utf8')!==mainBefore)t
 for(const [file,text] of Object.entries(artifacts)){const p=path.join(generatedRoot,file);if(check){if(!fs.existsSync(p)||fs.readFileSync(p,'utf8')!==text)throw Error('STALE_HC_CAPABILITY_CATALOG: '+file);}else {fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,text);}}
 fs.writeFileSync(path.join(scratch,MANIFEST_FILE),JSON.stringify(buildArtifactManifest(artifacts),null,2)+'\n');
 console.log(JSON.stringify({status:check?'CURRENT':'GENERATED',...catalog.scope,runtimeOnlyTypes:extras.map(t=>t.fullName),hardwareIo:false,assemblyLoaded:false}));
+
+});

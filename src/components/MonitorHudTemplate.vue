@@ -217,6 +217,8 @@ function reconnectBarFit() {
   observer?.disconnect(); observer = null;
   if (frame !== null) frameWindow?.cancelAnimationFrame(frame); frame = null; frameWindow = null;
   barWidth.value = null; parent = board.value?.parentElement ?? null;
+  // Pack against the viewport, not the shrink-wrapped measurement box.
+  if (parent?.hasAttribute('data-hud-footprint')) parent = parent.parentElement;
   if (disposed || (!horizontal.value && !fitSingleRow.value) || summary.value || !board.value || !parent) return;
   const win = board.value.ownerDocument.defaultView;
   if (fitSingleRow.value) {
@@ -350,7 +352,12 @@ onUnmounted(()=>{duetEnded=true;duetObserver?.disconnect();if(duetFrame!==null)d
 // Reserve the last genuine frame section footprint while its dependent values
 // disappear. A lost producer cannot collapse A's frame section or repack the HUD.
 const fpsShell=shallowRef({width:0,height:0});
-const fpsShellStyle=computed(()=>props.fields.fps&&fpsShell.value.width>0?{minWidth:fpsShell.value.width+'px',minHeight:fpsShell.value.height+'px'}:undefined);
+// The single row shares a text baseline. Reapplying the group's full measured
+// height below that baseline adds descent when the LOW reading disappears.
+const fpsShellStyle=computed(()=>props.fields.fps&&fpsShell.value.width>0?{
+  minWidth:fpsShell.value.width+'px',
+  minHeight:singleRow.value?undefined:fpsShell.value.height+'px',
+}:undefined);
 let fpsShellObserver:ResizeObserver|null=null;
 function connectFpsShell(){
   fpsShellObserver?.disconnect();fpsShellObserver=null;

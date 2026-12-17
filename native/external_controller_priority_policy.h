@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <atomic>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -9,6 +10,8 @@ struct DesktopMouseLoan {
     std::string root, location;
     std::wstring route;
     std::uint64_t power=0, suspend=0;
+    bool externalOnly=false; // no builtin hide owned; native mouse must establish its own isolation
+    mutable std::atomic<bool> revoked{false}; // one-way even if a successor uses the same route
 };
 struct Candidate {
     std::string root, location;

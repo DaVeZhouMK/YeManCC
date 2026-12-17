@@ -123,6 +123,22 @@ struct CarrierTestAccess {
             verify(true,true,false);
         }else expect(false,"locked panel HWND for wheel hold");
         apply(true,false);verify(true,false,true);
+        carrier.config.notify=[](const std::string&,const Json&){};
+        for(bool crosshair:{false,true})for(bool bar:{false,true}){
+            s->width=bar?(screen.right-screen.left)*7/8:208;s->height=bar?34:97;
+            apply(crosshair,false);
+            auto h=s->inputWindow;
+            const auto work=s->placementArea;
+            SendMessageW(h,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(12,12));
+            for(int i=0;i<512&&(s->panel.right<work.right-5||s->panel.bottom<work.bottom-5);++i){
+                int dx=std::min(16L,work.right-s->panel.right-5),dy=std::min(16L,work.bottom-s->panel.bottom-5);
+                SendMessageW(h,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(12+dx,12+dy));
+            }
+            SendMessageW(h,WM_LBUTTONUP,0,MAKELPARAM(17,17));
+            RECT actual{};
+            expect(GetWindowRect(h,&actual)&&EqualRect(&actual,&s->panel)&&actual.right==work.right&&actual.bottom==work.bottom,
+                   "release reaches bottom right with matching input and rendered panel");
+        }
         carrier.shutdown();
         return passed;
     }

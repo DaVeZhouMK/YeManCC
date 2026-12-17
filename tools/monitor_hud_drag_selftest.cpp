@@ -14,6 +14,21 @@ check("missing publication cannot authorize a gesture",!sameGesturePowerPublicat
 laterPower=originalPower;laterPower["powerPublicationRevision"]=7.0;
 check("malformed publication does not compare equal",!sameGesturePowerPublication(originalPower,laterPower));
 for(bool touch:{false,true}){
+ for(int width:{720,800,1080,1280,1920,2560}){
+   const int height=width<1280?1280:672,left=-width,top=36,w=width*7/8,h=97;
+   Gesture edge;
+   edge.begin(7,touch,left+31,top+14,left,top,1);
+   edge.move(7,left+51,top+34,left,top,width-w,height-h,w,h);
+   auto up=edge.release(7,left+width-w+31,top+height-h+14,80,false,500,left,top,width,height,w,h);
+   check("last UP reaches both edges",up.commit&&placedAxis(edge.position.x,width,w)==width-w&&placedAxis(edge.position.y,height,h)==height-h);
+   check("edge follows rotation and smaller template",placedAxis(edge.position.x,height,208)==height-208&&placedAxis(edge.position.y,width,48)==width-48);
+   edge.adopt(edge.position);
+   edge.begin(8,touch,left+width-w+31,top+height-h+14,left+width-w,top+height-h,90);
+   edge.move(8,left+width-w+21,top+height-h+4,left,top,width-w,height-h,w,h);
+   check("reverse drag leaves edge immediately",placedAxis(edge.position.x,width,w)==width-w-10&&placedAxis(edge.position.y,height,h)==height-h-10);
+   edge.release(8,left,top,130,true,500,left,top,width,height,w,h);
+   check("cancel restores both edges",edge.position.x==1&&edge.position.y==1);
+ }
  Gesture g;check("mouse/touch are draggable by default",!g.position.locked&&g.begin(1,touch,25,30,12,12,100));
  check("jitter does not move",!g.move(1,28,33,0,0,500,300).moved&&!g.dragging());
  auto move=g.move(1,125,130,0,0,500,300);check("drag retains offset",move.started&&move.moved&&std::abs(g.position.x-.224)<.0001&&std::abs(g.position.y-112./300)<.0001);

@@ -8,7 +8,8 @@ import MonitorCrosshair from '../components/MonitorCrosshair.vue';
 import { hudPlacement } from './monitorHudProtocol';
 import { validHudViewport, type HudViewport } from './monitorHudViewport';
 import { boundedHudData, hudFromUniformSnapshot, normalizeHudDisplayPreferences, sameHudAppearance, sameHudLayoutAppearance, sameHudDisplayInput, sameHudData, type HudData, type HudDisplayPreferences } from './monitorHudModel';
-export function mountMonitorHud(container:HTMLElement, options:{preferences:HudDisplayPreferences;data?:HudData;viewport?:HudViewport;onSize?:(width:number,height:number)=>void;onError?:(error:unknown)=>void}) {
+export type HudUpdateOutcome='reused'|'updated'|'measuring';
+export function mountMonitorHud(container:HTMLElement, options:{preferences:HudDisplayPreferences;data?:HudData;viewport?:HudViewport;onSize?:(width:number,height:number,fitScale:number)=>void;onError?:(error:unknown)=>void}) {
   const initialPreferences=normalizeHudDisplayPreferences(options.preferences);
   const initialData=boundedHudData(options.data??hudFromUniformSnapshot(null,Date.now(),null,initialPreferences.ymcc.fields.clock === true));
   const preferences=shallowRef(initialPreferences),data=shallowRef(ageHudData(initialData,Date.now()));
@@ -21,16 +22,56 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
   container.style.setProperty('font-family',"'Segoe UI','Microsoft YaHei UI',sans-serif");
   const measure=()=>{
     const el=container.querySelector<HTMLElement>('[data-monitor-hud]');if(!el||disposed)return;
-    if(observer&&observed!==el){if(observed)observer.unobserve(observed);observed=el;observer.observe(el);}
+    // A zoomed element can report pre-zoom coordinates on older WebViews.
+    // Its unzoomed shrink-wrap parent occupies the actual painted footprint.
+    const box=el.parentElement!;
+    if(observer&&observed!==box){if(observed)observer.unobserve(observed);observed=box;observer.observe(box);}
     if(preferences.value.ymcc.layout==='cinema'&&!el.style.width)return;
-    const rect=el.getBoundingClientRect(),width=Math.ceil(rect.width),height=Math.ceil(rect.height);
+    // Never publish an oversized intermediate layout while the template packs.
+    // Transform only the panel. The crosshair and saved zoom remain unchanged.
+    const area=viewport.value?.workArea??viewport.value;
+    const single=preferences.value.ymcc.layout==='singleRow';
+    // Let complete groups flow to the next line only when a single row
+    // would require a tiny text scale. Min-content protects the widest group.
+    const wrap=area&&single?Math.floor(area.width*7/8/0.5)+'px':'';
+    if(el.style.maxWidth!==wrap){
+      el.style.maxWidth=wrap;
+      el.style.minWidth=wrap?'min-content':'';
+      el.style.flexWrap=wrap?'wrap':'';
+      el.style.rowGap=wrap?'.5em':'';
+    }
+    let rect=box.getBoundingClientRect();
+    if(area&&rect.width>0&&rect.height>0){
+      const previous=Number(box.dataset.fitScale)||1;
+      const w=rect.width/previous,h=rect.height/previous;
+      // Native drag travel is work area minus panel size. Give the wide
+      // single row extra travel without shrinking ordinary layouts unnecessarily.
+      // This is a ceiling only: never stretch a smaller panel to fill it.
+      // Allow one physical pixel for Chromium's fractional CSS rounding.
+      const share=single?7/8:0.95;
+      // Retry may shrink the panel, never the native placement coordinate space.
+      const reserve=viewport.value?.fitRetry===true?8:0;
+      const panelLimit=(axis:number)=>Math.max(1,Math.floor((axis-reserve)*share)-1);
+      const fit=Math.min(1,panelLimit(area.width)/w,panelLimit(area.height)/h);
+      if(Math.abs(fit-previous)>0.000001){
+        box.style.transformOrigin='top left';
+        box.style.transform=fit<1?`scale(${fit})`:'';
+        box.dataset.fitScale=String(fit);
+        rect=box.getBoundingClientRect();
+      }
+    }
+    const width=Math.ceil(rect.width),height=Math.ceil(rect.height);
     if(boardSize.value.width!==width||boardSize.value.height!==height)boardSize.value={width,height};
-    try{options.onSize?.(width,height);}catch(error){if(options.onError)options.onError(error);else throw error;}
+    try{options.onSize?.(width,height,Number(box.dataset.fitScale)||1);}catch(error){if(options.onError)options.onError(error);else throw error;}
   };
   const app=createApp({setup:()=>()=>{
     const appearance=preferences.value.ymcc;
-    const panel=()=>h(MonitorHudTemplate,{appearance,fields:appearance.fields,data:data.value,fitSingleRow:true,onLayout:measure});
     const v=viewport.value;
+    // With a viewport the renderer owns fitting. Do not also zoom to the
+    // parent width, which can be the previous HWND size during rotation.
+    const panel=()=>h('div',{'data-hud-footprint':'',style:{display:'flex',width:'max-content'}},[
+      h(MonitorHudTemplate,{appearance,fields:appearance.fields,data:data.value,fitSingleRow:!v,onLayout:measure})
+    ]);
     // Keep the panel at the same depth so toggling the crosshair preserves
     // the FPS gate and measurements. The inner block supplies the fit width.
     if(!v||!appearance.crosshair||appearance.crosshair==='none')return h('div',[h('div',[panel()])]);
@@ -50,8 +91,9 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
   ageLease.accept(initialData);
   void nextTick(measure);
   return {
-    update(next:HudDisplayPreferences,value:HudData){
-      if(disposed)return;
+    update(next:HudDisplayPreferences,value:HudData):HudUpdateOutcome{
+      if(disposed)return 'updated';
+      let geometryChanged=false;
       // Packets are independently admitted at the client boundary. Repeated
       // display inputs need no second reconstruction of the saved preset banks.
       const previous=preferences.value;
@@ -62,20 +104,22 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
         // Color, tint and absolute raster opacity cannot change panel geometry.
         // Keep explicit measurement for composition/FPS/hide switches as well
         // as viewport/ResizeObserver events; no observer is re-created here.
-        const geometryChanged=!sameHudLayoutAppearance(before,after) ||
+        geometryChanged=!sameHudLayoutAppearance(before,after) ||
           before.hideUnavailable!==after.hideUnavailable || (before.fpsEmphasis!==false)!==(after.fpsEmphasis!==false);
         preferences.value=appearance;if(geometryChanged)void nextTick(measure);
       }
       ageLease.accept(sample);
+      return appearance===previous?'reused':geometryChanged?'measuring':'updated';
     },
     setPlacement(p:HudDragPlacement){
       if(disposed)return;preferences.value={...preferences.value,ymcc:{...preferences.value.ymcc,dragX:p.dragX,dragY:p.dragY,...p}};
     },
-    setViewport(next:HudViewport){
-      if(disposed||!validHudViewport(next))return;
+    setViewport(next:HudViewport):boolean{
+      if(disposed||!validHudViewport(next))return false;
       const old=viewport.value,a=old?.workArea,b=next.workArea;
-      if(old?.width===next.width&&old?.height===next.height&&a?.left===b?.left&&a?.top===b?.top&&a?.width===b?.width&&a?.height===b?.height)return;
+      if(old?.fitRetry===next.fitRetry&&old?.width===next.width&&old?.height===next.height&&a?.left===b?.left&&a?.top===b?.top&&a?.width===b?.width&&a?.height===b?.height)return false;
       viewport.value={...next,...(b?{workArea:{...b}}:{})};void nextTick(measure);
+      return true;
     },
     measure,
     dispose(){if(disposed)return;disposed=true;ageLease.dispose();observer?.disconnect();observer=null;app.unmount();style?.remove();},

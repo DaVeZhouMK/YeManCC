@@ -1,8 +1,12 @@
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$OutputDirectory)
+param([string]$OutputDirectory)
+if (!$PSBoundParameters.ContainsKey('OutputDirectory')) {
+ & "$PSScriptRoot/steamdeck_pad_fixture_memory.ps1" -Suite submission
+ return
+}
 $ErrorActionPreference='Stop';$root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'));$OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
-if(Test-Path -LiteralPath $OutputDirectory){throw 'Fresh directory required'}
-[IO.Directory]::CreateDirectory($OutputDirectory)|Out-Null
+. "$PSScriptRoot/steamdeck_pad_fixture_storage.ps1"
+Invoke-SteamDeckFixtureEvidence $OutputDirectory {
 $r=[ordered]@{ok=$false;startedAtUtc=[DateTime]::UtcNow.ToString('o');sources=@();actualSdkOrDeviceCalls=0;fieldFlickerVerified=$false}
 try{
  foreach($rel in @('InputHost/SteamDeckPadSubmissionEvidence.cs','tools/steamdeck_pad_submission_selftest.cs')){$p=Join-Path $root $rel;$d=Join-Path $OutputDirectory ([IO.Path]::GetFileName($rel));$h=(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash;Copy-Item -LiteralPath $p -Destination $d;$r.sources+=@{path=$p;frozen=$d;sha256=$h}}
@@ -14,3 +18,4 @@ try{
  $r.sourcesUnchanged=$true;$r.ok=$true
 }catch{$r.error=$_.Exception.Message;throw}finally{$r.finishedAtUtc=[DateTime]::UtcNow.ToString('o');$r|ConvertTo-Json -Depth 5|Set-Content -LiteralPath ($OutputDirectory+'/receipt.json') -Encoding utf8}
 $r|ConvertTo-Json -Depth 4
+}

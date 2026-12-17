@@ -196,11 +196,14 @@ namespace FakeSdk
  {
   // Mirror only the current observer's read-only cache contract. No SDK is loaded.
   private readonly struct QueuedFrame { }
+  // The USB/IP observer reads the fake device's private fields through reflection.
+#pragma warning disable CS0414
   private int _vhciPort=1;
   private readonly object _hidLock=new();private readonly Dictionary<byte,Queue<uint>> _pendingInterruptIn=new();private readonly Queue<QueuedFrame> _frameQueue=new();
   private readonly HIDMaestro.Internal.HidReportBuilder _builder=new();private readonly bool _inputReportIds=true;
   private readonly byte[][] _inputReports;private readonly int[] _inputReportLength;private readonly int[] _inputSlot;
   private readonly byte _primaryInEndpoint=131;private volatile bool _stop;private Connection _connection;private readonly Thread _inputThread=new(()=>{});
+#pragma warning restore CS0414
   internal object Lock=>_hidLock;
   internal byte[] Report{get=>_inputReports[0];set{_inputReports[0]=value;_inputReportLength[0]=value.Length;}}
   internal Device(byte[] report){_inputReports=new[]{report};_inputReportLength=new[]{report.Length};_inputSlot=Enumerable.Repeat(-1,256).ToArray();_inputSlot[1]=0;_connection=new(this);_stop=false;}

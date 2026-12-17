@@ -16,7 +16,7 @@ export async function retainedSessionRepairTests(root,out,options={}){
  }
  const budgetWireSegments=[];
  fs.mkdirSync(out,{recursive:true});const require=createRequire(path.join(root,'package.json')),{transformSync}=require('esbuild'),sha=b=>crypto.createHash('sha256').update(b).digest('hex');
- const rels=['tools/fixtures/steam_session_observer_publication.mjs',...HOST_ENVIRONMENT_SOURCE_INPUTS,'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/index.mjs','tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json','native/decky_sidebar_manual_repair.h','native/decky_sidebar_automatic_repair.h','native/steam_ui_epoch.h','native/decky_update_recovery.h','native/steam_session_observer.h','native/steam_window_event_budget.h','src/bridge/deckySidebar.ts','tools/decky_retained_session_repair_selftest.mjs','tools/ymcc_sim/global/decky-update-recovery/field-record-retained-session-rogx-20261023.json'];rels.push('tools/decky_sidebar_broker_selftest.cpp');if(nativeVariant)rels.push('tools/fixtures/decky_recovery_budget_wire.h','tools/fixtures/decky_recovery_budget_cases.h','tools/fixtures/decky_recovery_budget_source.mjs');const pins=Object.fromEntries(rels.map(p=>[p,sha(fs.readFileSync(path.join(root,p)))]));
+ const rels=['tools/fixtures/steam_session_observer_publication.mjs',...HOST_ENVIRONMENT_SOURCE_INPUTS,'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/index.mjs','tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json','native/decky_sidebar_manual_repair.h','native/decky_sidebar_automatic_repair.h','native/steam_ui_epoch.h','native/decky_update_recovery.h','native/steam_session_observer.h','native/steam_window_event_budget.h','src/bridge/deckySidebar.ts','src/bridge/powerLifecycleState.ts','tools/decky_retained_session_repair_selftest.mjs','tools/ymcc_sim/global/decky-update-recovery/field-record-retained-session-rogx-20261023.json'];rels.push('tools/decky_sidebar_broker_selftest.cpp');if(nativeVariant)rels.push('tools/fixtures/decky_recovery_budget_wire.h','tools/fixtures/decky_recovery_budget_cases.h','tools/fixtures/decky_recovery_budget_source.mjs');const pins=Object.fromEntries(rels.map(p=>[p,sha(fs.readFileSync(path.join(root,p)))]));
  const nativeSeen=new Set(rels);function addHeader(rel){if(nativeSeen.has(rel))return;nativeSeen.add(rel);rels.push(rel);for(const match of fs.readFileSync(path.join(root,rel),'utf8').matchAll(/#include\s+"([^"]+)"/g)){const next=path.posix.normalize(path.posix.join(path.posix.dirname(rel),match[1]));if(next.startsWith('native/')&&fs.existsSync(path.join(root,next)))addHeader(next);}}
  for(const p of ['native/decky_binding_worker_entry.h','native/decky_context_cleanup_worker.h','native/settings_baseline.h','native/steam_ui_mode_observer.h','native/decky_sidebar_diagnostics.h','native/decky_sidebar_broker.h','native/decky_sidebar_runtime.h','native/steam_cssloader_guard.h'])addHeader(p);
  for(const p of [...rels].filter(p=>p.startsWith('native/'))){for(const match of fs.readFileSync(path.join(root,p),'utf8').matchAll(/#include\s+"([^"]+)"/g)){const next=path.posix.normalize(path.posix.join(path.posix.dirname(p),match[1]));if(next.startsWith('native/')&&fs.existsSync(path.join(root,next)))addHeader(next);}}
@@ -1789,7 +1789,20 @@ ${exitLeaf}
    if(n==1)bad["deckyContextCleanup"]=nullptr;if(n==2)bad["extensions"]["deckySidebar"]["enabled"]=false;
    if(n==3)bad["deckyContextCleanup"]=managed::record(session,"managed-writer","502:10002",build,"v3.3.0","reserved");
    if(n==4)bad["deckyContextCleanup"]=managed::record(session,"before-writer","503:10003",build,"v3.3.0","reserved");
-   resetFiles(bad);result=deckySidebarManagedLifecycleRecord(request,[]{return true;});need(!result.value("ok",true)&&!fixtureWrites,"legacy/unknown/OFF/same-document/foreign-host history was changed");}
+   resetFiles(bad);result=deckySidebarManagedLifecycleRecord(request,[]{return true;});need(!result.value("ok",true)&&!fixtureWrites,"legacy/unknown/OFF/same-document/foreign-host history was changed");
+   if(n==0||n>=3){
+    const auto cause=n==0?"history-invalid":n==3?"document-unchanged":"reservation-other-host";
+    need(result.value("managedConfirmFailure",std::string{})==cause,"managed ready refusal lost its cause");
+    const auto logged=ymcc::deckydiag::record("managed-lifecycle",result);
+    need(logged.value("managedConfirmFailure",std::string{})==cause&&!logged.contains("ledger"),"private lifecycle refusal log lost fixed cause");
+    result.erase("managedConfirmFailure");
+    need(result==Json{{"ok",false},{"mutated",false},{"reason","decky-managed-completion-unconfirmed"}},"managed business refusal changed");
+   }else need(!result.contains("managedConfirmFailure"),"unexpected confirmation diagnostic on OFF or unknown history");
+  }
+  for(const auto& bad:std::vector<Json>{nullptr,true,9,"501:10001","reservation-other-host extra","ledger-invalid"}){
+    const auto logged=ymcc::deckydiag::record("managed-lifecycle",Json{{"managedConfirmFailure",bad},{"reason","decky-managed-completion-unconfirmed"}});
+    need(!logged.contains("managedConfirmFailure"),"unexpected managed confirmation detail");
+  }
   auto pending=original;pending["deckyContextCleanup"]=managed::record(session,"before-writer","502:10002",build,"v3.3.0","reserved");
   resetFiles(pending);fixtureFailWrite=2;result=deckySidebarManagedLifecycleRecord(request,[]{return true;});
   const auto left=ymSettingsReadUnlocked().at("deckyContextCleanup"),right=ymcc::settingsBaseline::parseDocument(ymSettingsReadRaw(YM_SETTINGS_BACKUP_FILE)).at("deckyContextCleanup");
@@ -2571,7 +2584,15 @@ ${exitLeaf}
  const nativeCollectorTimeoutMs=15000;
  const nativeStartedAtUtc=new Date().toISOString(),nativeStart=performance.now();const nativeRun=spawnSync(exe,[path.join(out,'native.json'),...(selectedCases??[])],{encoding:'utf8',windowsHide:true,timeout:nativeCollectorTimeoutMs});const nativeElapsedMs=performance.now()-nativeStart,nativeEndedAtUtc=new Date().toISOString();fs.writeFileSync(path.join(out,'native.log'),(nativeRun.stdout||'')+(nativeRun.stderr||''));fs.writeFileSync(path.join(out,'native-process.json'),JSON.stringify({executable:exe,sha256:sha(fs.readFileSync(exe)),args:[path.join(out,'native.json'),...(selectedCases??[])],startedAtUtc:nativeStartedAtUtc,endedAtUtc:nativeEndedAtUtc,elapsedMs:nativeElapsedMs,pid:nativeRun.pid??null,exitCode:nativeRun.status,signal:nativeRun.signal,error:nativeRun.error?.message??null,timeoutMs:nativeCollectorTimeoutMs,previousCollectorCapMs:10000,budgetScope:'whole-native-suite-process'},null,2)+'\n');assert.equal(nativeRun.status,0,'Actual native manual recovery regression failed');
  const ui=[];if(selectedCases===null){
- const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,require:name=>{assert.equal(name,'./ipc');return {invoke(){throw Error('Unexpected real IPC')},on(){throw Error('Unexpected listener')}}}});const api=module.exports;
+ const ipc={invoke(){throw Error('Unexpected real IPC')},on(){throw Error('Unexpected listener')}};
+ const loadBridge=(file,imports)=>{
+  const module={exports:{}};
+  const code=transformSync(fs.readFileSync(path.join(root,'src/bridge',file),'utf8'),{loader:'ts',format:'cjs'}).code;
+  vm.runInNewContext(code,{module,exports:module.exports,require:name=>{assert(Object.hasOwn(imports,name),name);return imports[name];}});
+  return module.exports;
+ };
+ const power=loadBridge('powerLifecycleState.ts',{'./ipc':ipc});
+ const api=loadBridge('deckySidebar.ts',{'./ipc':ipc,'./powerLifecycleState':power});
  const field=JSON.parse(fs.readFileSync(path.join(root,'tools/ymcc_sim/global/decky-update-recovery/field-record-retained-session-rogx-20261023.json'),'utf8'));assert.equal(field.id,'decky-retained-session-repair-rogx-20261023');const state=field.observed.runtime;assert.equal(api.deckySidebarCanRepair(state),true);ui.push('exact field failure preserves enabled manual repair');assert.match(api.deckyConnectionSummary(state).detail,/手动修复.*验证/);assert(!api.deckyConnectionSummary(state).label.includes('已连接'));ui.push('failure explains fresh validation and cannot claim connected');
  for(const bad of [{enabled:false},{pid:6},{steamKnown:false},{steamRunning:false},{phase:'failed'},{reason:'resource-hash-mismatch'}])assert.equal(api.deckySidebarCanRepair({...state,...bad}),false);ui.push('OFF foreign failure ownership and unknown Steam retain rejection');
  const backend=api.deckyConnectionSummary({...state,phase:'frontend-attached',reason:'retained-frontend-connected',recovery:{phase:'manual-required',attempted:false,reason:'steam-ui-refresh-requires-user'}});assert.match(backend.detail,/后台未连接/);ui.push('missing backend asks for manual repair instead of claiming started');

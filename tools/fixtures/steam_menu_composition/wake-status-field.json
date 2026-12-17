@@ -1,0 +1,65 @@
+{
+  "archiveSha256": "7c47fc72640e37681f0befad7bcbcd0381635aac14df610f36a6e2b3cfec3297",
+  "stream": "native-lifecycle.log",
+  "writerPid": 9320,
+  "writerCreated": "134416239631735989",
+  "profiles": [
+    {
+      "powerGeneration": 9364,
+      "source": "shortcut-frontend-button",
+      "lines": [
+        1353,
+        1358,
+        1362,
+        1366,
+        1370,
+        1374,
+        1378,
+        1382,
+        1386
+      ],
+      "held": {
+        "appid": 3601847924,
+        "browserId": 3342349,
+        "gameCreated": "134416255007346098",
+        "gamePid": 5248,
+        "gameid64": "15469819038779047936",
+        "hostCreated": "134416255179068410",
+        "hostPid": 9484,
+        "registeredAppid": 3601847924,
+        "registeredGameid64": "15469819038779047936",
+        "steamCreated": "134416239739345596",
+        "steamPid": 12356
+      }
+    },
+    {
+      "powerGeneration": 9367,
+      "source": "screen-standalone-special",
+      "lines": [
+        2216,
+        2218,
+        2232,
+        2234,
+        2236,
+        2244,
+        2246,
+        2419,
+        2427
+      ],
+      "held": {
+        "appid": 2864294937,
+        "browserId": 4128779,
+        "gameCreated": "134416262677312487",
+        "gamePid": 14032,
+        "gameid64": "12302053080546934784",
+        "hostCreated": "134416262712491244",
+        "hostPid": 3948,
+        "registeredAppid": 2864294937,
+        "registeredGameid64": "12302053080546934784",
+        "steamCreated": "134416239739345596",
+        "steamPid": 12356
+      }
+    }
+  ],
+  "limitations": "No evidence of active receiver, empty list, composition owner or ready plugin. These are varied in the fixture."
+}

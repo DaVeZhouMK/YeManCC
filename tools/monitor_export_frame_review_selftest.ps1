@@ -1,7 +1,10 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+Invoke-YmccWorkspaceFixture -Prefix 'monitor-frame-review' -ToolsDirectory $PSScriptRoot -Action {
+param($reviewScratch)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 function Test-WindowBoundary([string]$name, [long]$sample, [long]$shown, $observed, $expected) {
-    $archive = Join-Path ([IO.Path]::GetTempPath()) ("ymcc-window-" + [guid]::NewGuid().ToString('N') + ".zip")
+    $archive = Join-Path $reviewScratch ("ymcc-window-" + [guid]::NewGuid().ToString('N') + ".zip")
     $start = 1700000000000L
     $owner = @{writerPid=123;writerProcessCreation100ns='134416114147236690'}
     $summary = @{snapshot=@{session=1;generation=2;relayEpoch=1;seq=7;collectedAt=$start+$sample;fpsPresent=$false}}
@@ -57,7 +60,7 @@ function Test-SelectedRows([string]$mode) {
         'monitor-export-state.json'=(@{snapshot=$sample}|ConvertTo-Json -Compress)
         'monitor-detail.log'=(($lines|ForEach-Object {$_|ConvertTo-Json -Depth 8 -Compress}) -join [Environment]::NewLine)
     }
-    $archive = Join-Path ([IO.Path]::GetTempPath()) ("ymcc-fps-" + [guid]::NewGuid().ToString('N') + ".zip")
+    $archive = Join-Path $reviewScratch ("ymcc-fps-" + [guid]::NewGuid().ToString('N') + ".zip")
     $zip = [IO.Compression.ZipFile]::Open($archive,'Create')
     try {
         try {
@@ -82,3 +85,4 @@ function Test-SelectedRows([string]$mode) {
     } finally { [IO.File]::Delete($archive) }
 }
 foreach ($mode in 'exact','legacy','invalid','duplicate') { Test-SelectedRows $mode }
+}

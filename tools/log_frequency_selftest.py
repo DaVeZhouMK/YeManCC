@@ -37,6 +37,8 @@ def run_input_capture_writer_identity_case(args):
     signatures = ('template<class Record>\nstatic auto inputCaptureAppendRecord(Record&& rec, const ymcc::logging::CaptureDrainEvidence::Batch* batch=nullptr) {',
                   'static void inputCaptureAppend(const json& rec) {',
                   'static auto inputCaptureAppendOwned(json&& rec, const ymcc::logging::CaptureDrainEvidence::Batch* batch=nullptr) {',
+                  'static bool inputCaptureFlushLockedForExport() noexcept {',
+                  'static bool inputCaptureExportSourceBoundary(const std::function<void()>& capture) {',
                   'static json inputCaptureQueueEvidenceForExport() {',
                   'static void inputCaptureQueueSample(json rec) {',
                   'static void inputCaptureDrainQueuedSamples() {')
@@ -45,6 +47,16 @@ def run_input_capture_writer_identity_case(args):
     init_start = main.index('    const auto captureLogPath = app_data_dir()', main.index('static void inputCaptureInit() {'))
     init_end = main.index('    if (!g_oemInputCaptureOnly.load(', init_start)
     clear = extract(main,'ipc_on("logs.clearInputCapture", [](const json& args) -> json {')
+    domain = ('static std::wstring domainLogPath(', 'static int domainLogStreamIndex(',
+              'static bool domainLogExportSourceBoundary(',
+              'static void decorateDomainLogWriter(', 'static void appendDomainLog(const char* domain, const char* event, const json& detail) {')
+    imu_start = main.index('                json imuEvidence=')
+    imu_end = main.index('inputCaptureQueueSample(std::move(imuEvidence));', imu_start)
+    status_start = main.index('                {"sourceFamily", deckMotionRoute ?')
+    status_end = main.index('                {"reportIntervalMs", sensorMeta.gyroIntervalMs}', status_start)
+    (run/'neptune-domain.h').write_text('\n'.join(extract(main, s) for s in domain), encoding='utf-8')
+    (run/'neptune-capture.inc').write_text(main[imu_start:main.index(';',imu_end)+1], encoding='utf-8')
+    (run/'neptune-status.inc').write_text(main[status_start:status_end], encoding='utf-8')
     extracted.write_text(main[start:end]+'\n\n'+'\n\n'.join(extract(main, signature) for signature in signatures)
         + '\nstatic void resetFixture(){\n'+main[init_start:init_end]+'}\n'
         + 'static json clearFixture(const json& args) '+clear[clear.index('{'):]+'\n',encoding='utf-8')
@@ -63,6 +75,43 @@ def run_input_capture_writer_identity_case(args):
         if result.returncode:
             raise RuntimeError(f'{name} failed with exit {result.returncode}: {run}')
     writer = json.loads(result.stdout)
+    motion_checks = {}
+    for case, count in (('normal', 5), ('overflow', 257), ('mixed', 256), ('pending', 5)):
+        folder = run / case
+        folder.mkdir()
+        output = subprocess.run([str(exe), '--neptune', case], cwd=folder,
+                                capture_output=True, timeout=15, check=True)
+        owner = json.loads(output.stdout)
+        queue_snapshot = json.loads((folder/'queue.json').read_bytes())
+        operation = dict(owner, schema=1, id=f"{owner['writerPid']}-1000-1", ordinal='1', startedTickMs='1000',
+                         scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        with zipfile.ZipFile(folder/'motion.zip', 'x') as bundle:
+            bundle.writestr('log-export-availability.json',json.dumps(dict(exportOperation=operation,
+                inputCaptureQueueEvidence=queue_snapshot)))
+            bundle.writestr('YeManCC-export-manifest.txt', f"processId={owner['writerPid']}\nexportOperation={json.dumps(operation)}\n")
+            bundle.write(folder/'capture-boundary.log','input-capture.jsonl')
+            bundle.write(folder/'status-boundary.log','gyro-motion-samples.log')
+        audit = audit_zip(folder/'motion.zip', {'baseEvents': []})
+        links = audit['commonEvidence']['neptuneReportLinksV1']
+        detail = [json.loads(line) for line in (folder/'input-capture.jsonl').read_bytes().splitlines()]
+        notices = [r['dropped'] for r in detail if r['kind']=='sample-queue-drop']
+        sequences = [r['neptuneRevSeqV1'] for r in detail if r['kind']=='controller-family-imu']
+        if case == 'pending':
+            observed = links['captureQueueSnapshotV1']
+            motion_checks[case] = (observed['state']=='observed' and observed['queuedRows']==1
+                and observed['activeDrainBatches']==0 and links['statusKeys']==2 and links['matchedKeys']==1
+                and links['captureKeys']==4 and not notices and len(detail)==5
+                and sequences==[[22,i] for i in range(5)])
+            (folder/'links.json').write_text(json.dumps(links,indent=2),encoding='utf-8')
+            continue
+        motion_checks[case] = (audit['memberReadCoverageComplete'] and links['captureKeys']==min(count,256)
+            and sequences==[[22,i] for i in range(max(0,count-256),count)]
+            and links['statusKeys']==2 and links['matchedKeys']==(1 if case=='overflow' else 2)
+            and links['statusKeysWithoutRetainedCapture']==(1 if case=='overflow' else 0)
+            and links['captureQueueNoticesV1']['members']==({} if case=='normal' else
+                {'input-capture.jsonl':dict(validRows=1,invalidRows=0,reportedEvictions=1)})
+            and notices==([] if case=='normal' else [1]))
+        (folder/'links.json').write_text(json.dumps(links,indent=2),encoding='utf-8')
     activity = json.loads((run / 'input-capture.jsonl.queue-evidence.json').read_bytes())
     rotation = json.loads((run / 'input-capture.jsonl.rotation.json').read_bytes())
     maintenance = json.loads((run / 'input-capture.jsonl.maintenance.json').read_bytes())
@@ -113,6 +162,10 @@ def run_input_capture_writer_identity_case(args):
     evidence, = [member['mouseDefaultChordSampleEvidence'] for member in audited['files']
                  if 'mouseDefaultChordSampleEvidence' in member]
     checks = dict(currentSourceUnchanged=source.read_bytes() == raw,
+                  neptuneBothWritersThroughZip=motion_checks['normal'],
+                  neptuneOverflowThroughZip=motion_checks['overflow'],
+                  neptuneMixedQueueThroughZip=motion_checks['mixed'],
+                  neptunePendingAtExport=motion_checks['pending'],
                   windowSurvivedRotation=window['replaced'] and retained['state']=='receipt-only' and
                     retained['previousComparison']=='missing' and retained['reported']==window['moved']['restartWindowV1']
                     and 'restartWindowV1' not in window['cleared'],
@@ -571,6 +624,14 @@ def run_adaptation_facts_case(args):
     files += [ROOT/'native'/n for n in ('virtual_adaptation_journal_scope.h','gamepad_driver_setup.h',
         'gamepad_driver_setup_notice.h','process_efficiency.h','process_handle_inheritance.h')]
     if args.adaptation_export_only:files += [ROOT/'native'/n for n in ('adaptation_process_export.h','log_ai_index.h','log_export_evidence.h','buffered_domain_log.h')]+[ROOT/'tools/fixtures/log_frequency_adaptation_export.cpp']
+    if args.adaptation_export_only:
+        files += [ROOT/'native'/n for n in (
+            'common_frame_log_scope.h','diagnostic_log_epoch.h','gamepad_backend_cost.h',
+            'gamepad_backend_cost_json.h','hidhide_snapshot_target_log.h','input_callback_cost.h',
+            'input_capture_recipe_log.h','input_edge_log_scope.h','input_idle_scope.h',
+            'input_signal_activity_log_scope.h','input_source_readback_log_scope.h','monitor_detail_log.h',
+            'native_process_cost.h','native_signal_window_log_scope.h','oem_key_catalog_log.h',
+            'screen_touchpad_log_scope.h','ui_gamepad_cycle_log.h','virtual_signal_evidence.h')]
     if args.adaptation_selector_only:
         files += [ROOT/'tools/fixtures/log_frequency_frame_context.cpp']+[ROOT/'native'/n for n in (
             'log_ai_index.h','log_export_evidence.h','buffered_domain_log.h','gamepad_backend_cost_json.h',
@@ -578,7 +639,15 @@ def run_adaptation_facts_case(args):
     else:
         files.append(ROOT/'native/sleep_steam_recovery.h')
     bound={p:p.read_bytes() for p in files}
-    for p,b in bound.items():put(run/p.name,b)
+    for p,b in bound.items():
+        if args.adaptation_export_only and p.name=='monitor_detail_log.h':
+            # Preserve the original relative ../deps/json/json.hpp include.
+            (run/'native').mkdir(exist_ok=True)
+            (run/'deps/json').mkdir(parents=True,exist_ok=True)
+            put(run/'native'/p.name,b)
+            put(run/'deps/json/json.hpp',bound[ROOT/'deps/json/json.hpp'])
+            put(run/p.name,b'#include "native/monitor_detail_log.h"\n')
+        else:put(run/p.name,b)
     observer=bound[ROOT/'native/virtual_adaptation_log_native.inc'].decode('utf-8-sig').replace('\r\n','\n')
     selected=['static json virtualAdaptationSanitized(', 'static ymcc::adaptlog::VirtualFacts& virtualAdaptationFacts()',
               'static ymcc::adaptlog::Journal& virtualAdaptationJournal()', 'static ymcc::virtualAdaptation::FrameSelector& virtualAdaptationSelector()',
@@ -655,8 +724,8 @@ static json modelAdaptationMachine(){return {{"class","fixture"}};}
 static json checks=json::array();
 static void check(const char* name,bool pass){checks.push_back({{"name",name},{"pass",pass}});}
 struct EagerFactsFixture:ymcc::adaptlog::VirtualFacts{
-    template<class Build>void offerLazy(json model,json identity,std::string category,Build&& build){
-        offer({std::move(model),std::move(identity),std::forward<Build>(build)(),std::move(category)});
+    template<class Build>void offerLazy(json model,json identity,std::string category,Build&& build,const json* detail=nullptr){
+        offer({std::move(model),std::move(identity),std::forward<Build>(build)(),std::move(category)},detail);
     }
 };
 static EagerFactsFixture& virtualAdaptationFactsEager(){static EagerFactsFixture value;return value;}
@@ -1021,6 +1090,11 @@ int main(){
         export_end='            {"missingReason","current-process-evidence-export-failed"}});'
         assert main_source.count(export_start)==1 and main_source.count(export_end)==1
         block=main_source[main_source.index(export_start):main_source.index(export_end)+len(export_end)]
+        # The optional controller/catalog summary reads application globals.
+        # Bind the original export call and file registration on either side.
+        summary_start=block.index('        try {\n            auto& summary=availability.at("modelAdaptation")')
+        register=block.index('        availability["virtualAdaptation"]["currentProcessExport"]',summary_start)
+        block=block[:summary_start]+block[register:]
         template=bound[ROOT/'tools/fixtures/log_frequency_adaptation_export.cpp'].decode('utf-8-sig')
         assert template.count('// ACTUAL_EXPORT_BLOCK')==1
         code=template.replace('// ACTUAL_EXPORT_BLOCK',block,1)
@@ -1028,7 +1102,7 @@ int main(){
         assert main_source.count(model_start)==1 and template.count('// ACTUAL_MODEL_EXPORT_BLOCK')==1
         model_block=main_source[main_source.index(model_start):main_source.index(export_start)]
         code=code.replace('// ACTUAL_MODEL_EXPORT_BLOCK',model_block,1)
-        save(run/'export-binding.json',{'block':block,'sha256':hashlib.sha256(block.encode()).hexdigest(),'productionHeader':ident(ROOT/'native/adaptation_process_export.h'),'scope':'actual logs.exportAll call/add-file/availability block;not full UI/Steam export handler'})
+        save(run/'export-binding.json',{'block':block,'sha256':hashlib.sha256(block.encode()).hexdigest(),'productionHeader':ident(ROOT/'native/adaptation_process_export.h'),'scope':'actual logs.exportAll call/add-file/availability with fixture operation;optional controller/catalog summary and full UI excluded'})
     if args.adaptation_selector_only:
         header=bound[ROOT/'native/virtual_adaptation_evidence.h'].decode('utf-8-sig').replace('\r\n','\n')
         original=extract(header,'class FrameSelector {')
@@ -1055,12 +1129,19 @@ int main(){
             'scope':'complete actual selector+existing receipt observer/status with cached fixture machine and null source leaf;no devices'})
     cpp=run/'log-frequency-harness.cpp';exe=run/'log-frequency-harness.exe';put(cpp,code.encode())
     node=pathlib.Path('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe')
+    if not node.is_file():
+        import shutil
+        runtime=shutil.which('node.exe')
+        if not runtime:raise FileNotFoundError('Node runtime unavailable for adaptation fixture')
+        node=pathlib.Path(runtime)
     toolchain=ROOT/'tools/fixtures/hc_reviewed_calibration/toolchain.mjs';vcvars=pathlib.Path('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')
     env_script='import {calibrationToolchainPreamble} from "./tools/fixtures/hc_reviewed_calibration/toolchain.mjs";process.stdout.write(calibrationToolchainPreamble(process.argv[1]));'
     env=subprocess.run([str(node),'--input-type=module','-e',env_script,str(vcvars)],cwd=ROOT,capture_output=True,timeout=min(15,deadline-time.monotonic()))
     put(run/'environment.stdout.raw',env.stdout);put(run/'environment.stderr.raw',env.stderr)
     if env.returncode:return env.returncode
     command=env.stdout.decode()+f'where cl.exe > "{run / "compiler-paths.txt"}"\r\nwhere link.exe > "{run / "linker-paths.txt"}"\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /sourceDependencies "{run / "dependencies.json"}" "{cpp}" /I"{run}" /Fo"{run / "harness.obj"}" /Fe"{exe}"\r\nexit /b %errorlevel%\r\n'
+    if args.adaptation_export_only:
+        command=command.replace('cl /nologo ','cl /nologo /bigobj ',1)
     batch=run/'build.cmd';put(batch,command.encode())
     build=subprocess.run(['cmd.exe','/d','/c',str(batch)],cwd=run,capture_output=True,timeout=min(75,deadline-time.monotonic()))
     put(run/'compile.stdout.raw',build.stdout);put(run/'compile.stderr.raw',build.stderr)

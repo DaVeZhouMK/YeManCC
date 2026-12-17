@@ -46,17 +46,24 @@ public:
         std::uint64_t tailSeparators=0,lastTailSeparatorTick=0,lastTailSeparatorOffset=0;
         JsonLineTailWitness lastTailWitness;
         RotationObservations rotation;
-        std::uint64_t appendCalls=0,acceptedLines=0;
+        std::uint64_t appendCalls=0,acceptedLines=0,batch4096Calls=0;
+        std::uint64_t activeDeletes=0,acceptedAtDelete=0;
     };
     Evidence evidenceSnapshot() const noexcept {
         return {failureObservations_,firstFailure_,lastFailure_,pending_,stream_.is_open(),stream_.good(),
             tailSeparators_,lastTailSeparatorTick_,lastTailSeparatorOffset_,lastTailWitness_,rotation_,
-            appendCalls_,acceptedLines_};
+            appendCalls_,acceptedLines_,batch4096Calls_,activeDeletes_,acceptedAtDelete_};
+    }
+    // Caller owns the writer lock and has confirmed deletion of the active file.
+    void activeFileDeleted() noexcept {
+        if(activeDeletes_<CounterLimit) ++activeDeletes_;
+        acceptedAtDelete_=acceptedLines_;
     }
     template<class Rotate>
     bool append(const std::wstring& path, std::string_view line, std::uint64_t now,
                 bool urgent, std::uint64_t maxBytes, Rotate rotate, std::size_t batchByteLimit=0) {
         if (appendCalls_ < CounterLimit) ++appendCalls_;
+        if (batchByteLimit==4096 && batch4096Calls_ < CounterLimit) ++batch4096Calls_;
         try { return appendImpl(path,line,now,urgent,maxBytes,rotate,batchByteLimit); }
         catch (...) { rememberFailure("append-exception",now,true);throw; }
     }
@@ -180,7 +187,8 @@ private:
         return true;
     }
     std::uint64_t failureObservations_=0;
-    std::uint64_t appendCalls_=0,acceptedLines_=0;
+    std::uint64_t appendCalls_=0,acceptedLines_=0,batch4096Calls_=0;
+    std::uint64_t activeDeletes_=0,acceptedAtDelete_=0;
     std::uint64_t tailSeparators_=0,lastTailSeparatorTick_=0,lastTailSeparatorOffset_=0;
     JsonLineTailWitness lastTailWitness_;
     FailureRecord firstFailure_,lastFailure_;
@@ -198,6 +206,7 @@ private:
 struct SampleOpenActivity {
     bool observed = false, flushed = false;
     std::uint64_t calls = 0, accepted = 0, tick = 0;
+    std::uint64_t activeDeletes = 0, acceptedAtDelete = 0;
     template<class Sync, class Capture>
     bool observe(const Sync& sync, const Capture& capture, const BufferedDomainLog& stream) {
         observed = false;
@@ -206,6 +215,8 @@ struct SampleOpenActivity {
             const auto snapshot = stream.evidenceSnapshot();
             calls = snapshot.appendCalls;
             accepted = snapshot.acceptedLines;
+            activeDeletes = snapshot.activeDeletes;
+            acceptedAtDelete = snapshot.acceptedAtDelete;
             tick = GetTickCount64();
             observed = true;
         });
@@ -215,6 +226,8 @@ struct SampleOpenActivity {
     Json asJson(std::size_t index, bool gyro=false) const {
         return {{"schema",1},{"listIndex",index},{"tickMs",std::to_string(tick)},
                 {"calls",calls},{"streamAcceptedLines",accepted},{"flushReturned",flushed},
+                {"activeFileDeletesV1",{{"count",activeDeletes},{"acceptedAtLast",acceptedAtDelete},
+                    {"scope","local-deleteCurrent-or-domainClear;active-file-only"}}},
                 {"scope",gyro ? "gyro-motion-samples.log;writer-cumulative-after-source-open;not-durability"
                               : "virtual-gamepad-samples.log;writer-cumulative-after-source-open;not-durability"}};
     }

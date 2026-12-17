@@ -131,6 +131,22 @@ await check('native lifecycle reflows all share the saved-side default policy',(
  assert.match(app,/'app-body--nav-right': windowPlacement === 'left'/);
 });
 
+await check('Y drawer follows DPI in both directions and releases the new baseline',()=>{
+ const window={innerWidth:559,innerHeight:752};
+ const document={querySelector:()=>({getBoundingClientRect:()=>({width:458})})};
+ const layout=evaluate(read('src/bridge/gameMenuLayout.ts'),{window,document},{vue:{ref:value=>({value})},'./monitorLayout':monitorLayout});
+ layout.pinGameLayout('menu');
+ for(const [w,h,base] of [[1017,752,559],[1526,1128,839],[814,602,448],[1017,752,559],[1526,1128,839]]){
+  window.innerWidth=w;window.innerHeight=h;layout.checkGameLayout();
+  assert.equal(layout.gameClientWidth(w),base);
+  assert.equal(layout.gameContentWidth.value,Math.round(458*h/752));
+ }
+ layout.releaseGameLayout('menu');
+ assert.equal(layout.gameBaseWidth.value,839);
+ window.innerWidth=839;layout.checkGameLayout();
+ assert.equal(layout.gameBaseWidth.value,0);
+ assert.equal(layout.gameContentWidth.value,0);
+});
 function scaleFixture(standalone = false, dpr = 1) {
  const target = new EventTarget(), vv = new EventTarget(), frames = new Map();
  Object.assign(target, { innerWidth: 640, innerHeight: 720, devicePixelRatio: dpr, visualViewport: vv });
@@ -146,7 +162,7 @@ function scaleFixture(standalone = false, dpr = 1) {
   requestAnimationFrame(fn) { const id = ++frameId; frames.set(id, fn); return id; },
   cancelAnimationFrame(id) { frames.delete(id); },
   onMounted: fn => mounted.push(fn), onUnmounted: fn => unmounted.push(fn),
- }, { '@/bridge/gameMenuLayout': evaluate(read('src/bridge/gameMenuLayout.ts'), { window:target }, { vue:{ref:value=>({value})} }) });
+ }, { '@/bridge/gameMenuLayout': evaluate(read('src/bridge/gameMenuLayout.ts'), { window:target }, { vue:{ref:value=>({value})},'./monitorLayout':monitorLayout }) });
  mounted.forEach(fn => fn());
  return { ...exports, isStandaloneEditor, root, frames,
   resizeNative(w, h) { target.dispatchEvent(new CustomEvent('ipc:window.resized', { detail: { w, h } })); },
@@ -481,7 +497,19 @@ int main(){try{registerPlace();int tests=0;
   expect(moves==before,"stale geometry moved the window");
  });
  run("invalid IPC side rejected",[&]{bool rejected=false;try{place({{"side","center"}});}catch(...){rejected=true;}expect(rejected,"invalid side");});
- run("maximized/minimized window is not moved",[&]{int before=moves;zoomed=true;expect(place({{"side","left"}})==true,"max result");zoomed=false;iconic=true;expect(place({{"side","left"}})==true,"min result");iconic=false;expect(moves==before,"max/min moved");});
+ run("zoomed dock follows explicit side changes without changing width",[&]{
+  g_fullHeight=true;zoomed=true;work=monitor={0,0,1920,1200};
+  expect(place({{"side","left"}})==true&&windowRect.left==0&&windowRect.right==892,"left dock");
+  expect(place({{"side","right"}})==true&&windowRect.left==1028&&windowRect.right==1920,"right dock");
+  zoomed=false;
+ });
+ run("ordinary maximized and all minimized windows stay put",[&]{
+  const int before=moves;g_fullHeight=false;zoomed=true;
+  expect(place({{"side","left"}})==true,"max result");
+  zoomed=false;iconic=true;
+  for(bool dock:{false,true}){g_fullHeight=dock;expect(place({{"side","left"}})==true,"min result");}
+  iconic=false;expect(moves==before,"max/min moved");
+ });
  run("normal left positioning uses work-area physical coordinates",[&]{g_fullHeight=false;work={-1600,40,0,1040};windowRect={0,0,500,700};expect(place({{"side","left"}})==true,"normal left");expect(windowRect.left==-1600&&windowRect.top==190&&windowRect.right==-1100,"normal left coordinates");});
  run("normal right positioning does not activate",[&]{expect(place({{"side","right"}})==true,"normal right");expect(windowRect.left==-500,"normal right coordinate");expect((lastFlags&SWP_NOACTIVATE)!=0,"activation changed");});
  run("unscoped or stale placement cannot move or publish",[&]{int before=moves;const bool side=ymcc::screenpads::summonWindowOnLeft.load();expect(placeIpc({{"side","left"}})==false,"missing proof");expect(placeIpc({{"side","left"},{"powerScope",{1,0,1}},{"powerPublicationRevision",publication-1}})==false,"stale proof");expect(moves==before&&ymcc::screenpads::summonWindowOnLeft==side,"unexpected side effect");});

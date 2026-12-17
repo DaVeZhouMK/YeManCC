@@ -5,7 +5,9 @@ const positional=[];let serialConfigSourceOrigin=false,repoRoot;
 for(let i=2;i<process.argv.length;++i){const arg=process.argv[i];if(arg==='--serial-config-source-origin'){assert(!serialConfigSourceOrigin,'Duplicate selector');serialConfigSourceOrigin=true;}else if(arg==='--repo-root'){assert(repoRoot===undefined&&process.argv[i+1]&&path.isAbsolute(process.argv[i+1]),'--repo-root requires one absolute repository source root');repoRoot=process.argv[++i];}else{assert(!arg.startsWith('--'),'Unknown option '+arg);positional.push(arg);}}
 assert(positional.length<=6&&(!serialConfigSourceOrigin||positional.length===2),'Use [OUT SOURCE_MAIN VARIANTS SAVED REPAIR CONTROL] [--repo-root ABS_ROOT] or OUT SOURCE_MAIN --repo-root ABS_ROOT --serial-config-source-origin');
 if(serialConfigSourceOrigin)assert(repoRoot!==undefined&&path.isAbsolute(positional[0])&&path.isAbsolute(positional[1]),'Directed source-origin mode requires explicit absolute OUT, SOURCE_MAIN and --repo-root');
-const root=path.resolve(repoRoot??path.join(import.meta.dirname,'..')),out=path.resolve(positional[0]||'G:/YeManCC-Work/Build/Tasks/ControllerShortcutFullAudit-20261031/native');if(serialConfigSourceOrigin&&fs.existsSync(out)&&fs.readdirSync(out).length)throw Error('Directed evidence directory must be empty');fs.mkdirSync(out,{recursive:true});
+import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+const root=path.resolve(repoRoot??path.join(import.meta.dirname,'..'));
+await withMotionOutput(path.resolve(import.meta.dirname,'../../../../'),positional[0],async out=>{
 const sourceFile=path.resolve(positional[1]||path.join(root,'native/main.cpp')),source=fs.readFileSync(sourceFile,'utf8');
 const sourceOriginCaseNames=['generation-zero-backup-keeps-existing-semantics','generation-zero-primary-latches-source','generation-zero-after-primary-rejects-source-downgrade','read-failure-cannot-claim-required','old-backup-cannot-claim-required','primary-read-restores-required-and-new-admission','applied-generation-backup-cannot-replace-current-rules','valid-primary-missing-input-is-authoritative'];
 function extract(name){const regex=new RegExp(String.raw`^static [^\n;]*\b${name}\([^;{]*\)\s*\{[^]*?\n\}`,'m'),match=regex.exec(source);assert(match,'Missing '+name);return match[0]}
@@ -31,7 +33,8 @@ assert(legacyStart>0&&legacyTail>legacyStart&&legacyEnding);const allLegacyCore=
 const repairExports=positional[4]?JSON.parse(fs.readFileSync(positional[4],'utf8')):[];
 const savedExports=positional[3]?JSON.parse(fs.readFileSync(positional[3],'utf8')):[];
 const controlExports=positional[5]?JSON.parse(fs.readFileSync(positional[5],'utf8')):[];
-const variants=serialConfigSourceOrigin?[]:JSON.parse(fs.readFileSync(positional[2]||'G:/YeManCC-Work/Build/Tasks/ControllerShortcutFullAudit-20261031/model/POSITIVE-VARIANTS.json','utf8'));
+const variants=serialConfigSourceOrigin?[]:positional[2]?JSON.parse(fs.readFileSync(positional[2],'utf8')):
+ (await import('./controller_shortcut_save_model_selftest.mjs')).runShortcutModel();
 const evaluatorStart=source.indexOf('static void nativeKeyboardShortcutsEvaluate('),coreStart=source.indexOf('        const uint64_t currentMask = ',evaluatorStart),coreEnd=source.indexOf('        if (emit) {',coreStart);assert(coreStart>evaluatorStart&&coreEnd>coreStart);const triggerCore=source.slice(coreStart,coreEnd);
 const cpp=String.raw`
 #define YMCC_SHORTCUT_FIXTURE
@@ -58,6 +61,7 @@ ${serialConfigSourceOrigin?'#define SERIAL_CONFIG_SOURCE_ORIGIN_FIXTURE 1':''}
 #include <set>
 #include <vector>
 #include "gyro_telemetry_record.h"
+#include "mouse_mode_policy.h"
 #include "input_shortcut_toggle.h"
 #include "shortcut_window_toggle.h"
 #include "shortcut_action_protocol.h"
@@ -70,11 +74,11 @@ ${serialConfigSourceOrigin?'#define SERIAL_CONFIG_SOURCE_ORIGIN_FIXTURE 1':''}
 using json=nlohmann::json;
 ${serialActionType}
 namespace ymcc::radial{static bool userAvailable(){return false;}static bool userActionAvailable(const std::string& s){return s!="radial.summon";}}
-static constexpr int kOemProducerCount=8;
+static constexpr int kOemProducerCount=9;
 ${windowKeySourceType ? '#include "touch_haptic_dispatch.h"' : ""}
 ${windowKeySourceType}
 ${win5MenuPolicy ? '#include "win5_menu_shortcut_policy.h"' : ""}
-${win5MenuPolicy ? "static bool win5MenuBoard(){return false;} static std::atomic<bool> g_win5MenuRuleDemand{false};" : ""}
+${win5MenuPolicy ? "static const char* embeddedGuideCode(){return ymcc::win5Menu::keyId;} static bool win5MenuBoard(){return false;} static std::atomic<bool> g_win5MenuRuleDemand{false};" : ""}
 ${structure}
 static std::vector<NativeKeyboardShortcutRule> g_nativeKeyboardShortcuts;
 ${source.match(/^static bool g_nativeShortcutNeedsLiveOem.*?;/m)?.[0]||''}
@@ -143,7 +147,24 @@ static UINT keyboardSelfSendWithEvidence(ymcc::keyboardEvents::SourceId,UINT req
  std::lock_guard<std::mutex> lock(sequenceTraceMx);for(UINT i=0;i<requested;++i)sequenceTrace.push_back({inputs[i].ki.wVk,(inputs[i].ki.dwFlags&KEYEVENTF_KEYUP)!=0,GetTickCount64(),(inputs[i].ki.dwFlags&KEYEVENTF_EXTENDEDKEY)!=0});sequenceTraceCv.notify_all();return requested;
 }
 enum class SerialJobKind{ExternalInjection,YmccOwn};
-static bool nativeYmccShortcutSubmit(std::function<void()> job,SerialJobKind,uint64_t,uint64_t,uint64_t,bool,OemProducerTokens){job();return true;}
+static thread_local ymcc::sleeppower::SharedPowerV1 g_gamepadSerialReady;
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& v){
+ v={};v.generation=currentPowerGeneration();v.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;v.publicationRevision=1;return true;
+}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& v){return v.generation==currentPowerGeneration()&&ymcc::sleeppower::powerAdmitted(v);}
+static bool nativeYmccShortcutSubmit(std::function<void()> job,SerialJobKind,uint64_t,uint64_t,uint64_t,bool,OemProducerTokens){
+ auto saved=g_gamepadSerialReady;captureSharedPowerLifecycle(g_gamepadSerialReady);job();g_gamepadSerialReady=saved;return true;}
+template<class... Args>static void nativeShortcutFeedback(Args&&...){}
+struct WindowKeyIntent{};
+static const void* windowKeySample=nullptr;
+static WindowKeySource windowKeySource(const void*){return {};}
+static WindowKeyIntent windowKeyIntent(const WindowKeySource&){return {};}
+${source.match(/^static constexpr ULONGLONG GP_UI_EDIT_REPEAT_.*;$/gm).join('\n')}
+${extract('gamepadUiEditRepeatInterval')}
+${extract('shortcutSliderRepeatInterval')}
+${source.match(/^struct ShortcutSliderHold \{[\s\S]*?^\};/m)[0]}
+${source.match(/^bool ShortcutSliderHold::step\([\s\S]*?^\}/m)[0]}
+static ShortcutSliderHold s_tdpSliderHold,s_brightnessSliderHold;
 #include "keyboard_shortcut_sequence_runtime.h"
 
 static int emissions=0;
@@ -155,6 +176,7 @@ const uint32_t desktopBit=0;
  static std::atomic<uint32_t>g_desktopFunctionKeys{0},g_desktopFunctionPhysicalKeys{0};
  // This fixture supplies physical key state through the existing memory OS
  // seam; it does not claim native keyboard-hook admission or chord witnesses.
+ const bool desktopRule=!rule.requiredMask&&!rule.desktopKeys.empty();
  const bool chordReady=false;
  const bool oemEdge=false;const int epoch=0,sampledVirtualObservation=0;
  const int* virtualWitness=nullptr;const int* capturedTokens=nullptr;
@@ -180,22 +202,28 @@ static FocusTargetSnapshot focusCaptureForegroundTarget(){return {};}
 static ymcc::DefaultSummonHold g_defaultSummonHold;
 static struct { ULONGLONG readContinuityGeneration=1; } g_inputCaptureGamepadSnapshot;
 static ULONGLONG g_summonGeneration=0;
-static bool nativeDefaultSummonTry(const FocusTargetSnapshot&){++legacyCounts[0];++g_summonGeneration;return true;}
+static bool nativeDefaultSummonTry(const FocusTargetSnapshot&,const WindowKeyIntent&){++legacyCounts[0];++g_summonGeneration;return true;}
 static void focusBeginReturnToPreviousWindow(ULONGLONG){++legacyCounts[1];}
 static void nativeAdjustTdp(int){++legacyCounts[2];}
 template<class Power>static void nativeAdjustTdp(int,const Power&){++legacyCounts[2];}
 static void nativeAdjustBrightness(int){++legacyCounts[3];}
 static std::function<void()> nativeCaptureGameCloseShortcut(){return []{++legacyCounts[4];};}
 static void openTouchKeyboard(){++legacyCounts[5];}
-static void returnToDesktop(){++legacyCounts[6];}
+static void nativeShortcutReturnToDesktop(const ymcc::sleeppower::SharedPowerV1&){++legacyCounts[6];}
+static bool nativeYmccShortcutEmit(const std::string& action,int,uint64_t=0,uint64_t=0,uint64_t=0,bool=false,OemProducerTokens={},bool=false,WindowKeyIntent={}){
+ if(action=="window.hideToTray")++legacyCounts[1];else if(action=="os.openTouchKeyboard")++legacyCounts[5];else throw std::logic_error(action);return true;
+}
+static ULONGLONG gpKyFirstThresholdGateDeniedTick=0;
+static const char* gpKyFirstThresholdGateDeniedReason=nullptr;
 static void toggleMouseMode(const std::string&){++legacyCounts[7];}
 template<class F>static void gamepadSerialSubmit(F job){job();}
 // Same memory action sink; no real serial/power lifecycle or game operation.
 template<class F>static bool gamepadSerialSubmitCurrentPower(F job){job();return true;}
 template<class F>static bool gamepadSerialSubmitCurrentPower(F job,SerialJobKind,std::uint64_t){job();return true;}
-template<class F>static bool mouseModeSubmitShortcut(const std::string& backend,const char*,F,
-    std::uint64_t=0,std::uint64_t=0,std::uint64_t=0){toggleMouseMode(backend);return true;}
-static void mouseModeReportLegacyHoldReset(std::uint64_t,std::uint64_t,const char*){}
+template<class F>static bool mouseModeSubmitShortcut(ymcc::mousePolicy::ModeChange mode,const char*,F,
+    std::uint64_t=0,std::uint64_t=0,std::uint64_t=0,std::uint64_t=0,const char* =nullptr){if(mode!=ymcc::mousePolicy::ModeChange::Toggle)throw std::logic_error("expected toggle");toggleMouseMode("fixture");return true;}
+static void mouseModeReportLegacyHoldReset(std::uint64_t,std::uint64_t,const char*,std::uint64_t=0,const char* =nullptr,const char* =nullptr){}
+static void mouseModeReportLegacyRouteBlocked(std::uint64_t,const char*){}
 static constexpr std::uint64_t kLegacyMouseHoldThresholdMs=500;
 static void nativeShortcutFeedback(const char*,const char*,const char*,const char*){}
 static std::mutex g_gamepadSettingsMx;static std::string g_mouseBackend="fixture";
@@ -205,7 +233,7 @@ static ULONGLONG gpLastBPress=0,g_bClosePendingSince=0,g_bCloseReadyAt=0,s_dpHel
 static bool gpPrevB=false,g_bClosePending=false,gpKbArmed=true,gpKxArmed=true,gpKyArmed=true;
 static void allLegacyTick(WORD w,ULONGLONG now){fixtureNow=now;constexpr ULONGLONG HOLD_MS=500,B_DOUBLE_MS=500;
 const bool both=(w&(XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER))==(XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER),startHeld=w&XINPUT_GAMEPAD_START,selectHeld=w&XINPUT_GAMEPAD_BACK,bPressed=w&XINPUT_GAMEPAD_B,xPressed=w&XINPUT_GAMEPAD_X,yPressed=w&XINPUT_GAMEPAD_Y,aPressed=w&XINPUT_GAMEPAD_A,dpUp=w&XINPUT_GAMEPAD_DPAD_UP,dpDown=w&XINPUT_GAMEPAD_DPAD_DOWN,dpLeft=w&XINPUT_GAMEPAD_DPAD_LEFT,dpRight=w&XINPUT_GAMEPAD_DPAD_RIGHT;
-${allLegacyCore.includes("nativeAdjustTdp(delta, navigationPower)") ? "const int navigationPower=0;" : ""}
+ymcc::sleeppower::SharedPowerV1 navigationPower;captureSharedPowerLifecycle(navigationPower);
 ${allLegacyCore}
 g_prevW=w;
 }
@@ -242,11 +270,12 @@ static void keyboardSequenceChecks(){
  trace.clear();Engine physical;physical.start("physical",plan,0);physical.tick(0,true,send,[](Key k){return k.vk==VK_LCONTROL;});physical.tick(80,true,send,neutral);check(trace.size()==2&&trace[0].first=='S'&&trace[1].first=='S',"physical held modifier is never released by the macro");
  for(int n=0;n<9;++n){auto bad=seq;if(n==0)bad["steps"]=json::array();if(n==1)bad["steps"][0]["holdMs"]=2;if(n==2)bad["steps"][0]["holdMs"]=2001;if(n==3)bad["repeatCount"]=101;if(n==4)bad["mode"]="bad";if(n==5)bad["steps"]=json::array({json{{"delayMs",2000}}});if(n==6)bad["steps"][0]["keys"][0]["code"]="Unknown";if(n==7)bad["steps"][0]["keys"][1]=bad["steps"][0]["keys"][0];if(n==8)bad["intervalMs"]=0;Plan invalid;check(!parseSequence(bad,invalid),"native keyboard sequence rejects malformed boundary "+std::to_string(n));}
  // Exercise the actual worker/adapter with only the lowest OS send port mocked.
+ ymcc::sleeppower::SharedPowerV1 workerPower;captureSharedPowerLifecycle(workerPower);
  NativeKeyboardSequenceOwner owner;const auto waitSize=[](size_t count){std::unique_lock<std::mutex> lock(sequenceTraceMx);return sequenceTraceCv.wait_for(lock,std::chrono::seconds(2),[&]{return sequenceTrace.size()>=count;});};
- check(owner.submit("actual-chord",plan,[]{return true;}),"actual worker accepts combo without blocking serial input");check(waitSize(4),"actual worker sends both down and delayed reverse ups");{
+ check(owner.submit("actual-chord",plan,[]{return true;},workerPower,GamepadSerialEvent::captureRevision()),"actual worker accepts combo without blocking serial input");check(waitSize(4),"actual worker sends both down and delayed reverse ups");{
   std::lock_guard<std::mutex> lock(sequenceTraceMx);observedKeyboardHoldMs=sequenceTrace.size()>=4?sequenceTrace[2].at-sequenceTrace[1].at:0;check(sequenceTrace.size()==4&&observedKeyboardHoldMs>=80,"actual native worker separates down/up by approximately 80ms rather than one batch");}
- check(owner.submit("actual-loop",loop,[]{return true;}),"actual worker starts toggle loop");check(waitSize(5),"actual loop produces first down");check(owner.submit("actual-loop",loop,[]{return true;}),"actual same trigger is accepted as stop");check(waitSize(6),"actual stop sends outstanding up");
- check(owner.submit("revoked",plan,[]{return fixtureProducerCurrent.load();}),"actual worker accepts revocable producer");check(waitSize(8),"actual producer presses chord before revoke");fixtureProducerCurrent=false;check(waitSize(10),"actual source revoke releases chord on worker without another physical trigger");owner.stop();fixtureProducerCurrent=true;
+ check(owner.submit("actual-loop",loop,[]{return true;},workerPower,GamepadSerialEvent::captureRevision()),"actual worker starts toggle loop");check(waitSize(5),"actual loop produces first down");check(owner.submit("actual-loop",loop,[]{return true;},workerPower,GamepadSerialEvent::captureRevision()),"actual same trigger is accepted as stop");check(waitSize(6),"actual stop sends outstanding up");
+ check(owner.submit("revoked",plan,[]{return fixtureProducerCurrent.load();},workerPower,GamepadSerialEvent::captureRevision()),"actual worker accepts revocable producer");check(waitSize(8),"actual producer presses chord before revoke");fixtureProducerCurrent=false;check(waitSize(10),"actual source revoke releases chord on worker without another physical trigger");owner.stop();fixtureProducerCurrent=true;
  g_keyboardSequenceInputFence['S'].store(1);desktopDown.insert('S');check(nativeKeyboardSequenceOwnsKey('S'),"injected held output is excluded from physical shortcut input");g_keyboardSequenceInputFence['S'].store(2);check(nativeKeyboardSequenceOwnsKey('S'),"release boundary remains fenced while OS still reports the injected down");desktopDown.clear();check(nativeKeyboardSequenceOwnsKey('S')&&!nativeKeyboardSequenceOwnsKey('S'),"neutral sample retires injected-key fence before later real input");nativeKeyboardSequenceOwnsKey(VK_LCONTROL);nativeKeyboardSequenceOwnsKey('X');
 
  NativeKeyboardShortcutRule dispatchedRule;dispatchedRule.outputId="real-dispatch";dispatchedRule.keyboardPlan=plan;
@@ -259,12 +288,15 @@ static void keyboardSequenceChecks(){
  auto enterSequence=seq;enterSequence["steps"]=json::array({json{{"keys",json::array({item("keyboard.leftFunction","Enter"),item("keyboard.numeric","NumpadEnter")})},{"holdMs",80}}});Plan enters;
  check(parseSequence(enterSequence,enters)&&enters.steps[0].keys.size()==2&&!enters.steps[0].keys[0].extended&&enters.steps[0].keys[1].extended,"main Enter and numeric Enter stay separate keys in a chord");
  Plan manualEnters;manualEnters.steps.push_back({{{VK_RETURN,false},{VK_RETURN,true}},80});
- NativeKeyboardSequenceOwner enterPlayback;const auto playbackStart=sequenceTrace.size();check(enterPlayback.submit("enters",manualEnters,[]{return true;}),"distinct Enter playback starts");check(waitSize(playbackStart+4),"both main and numeric Enter receive their own down and up");enterPlayback.stop();{std::lock_guard<std::mutex> lock(sequenceTraceMx);check(sequenceTrace.size()>=playbackStart+4&&!sequenceTrace[playbackStart].extended&&sequenceTrace[playbackStart+1].extended&&sequenceTrace[playbackStart+2].extended&&!sequenceTrace[playbackStart+3].extended,"extended numeric Enter packets keep their identity through reverse release");}
+ NativeKeyboardSequenceOwner enterPlayback;
+ check(!enterPlayback.submit("stale-enters",manualEnters,[]{return true;},workerPower,GamepadSerialEvent::captureRevision()),"pre-transition worker power cannot start a new Enter sequence");
+ captureSharedPowerLifecycle(workerPower);
+ const auto playbackStart=sequenceTrace.size();check(enterPlayback.submit("enters",manualEnters,[]{return true;},workerPower,GamepadSerialEvent::captureRevision()),"distinct Enter playback starts");check(waitSize(playbackStart+4),"both main and numeric Enter receive their own down and up");enterPlayback.stop();{std::lock_guard<std::mutex> lock(sequenceTraceMx);check(sequenceTrace.size()>=playbackStart+4&&!sequenceTrace[playbackStart].extended&&sequenceTrace[playbackStart+1].extended&&sequenceTrace[playbackStart+2].extended&&!sequenceTrace[playbackStart+3].extended,"extended numeric Enter packets keep their identity through reverse release");}
  NativeKeyboardSequenceOwner debtOwner;const auto debtStart=sequenceTrace.size();fixtureRejectKeyUps=true;fixtureRejectedKeyUps=0;
- check(debtOwner.submit("failed-release",plan,[]{return true;}),"release-failure scenario starts original chord");check(waitSize(debtStart+2),"release-failure scenario owns modifier and main key");{
+ check(debtOwner.submit("failed-release",plan,[]{return true;},workerPower,GamepadSerialEvent::captureRevision()),"release-failure scenario starts original chord");check(waitSize(debtStart+2),"release-failure scenario owns modifier and main key");{
   std::unique_lock<std::mutex> lock(sequenceTraceMx);check(sequenceTraceCv.wait_for(lock,std::chrono::seconds(2),[]{return fixtureRejectedKeyUps.load()>0;}),"actual worker observes rejected key-up");}
- const bool admittedDuringDebt=debtOwner.submit("must-not-run-under-stuck-Ctrl",legacy,[]{return true;});check(!admittedDuringDebt,"pending failed release blocks new rules instead of typing under a stuck modifier");
- fixtureRejectKeyUps=false;check(waitSize(debtStart+4),"release-only cleanup completes once sender recovers");check(debtOwner.submit("explicit-retry-after-release",legacy,[]{return true;}),"repaired release debt allows an explicit later user trigger again");check(waitSize(debtStart+6),"explicit retry executes without replaying rejected tasks");debtOwner.stop();
+ const bool admittedDuringDebt=debtOwner.submit("must-not-run-under-stuck-Ctrl",legacy,[]{return true;},workerPower,GamepadSerialEvent::captureRevision());check(!admittedDuringDebt,"pending failed release blocks new rules instead of typing under a stuck modifier");
+ fixtureRejectKeyUps=false;check(waitSize(debtStart+4),"release-only cleanup completes once sender recovers");check(debtOwner.submit("explicit-retry-after-release",legacy,[]{return true;},workerPower,GamepadSerialEvent::captureRevision()),"repaired release debt allows an explicit later user trigger again");check(waitSize(debtStart+6),"explicit retry executes without replaying rejected tasks");debtOwner.stop();
 
 }
 
@@ -435,3 +467,4 @@ const originResult=serialConfigSourceOrigin?JSON.parse(fs.readFileSync(path.join
 const report={sourceHashes:Object.fromEntries(['native/main.cpp','native/gyro_telemetry_record.h','native/keyboard_shortcut_sequence.h','native/keyboard_shortcut_sequence_runtime.h','tools/controller_shortcut_full_runtime_selftest.mjs'].map(f=>[f,createHash('sha256').update(f==='native/main.cpp'?source:fs.readFileSync(f==='tools/controller_shortcut_full_runtime_selftest.mjs'?fileURLToPath(import.meta.url):path.join(root,f))).digest('hex')])),pass:run.status===0,exit:run.status,result:run.stdout,source:sourceFile,sourceSha256:createHash('sha256').update(source).digest('hex'),repositoryRoot:root,selection:serialConfigSourceOrigin?'serial-config-source-origin':'default',expectedCases:serialConfigSourceOrigin?sourceOriginCaseNames:undefined,cases:originResult?.cases,settingsReadPort:serialConfigSourceOrigin?'controlled primaryRead memory fact; actual reader checked separately':undefined,actualRuleParser:true,allVisibleOutputs:!serialConfigSourceOrigin,actualTriggerStateMachine:!serialConfigSourceOrigin,hardwareIo:false,installedSettingsWritten:false};fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify(report,null,2));
 if(serialConfigSourceOrigin){assert.equal(originResult.selection,'serial-config-source-origin');assert.deepEqual(originResult.cases.map(item=>item.name),sourceOriginCaseNames,'Exact directed case selection');assert.equal(originResult.keyboardSequenceExecuted,false);}
 assert.equal(run.status,0,'Production full shortcut runtime regression');
+});

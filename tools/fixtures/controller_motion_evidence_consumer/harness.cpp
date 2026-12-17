@@ -68,6 +68,36 @@ static bool sgWriteFileAtomic(const std::wstring& path,const std::string& text) 
     if(!boundary::writeSucceeds)return false;
     boundary::files[path]=text;return true;
 }
+// Inactive session state only. No HID port or activation commands are created.
+static std::atomic<uint64_t> g_xinputTopologyEpoch{0},g_xinputSlotIdentityEpoch{0};
+namespace ymcc::capabilities::deck {constexpr char motionProvider[]="unused-deck-provider";}
+namespace ymcc::neptune_source {
+    struct DeckSnapshot {
+        uint64_t revision;
+        struct {bool observed;unsigned sequence;std::vector<double> gyro,accel;} motion;
+    };
+    static DeckSnapshot read(uint64_t,uint64_t,uint64_t,uint64_t) {
+        throw std::logic_error("unexpected Deck read in Legion fixture");
+    }
+    static bool chassis() {return g_machineIdentity.family==YmccFamily::Valve;}
+}
+struct LegionBackSession {
+    std::mutex activationMx;
+    struct Inactive {
+        struct {unsigned error=0;} port;
+        struct State {
+            unsigned phase=0,completedCommands=0,commandCount=0,outputReportBytes=0;
+            bool pending=false,resourceTerminal=true;
+            struct Key {
+                std::string physicalIdentity;
+                uint64_t power=0,raw=0,owner=0,token=0,captureEpoch=0;
+                bool valid() const {return false;}
+            } key;
+        };
+        State inspect() const {return {};}
+    } activation;
+};
+static LegionBackSession g_legionBack,g_legionSBack;
 #include "production-functions.generated.h"
 
 namespace {
@@ -210,7 +240,11 @@ void successfulExport() {
     reset();publish();const auto before=current();const auto config=configuration.dump();SetLastError(1234);
     const auto path=exportControllerMotionEvidence();EXPECT(path==file);EXPECT(GetLastError()==1234);EXPECT(boundary::writeCalls==1);
     EXPECT(boundary::writes.size()==1&&boundary::writes[0]==file);const auto saved=json::parse(boundary::files.at(file));
-    EXPECT(saved.at("nativeEvidenceVersion")==1);EXPECT(saved.at("exportEntry")=="logs.exportAll");EXPECT(saved.at("observedAt")=="2026-10-17T00:00:00Z-controlled");
+    EXPECT(saved.at("nativeEvidenceVersion")==3);
+    EXPECT(saved.at("activation").at("contextCurrent")==false);
+    EXPECT(saved.at("activation").at("firmwareAcceptanceProven")==false);
+    EXPECT(saved.at("activation").at("pending")==false);
+    EXPECT(saved.at("exportEntry")=="logs.exportAll");EXPECT(saved.at("observedAt")=="2026-10-17T00:00:00Z-controlled");
     verdict(saved,true,true,"fresh-current-sample");EXPECT(same(before,current()));EXPECT(configuration.dump()==config);
     reset("HandheldCompanion.Devices.ROGAlly");SetLastError(42);EXPECT(!exportControllerMotionEvidence().empty());EXPECT(GetLastError()==42);
     verdict(json::parse(boundary::files.at(file)),nullptr,false,"controller-adapter-not-implemented-for-model");

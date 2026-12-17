@@ -21,7 +21,7 @@ internal static class Program
             TraceLog.Write("host-start",new {version=typeof(Program).Assembly.ManifestModule.ModuleVersionId,runtime=Environment.Version.ToString(),probe=args.Contains("--probe"),contract=RuntimeContract.Identity(),powerRoot,stateDir},true);
             if(args.Contains("--probe"))
             {
-                var identity=WindowsFacts.Identity();var engine=new Controller(identity,new Store(stateDir),route=>Providers.Open(route,powerRoot));
+                var identity=WindowsFacts.Identity();var engine=new Controller(identity,new Store(stateDir),route=>Providers.Open(route,powerRoot,identity));
                 Console.WriteLine(JsonSerializer.Serialize(engine.Read(),Policy.Json));return 0;
             }
             int parentId=int.Parse(Arg("--parent"));long parentTime=long.Parse(Arg("--parent-start"));
@@ -40,7 +40,7 @@ internal static class Program
         var identity=WindowsFacts.Identity();
         TraceLog.Write("identity",new {identity.Manufacturer,identity.BoardProduct,identity.SystemProduct,identity.Processor,identity.Bios,identity.EcMajor,identity.EcMinor,route=Policy.Resolve(identity)?.RouteId},true);
         var domains=new HostDomainRouter(
-            ()=>new Controller(identity,new Store(stateDir),route=>Providers.Open(route,powerRoot)),
+            ()=>new Controller(identity,new Store(stateDir),route=>Providers.Open(route,powerRoot,identity)),
             ready=>new SecondaryDisplayController(identity,new Store(stateDir),ready:ready),()=>!parent.HasExited);
         using var stop=new CancellationTokenSource();
         PowerModeChangedEventHandler power=(_,e)=>{TraceLog.Write("power",new {mode=e.Mode.ToString()},true);if(e.Mode==PowerModes.Suspend)domains.Suspend();else if(e.Mode==PowerModes.Resume)domains.Resume();};

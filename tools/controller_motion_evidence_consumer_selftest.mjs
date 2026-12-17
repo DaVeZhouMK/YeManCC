@@ -1,4 +1,4 @@
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {calibrationToolchainPreamble,withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 // Actual controller diagnostics/export functions, frozen and compiled offline.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,17 +8,20 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 const runner=fileURLToPath(import.meta.url),repo=path.resolve(path.dirname(runner),'..');
 const workspace=path.resolve(repo,'../../..');
-const root=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/CapabilityDiagnostics/Consumer');
+import {resolveHwinfoOutput,withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 const fixture=path.join(repo,'tools/fixtures/controller_motion_evidence_consumer');
 const args={};
 for(let i=2;i<process.argv.length;++i){const key=process.argv[i];assert(['--out','--vcvars'].includes(key)&&process.argv[i+1],key);args[key.slice(2)]=process.argv[++i];}
-function space(){const s=fs.statfsSync(workspace);const available=s.bavail*s.bsize;assert(available>=768*1024*1024,'DISK_STOP: less than 768 MiB available');return available;}
+function space(){const s=fs.statfsSync(workspace);const available=s.bavail*s.bsize;assert(available>=20*1024**3,'DISK_STOP: less than 20 GiB available');return available;}
 space();
 assert(fs.readFileSync(path.join(repo,'native/legion_motion_message_clock.h'),'utf8').includes('receivedAt > epochStart'),'Final strict queue epoch header not ready');
 assert(fs.readFileSync(path.join(repo,'native/main.cpp'),'utf8').includes('"queue-time-not-after-epoch"'),'Final diagnostics reason not ready');
-const out=path.resolve(args.out||path.join(root,new Date().toISOString().replace(/[:.]/g,'-')+'-'+crypto.randomBytes(3).toString('hex')));
-assert.equal(path.dirname(out).toLowerCase(),root.toLowerCase(),'Evidence must be a fresh direct child');
-fs.mkdirSync(root,{recursive:true});assert.equal(fs.realpathSync(root).toLowerCase(),path.resolve(root).toLowerCase());fs.mkdirSync(out);
+const retained=Object.hasOwn(args,'out');
+const destination=retained?resolveHwinfoOutput(path.resolve(args.out)):undefined;
+if(destination&&fs.existsSync(destination))throw Error('FRESH_OUTPUT_REQUIRED');
+const perform=action=>retained?withFreshFixtureOutput(destination,action,{boundedOutput:true}):
+ withCalibrationRun(workspace,true,action);
+await perform(async out=>{
 const rel=p=>path.relative(out,p).replaceAll('\\','/');
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const load=p=>JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));
@@ -31,7 +34,7 @@ const run=(exe,argv,log,cwd=out,env=process.env)=>{
  space();const r=spawnSync(exe,argv,{cwd,env,windowsHide:true,encoding:'utf8',timeout:60000,maxBuffer:4*1024*1024});
  write(log,(r.stdout||'')+(r.stderr||''));if(r.error)throw r.error;assert.equal(r.signal,null,log);return r;
 };
-const ok=(r,label)=>{assert.equal(r.status,0,label+'; evidence '+out);return r.stdout;};
+const ok=(r,label)=>{assert.equal(r.status,0,label+(retained?' evidence '+out:'')+' '+((r.stdout||'')+(r.stderr||'')).slice(-2000));return r.stdout;};
 function once(text,from,to){assert.equal(text.split(from).length-1,1,'Mutation anchor must be unique: '+from);return text.replace(from,to);}
 try{
  save();
@@ -62,7 +65,7 @@ try{
  const configurations=[['Release',['/O2','/DNDEBUG','/MT']],['Checked',['/Od','/RTC1','/Zi','/D_DEBUG','/D_ITERATOR_DEBUG_LEVEL=2','/MTd']]];
  function build(where,flags,generated=bindings,headerDir=native){
   space();fs.mkdirSync(where,{recursive:true});const exe=path.join(where,'evidence-consumer.exe'),deps=path.join(where,'dependencies.json');
-  const argv=['/nologo','/std:c++17','/EHsc','/utf-8','/W4','/WX','/permissive-','/fp:precise',...flags,'/sourceDependencies',deps,`/I${generated}`,`/I${bindings}`,`/I${headerDir}`,`/I${native}`,`/I${jsonDir}`,harness,`/Fo${path.join(where,'harness.obj')}`,`/Fd${path.join(where,'compiler.pdb')}`,`/Fe${exe}`,'/link','/INCREMENTAL:NO'];
+  const argv=['/nologo','/std:c++20','/EHsc','/utf-8','/W4','/WX','/permissive-','/fp:precise',...flags,'/sourceDependencies',deps,`/I${generated}`,`/I${bindings}`,`/I${headerDir}`,`/I${native}`,`/I${jsonDir}`,harness,`/Fo${path.join(where,'harness.obj')}`,`/Fd${path.join(where,'compiler.pdb')}`,`/Fe${exe}`,'/link','/INCREMENTAL:NO'];
   ok(run(compiler,argv,rel(where)+'/compile.log',where,env),'C++ compile '+rel(where));
   const dep=load(deps).Data;assert.equal(path.resolve(dep.Source).toLowerCase(),harness.toLowerCase());
   const actual=[dep.Source,...dep.Includes];
@@ -103,11 +106,12 @@ try{
  assert(receipt.stability.methodsStable&&receipt.stability.typeStable&&receipt.stability.anchorsStable&&receipt.stability.inputs.every(p=>p.stable),'Tested inputs drifted');
  receipt.boundaries={executed:'Actual production status/export/snapshot/source/getter/route/power-name with real Lease inspect/current; memory atomic-write success/failure, controlled queue times and source retirement',staticOnly:'IPC registration/delegation; logs.exportAll successful-current-path vs missing branch; manifest line',notExecuted:'Full IPC/log ZIP package; actual Win32 persistence or HID discovery; raw reader/hardware/firmware sampling; Host/game consumption; physical acceptance',configuration:'No settings globals or setters are provided to this isolated translation unit; query/export can only access declared controlled read state and memory evidence writer',identityInvariant:'Identity replacement must advance capture epoch; race fixture changes identity plus epoch'};
  receipt.status='passed';receipt.finishedAt=new Date().toISOString();receipt.finalAvailableBytes=space();save();
- json('FILES.json',{note:'Self inventory excluded; all failed historical runs retained',files:walk(out).filter(p=>path.basename(p)!=='FILES.json').map(p=>({path:rel(p),bytes:fs.statSync(p).size,sha256:sha(fs.readFileSync(p))}))});
- console.log(JSON.stringify({status:receipt.status,out,stability:receipt.stability.methodsStable,wholeMainDrifted:receipt.stability.wholeMainDrifted}));
+ json('FILES.json',{note:'Self inventory excluded; temporary output is reclaimed by the runner',files:walk(out).filter(p=>path.basename(p)!=='FILES.json').map(p=>({path:rel(p),bytes:fs.statSync(p).size,sha256:sha(fs.readFileSync(p))}))});
+ console.log(JSON.stringify({status:receipt.status,out:retained?out:null,stability:receipt.stability.methodsStable,wholeMainDrifted:receipt.stability.wholeMainDrifted}));
 }catch(error){
  receipt.status='failed';receipt.error=String(error.stack||error);receipt.finishedAt=new Date().toISOString();
- // On low-space/write failure preserve existing evidence; never attempt cleanup or a new run.
+ // On low-space/write failure preserve existing evidence; leave cleanup to the output owner.
  try{if(!/DISK_STOP|ENOSPC/.test(String(error)))save();}catch{}
- console.error(receipt.error);console.error('Preserved evidence: '+out);process.exitCode=1;
+ console.error(receipt.error);if(retained)console.error('Preserved evidence: '+out);process.exitCode=1;
 }
+});

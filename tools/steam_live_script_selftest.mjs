@@ -1477,6 +1477,18 @@ await test('Decky connection read rejects an open native peer with a disconnecte
  const hooks={qamBrowserViewPatch:{hasUnpatched:false},qamEmbeddedPatch:{hasUnpatched:false},tabs:[{id:999}]};
  f.window.__TABS_HOOK_INSTANCE=hooks;f.window.DeckyPluginLoader={tabsHook:hooks,deckyState:{publicState:()=>({versionInfo:{current:'v3.3.1'}})}};f.window.DeckyBackend={ws:{readyState:1}};
  const p={active:true,connectionReady:false,connectionChecking:false,qamReady:true};f.window.__YMCC_DECKY_FRONTEND__=p;
+ const v4Tabs=[{id:999}];
+ for(const current of ['v3.3.1','v4.0.0','v4.0.1']){
+  if(current==='v4.0.0')hooks.qamState={publicState:()=>({tabs:v4Tabs})};
+  f.window.DeckyPluginLoader.deckyState={publicState:()=>({versionInfo:{current}})};
+  const probe=await f.fn({operation:'ui.mode.get'});
+  assert.equal(probe.deckyBackendConnected,current==='v4.0.1'?undefined:true);
+  assert.equal(probe.deckyHooksInstalled,current==='v4.0.1'?undefined:true);
+ }
+ f.window.DeckyPluginLoader.deckyState={publicState:()=>({versionInfo:{current:'v4.0.0'}})};
+ v4Tabs.length=0;
+ assert.equal((await f.fn({operation:'ui.mode.get'})).deckyHooksInstalled,false,'stale v3 tabs cannot authorize v4');
+ v4Tabs.push({id:999});delete hooks.tabs;
  const disconnected=await f.fn({operation:'ui.mode.get'});assert.equal(disconnected.deckyBackendConnected,true);assert.equal(disconnected.deckyHooksInstalled,true);assert.equal(disconnected.deckyClientConnected,false);
  p.connectionChecking=true;const pending=await f.fn({operation:'ui.mode.get'});assert.equal(pending.deckyClientChecking,true);assert.equal(pending.deckyClientConnected,false);
  p.connectionChecking=false;p.connectionReady=true;const connected=await f.fn({operation:'ui.mode.get'});assert.equal(connected.deckyClientConnected,true);assert.equal(connected.deckyClientChecking,false);

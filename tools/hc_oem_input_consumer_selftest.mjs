@@ -37,7 +37,7 @@ try{
   ['allow-ll-turbo','keyMask &= kOemBitKeyboard;','keyMask &= (kOemBitKeyboard | kOemBitTurbo);','LL cannot publish OneX common Turbo'],
  ]:max3Only?[
   ['missing-max3-recognition','ymcc::capabilities::oem::gpd::matchesWinMax3(m, p)','false','actual resolver admits the MAX3 DMI without borrowing Win5 motion'],
-  ['menu-leak','return {win5.keys, count};','return win5;','MAX3 query exposes the shared model and five trial keys'],
+  ['missing-max3-menu','ymcc::capabilities::oem::gpd::isWinMax3(deviceClass)) return oemCatalogOf(kGpdWin5Keys);','ymcc::capabilities::oem::gpd::isWinMax3(deviceClass)) return {kGpdWin5Keys, 5};','MAX3 query preserves five trial keys plus standalone Menu'],
  ]:[
   ['discard-unified-profile','return oemUnifiedInputBindingFor(family, cls).profileId;','return static_cast<int>(OemChordProfileId::None);','full gate consumes unified canonical profile'],
   ['raw-alias-capture-predicate','const std::string consumerClass = binding.model ? std::string(binding.model->consumerClass) : g_machineIdentity.deviceClass;\n        OemCatalogRef ref = binding.catalog;','const std::string consumerClass = g_machineIdentity.deviceClass;\n        OemCatalogRef ref = binding.catalog;','query aliases retain complete canonical capture predicates and routes'],
@@ -50,6 +50,6 @@ try{
  const sourceIdentity=baseline.inputs.map(row=>({...row,currentSha256:sha(fs.readFileSync(row.path))}));if(sourceIdentity.some(r=>r.sha256!==r.currentSha256))throw Error('SOURCE_CHANGED_DURING_RUN');
  const outputTree=dir=>fs.readdirSync(dir,{withFileTypes:true}).flatMap(entry=>{if(entry.isSymbolicLink())throw Error('OUTPUT_LINK_NOT_ADMITTED');const file=path.join(dir,entry.name);return entry.isDirectory()?outputTree(file):[file];});
  const sourceHashes=[...sourceIdentity.map(r=>({path:r.file,sha256:r.sha256})),...outputTree(out).map(file=>({path:file,sha256:sha(fs.readFileSync(file))}))];
- const scope=apexAirOnly?'Apex Air identity, OEM profile, catalog query and keyboard path only':max3Only?'MAX3 identity, OEM profile, catalog query and keyboard path only':baseline.scope;
+ const scope=apexAirOnly?'Apex Air identity, OEM profile, catalog query and keyboard path only':max3Only?'GPD Menu catalog, MAX3 identity, OEM profile and keyboard path only':baseline.scope;
  const result={schemaVersion:1,status:'PASS',sourceHashes,generatedAt:new Date().toISOString(),hardwareIo:false,registeredProductConsumers:true,sourceIdentity,scope,results,summary:{configurations:2,selectionsPerConfiguration:focused?0:baseline.selections,checks:results.filter(r=>r.name==='current').map(r=>r.report.checks),compiledFaults:faults.length,negativeExecutions:faults.length*2},limitations:['Hook installation, registry/device identity and log sinks are memory IO boundaries.','No full native binary, Host startup, hardware, Windows sleep or physical source transport acceptance.']};write(path.join(out,'result.json'),result);console.log(JSON.stringify({status:result.status,summary:result.summary}));console.log('OEM_INPUT_CONSUMERS_COMPLETED configurations=2 faults='+faults.length);
 }catch(error){write(path.join(out,'result.json'),{status:'FAIL',error:error.message,results,hardwareIo:false});console.error(error.message);process.exitCode=1;}

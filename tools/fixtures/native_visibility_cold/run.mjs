@@ -3,22 +3,56 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {calibrationToolchainPreamble} from '../hc_reviewed_calibration/toolchain.mjs';
-import {displayOwnerDirectory} from '../../boot_modes_fixture/harness.mjs';
+import {displayOwnerDirectory,fixtureScratchParent} from '../../boot_modes_fixture/harness.mjs';
 
 // Called by the existing foreground-shield adapter. Actual cold consumer and
 // durable Session/store run; only OS/device effect ports in fixture.cpp are inert.
 export function runNativeVisibilityCold({repo,workspace,output,execute,selection='candidate-selected'}) {
     const emptyTail=selection!=='candidate-selected';
     if(emptyTail)validateColdEmptyTailSelection(selection);
+    // Keep the original native limit for every selection, including negatives.
+    const needsShortPath=path.join(workspace,'cold','s0').length>120;
+    const parent=needsShortPath?fixtureScratchParent():null;
+    if(parent)assert(path.join(parent,'c-state','s0').length<=120,'Cold scratch path exceeds native limit');
     const {directory,receipt,finish}=buildColdConsumer({repo,workspace,execute,emptyTail});
-    if(emptyTail)return runEmptyTailSelected({output,execute,selection,directory,receipt,finish});
-    const positive=execute('cold-positive',path.join(directory,'Fixture.exe'),['candidate-selected',path.join(directory,'positive')],directory,30000);
+    const stateRoot=parent?path.join(parent,'c-state'):directory;
+    const finalRoot=parent?path.join(directory,'states'):directory;
+    const identity=dir=>fs.lstatSync(displayOwnerDirectory(dir),{bigint:true});
+    const destIdentity=identity(directory);
+    if(parent)fs.mkdirSync(stateRoot);
+    const stateIdentity=identity(stateRoot);
+    receipt.stateRoot=finalRoot;
+    let terminal=true;
+    const run=(...args)=>{
+        terminal=false;
+        const child=execute(...args);
+        terminal=Number.isInteger(child.status)&&!child.error&&!child.signal;
+        return child;
+    };
+    try{
+        return runColdCases({output,execute:run,selection,directory,receipt,finish,stateRoot,emptyTail});
+    }finally{
+        if(parent&&terminal){
+            for(const [dir,prior] of [[directory,destIdentity],[stateRoot,stateIdentity]]){
+                const current=identity(dir);
+                assert(prior.ino>0n&&current.isDirectory()&&['dev','ino','birthtimeNs'].every(k=>prior[k]===current[k]),
+                    'Cold directory identity changed');
+            }
+            assert(path.dirname(stateRoot)===parent&&path.dirname(finalRoot)===directory&&!fs.existsSync(finalRoot));
+            fs.renameSync(stateRoot,finalRoot);
+        }else if(parent)console.error('Cold state retained pending child exit: '+stateRoot);
+    }
+}
+
+function runColdCases({output,execute,selection,directory,receipt,finish,stateRoot,emptyTail}){
+    if(emptyTail)return runEmptyTailSelected({output,execute,selection,directory,receipt,finish,stateRoot});
+    const positive=execute('cold-positive',path.join(directory,'Fixture.exe'),['candidate-selected',path.join(stateRoot,'s0')],directory,30000);
     assert.equal(positive.status,0,'Actual cold cases: '+path.join(output,'cold-positive.log'));
     const cases=[...(positive.stdout??'').matchAll(/^CASE (.+)$/gm)].map(match=>match[1].trim());
     assert.deepEqual(cases,['empty-schema2-host-live','durable-parent-alive','durable-unhide-fail','durable-returned','boot-owned-root','boot-root-already-unhidden','boot-unhide-not-proven','boot-virtual-on','manual-off','boot-record-before-enumeration','boot-interrupted-after-root','boot-empty-marked-tail','boot-continuation-same-intent','boot-continuation-new-intent','family-msi-excluded','family-rog-excluded','family-onex-excluded','family-aya-excluded']);
     const summary=/RESULT selectedCases=(\d+) checks=(\d+) failed=0/.exec(positive.stdout??'');
     assert(summary);assert.equal(Number(summary[1]),cases.length);assert.equal(Number(summary[2]),36);
-    const negative=execute('cold-false-pending-negative',path.join(directory,'Fixture.exe'),['baseline-hostlive',path.join(directory,'negative')],directory,30000);
+    const negative=execute('cold-false-pending-negative',path.join(directory,'Fixture.exe'),['baseline-hostlive',path.join(stateRoot,'s1')],directory,30000);
     assert.equal(negative.status,23,'Original false-pending counterexample must fail semantically');
     assert.deepEqual([...(negative.stdout??'').matchAll(/^FAIL (.+)$/gm)].map(match=>match[1].trim()),['empty-schema2-host-live-must-not-create-pending']);
     const sourceCopyCleanup=finish();
@@ -111,11 +145,11 @@ function ordinarySource(file,kind){
     return file;
 }
 
-function runEmptyTailSelected({output,execute,selection,directory,receipt,finish}){
+function runEmptyTailSelected({output,execute,selection,directory,receipt,finish,stateRoot}){
     const scopes=selection==='empty-tail'?['empty-tail','baseline-empty-tail','mutation-current-empty-tail']:[selection];
     const executions=[];
     for(const scope of scopes){
-        const run=execute('cold-'+scope.replaceAll(':','-'),path.join(directory,'Fixture.exe'),[scope,path.join(directory,scope.replaceAll(':','-'))],directory,30000);
+        const run=execute('cold-'+scope.replaceAll(':','-'),path.join(directory,'Fixture.exe'),[scope,path.join(stateRoot,'s'+executions.length)],directory,30000);
         const expectedExit=scope==='baseline-empty-tail'||scope==='mutation-current-empty-tail'?23:0;
         assert.equal(run.status,expectedExit,'Selected original cold consumer semantics');
         const cases=[...(run.stdout??'').matchAll(/^CASE (.+)$/gm)].map(row=>row[1].trim());

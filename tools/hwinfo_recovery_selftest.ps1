@@ -488,7 +488,8 @@ try {
             Invoke-YmccWorkspaceFixture -Prefix 'hwinfo-recovery' -ToolsDirectory $toolsDirectory -OutputDirectory $retainedScratch -Action $runCases
         }
     } else {
-        $retainedScratch = if ($KeepEvidence) { Join-Path $workspace ('Temp\hwinfo-recovery-retained-' + [guid]::NewGuid().ToString('N')) }
+        $retainedScratch = if ($KeepEvidence) { $parent = if ($env:YMCC_SIM_MANAGED_RUN) { $env:YMCC_SIM_MANAGED_RUN } else { Join-Path $workspace 'Testing\YMCC\Evidence\Build\Sim\Temp' }
+            Join-Path $parent ('hwinfo-recovery-retained-' + [guid]::NewGuid().ToString('N')) }
         Invoke-YmccWorkspaceFixture -Prefix 'hwinfo-recovery' -ToolsDirectory $toolsDirectory -OutputDirectory $retainedScratch -Action $runCases
     }
     if ($script:failures -gt 0) { throw "$script:failures HWiNFO recovery fixture case(s) failed" }

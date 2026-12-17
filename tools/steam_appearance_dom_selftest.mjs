@@ -237,7 +237,7 @@ try{
   ['missing-selected-variable',{configOverrides:{'Mini Carousel':{Size:'0.9'}},missingVariables:['--scale-value']},false],
   ['wrong-selected-variable',{variableOverrides:{'Mini Carousel':{'--scale-value':'0.5'}}},false],
   ['equivalent-variable-number',{variableOverrides:{'Darken Unfocused Games':{'--ren-game-tile-brightness':'.50','--ren-game-tile-saturate':'0.50'}}},true],
-  ['missing-active-brightness-variable',{missingVariables:['--ren-game-tile-brightness']},false],
+  ['missing-active-brightness-variable',{configOverrides:{'Darken Unfocused Games':{Brighntess:'0.3'}},missingVariables:['--ren-game-tile-brightness']},false],
   ['off-with-stale-variable',{disabled:true,variableOverrides:{'Mini Carousel':{'--scale-value':'0.5'}}},false],
   ['second-page-variable-missing',{pages:[page('first'),page('second')],configOverrides:{'Mini Carousel':{Size:'0.9'}},targetMissingVariables:{second:['--scale-value']}},false],
   ['repair-selected-variable',{repair:true,configOverrides:{'Mini Carousel':{Size:'0.9'}},missingVariables:['--scale-value'],expectedWrites:['Mini Carousel']},true],

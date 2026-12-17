@@ -163,7 +163,7 @@ def check_amd_routes(module):
         ("mp1", 0x16, 17000), ("rsmu", 0x33, 17000),
     ]
     assert capture_route(module, module.FAM_APU_VANGOGH, (15000, 16000, 17000)) == [
-        ("mp1", 0x14, 15000), ("rsmu", 0x31, 15000),
+        ("mp1", 0x14, 15000),
         ("mp1", 0x15, 16000), ("mp1", 0x16, 17000),
     ]
     # UXTU26.3.1 FP10/AM5 has a distinct HSMP mailbox, never an MP1 alias.
@@ -1175,16 +1175,21 @@ def check_deck_tdp_daemon(module):
         with patch.object(module, "_read_cpu_info", return_value=cpu):
             cfg = module.resolve_amd_tdp_config()
         assert cfg is module.FAM_APU_VANGOGH
-        for watts in (4, 10, 15):
+        for watts in range(4,17):
             mw = watts * 1000
-            expected = [("mp1", 0x14, mw), ("rsmu", 0x31, mw),
+            expected = [("mp1", 0x14, mw),
                         ("mp1", 0x15, mw), ("mp1", 0x16, mw)]
-            for failure in (None, 0, 1, 2, 3):
+            for failure in (None, 0, 1, 2, "unknown", "transport", "both"):
                 calls = []
 
                 def send(p, cmd, value, recipe, transport, tries=300, diagnostics=None):
                     assert p is port and recipe is cfg
                     calls.append((transport, cmd, value))
+                    if cmd == 0x14 and failure in ("unknown","both","transport"):
+                        diagnostics["failure"] = {"origin":"transport" if failure=="transport" else "firmware_response"}
+                        return 0xFE
+                    if cmd == 0x31 and failure == "both":
+                        return 0xFF
                     return 0 if len(calls) - 1 == failure else 1
 
                 request = {"version": 1, "requestId": "deck-offline", "op": "set",
@@ -1193,10 +1198,57 @@ def check_deck_tdp_daemon(module):
                         patch.object(module, "_daemon_amd_gate_call", lambda f: f()), \
                         patch.object(module, "log", lambda *args: None):
                     reply = module._daemon_dispatch_request("amd", {"p": port, "cfg": cfg}, request)[0]
-                assert calls == expected, (model, watts, failure, calls)
-                assert reply["ok"] is (failure is None), reply
-                assert reply["rc"] == (0 if failure is None else 6), reply
-                assert "amdObservation" not in (reply.get("result") or {}), reply
+                wanted = expected.copy()
+                if failure in ("unknown","both"):
+                    wanted.insert(1, ("rsmu", 0x31, mw))
+                assert calls == wanted, (model, watts, failure, calls)
+                success = failure in (None, "unknown")
+                assert reply["ok"] is success, reply
+                assert reply["rc"] == (0 if success else 6), reply
+                obs = reply["result"]["amdObservation"]
+                assert len(obs["steps"]) == len(wanted) and obs["readbackMatched"] == "not-observed"
+                assert len(obs["acceptedWindows"]) == (3 if success else 2)
+
+
+        # Keep production command packing and response handling. Only the
+        # driver IOCTL endpoint is simulated. Verify CLI and resident writes.
+        class DeckPort:
+            def __init__(self):
+                self.calls = []
+            def execute(self, op, args, outputs):
+                if op == "ioctl_read_smu_register":
+                    assert outputs == 1 and args[0] in (cfg["rsp"],cfg["psmu_rsp"])
+                    return 0, [1]
+                assert op == "ioctl_write_smu_register" and outputs == 0
+                self.calls.append(tuple(args))
+                return 0, []
+            def close(self):
+                pass
+
+        from contextlib import nullcontext
+        for watts in range(4,17):
+            mw = watts * 1000
+            expected = []
+            for prefix, cmd in (("",0x14),("",0x15),("",0x16)):
+                expected.append((cfg[prefix+"rsp"],0))
+                expected.extend((cfg[prefix+"arg"]+4*i,mw if i==0 else 0) for i in range(6))
+                expected.append((cfg[prefix+"msg"],cmd))
+            for route in ("cli","daemon"):
+                device = DeckPort()
+                gate = nullcontext()
+                gate.acquired = True
+                with (patch.object(module, "_read_cpu_info", return_value=cpu),
+                      patch.object(module, "_SmuGate", return_value=gate),
+                      patch.object(module, "_amd_open", return_value=(device,0)),
+                      patch.object(module, "_daemon_amd_gate_call", lambda f: f()),
+                      patch.object(module, "log", lambda *args: None)):
+                    if route == "cli":
+                        assert module.apply_tdp("amd", watts, verify=True) == 0
+                    else:
+                        req = {"version":1,"requestId":"deck","op":"set","args":{"watts":watts}}
+                        reply = module._daemon_dispatch_request("amd", {"p":device,"cfg":cfg}, req)[0]
+                        assert reply["ok"] and reply["result"]["watts"] == watts
+                assert device.calls == expected, (route, model, watts, device.calls)
 
 
 def check_strix_halo_pm_compatibility(module):

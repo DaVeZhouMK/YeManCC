@@ -33,7 +33,7 @@ static bool startupCurrent(const Context& context){
         startupContext->power==context.power && startupContext->intent==context.intent &&
         inputHostStartProtectionNow()<startupUntil;
 }
-static bool current(const Context& context,bool configurationOnly=false){
+static bool current(const Context& context,bool configurationOnly=false,bool verifyLoanOnly=false){
     const auto view=g_virtualStartProtection.view(inputHostStartProtectionNow());
     return g_inputHostMx.ownedByCurrentThread() && !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) &&
         g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)==context.intent &&
@@ -41,7 +41,9 @@ static bool current(const Context& context,bool configurationOnly=false){
         (!g_inputHostSwitchRecoveryStartDeadline || inputHostStartProtectionNow()<g_inputHostSwitchRecoveryStartDeadline) &&
         currentPowerGeneration()==context.power && g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready &&
         (!context.suspend || g_sharedPowerSuspendSerial.load(std::memory_order_acquire)==*context.suspend) &&
-        !g_externalPriorityVirtualSuspended.load(std::memory_order_acquire) && !g_shortcutRecordingActive.load(std::memory_order_acquire) &&
+        (!g_externalPriorityVirtualSuspended.load(std::memory_order_acquire) ||
+         (verifyLoanOnly && !configurationOnly && context.persona=="disabled")) &&
+        !g_shortcutRecordingActive.load(std::memory_order_acquire) &&
         (configurationOnly || g_inputReady.load(std::memory_order_acquire)) && !g_msiNativeForegroundPowerHold.load(std::memory_order_acquire) &&
         !inputHostExitFenceRaised() && !g_exitRequested.load(std::memory_order_acquire) &&
         !g_inputCaptureStop.load(std::memory_order_acquire) && !g_inputHostPowerAdmissionRevoked.load(std::memory_order_acquire) &&
@@ -100,7 +102,9 @@ static bool prepareLegacy(const HidHideVisibilitySnapshot& snapshot){
     return true;
 }
 static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool continueStartup,
-        uint64_t settledStartupOffTicket,const Context* bootContext){
+        uint64_t settledStartupOffTicket,const Context* bootContext,bool verifyLoanOnly=false){
+    if(verifyLoanOnly && (allowStartupRefresh || continueStartup || settledStartupOffTicket || bootContext ||
+        pending || startupRefreshDeferred || legacyCandidate || legacyRejected))return false;
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
     // Original offline coordinator uses explicit inert leaves; it must never
     // accidentally open the user's store or device configuration in a test.
@@ -119,7 +123,7 @@ static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool co
         startupContext=context;startupUntil=inputHostStartProtectionNow()+4000;
     }
     const bool startupOff=bootConfigOnly || ((allowStartupRefresh||continueStartup)&&startupCurrent(context));
-    const auto currentScope=[&](bool configurationOnly){return current(context,configurationOnly) &&
+    const auto currentScope=[&](bool configurationOnly){return current(context,configurationOnly,verifyLoanOnly) &&
         (!bootConfigOnly || sgVirtualWriterAllowedNow());};
     if(!currentScope(startupOff))return false;
     const auto machine=inputHostTargetReturnMachineBinding();
@@ -147,6 +151,9 @@ static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool co
     }
     const bool migration=!session->record()->nativeVisibility && legacyCandidate.has_value();
     const auto candidate=session->record()->nativeVisibility?session->record()->nativeVisibility:legacyCandidate;
+    // External priority owns the builtin hide. Only prove a clean history here.
+    // Never use this exception to migrate, unhide, launch a helper or clear debt.
+    if(verifyLoanOnly)return !candidate && !legacyRejected && currentScope(false);
     if(!candidate){pending=false;startupRefreshDeferred=false;return true;}
     const bool refreshOnly=!migration && startupRefreshOnly(*session->record());
     pending=!refreshOnly; // refresh-only evidence owes no configuration

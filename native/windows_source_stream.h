@@ -169,8 +169,7 @@ public:
             value.intervalMs=reports.intervalMs;value.intervalObserved=reports.intervalObserved;
             value.standardUnits=value.usable=true;
         }
-        auto check=selected;check.frame=result;
-        return selection::frameCurrent(check,now)?std::optional<selection::LiveFrame>{std::move(result)}:std::nullopt;
+        return selection::validateFrame(selected,&result,now)?std::optional<selection::LiveFrame>{std::move(result)}:std::nullopt;
     }
     void retire() noexcept {std::lock_guard<std::mutex> lock(mutex_);accepting_=false;captureLease_->store(false,std::memory_order_release);}
 };

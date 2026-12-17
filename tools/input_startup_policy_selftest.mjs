@@ -1,16 +1,17 @@
-import {bootFixtureChildEnvironment,displayOwnerDirectory,runtimeBundle} from './boot_modes_fixture/harness.mjs';
-import {makeFreshCalibrationFixtureOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {runtimeBundle} from './boot_modes_fixture/harness.mjs';
+import {withMonitorModelOutput,withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
-const args=process.argv.slice(2), workspace=path.resolve('G:/YeManCC-Work');
+const args=process.argv.slice(2);
 assert(args.length<=1 && (!args.length || args[0] && !args[0].startsWith('--')),
   'Usage: node tools/input_startup_policy_selftest.mjs [new evidence directory]');
-const evidenceDir=args.length ? displayOwnerDirectory(args[0]) : null;
-const temp=bootFixtureChildEnvironment(path.join(workspace,'Temp'));
-for(const key of ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'])process.env[key]=temp[key];
+const perform=run=>args.length
+  ? withFreshFixtureOutput(path.resolve(args[0]),run,{boundedOutput:true})
+  : withMonitorModelOutput(null,'input-startup',run);
+await perform(async evidenceDir=>{
 const require = createRequire(path.join(process.cwd(), 'package.json'));
 const vue=require('vue'), { transformSync } = require('esbuild');
 const root = process.cwd(), cases = [];
@@ -32,7 +33,7 @@ function load(file, imports, globals) { return evaluate(fs.readFileSync(path.joi
 const personas=load('src/bridge/controllerPersona.ts');
 const policy=load('src/bridge/inputStartupPolicy.ts',{'./controllerPersona':personas}), hash=load('src/bridge/inputConfigHash.ts'), hc=load('src/bridge/hcInputUtils.ts');
 const baseline=load('src/bridge/settingsBaseline.ts',{'../../PowerControl/settings-baseline.json':JSON.parse(fs.readFileSync(path.join(root,'PowerControl/settings-baseline.json'),'utf8'))});
-const repoImports={'./settingsBaseline':baseline,'./controllerPersona':personas,'./settingsSnapshot':load('src/bridge/settingsSnapshot.ts'),'./quickAppDefaults':load('src/bridge/quickAppDefaults.ts'),'./api':{},'./inputStartupPolicy':policy,'./inputConfigHash':hash,'./hcInputUtils':hc};
+const repoImports={'./monitorHudVisibility':load('src/bridge/monitorHudVisibility.ts'),'./settingsBaseline':baseline,'./controllerPersona':personas,'./settingsSnapshot':load('src/bridge/settingsSnapshot.ts'),'./quickAppDefaults':load('src/bridge/quickAppDefaults.ts'),'./api':{},'./inputStartupPolicy':policy,'./inputConfigHash':hash,'./hcInputUtils':hc};
 repoImports['./bootModeGlobalPreferences']=load('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':hash,'./settingsBaseline':baseline});
 repoImports['./bootModeSharedShortcuts']=load('src/bridge/bootModeSharedShortcuts.ts',{'./settingsSnapshot':repoImports['./settingsSnapshot']});
 const unexpectedPowerIpc=()=>{throw Error('Unexpected power lifecycle IPC in the startup policy fixture');};
@@ -48,7 +49,7 @@ await check('4个开机手柄、5个陀螺仪选项，默认与损坏配置均�
 });
 // The removed PowerView pad/gyro controls are replaced by actual scene-model/runtime behavior.
 // Core inputStartupPolicy, repository and native assertions below remain intact.
-if(evidenceDir)makeFreshCalibrationFixtureOutput(workspace,evidenceDir);
+
 const {model:bootModel,boot,ports}=await runtimeBundle(evidenceDir,{inMemory:!evidenceDir});
 if(!globalThis.window)globalThis.window=new EventTarget();
 const scene=async()=>{ports.reset();const context=await boot.loadBootModes({editorOnly:true});ports.calls.length=0;return context;};
@@ -94,4 +95,5 @@ await check('native在worker之前同锁写入、失败保持关闭，进程once
   assert(head.includes('"startupAppliedSession"'));assert(head.includes('input["applyStatus"] = "unknown"'));assert(head.includes('"hostAcknowledgedConfigHash"'));
 });
 console.log(JSON.stringify({suite:'Input startup frontend policy',passed:cases.length,cases,nativeOperations:'mocked',hardwareOperations:0},null,2));
+});
 

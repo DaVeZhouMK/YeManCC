@@ -34,7 +34,13 @@ inline constexpr Game pokopia{"Pok\u00e9mon Pokopia", "switch2",
 inline constexpr Game origamiKing{"Paper Mario: The Origami King", "switch",
     {"Paper Mario\u2122: The Origami King", "\u7eb8\u7247\u9a6c\u529b\u6b27\uff1a\u6298\u7eb8\u56fd\u738b",
      "\u7d19\u7247\u746a\u5229\u6b50\uff1a\u647a\u7d19\u570b\u738b"}, {"origamirecomp"}, true};
-inline constexpr std::array games{&totk,&botw,&sentinels,&unicornOverlord,&animalCrossing,&granTurismo7,&pokopia,&origamiKing};
+// LetsGoRecomp is shared across editions. Require the saved edition-specific
+// directory as well as the launcher, even for a manually entered video query.
+inline constexpr Game letsGoEevee{"Pok\u00e9mon: Let's Go, Eevee!", "switch",
+    {"Pokemon Lets Go Eevee", "Pok\u00e9mon Lets Go Eevee", "Pokemon: Let's Go, Eevee!",
+     "Pok\u00e9mon\u2122: Let\u2019s Go, Eevee!", "Pokemon Lets Go Eevee PC", "精灵宝可梦 Let's Go! 伊布"},
+    {"letsgorecomp"}, true};
+inline constexpr std::array games{&totk,&botw,&sentinels,&unicornOverlord,&animalCrossing,&granTurismo7,&pokopia,&origamiKing,&letsGoEevee};
 struct Offer {
     const Game& game;
     std::string_view id, provider, url, poster, quality, sha256;
@@ -55,6 +61,9 @@ inline constexpr std::string_view acnhNintendoPreviewUrl =
     "https://assets.nintendo.com/video/upload/f_mp4,fps_30-30/store/software/switch/70010000027619/Video/61277935eaf84edf6f241126d0130dd3b0c0838bf83765bbba54aa09b3d3f9d2.mp4";
 // Verified public MP4s, official first. Do not bundle the videos or infer media from a franchise tag.
 inline constexpr std::array offers{
+    Offer{letsGoEevee, "pokemon-lets-go-eevee-nintendo-gallery-1", "nintendo",
+          "https://assets.nintendo.com/video/upload/f_mp4,fps_30-30/store/software/switch/70010000000450/Video/e200cb031ae199c59b058f029a76402beeca85676e075a41621af682071ed9df.mp4", "", "720p / 30 FPS MP4",
+          "0a3d54f89d3871c46c9dd41f9272ff18bed2242f0d19b1395b849e5808a48e6a", 6337450, true},
     Offer{pokopia, "pokemon-pokopia-nintendo-gallery-1", "nintendo",
           "https://assets.nintendo.com/video/upload/f_mp4,fps_30-30/store/software/switch2/70010000107421/Video/c2929e372108f7d78233bd91069b82e9356225081e9006c90ebe04267b95c0a6.mp4", "", "720p MP4",
           "081b9be18e6c4b8ffb596c8245e9842fcb48d3e5c2edcdd1be8c0af33c87339e", 29592020, true},

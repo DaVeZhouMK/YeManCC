@@ -76,7 +76,7 @@ const entryCases=await withHwinfoFixtureOutput(null,'hud-layout-lifecycle',async
       const element=Object.assign(new EventTarget(),{style,classList:{remove(){}}});
       const doc=Object.assign(new EventTarget(),{getElementById:()=>element,documentElement:{style,dataset:{}},
         head:{append(){}},createElement:()=>({remove(){}})});
-      let now=start,nextTimer=0,mounts=0,disposed=0,updates=0,settle:()=>void=()=>{throw Error('receipt never started');};
+      let now=start,nextTimer=0,mounts=0,measures=0,disposed=0,updates=0,settle:()=>void=()=>{throw Error('receipt never started');};
       const wait=()=>new Promise((resolve,reject)=>{settle=()=>outcome==='reject'?reject(Error('late bridge failure')):resolve(false);});
       const context={window:win,document:doc,location:{search:`?hudId=${hudId}&nonce=${nonce}`},URLSearchParams,
         Date:class extends Date{static now(){return now;}},
@@ -92,7 +92,8 @@ const entryCases=await withHwinfoFixtureOutput(null,'hud-layout-lifecycle',async
           throw Error('Unexpected IPC: '+command);
         },
         __mount:(_el:unknown,opts:{onSize:(w:number,h:number)=>void})=>{
-          ++mounts;const measure=()=>opts.onSize(286,338);
+          ++mounts;const measure=()=>{++measures;opts.onSize(286,338);};
+          void Promise.resolve().then(measure);
           return {measure,dispose:()=>{++disposed;},setViewport(){},update(){++updates;}};
         },
       };
@@ -110,7 +111,7 @@ const entryCases=await withHwinfoFixtureOutput(null,'hud-layout-lifecycle',async
         receive({type:'desktop-hud',protocol:1,hudId,nonce,seq,expiresAt:now+6000,show:true,
           preferences:{enabled:true,output:'ymcc'},data:{source:'ymcc-uniform',stale:false,values:{},coreUsage:[],coreClocks:[],frameTimes:[]}});
       }
-      return {calls,events,timers,style,frame,advance,settle:()=>settle(),counts:()=>({mounts,updates,disposed}),
+      return {calls,events,timers,style,frame,advance,settle:()=>settle(),counts:()=>({mounts,updates,disposed,measures}),
         closes:()=>calls.filter(v=>v==='desktopHud.close').length,hide:()=>win.dispatchEvent(new Event('pagehide'))};
     }
     async function trial(phase:'ready'|'layout',retire:boolean,outcome:'reject'|'false'){
@@ -118,6 +119,7 @@ const entryCases=await withHwinfoFixtureOutput(null,'hud-layout-lifecycle',async
       const receive=h.events.get('desktopHud.frame');assert(receive);
       if(phase==='layout'){
         h.frame(receive,1);await drain();
+        assert.equal(h.counts().measures,1,'Reuse the mount measurement');
         assert.equal(h.counts().mounts,1);assert.equal(h.calls.filter(v=>v==='desktopHud.layout').length,1);
       }
       if(retire)h.hide();

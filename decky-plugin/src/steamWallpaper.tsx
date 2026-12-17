@@ -24,12 +24,17 @@ export function selectionFromElement(element:any):WallpaperSelection|null {
     }
   }return null;
 }
-export function wallpaperClasses(modules:any):{home?:string;homeImages?:string;homeRoot?:string;detail?:string;detailImages?:string}{
+export function wallpaperClasses(modules:any,decky4=false):{home?:string;homeImages?:string;homeRoot?:string;detail?:string;detailImages?:string}{
   // Decky exposes its loaded Webpack exports as a Map; old adapters used a record.
   const exports=modules&&typeof modules.values==='function'?[...modules.values()]:Object.values(modules||{});
   const values:any[]=[];const seen=new Set<any>();for(const item of exports){try{for(const candidate of [item,item?.default])if(candidate&&typeof candidate==='object'&&!seen.has(candidate)){seen.add(candidate);values.push(candidate);}}catch{}}
   const home=values.filter(value=>typeof value.RecentGamesBackgroundContainer==='string'&&typeof value.RecentGamesBackgroundImages==='string');
   const detail=values.filter(value=>typeof value.HeaderBackgroundImage==='string'&&typeof value.ImgSrc==='string'&&typeof value.TopCapsule==='string');
+  // Steam 1797451042 dropped these exports from Decky 4's module map.
+  // Exact route-local selectors shared with Art Hero and YMCC Game Details.
+  // Never pick a fallback when multiple exports compete.
+  if(decky4&&home.length===0)home.push({RecentGamesBackgroundContainer:'Ii-H-52Dzjw-',RecentGamesBackgroundImages:'PNqI-7IfIqw-',RecentGamesContainer:'l3JGrIrMK00-'});
+  if(decky4&&detail.length===0)detail.push({HeaderBackgroundImage:'rzNYjeGJ-u8-',ImgSrc:'oAbYPcN6xMk-'});
   const safe=(value:any)=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,100}$/.test(value)?value:undefined;
   return {home:home.length===1?safe(home[0].RecentGamesBackgroundContainer):undefined,homeImages:home.length===1?safe(home[0].RecentGamesBackgroundImages):undefined,homeRoot:home.length===1?safe(home[0].RecentGamesContainer):undefined,detail:detail.length===1?safe(detail[0].HeaderBackgroundImage):undefined,detailImages:detail.length===1?safe(detail[0].ImgSrc):undefined};
 }
@@ -106,7 +111,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
     trace('video-recovery-ready',{cause:'power-ready',seq:shown.contextSeq,revealAfterMs:Math.max(0,Math.round(traceNow()-wakeReceipt.started))});
   };
   const validEntry=(entry:any)=>entry&&typeof entry.assetId==='string'&&typeof entry.revision==='string'&&['video','image'].includes(entry.kind)&&typeof entry.url==='string'&&/^http:\/\/127\.0\.0\.1:\d+\/asset\/[a-z0-9-]+\.(mp4|webm|jpg|png|webp|bmp|ico)\?token=[a-f0-9]+$/.test(entry.url);
-  const classes=wallpaperClasses(ui?.modules);const roots=new Set<any>();
+  const classes=wallpaperClasses(ui?.modules,typeof host?.__TABS_HOOK_INSTANCE?.qamState?.publicState==='function');const roots=new Set<any>();
   trace('classes',{home:!!classes.home,homeImages:!!classes.homeImages,detail:!!classes.detail,detailImages:!!classes.detailImages});
   const resets=new Set<()=>void>();const resetPlayers=()=>{for(const reset of resets)reset();};
   const listeners=new Set<()=>void>();const refresh=()=>{for(const listener of listeners)listener();};

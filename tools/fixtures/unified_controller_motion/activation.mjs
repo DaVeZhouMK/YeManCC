@@ -9,7 +9,7 @@ const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 export const activationInputs=[
  'tools/fixtures/unified_controller_motion/activation.cpp','tools/fixtures/unified_controller_motion/activation.mjs',
  'tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/lib/hc_controller_motion_catalog.mjs',
- 'native/legion_motion_activation.h','native/legion_motion_activation_win32.h','native/controller_motion_processor.h',
+ 'native/sleep_power_state.h','native/legion_motion_activation.h','native/legion_motion_activation_win32.h','native/controller_motion_processor.h',
  'capabilities/HcControllerMotionCapabilityCatalog.h','capabilities/HcControllerMotionCapabilityCatalog.generated.h',
  'capabilities/hc-device-catalog.generated.h','capabilities/hc-device-catalog.json','capabilities/hc-controller-motion-policy.json','deps/json/json.hpp',
  ...['IDevice','Lenovo/LegionGo','Lenovo/LegionGoTablet','Lenovo/LegionGoTablet2','Lenovo/LegionGoSZ1','Lenovo/LegionGoSZ2'].map(name=>'deps/handheldcompanion-runtime/source/Devices/'+name+'.cs'),
@@ -50,7 +50,10 @@ export function runLegionActivationConsumer({repo,out,env}){
    const dir=path.join(out,label,configuration);fs.mkdirSync(dir,{recursive:true});const executable=path.join(dir,'activation.exe'),before=performance.now();
    const c=spawnSync(compiler,['/nologo','/std:c++20','/utf-8','/EHsc','/DUNICODE','/D_UNICODE',...flags,'/I'+root,path.join(root,'activation.cpp'),'/Fe'+executable,'/Fo'+path.join(dir,'activation.obj'),'/Fd'+path.join(dir,'activation.pdb')],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:45000,maxBuffer:4e6});
    fs.writeFileSync(path.join(dir,'compile.log'),(c.stdout||'')+(c.stderr||'')+(c.error?.stack||''));
-   if(c.error||c.status!==0||c.signal)throw Error('ACTIVATION_COMPILE:'+label+':'+configuration);
+   if(c.error||c.status!==0||c.signal){
+    console.error(((c.stdout||'')+(c.stderr||'')+(c.error?.message||'')).slice(-1800));
+    throw Error('ACTIVATION_COMPILE:'+label+':'+configuration);
+   }
    const compileMs=performance.now()-before,runStart=performance.now(),r=spawnSync(executable,[],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:10000,maxBuffer:4e6});
    fs.writeFileSync(path.join(dir,'run.log'),(r.stdout||'')+(r.stderr||'')+(r.error?.stack||''));
    const summary=/LEGION_ACTIVATION_COMPLETED models=(\d+) checks=(\d+) failures=(\d+)/.exec(r.stdout||'');

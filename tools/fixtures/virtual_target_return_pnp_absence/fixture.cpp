@@ -74,6 +74,25 @@ int main(int argc,char** argv){
     if(argc!=2&&argc!=3)return 2;
     filtered=argc==3;if(filtered)caseFilter=argv[2];
     run("absence/empty-current-set",[]{Reader r;absent(r,0);});
+    run("neptune/only-exact-local-composite-can-be-excluded",[]{
+        const std::string local="USB\\VID_28DE&PID_1205\\DECK";
+        const auto pad=hw(L"USB\\VID_28DE&PID_1205",L"USB\\VID_28DE&PID_1205\\DECK",1);
+        const auto onBoard=+[](DEVINST node){return node==1;};
+        auto read=[&](Reader& r){return proof::verifyWithPolicy({},r,proof::FamilyPolicy::AllSupported,local,onBoard);};
+        auto original=with(pad);check(!proof::verify({},original).absent(),"ordinary scans still see the composite");
+        auto exact=with(pad);check(read(exact).absent() && exact.enums==2,"onboard only and complete scan");
+        auto wrong=with(pad);check(!proof::verifyWithPolicy({},wrong,proof::FamilyPolicy::AllSupported,local+"X",onBoard).absent(),"other root");
+        auto bus=with(pad);check(!proof::verifyWithPolicy({},bus,proof::FamilyPolicy::AllSupported,local,[](DEVINST){return false;}).absent(),"unverified USB ancestry");
+        auto known=with(pad);check(!proof::verifyWithPolicy({local},known,proof::FamilyPolicy::AllSupported,local,onBoard).absent(),"historical exact ID wins");
+        for(const auto id:{L"ROOT\\HIDMAESTRO",L"ROOT\\HIDMAESTROXUSB",L"USB\\VID_28DE&PID_1205"}){
+            Reader r;r.nodes={pad,hw(id,L"USB\\VID_28DE&PID_1205\\SECOND",2)};
+            check(read(r).state==proof::State::Present,"second endpoint retained");
+        }
+        auto mixed=pad;mixed.hardware=multi({L"USB\\VID_28DE&PID_1205",L"ROOT\\HIDMAESTRO"});
+        auto r=with(mixed);check(read(r).state==proof::State::Present,"other hardware IDs retained");
+        Reader bad;auto next=hw(L"OTHER",L"ROOT\\OTHER\\SECOND",2);next.propertyResult=CR_FAILURE;
+        bad.nodes={pad,next};check(read(bad).state==proof::State::Unknown,"incomplete scan retained");
+    });
     run("absence/no-history-still-scans",[]{auto r=with(hw(L"ACPI\\REAL_DEVICE"));expect(proof::verify({},r),proof::State::Absent,proof::Reason::CompleteAbsence,1);shape(r);check(r.opens==1&&r.ids==1&&r.properties==1&&r.enums==2,"empty history never bypasses family enumeration");});
     run("absence/known-old-root-and-hid-gone",[]{Reader r;r.nodes={hw(L"PCI\\VEN_8086&DEV_1234",L"PCI\\VEN_8086&DEV_1234\\ONE",1),hw(L"HID\\VID_045E&PID_028E",L"HID\\VID_045E&PID_028E\\TWO",2)};expect(proof::verify({oldId,"HID\\VID_054C&PID_0DF2\\OLD"},r),proof::State::Absent,proof::Reason::CompleteAbsence,2);shape(r);check(r.enums==3&&r.properties==2,"all unrelated nodes and terminal end are inspected");});
     run("absence/no-hardware-property",[]{auto r=with(Node{});absent(r,1);check(r.properties==1,"CR_NO_SUCH_VALUE is an explicit complete no-property node");});

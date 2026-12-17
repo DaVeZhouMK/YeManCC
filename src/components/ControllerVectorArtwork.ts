@@ -1,3 +1,4 @@
+import { uiText } from '@/locale/render';
 // Render declarative controller paths; input still comes from GamepadVisualizer's presenter.
 import { computed, defineComponent, Fragment, h, inject, provide, withMemo, type InjectionKey, type PropType, type ComputedRef, type VNode } from 'vue';
 import { diagramAxis, type DiagramModel, type DiagramVectorNode } from '@/bridge/controllerDeviceDiagram';
@@ -117,7 +118,7 @@ export default defineComponent({
       viewBox: `0 0 ${props.model.width} ${props.model.height}`,
       fill: 'none',
       role: 'img',
-      'aria-label': '完整控制器矢量轮廓',
+      'aria-label': uiText('完整控制器矢量轮廓'),
       'data-original-svg': 'steam-client',
     }, artwork.value)]);
     };

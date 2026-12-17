@@ -1,8 +1,10 @@
 # FAN-954: actual extracted native functions, fake owner/power/log sink. No device.
 param([string]$ProjectRoot=(Split-Path -Parent $PSScriptRoot),[string]$EvidenceRoot)
 $ErrorActionPreference='Stop'
-if(-not $EvidenceRoot){$EvidenceRoot=Join-Path $env:TEMP ('fan-msi-mode-'+[guid]::NewGuid().ToString('N'))}
-New-Item -ItemType Directory -Path $EvidenceRoot -Force | Out-Null
+. (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+$ProjectRoot=(Resolve-Path -LiteralPath $ProjectRoot).Path
+Invoke-YmccWorkspaceFixture -ToolsDirectory $PSScriptRoot -Prefix 'fan-msi-mode' -OutputDirectory $EvidenceRoot -Action {
+param($EvidenceRoot)
 $sourcePath=Join-Path $ProjectRoot 'native/main.cpp'
 $source=[IO.File]::ReadAllText($sourcePath)
 function Extract-Function([string]$Signature){
@@ -16,9 +18,9 @@ function Extract-Function([string]$Signature){
 }
 $notify=Extract-Function 'static void fanHostNoteMsiModeWrite(unsigned long long generation) noexcept {'
 $payload=Extract-Function 'static void fanLeaseKeepaliveAddMsiMode(json& payload) {'
-if($source -notmatch 'if \(step.first == 210\) fanModeMayHaveChanged = true;'){throw 'Mode-write boundary marker missing'}
+if($source -notmatch 'wmi\.beforeMethod\s*=\s*\[&\]\(const wchar_t\* name, unsigned char block\)\s*\{\s*beforeDispatch\(\);\s*if \(wcscmp\(name, L"Set_Data"\) == 0\) \{\s*triggered = true;\s*if \(block == 210\) fanModeMayHaveChanged = true;'){throw 'Mode-write boundary marker missing'}
 if($source -notmatch 'if \(fanModeMayHaveChanged\) fanHostNoteMsiModeWrite\(generation\);'){throw 'Actual mode completion/unknown notification missing'}
-if($source -notmatch 'payload\["leaseId"\] = leaseId;\s*fanLeaseKeepaliveAddMsiMode\(payload\);'){throw 'Authenticated keepalive payload no longer reaches helper'}
+if($source -notmatch 'payload\["leaseId"\] = leaseId;\s*payload\["heartbeatOrigin"\] = "native";\s*fanLeaseKeepaliveAddMsiMode\(payload\);'){throw 'Authenticated keepalive payload no longer reaches helper'}
 $fixture=@'
 #include <atomic>
 #include <stdexcept>
@@ -53,15 +55,13 @@ std::cout<<"checks="<<checks<<" failures="<<fail<<"\n";return fail?1:0;}
 '@
 $fixturePath=Join-Path $EvidenceRoot 'actual-fan-mode-functions.cpp'
 [IO.File]::WriteAllText($fixturePath,$fixture+"`r`n"+$notify+"`r`n"+$payload+"`r`n"+$cases,[Text.UTF8Encoding]::new($false))
-$vcvars='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
-$lines=& $env:ComSpec /d /s /c "`"$vcvars`" >nul && set"
-if($LASTEXITCODE -ne 0){throw 'vcvars64 failed'}
-foreach($line in $lines){$eq=$line.IndexOf('=');if($eq -gt 0){[Environment]::SetEnvironmentVariable($line.Substring(0,$eq),$line.Substring($eq+1),'Process')}}
 $exe=Join-Path $EvidenceRoot 'native-mode-notification.exe'
-& cl.exe /nologo /std:c++17 /EHsc /utf-8 $fixturePath "/I$ProjectRoot\deps\json" "/Fo$EvidenceRoot\fixture.obj" "/Fe$exe" *> (Join-Path $EvidenceRoot 'compile.out')
+Invoke-YmccFixtureCompilerEnvironment { & $compiler /nologo /std:c++17 /EHsc /utf-8 $fixturePath "/I$ProjectRoot\deps\json" "/Fo$EvidenceRoot\fixture.obj" "/Fe$exe" *> (Join-Path $EvidenceRoot 'compile.out') }
 if($LASTEXITCODE -ne 0){Get-Content -LiteralPath (Join-Path $EvidenceRoot 'compile.out');throw 'native mode gate compile failed'}
+if([IO.File]::ReadAllText($sourcePath) -cne $source){throw "Fan mode source changed"}
 & $exe *> (Join-Path $EvidenceRoot 'gate.out')
 $exit=$LASTEXITCODE
 Get-Content -LiteralPath (Join-Path $EvidenceRoot 'gate.out')
 @{sourceSha256=(Get-FileHash -LiteralPath $sourcePath).Hash;scope='actual-extracted-native-notification-functions-with-fake-owner-state-no-hardware';exit=$exit}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $EvidenceRoot 'result.json') -Encoding utf8
 if($exit -ne 0){throw 'native mode gate failed'}
+}

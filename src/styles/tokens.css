@@ -192,3 +192,10 @@ input[type='range'] {
 .tag-amber {
   color: var(--accent-2);
 }
+
+html[data-face] body,html[data-face] :is(button,input,select,textarea){font-family:var(--face)!important}
+html:lang(zh-CN) :is(.type-row strong,.seg-main,.control-button,.nav-label){white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+html:lang(zh-CN) :is(.card-title,.toggle-label,.settings-section-tabs button) {
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}

@@ -1,11 +1,17 @@
 // Extract production code so publication tests cannot accidentally prove a mock.
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';
-const root=path.resolve(import.meta.dirname,'..'),workspace=fs.realpathSync(path.resolve(root,'../../..'));
-const temp=path.join(workspace,'Temp'),requested=process.env.YMCC_FPS_AUDIT_OUT;
-if(!requested)throw Error('Set YMCC_FPS_AUDIT_OUT to a new empty directory under workspace Temp');
-const out=fs.realpathSync(path.resolve(requested)),relative=path.relative(temp,out);
-if(!relative||path.isAbsolute(relative)||relative.split(path.sep)[0]==='..'||fs.readdirSync(out).length)
-    throw Error('FPS publisher fixture requires an empty output directory under workspace Temp');
+import {pinMonitorBuild} from './fixtures/baseline_build_storage.mjs';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {fixtureOutputDirectory} from './boot_modes_fixture/harness.mjs';
+
+const root=path.resolve(import.meta.dirname,'..');
+export function publishFpsFixtures(directory){
+const out=fixtureOutputDirectory(directory);
+assert.deepEqual(fs.readdirSync(out),[],'Empty output directory required');
 const sourceFile=path.join(root,'native/main.cpp'),s=fs.readFileSync(sourceFile,'utf8');
 function definition(anchor,closing){
     const first=s.indexOf(anchor),last=s.indexOf(closing,first);
@@ -14,7 +20,7 @@ function definition(anchor,closing){
 }
 const structure=definition('struct NativeMonitorHw {','\n};');
 const constructor=definition('static std::string nativeMonitorTopPayloadText(','\n}');
-if(!/return topTextBuffer\.encode\(topJson\);\s*\}$/.test(constructor))throw Error('Unexpected publisher end');
+if(!/return topTextBuffer\.encode\(topJson, publishText\);\s*\}$/.test(constructor))throw Error('Unexpected publisher end');
 const r=root.replaceAll('\\','/');
 const tests=`
 int main(int argc,char** argv) {
@@ -35,10 +41,34 @@ int main(int argc,char** argv) {
     check("tiny-nonzero-not-unlimited",{true,0.000001,1700000000000LL},"0.000001");
     std::ofstream(argv[1])<<cases.dump();std::cout<<"Actual native FPS-cap publication PASS: "<<cases.size()<<" fixtures\\n";
 }`;
-const header=`#include <cassert>\n#include <fstream>\n#include <iostream>\n#include <limits>\n#include "${r}/deps/json/json.hpp"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\n#include "${r}/native/monitor_voltage.h"\n#include "${r}/native/monitor_fan_receipt.h"\n#include "${r}/native/monitor_memory_network.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_hw_text.h"\nusing json=nlohmann::json;\n`;
-const publisherDependencies=`#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_freshness.h"\n`;
+const header=`#define NOMINMAX\n#include <windows.h>\n#include <cassert>\n#include <fstream>\n#include <iostream>\n#include <limits>\n#include "${r}/deps/json/json.hpp"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\n#include "${r}/native/monitor_voltage.h"\n#include "${r}/native/monitor_fan_receipt.h"\n#include "${r}/native/monitor_memory_network.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_hw_text.h"\nusing json=nlohmann::json;\n`;
+const publisherDependencies=`#include "${r}/native/monitor_presented_target.h"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_freshness.h"\n`;
 const write=(name,text)=>fs.writeFileSync(path.join(out,name),text,{flag:'wx'});
 write('native-fps-publisher.cpp',header+publisherDependencies+structure+'\n'+constructor+tests);
 write('FPS-PUBLISHER-PIN.json',JSON.stringify({file:sourceFile,constructorSha256:crypto.createHash('sha256').update(constructor).digest('hex'),scope:'Extracted unchanged real production constructor; synthetic arguments'},null,2));
-write('build-fps-tests.cmd',`@echo off\r\ncd /d "%~dp0" || exit /b 1\r\nif exist "native-fps-payloads.json" exit /b 1\r\nif exist "rtss-global-fixture" exit /b 1\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /DUNICODE /D_UNICODE "${r}/tools/monitor_rtss_global_selftest.cpp" /Fo"reader-test.obj" /Fe"reader-selftest.exe"\r\nif errorlevel 1 exit /b 1\r\nreader-selftest.exe "rtss-global-fixture"\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /DUNICODE /D_UNICODE "native-fps-publisher.cpp" /Fo"publisher-test.obj" /Fe"fps-publisher-selftest.exe"\r\nif errorlevel 1 exit /b 1\r\nfps-publisher-selftest.exe "native-fps-payloads.json"\r\nexit /b %errorlevel%\r\n`);
-console.log('Actual native FPS publisher fixture generated.');
+const {vc,env}=monitorWorkspaceMsvc(out);
+const invoke=(cmd,args)=>{
+ const child=spawnSync(cmd,args,{cwd:out,env,encoding:'utf8',maxBuffer:2e6,windowsHide:true,timeout:45000});
+ assert.ifError(child.error);
+ if(child.status!==0)throw Error((child.stdout+child.stderr).slice(-2400));
+ return child.stdout;
+};
+for(const [name,cpp,output] of [
+ ['reader',path.join(root,'tools/monitor_rtss_global_selftest.cpp'),'rtss-global-fixture'],
+ ['publisher',path.join(out,'native-fps-publisher.cpp'),'native-fps-payloads.json']
+]){
+ const obj=path.join(out,name+'.obj'),exe=path.join(out,name+'.exe');
+ invoke(vc,['/nologo','/std:c++20','/EHsc','/utf-8','/W4','/DUNICODE','/D_UNICODE','/I'+path.join(root,'native'),'/I'+path.join(root,'deps/json'),cpp,'/Fo'+obj,'/Fe'+exe]);
+ const linked=pinMonitorBuild(out,name);
+ linked.releaseObject();
+ console.log(invoke(exe,[path.join(out,output)]).trim());
+ linked.retire(false);
+}
+assert.equal(fs.readFileSync(sourceFile,'utf8'),s,'Production source changed during replay');
+const receipt=path.join(out,'native-fps-payloads.json');
+assert.equal(JSON.parse(fs.readFileSync(receipt,'utf8')).length,10);
+return receipt;
+}
+if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+ await withHwinfoFixtureOutput(process.env.YMCC_FPS_AUDIT_OUT,'fps-publisher',publishFpsFixtures);
+}

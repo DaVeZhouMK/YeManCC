@@ -52,10 +52,16 @@ inline std::string commandExe(std::string_view raw) {
 inline bool timestampView(std::string_view line,std::string_view& at) {
     if(line.size()<22||line[0]!='['||line[20]!=']'||line[21]!=' ')return false;
     at=line.substr(1,19);
-    for(size_t i=0;i<at.size();++i){const bool sep=i==4||i==7||i==10||i==13||i==16;
-        const char expected=i==4||i==7?'-':i==10?' ':':';if(sep?at[i]!=expected:at[i]<'0'||at[i]>'9')return false;}
-    return at.substr(5,2)>="01"&&at.substr(5,2)<="12"&&at.substr(8,2)>="01"&&at.substr(8,2)<="31"&&
-        at.substr(11,2)<="23"&&at.substr(14,2)<="59"&&at.substr(17,2)<="59";
+    if(at[4]!='-'||at[7]!='-'||at[10]!=' '||at[13]!=':'||at[16]!=':')return false;
+    const auto digit=[](char c){return static_cast<unsigned>(c-'0');};
+    const auto inRange=[&](size_t pos,unsigned low,unsigned high){
+        const unsigned tens=digit(at[pos]),ones=digit(at[pos+1]);
+        if(tens>9||ones>9)return false;
+        const unsigned value=tens*10+ones;
+        return value>=low&&value<=high;
+    };
+    return digit(at[0])<=9&&digit(at[1])<=9&&digit(at[2])<=9&&digit(at[3])<=9&&
+        inRange(5,1,12)&&inRange(8,1,31)&&inRange(11,0,23)&&inRange(14,0,59)&&inRange(17,0,59);
 }
 inline bool timestamp(std::string_view line,std::string& at) {
     std::string_view view;

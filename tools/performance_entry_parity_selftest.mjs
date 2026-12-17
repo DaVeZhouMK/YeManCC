@@ -386,10 +386,11 @@ const extract=(source,names)=>{
 };
 function buttonProfileFixture(){
  const setup=/<script setup[^>]*>([\s\S]*?)<\/script>/.exec(read('src/views/ButtonMappingView.vue'))[1];
- const methods=extract(setup,['requestProfileRemoval','confirmProfileRemoval','cancelProfileRemoval']);
+ const methods=extract(setup,['requestProfileRemoval','confirmProfileRemoval','cancelProfileRemoval'])+'\n'+
+  extract(read('src/bridge/performanceSchedule.ts'),['allowsGameCustomAutoMemory','isGameCustomAutoMemoryExcluded']);
  const powerMethods=extract(read('src/bridge/powerLifecycleState.ts'),['isSharedPowerLifecycleAdmitted','formatPowerOperationKey','sharedPowerWriteScope','sharedPowerOperationKey','captureSharedPowerPublicationPermit','confirmSharedPowerPublication']);
  const target={exe:'game.exe',pid:22,processCreated:'birth-22',generation:4};
- const config={entries:{[target.exe]:{enabled:true}},rtss:{}};
+ const config={entries:{[target.exe]:{enabled:true}},rtss:{},autoMemory:true};
  let power={known:true,phase:'ready',hardwareWritesAllowed:true,generation:3,suspendSerial:2,observedNotificationSequence:8,publicationRevision:12};
  let nativePower=power;
  const loaded=Promise.withResolvers(), removed=Promise.withResolvers(), restoreCalls=[], removeCalls=[], focusCalls=[], lifecycleReads=[], refreshCalls=[];
@@ -440,7 +441,7 @@ await check('按钮映射退出专属：同一电源期提交一次并恢复',as
  const f=buttonProfileFixture();f.loaded.resolve(f.config);await f.requestProfileRemoval();
  const request=f.profileRemoval.value;
  f.removed.resolve();await f.confirmProfileRemoval();
- assert.deepEqual(f.removeCalls,[[request.target,request.revision,request.power]]);
+ assert.deepEqual(f.removeCalls,[[request.target,request.revision,request.power,true]]);
  assert.equal(f.removeCalls[0][2],request.power);
  assert.deepEqual(f.lifecycleReads,[12,12]);
  assert.equal(f.refreshCalls.length,1);
@@ -451,25 +452,41 @@ await check('按钮映射退出专属：同一电源期提交一次并恢复',as
  assert.equal(f.focusCalls.length,1);
 });
 function topProfileRemovalFixture() {
+ let generation=4;
  const script=/<script setup[^>]*>([\s\S]*?)<\/script>/.exec(read('src/components/GameCustomProfilePanel.vue'))[1];
- const methods=extract(script,['confirmRemoval']);
+ const methods=extract(script,['retireProfileRead','readProfileAfterWrite','confirmRemoval']);
  const powerMethods=extract(read('src/bridge/powerLifecycleState.ts'),['isSharedPowerLifecycleAdmitted','formatPowerOperationKey','sharedPowerWriteScope','sharedPowerOperationKey','captureSharedPowerPublicationPermit','confirmSharedPowerPublication']);
  let power={known:true,phase:'ready',hardwareWritesAllowed:true,generation:3,suspendSerial:2,observedNotificationSequence:8,publicationRevision:12};
  let nativePower=power;
  const config={value:null}, removal={value:null}, calls=[], lifecycleReads=[], heldConfig=Promise.withResolvers(), heldRestore=Promise.withResolvers(), restoreStarted=Promise.withResolvers();
  const ui=evaluate(powerMethods+'\n'+methods+'\nexport {captureSharedPowerPublicationPermit,confirmRemoval};',{}, {
   config,removal,busy:{value:false},removalError:{value:''},presentationRevision:1,activePresentation:revision=>revision===1,isNativeRuntime:true,
+  getSettingsGeneration:()=>generation,loadedGeneration:{value:4},profileRead:undefined,loadRevision:0,entry:{get value(){return config.value?.entries?.['game.exe']}},
   getSharedPowerLifecycle:()=>power,beginSharedPowerLifecycleReadback:()=>fact=>{power=fact;},invoke:async name=>{assert.equal(name,'power.lifecycle');lifecycleReads.push([calls.at(-1),nativePower.publicationRevision]);return nativePower;},
-  tryAcquireQuickAction:()=>()=>{},removeGameCustomProfile:async()=>{calls.push('delete');},
+  tryAcquireQuickAction:()=>()=>{},removeGameCustomProfile:async(target,revision,permit,exclude)=>{
+   assert.equal(target.generation,4);assert.equal(revision,'confirmed');assert.equal(permit,removal.value.power);assert.equal(exclude,true);calls.push('delete');
+  },
   loadGameCustomConfig:()=>heldConfig.promise,restorePerformanceScheduleIfConfigured:async()=>{calls.push('restore');restoreStarted.resolve();return heldRestore.promise;},
-  announce:(message,error)=>calls.push(error?'partial':message?'success':'empty'),emit:name=>calls.push(name),focusEntry:()=>calls.push('focus'),
+  announce:(message,error)=>calls.push(error?'partial':message?'success':'empty'),emit:name=>calls.push(name),focusGlobalMode:()=>calls.push('focus'),
  });
- removal.value={target:{generation:4},gameName:'Game',revision:'confirmed',power:ui.captureSharedPowerPublicationPermit()};
- return {config,removal,calls,lifecycleReads,heldConfig,heldRestore,restoreStarted,
+ removal.value={target:{generation:4},gameName:'Game',revision:'confirmed',exclude:true,power:ui.captureSharedPowerPublicationPermit()};
+ return {config,removal,calls,lifecycleReads,heldConfig,heldRestore,restoreStarted,reset(){generation++},
   confirm:()=>ui.confirmRemoval(()=>{calls.push('sound');return true;}),sleep(){
    nativePower={...power,phase:'suspended',hardwareWritesAllowed:false,suspendSerial:3,observedNotificationSequence:9,publicationRevision:13};
   }};
 }
+await check('顶部删除专属：重置配置后不发布旧读取或发起调度',async()=>{
+ const f=topProfileRemovalFixture();f.heldRestore.resolve('global');
+ const work=f.confirm();await Promise.resolve();f.reset();
+ f.heldConfig.resolve({entries:{},rtss:{}});await work;
+ assert.deepEqual(f.calls,['delete']);assert.equal(f.config.value,null);assert.equal(f.removal.value,null);
+});
+await check('顶部删除专属：调度期间重置不发布旧成功或焦点',async()=>{
+ const f=topProfileRemovalFixture();
+ const work=f.confirm();f.heldConfig.resolve({entries:{},rtss:{}});await f.restoreStarted.promise;
+ f.reset();f.heldRestore.resolve('global');await work;
+ assert.deepEqual(f.calls,['delete','sound','restore']);assert.equal(f.removal.value,null);
+});
 await check('顶部删除专属：睡眠晚到时旧配置回执不能发布或触发调度',async()=>{
  const f=topProfileRemovalFixture();
  f.heldRestore.resolve('global');
@@ -499,11 +516,12 @@ await check('主线入口约定：顶部管理专属，性能页跟随生效配�
  assert.match(panel,/updateContinuousPerformanceControls\(identity, submitted\.patch, admit, undefined, owner/);
  assert.match(read('src/components/GameQuickActions.vue'),/<GameCustomProfilePanel\s+:game="policyGame"\s+:open="open"/);
  const profile=read('src/components/GameCustomProfilePanel.vue');
- assert.match(profile,/@click\.stop="entry \? requestRemoval\(\$event\) : addProfile\(\$event\)"/);
+ assert.match(profile,/@click\.stop="activateEntry\(\$event, mode\)"/);
+ assert.match(profile,/if \(mode === 'global'\) \{\s*if \(dedicated\.value\) requestRemoval\(event\);\s*\} else if \(!dedicated\.value\) void addProfile\(event\);/);
  assert.match(profile,/@confirm="confirmRemoval"/);
  assert.match(profile,/@click\.stop="toggleAutoMemory"/);
- assert.match(profile,/await createGameCustomProfile\(target, name,\s*\{\s*power:\s*permit,\s*admit:\s*current\s*\}\)/);
- assert.match(profile,/await removeGameCustomProfile\(request\.target, request\.revision, request\.power\)/);
+ assert.match(profile,/await createGameCustomProfile\(target, name,\s*\{\s*power:\s*permit,\s*admit:\s*current,\s*restoreRevision\s*\}\)/);
+ assert.match(profile,/await removeGameCustomProfile\(request\.target, request\.revision, request\.power, request\.exclude\)/);
  assert.match(profile,/await setGameCustomAutoMemory\(enabled, generation, permit\)/);
  assert.match(read('src/bridge/deckyMirrorHost.ts'),/createPerformanceMirrorActions\(\{[^\n]*read:\(\)=>getContinuousPerformanceSnapshot\('effective',undefined,undefined,'read-only'\),\s*update:\(identity,patch,admit,permit\)=>updateContinuousPerformanceControls/);
  assert.match(read('decky-plugin/src/index.tsx'),/mutate\('performance\.setControls',\{patch:intent\.patch\}/);

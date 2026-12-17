@@ -1,6 +1,7 @@
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 // Pure C++ Session tests. No application/native wrapper, Windows API, HID, Host,
 // Steam, device/service mutation or real power transitions are executed.
-// node tools/hc_onex_x2_session_selftest.mjs [--out <OneXApplication/Session-R3 child>] [--vcvars <batch>]
+// node tools/hc_onex_x2_session_selftest.mjs [--out <fresh Sim/Temp or Sim/Runs child>] [--vcvars <batch>]
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,33 +13,14 @@ const runner = fileURLToPath(import.meta.url);
 const repo = path.resolve(path.dirname(runner), '..');
 const fixtures = path.join(repo, 'tools/fixtures/hc_onex_x2_session');
 const protocolFixtures = path.join(repo, 'tools/fixtures/hc_onex_x2_protocol');
-let workspace = repo;
-while (!fs.existsSync(path.join(workspace, 'Docs/Research/PcCapabilities-HC-CTW-20261014/upstream/source-manifest.json'))) {
-  const next = path.dirname(workspace);
-  if (next === workspace) throw Error('Fixed local HC reference unavailable');
-  workspace = next;
-}
+const workspace=path.resolve(repo,'../../..');
 const options = {}, args = process.argv.slice(2);
 for (let i = 0; i < args.length; ++i) {
-  if (['--out', '--vcvars'].includes(args[i]) && args[i + 1]) options[args[i].slice(2)] = args[++i];
+  if(args[i]==='--verify-framing-archive')options.verifyArchive=true;
+  else if (['--out', '--vcvars'].includes(args[i]) && args[i + 1]) options[args[i].slice(2)] = args[++i];
   else throw Error(`Unknown/incomplete argument: ${args[i]}`);
 }
-let validation = path.join(workspace, 'Build/Validation/HC-ModelCapabilities-20261017/OneXApplication/Session-R3');
-const out = path.resolve(options.out || path.join(validation, new Date().toISOString().replace(/[:.]/g, '-')));
-const inside = (base, target) => {
-  const rel = path.relative(base, target);
-  return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`));
-};
-const coreEvidence=path.join(workspace,'Testing/YMCC/Evidence');
-if(inside(coreEvidence,out)&&out!==coreEvidence)validation=coreEvidence;
-if (!inside(validation, out)) throw Error('Output must stay under OneXApplication/Session-R3 or Testing/YMCC/Evidence');
-fs.mkdirSync(validation, { recursive: true });
-const realRoot = fs.realpathSync(validation);
-if (!inside(path.resolve(validation), realRoot)) throw Error('Validation root redirected');
-let parent = out;
-while (!fs.existsSync(parent)) parent = path.dirname(parent);
-if (!inside(realRoot, fs.realpathSync(parent))) throw Error('Output parent redirected');
-fs.mkdirSync(out, { recursive: true });
+await withMotionOutput(workspace,options.out,async (out,retained)=>{
 if (fs.existsSync(path.join(out, 'source-bindings.json'))) throw Error('Use a fresh output directory to preserve evidence');
 const receipt = {
   schemaVersion: 1, status: 'running', startedAt: new Date().toISOString(),
@@ -98,11 +80,11 @@ try {
       throw Error(`${headers[i]}: pure-header dependency boundary changed`);
     return { header: headers[i], quoted, system };
   });
-  const expected = expectations(workspace, protocolFixtures);
+  const expected = expectations(workspace, protocolFixtures,options);
   receipt.inputs.push(...expected.protocol.upgrades.map(({path,sha256})=>({path,sha256})));
   receipt.upstreamOverrides=expected.protocol.upgrades;
   receipt.upstream = {
-    commit: expected.protocol.commit, files: expected.protocol.provenance,
+    inputOrigin:expected.protocol.inputOrigin,commit: expected.protocol.commit, files: expected.protocol.provenance,
     manifestSha256: expected.protocol.manifestSha256, treeSha256: expected.protocol.treeSha256,
     sourcePinsSha256: expected.protocol.sourcePinsSha256,
   };
@@ -125,7 +107,7 @@ try {
   if (!fs.existsSync(vcvars) || /[\r\n"%]/.test(vcvars)) throw Error('Local MSVC environment batch unavailable/unsupported');
   const envCmd = path.join(out, 'compiler-environment.cmd');
   if (/[&|<>^%\r\n"]/.test(envCmd)) throw Error('Unsupported batch path characters');
-  fs.writeFileSync(envCmd, `@echo off\r\ncall "${vcvars}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\nset\r\n`);
+  fs.writeFileSync(envCmd, calibrationToolchainPreamble(vcvars)+'set\r\n');
   const envResult = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', envCmd], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
   if (envResult.error || envResult.status !== 0) throw Error('MSVC environment setup failed');
   const env = { ...process.env };
@@ -173,11 +155,11 @@ try {
       from: 'else if (!frame->pressed) push({EventKind::RearObserved,',
       to: 'else push({EventKind::RearObserved,' },
     { name: 'discard-prepared-advances-page', expectedGroup: 'discard-prepared-write',
-      from: 'write_.reset(); return true;\n    }\n    Cancellation takeCancellation()',
-      to: 'write_.reset(); ++initIndex_; return true;\n    }\n    Cancellation takeCancellation()' },
+      from: 'write_.reset(); return true;',
+      to: 'write_.reset(); ++initIndex_; return true;' },
     { name: 'discard-prepared-clears-read', expectedGroup: 'discard-prepared-write',
-      from: 'write_.reset(); return true;\n    }\n    Cancellation takeCancellation()',
-      to: 'write_.reset(); read_.reset(); return true;\n    }\n    Cancellation takeCancellation()' },
+      from: 'write_.reset(); return true;',
+      to: 'write_.reset(); read_.reset(); return true;' },
     { name: 'discard-retained-writer', expectedGroup: 'discard-prepared-write',
       from: 'if (!write_ || !(*write_ == operation) || phase_ != Phase::Live || operation.generation != generation_) return false;',
       to: 'if (!write_ || !(*write_ == operation)) return false;' },
@@ -210,9 +192,14 @@ try {
   const failures = receipt.configurations.flatMap(config => config.results.filter(row => row.status === 'fail').map(row => ({ configuration: config.name, ...row })));
   fs.writeFileSync(path.join(out, 'candidate-failures.json'), JSON.stringify({ status: receipt.status, failures }, null, 2) + '\n');
   console.log(`${controls.length} controls: ${receipt.mutations.map(m => `${m.name}=${m.status}`).join(', ')}`);
-  console.log(`Evidence: ${path.join(out, 'source-bindings.json')}`);
-  if (receipt.status !== 'pass') process.exitCode = 1;
+  if(retained)console.log(`Evidence: ${path.join(out, 'source-bindings.json')}`);
+  if (receipt.status !== 'pass') {
+    for(const control of receipt.mutations)if(control.error)console.error(control.error);
+    console.error(receipt.status);
+    process.exitCode = 1;
+  }
 } catch (error) {
   receipt.status = 'error'; receipt.error = error.message; receipt.finishedAt = new Date().toISOString(); save();
   console.error(error.stack || error.message); process.exitCode = 1;
 }
+});

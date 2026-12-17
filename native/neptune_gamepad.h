@@ -14,6 +14,63 @@ inline Result decodeWindowsInput(const std::uint8_t* bytes, std::size_t availabl
     return decode(bytes + 1, available - 1, received - 1, BufferKind::LogicalNCInput);
 }
 
+// HC NeptuneController.UpdateInputs: body axes in degrees/s and g.
+struct Motion {
+    std::array<float,3> gyro, accel;
+    std::uint32_t sequence;
+    bool observed;
+};
+inline Motion motion(const Input& in) noexcept {
+    const auto g=in.rawGyro();
+    const auto a=in.rawAccel();
+    const auto dps=[](int v){return float(v)/32767.f*2000.f;};
+    const auto gravity=[](int v){return float(v)/32767.f*2.f;};
+    return {{dps(g.pitch),dps(g.roll),dps(-g.yaw)},
+            {gravity(a.x),gravity(a.z),gravity(-a.y)},in.seq,
+            bool(a.x || a.y || a.z || g.pitch || g.roll || g.yaw)};
+}
+
+// Keep the native pad surface independent of the XInput projection.
+struct Pads { Pad left{}, right{}; };
+inline Pads trackpads(const Input& in) noexcept {
+    auto contact=[](Pad pad) {
+        if (!pad.touch) return Pad{};
+        if (pad.pressure < 0) pad.pressure=0;
+        return pad;
+    };
+    return {contact(in.leftPad()),contact(in.rightPad())};
+}
+template<class Snapshot>
+inline void mergePads(Snapshot& out,const Pads& pads) noexcept {
+    const auto merge=[&](auto& dst,const Pad& src) {
+        if (!src.touch || dst.down) return;
+        dst={true,src.press,src.x,src.y,static_cast<unsigned short>(src.pressure)};
+        out.present=true;
+    };
+    merge(out.left,pads.left);
+    merge(out.right,pads.right);
+}
+
+enum class PadCue : std::uint8_t { None, Contact, Press, Release };
+inline PadCue padEdge(const Pad& prev,const Pad& now) noexcept {
+    if (now.press && !prev.press) return PadCue::Press;
+    if (prev.press && !now.press) return PadCue::Release;
+    if (now.touch && !prev.touch) return PadCue::Contact;
+    return PadCue::None;
+}
+// Neptune SetHaptic2 has a report-ID prefix and two aligned 32-bit ticks.
+// The controller swaps SteamController.GetMotorForButton's motor index.
+inline std::array<std::uint8_t,65> padHaptic(bool right,PadCue cue,std::uint32_t tick) noexcept {
+    std::array<std::uint8_t,65> bytes{};
+    if (cue==PadCue::None) return bytes;
+    bytes[1]=0xEA; bytes[2]=13; bytes[3]=right?1:0;
+    bytes[4]=cue==PadCue::Contact?1:2;
+    bytes[6]=static_cast<std::uint8_t>(cue==PadCue::Contact?-7:cue==PadCue::Press?-1:-4);
+    bytes[7]=4;
+    for (unsigned i=0;i<4;++i) bytes[9+i]=bytes[13+i]=static_cast<std::uint8_t>(tick>>(8*i));
+    return bytes;
+}
+
 // HC Controllers/Steam/NeptuneController.cs. Keep Deck rear bits outside XInput.
 // Neither capacitive contact nor force/click is a stick, trigger or motor command.
 struct Gamepad {
@@ -50,7 +107,7 @@ inline Gamepad standardGamepad(const Input& in) noexcept {
 
 // Linux v6.15 drivers/hid/hid-steam.c: steam_haptic_rumble_cb, and SDL
 // release-3.2.0 SDL_hidapi_steamdeck.c. Report ID 0, type 0, system intensity.
-// The only output here is classic rumble, including the zero pair for stop.
+// Classic game rumble uses a separate zero pair for stop.
 constexpr std::array<std::uint8_t, 65> classicRumble(std::uint8_t strong, std::uint8_t weak) noexcept {
     std::array<std::uint8_t, 65> data{};
     data[1] = 0xEB;

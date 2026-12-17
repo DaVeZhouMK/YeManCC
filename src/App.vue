@@ -1972,23 +1972,24 @@ function viewportDpr(): number {
   return Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
 }
 function viewportSize(): { w: number; h: number } {
+  // Keep each width and height together and read each layout property once.
   const root = document.documentElement;
-  const vv = window.visualViewport;
-  // Keep width/height from one coordinate space. Per-axis maxima can invent
-  // a viewport that never existed during rotation or a monitor/DPI change.
-  const dom = root && validViewport(root.clientWidth, root.clientHeight)
-    ? { w: root.clientWidth, h: root.clientHeight }
-    : validViewport(window.innerWidth, window.innerHeight)
-      ? { w: window.innerWidth, h: window.innerHeight }
-      : vv && validViewport(vv.width, vv.height) ? { w: vv.width, h: vv.height } : null;
+  let w = root?.clientWidth ?? 0, h = root?.clientHeight ?? 0;
+  if (!validViewport(w, h)) {
+    w = window.innerWidth;
+    h = window.innerHeight;
+    if (!validViewport(w, h)) {
+      const vv = window.visualViewport;
+      w = vv?.width ?? 0;
+      h = vv?.height ?? 0;
+    }
+  }
   const sample = isStandaloneEditor.value ? null : nativeViewport.value;
   // A cached physical sample must not be reinterpreted at a new display DPR.
-  if (sample && sample.dpr === viewportDpr() && (nativeViewportFrames > 0 || !dom)) {
+  if (sample && sample.dpr === viewportDpr() && (nativeViewportFrames > 0 || !validViewport(w, h))) {
     return { w: sample.w / sample.dpr, h: sample.h / sample.dpr };
   }
-  // Root client size defines the viewport for the fixed shell. Other DOM
-  // observations may lag; a stale larger observation cannot pin its size.
-  return dom ?? { w: viewportWidth.value, h: viewportHeight.value };
+  return validViewport(w, h) ? { w, h } : { w: viewportWidth.value, h: viewportHeight.value };
 }
 function resetViewportScrollTail() {
   document.querySelector<HTMLElement>('.app-content')?.style.removeProperty('--gamepad-clip-bottom');
@@ -1997,7 +1998,7 @@ function updateScale() {
   checkGameLayout();
   const { w, h } = viewportSize();
   const changed = w !== viewportWidth.value || h !== viewportHeight.value;
-  if (w !== viewportWidth.value || h !== viewportHeight.value) resetViewportScrollTail();
+  if (changed) resetViewportScrollTail();
   viewportWidth.value = w;
   viewportHeight.value = h;
   setUiScale(scaleForViewport(w, h));
@@ -2087,6 +2088,8 @@ function onGamepadRefresh() {
 }
 // ── 手柄后台（Start+上/下）：自动/手动都调节当前侧的连续 TDP 保存值 ──
 const gamepadTdpTickets = {
+  queued: null as null | { key: string; tickets: {id:string;delta:number;until:number}[]; isTail:()=>boolean },
+  newest: '',
   waiting: null as { scope: SharedPowerWriteScope; publication: number; entries: Map<string, { delta: number; until: number }> } | null,
   seen: new Map<string, number>(),
   lifetime: 0,
@@ -2097,8 +2100,20 @@ function gamepadTdpScope(state: SharedPowerLifecycleSnapshot | null): SharedPowe
 }
 function dispatchGamepadTdp(delta: number, id: string, scope: SharedPowerWriteScope, publication: number, admission: number, until: number) {
   const lifetime = gamepadTdpTickets.lifetime;
-  enqueueGamepadTaskDetached(async () => {
-    if (lifetime === gamepadTdpTickets.lifetime && Date.now() < until) await applyGamepadTdp(delta, id, scope, publication, admission);
+  const key = JSON.stringify([scope,publication,admission,Math.sign(delta)]);
+  const previous = gamepadTdpTickets.queued;
+  gamepadTdpTickets.newest = id;
+  if (previous?.key === key && previous.isTail() && previous.tickets.length < 16) {
+    previous.tickets.push({id,delta,until});
+    return;
+  }
+  const batch = {key, tickets:[{id,delta,until}], isTail:():boolean=>false};
+  gamepadTdpTickets.queued = batch;
+  batch.isTail = enqueueGamepadTaskDetached(async () => {
+    if (gamepadTdpTickets.queued === batch) gamepadTdpTickets.queued = null;
+    if (lifetime !== gamepadTdpTickets.lifetime) return;
+    const now = Date.now(), live = batch.tickets.filter(t => t.until > now);
+    if (live.length) await applyGamepadTdp(delta,id,scope,publication,admission,live);
   });
 }
 function continueGamepadTdp(state: SharedPowerLifecycleSnapshot) {
@@ -2117,6 +2132,8 @@ function continueGamepadTdp(state: SharedPowerLifecycleSnapshot) {
 function clearGamepadTdpTickets() {
   ++gamepadTdpTickets.lifetime;
   gamepadTdpTickets.waiting = null;
+  gamepadTdpTickets.queued = null;
+  gamepadTdpTickets.newest = '';
   gamepadTdpTickets.seen.clear();
   const active = gamepadTdpTickets.active;
   gamepadTdpTickets.active = null;
@@ -2126,7 +2143,7 @@ function onGamepadTdpDelta(e: Event) {
   const detail = (e as CustomEvent<{ delta?: number; feedbackId?: string; powerScope?: unknown; powerPublicationRevision?: number }>).detail;
   const d = Number(detail?.delta) || 0;
   const scope = detail?.powerScope, id = detail?.feedbackId, publication = detail?.powerPublicationRevision;
-  if (!d || typeof id !== 'string' || !id || !Array.isArray(scope) || scope.length !== 3 ||
+  if (!Number.isInteger(d) || !d || Math.abs(d)>20 || typeof id !== 'string' || !id || !Array.isArray(scope) || scope.length !== 3 ||
       !scope.every(value => Number.isSafeInteger(value) && value >= 0) || scope[0] <= 0 ||
       publication === undefined || !Number.isSafeInteger(publication) || publication < 0) return;
   const origin: SharedPowerWriteScope = [scope[0], scope[1], scope[2]];
@@ -2158,7 +2175,8 @@ function onGamepadTdpDelta(e: Event) {
       requestSharedPowerLifecycleReadyConfirmation(continueGamepadTdp);
   }
 }
-async function applyGamepadTdp(delta: number, feedbackId: string, origin: SharedPowerWriteScope, publication: number, admission: number) {
+async function applyGamepadTdp(delta: number, feedbackId: string, origin: SharedPowerWriteScope, publication: number, admission: number,
+    tickets?: {id:string;delta:number;until:number}[]) {
   const sameAdmission = (state: SharedPowerLifecycleSnapshot | null) => (state?.admissionRevision ?? 0) === admission;
   if (!sameAdmission(getSharedPowerLifecycle())) return;
   const controller = new AbortController(), { signal } = controller;
@@ -2189,14 +2207,33 @@ async function applyGamepadTdp(delta: number, feedbackId: string, origin: Shared
     if (!matches(state) || !admit()) throw new SkipApplyError();
     confirmed = true;
   };
-  const complete = async (outcome: Record<string, unknown>) => admit() &&
-    (await invoke<{ok:boolean}>('input.shortcutAction.complete', {id: feedbackId, outcome}, {timeoutMs: 3000}).catch(() => null))?.ok === true;
+  let claimed: {id:string;delta:number}[] = [];
+  let reachedLimit = false;
+  const complete = async (outcome: Record<string, unknown>) => {
+    if (!admit() || !claimed.length) return false;
+    // Consume every admitted ticket. Only the final receipt can notify or play a cue.
+    const replies = await Promise.all(claimed.map(({id}) => {
+      const limitIsFinal = reachedLimit && gamepadTdpTickets.queued?.key ===
+        JSON.stringify([origin,publication,admission,Math.sign(delta)]);
+      const silent = id !== feedbackId || (tickets && gamepadTdpTickets.newest !== feedbackId && !limitIsFinal);
+      return invoke<{ok:boolean}>('input.shortcutAction.complete',
+        {id, outcome:silent ? {...outcome,silent:true} : outcome}, {timeoutMs:3000}).catch(()=>null);
+    }));
+    return replies[replies.length-1]?.ok === true;
+  };
   try {
     if (!admit()) return;
-    if (!(await read(() => invoke<{ok:boolean}>('input.shortcutAction.claim', {id:feedbackId}, {signal, timeoutMs: 3000}))).ok) return;
+    const candidates = tickets ?? [{id:feedbackId,delta}];
+    const grants = await read(() => Promise.all(candidates.map(({id}) =>
+      invoke<{ok:boolean}>('input.shortcutAction.claim',{id},{signal,timeoutMs:3000}).catch(()=>null))));
+    claimed = candidates.filter((_,i)=>grants[i]?.ok === true);
+    if (!claimed.length) return;
+    feedbackId = claimed[claimed.length-1].id;
+    delta = claimed[0].delta;
     await confirm();
-    const result = await adjustContinuousPerformanceTdp(delta, { admit, read, confirm });
+    const result = await adjustContinuousPerformanceTdp(delta, { admit, read, confirm }, undefined, claimed.slice(1).map(t=>t.delta));
     if (!admit()) return;
+    reachedLimit = !!result.bounds && result.tdp === (delta > 0 ? result.bounds.max : result.bounds.min);
     if (result.applied) {
       if (!await complete({state:'applied',sliderDirection:delta > 0 ? 1 : -1,title:'TDP',message:Number.isFinite(result.tdp)?'TDP 已调整为 '+result.tdp+' W。':'TDP 已调整。',...(Number.isFinite(result.tdp)?{value:{text:result.tdp+' W',number:result.tdp,unit:'W',...result.bounds}}:{})}) || !admit()) return;
       globalRefreshKey.value++;
@@ -2204,7 +2241,14 @@ async function applyGamepadTdp(delta: number, feedbackId: string, origin: Shared
         detail: { side: result.side },
       }));
     } else {
-      await complete({state:'failed',title:'TDP',message:result.noWriteReason ?? (result.blocked==='boundary'?'已到 TDP 调节边界，本次未更改。':'TDP 本次未调整，请稍后重试。'),silent:result.blocked==='cooldown'||result.blocked==='boundary'});
+      if (result.saved && Number.isFinite(result.tdp)) {
+        const detail = result.noWriteReason || '硬件生效未确认';
+        if (!await complete({state:'saved',title:'TDP',message:'TDP 目标已保存为 '+result.tdp+' W，'+detail}) || !admit()) return;
+        globalRefreshKey.value++;
+        window.dispatchEvent(new CustomEvent('gamepad:performance-mode-changed', {detail:{side:result.side}}));
+        return;
+      }
+      await complete({state:'failed',title:'TDP',message:result.noWriteReason ?? (result.blocked==='disabled'?'当前 TDP 配置不可用，未调整。':undefined) ?? (result.blocked==='boundary'?'已到 TDP 调节边界，本次未更改。':'TDP 本次未调整，请稍后重试。'),silent:result.blocked==='cooldown'||result.blocked==='boundary'});
     }
   } catch (e) {
     if (signal.aborted || e instanceof SkipApplyError) return;
@@ -3168,6 +3212,7 @@ function onWindowPlacementSummoned(): void {
 const startupTaskLifetime = new AbortController();
 import { startSleepHistory } from '@/bridge/sleepHistoryStore';
 import { startDisplay } from '@/bridge/menuDisplay';
+import { startMenuBrightness } from '@/bridge/menuBrightness';
 let stopGameDisplay:(()=>void)|undefined;
 onUnmounted(()=>stopGameDisplay?.());
 let stopHistory:(()=>void)|undefined;
@@ -3175,7 +3220,10 @@ onUnmounted(()=>{stopHistory?.();window.removeEventListener('ymcc-game-layout',u
 onMounted(async () => {
   window.addEventListener('ymcc-game-layout',updateScale);
   if(isNativeRuntime&&!isStandaloneEditor.value&&!/[?&]__ymccChild=/.test(location.hash))stopHistory=startSleepHistory();
-  if(stopHistory)stopGameDisplay=startDisplay();
+  if(stopHistory){
+    const stopDisplay=startDisplay(), stopBrightness=startMenuBrightness();
+    stopGameDisplay=()=>{stopBrightness();stopDisplay()};
+  }
   // A shortcut editor popup is another renderer owned by the same native
   // process, not a second YMCC application instance. Do not start the main
   // renderer's gamepad engine, FanHost lifecycle, tray/autostart jobs,

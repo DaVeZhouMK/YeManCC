@@ -608,6 +608,7 @@ static void run(const std::shared_ptr<Control>& c) {
     ymcc::threadRole::describe(L"YMCC.SteamGameLink");
     ObservationScope observations{c};
     State state;Client client;Game game;Handle clientHandle,gameHandle;
+    std::string consoleSpare;
     SleepSteamRecovery::CurrentRecordPre currentRecordPre;
     json currentReadMetadata;
     struct RevokedOriginal {Game game;Handle handle;};std::vector<RevokedOriginal> revokedOriginals;
@@ -785,6 +786,7 @@ static void run(const std::shared_ptr<Control>& c) {
                     }}
             };
             if(e.game==IdentityStatus::Same&&e.steam==IdentityStatus::Same&&enabled&&state.configEpoch()==epoch){
+                ymcc::steamgamefacts::ConsoleTailScope reuseConsole(consoleSpare);
                 auto tracker=tracking(client,game,TrackingScope::ProcessLifetime,ymcc::steamgamefacts::TrackerGroupCapturePolicy::Capture);
                 if(originalGroupCandidate(tracker,client,game))observedGroup=tracker.processGroup;
                 // Revocation hint only; the Running owner still qualifies its
@@ -982,6 +984,7 @@ static void run(const std::shared_ptr<Control>& c) {
                 // Recheck once through normal discovery, never retarget its identity.
                 pending=e.enabled;idleDue=e.tick;}
         }
+        if(!state.active())std::string{}.swap(consoleSpare);
         HANDLE waits[5]{c->stopEvent};DWORD count=1,dirIndex=MAXDWORD,gameIndex=MAXDWORD,steamIndex=MAXDWORD;
         // Ready process exits win over recurring hints and directory traffic.
         if(state.active()){gameIndex=count;waits[count++]=gameHandle.value;steamIndex=count;waits[count++]=clientHandle.value;}

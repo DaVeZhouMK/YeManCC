@@ -187,6 +187,23 @@ static bool inputHostNativeVisibilityColdPeriodHeldLocked(){
     return owner.cold && !owner.returned && owner.requestId==view.requestId &&
         (owner.coldPasses>=3 || (owner.deadline && inputHostStartProtectionNow()>=owner.deadline));
 }
+static bool inputHostExternalMouseHistoryCleanLocked(const NativeDesktopMouseRequest& request){
+    // The verified builtin hide suspends virtual starts, including cold cleanup.
+    // Check the recorded history for this exact loan without starting cleanup.
+    const auto eligible=[&]{
+        return nativeDesktopMouseSupported() && nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd &&
+            g_externalPriorityVirtualSuspended.load(std::memory_order_acquire) &&
+            g_nativeDesktopMouseRequest.load(std::memory_order_acquire).get()==&request &&
+            externalPriorityDesktopMouseLoanCurrent(request) && !request.externalLoan->externalOnly &&
+            !request.externalLoan->revoked.load(std::memory_order_acquire) &&
+            !request.route.empty() && _wcsicmp(request.route.c_str(),request.externalLoan->route.c_str())==0 &&
+            request.input.load(std::memory_order_acquire)==0 && nativeDesktopMouseRequestMatches(request) &&
+            nativeDesktopMouseRequestCurrent(request) && inputHostTargetReturnHistorySettledLocked() &&
+            !inputHostNativeVisibilityColdPeriodHeldLocked();
+    };
+    return eligible() && ymcc::inputHost::nativeVisibilityReturn::returnColdLocked(
+        "native-mouse-loan-history",false,false,0,nullptr,true) && eligible();
+}
 static bool inputHostNativeVisibilityColdReturnOrQueueLocked(const char* reason){
     if(inputHostNativeVisibilityColdPeriodHeldLocked())return false;
     if(inputHostNativeVisibilityColdReturnLocked(reason))return true;

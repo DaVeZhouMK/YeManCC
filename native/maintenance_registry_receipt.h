@@ -26,6 +26,7 @@ inline std::string registryTarget(const std::string& hive, const std::string& pa
             if (name == "StartupToGamingHome") return "gaming-start";
         }
         if (path == "Software\\Microsoft\\GameBar" && name == "UseNexusForGameBarEnabled") return "gamebar-controller";
+        if (path == "Software\\Microsoft\\GameBar" && name == "LegacyGamepadXboxGuideButtonEnabled") return "gamebar-xbox-guide";
     } else if (hive == "HKLM") {
         if (path == "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\OEM" && name == "DeviceForm") return "gaming-device";
         if (path == "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers" && name == "HwSchMode") return "gpu-scheduling";
@@ -198,6 +199,7 @@ template<class N> Json repairEarlyStartService(N utf8,const std::function<bool()
         bool enableAutomatic() {
             if(admitted&&!admitted())return false;
             const auto previous=this->read();
+            if(!earlystart::filesPresent(previous))return false;
             return writeTracked("earlystart-service",L"machine",fact(previous,SERVICE_AUTO_START),[this,&previous]{
                 const auto current=this->read();
                 if(current.binaryPath!=previous.binaryPath || current.serviceType!=previous.serviceType) return Json(nullptr);
@@ -206,10 +208,10 @@ template<class N> Json repairEarlyStartService(N utf8,const std::function<bool()
                 const auto current=this->read();
                 if(!current.known || !current.installed || current.binaryPath!=previous.binaryPath || current.serviceType!=previous.serviceType || current.startType!=previous.startType)
                     return false;
-                return earlystart::WindowsPorts::enableAutomatic(admitted);
+                return earlystart::filesPresent(current)&&earlystart::WindowsPorts::enableAutomatic(admitted);
             });
         }
-        bool start(){return earlystart::WindowsPorts::start(admitted);}
+        bool start(){return earlystart::filesPresent(this->read())&&earlystart::WindowsPorts::start(admitted);}
     } ports(utf8,current);
     return earlystart::repairWith(ports,current);
 }

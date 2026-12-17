@@ -2,7 +2,8 @@
 import {normalizeSliderValue,visiblePerformanceControls,cpuGpuPreferenceText,type PerformanceMirrorView,type PerformanceScalar,type PerformanceControl} from './performanceModel';
 import {AnchoredDropdown} from './AnchoredDropdown';
 declare const SP_REACT:any;declare const DFL:any;const React=SP_REACT;
-export function PerformanceControls(props:{view:PerformanceMirrorView;disabled:boolean;draft:Record<string,PerformanceScalar>;change:(field:string,value:PerformanceScalar)=>void;begin?:()=>void;end?:()=>void;status?:string;entryElementRef?:any;entryNavRef?:any;menus?:{field:string|null;selecting:boolean;open:(field:string)=>boolean;cancel:()=>void;select:(field:string,value:string)=>void}}) {
+export function PerformanceControls(props:{fallbackFocus?:any;view:PerformanceMirrorView;disabled:boolean;draft:Record<string,PerformanceScalar>;change:(field:string,value:PerformanceScalar)=>void;begin?:()=>void;end?:()=>void;status?:string;entryElementRef?:any;entryNavRef?:any;menus?:{field:string|null;selecting:boolean;open:(field:string)=>boolean;cancel:()=>void;select:(field:string,value:string)=>void}}) {
+  const Focusable=DFL.Focusable??props.fallbackFocus;
   const {PanelSectionRow,SliderField,ToggleField}=DFL,{view,disabled,draft,change}=props;
   function render(c:PerformanceControl){const value=draft[c.key]??c.value,blocked=disabled||!view.enabled||!c.enabled;
     // Cap only the low-power slider; rendering never normalizes the saved bank.
@@ -13,8 +14,8 @@ export function PerformanceControls(props:{view:PerformanceMirrorView;disabled:b
     // Steam's native CheckboxBase supports controlled=true. Keep its focus/node
     // identity across unrelated TDP saves; props alone now handle failed rollback.
     if(c.kind==='toggle')return <ToggleField key={c.key} controlled={true} label={c.label} checked={value===true} bottomSeparator="none" disabled={blocked} onChange={(next:boolean)=>{if(!blocked)change(c.key,next);}}/>;
-    if(c.presentation==='buttons')return <DFL.Focusable className="ymcc-performance-mode" role="group" aria-label={c.label} focusable={false} flow-children="row">{c.choices.map(o=><DFL.Focusable key={o.data} role="button" tabIndex={blocked||o.disabled?-1:0} focusable={!blocked&&!o.disabled} aria-disabled={blocked||!!o.disabled} aria-pressed={value===o.data} onActivate={()=>{if(!blocked&&!o.disabled)change(c.key,o.data);}}>{o.label}</DFL.Focusable>)}</DFL.Focusable>;
-    return <AnchoredDropdown label={c.label} selectedOption={String(value)} rgOptions={c.choices} disabled={(blocked&&props.menus?.field!==c.key)||!view.enabled||!c.enabled||props.menus?.selecting===true||c.key==='powerScheme'&&Object.keys(draft).length>0} opened={props.menus?.field===c.key&&!props.menus.selecting} onMenuWillOpen={()=>props.menus?.open(c.key)??false} onCancel={()=>props.menus?.cancel()} onChange={(next:{data:string})=>props.menus?.select(c.key,next.data)}/>;
+    if(c.presentation==='buttons')return <Focusable className="ymcc-performance-mode" role="group" aria-label={c.label} focusable={false} flow-children="row">{c.choices.map(o=><Focusable key={o.data} role="button" tabIndex={blocked||o.disabled?-1:0} focusable={!blocked&&!o.disabled} aria-disabled={blocked||!!o.disabled} aria-pressed={value===o.data} onActivate={()=>{if(!blocked&&!o.disabled)change(c.key,o.data);}}>{o.label}</Focusable>)}</Focusable>;
+    return <AnchoredDropdown fallbackFocus={props.fallbackFocus} label={c.label} selectedOption={String(value)} rgOptions={c.choices} disabled={(blocked&&props.menus?.field!==c.key)||!view.enabled||!c.enabled||props.menus?.selecting===true||c.key==='powerScheme'&&Object.keys(draft).length>0} opened={props.menus?.field===c.key&&!props.menus.selecting} onMenuWillOpen={()=>props.menus?.open(c.key)??false} onCancel={()=>props.menus?.cancel()} onChange={(next:{data:string})=>props.menus?.select(c.key,next.data)}/>;
   }
   // Decky projects the owner's settings. Hiding coreHigh must never reset or
   // submit it; defaults and existing per-game values remain owned by YMCC.
@@ -33,7 +34,7 @@ export function PerformanceControls(props:{view:PerformanceMirrorView;disabled:b
     const [saving]=controls.splice(savingIndex,1);
     controls.splice(controls.findIndex(c=>c.key==='bias')+1,0,saving);
   }
-  function rows(items:PerformanceControl[]){const seen=new Set<string>();return items.map(c=>{if(c.group){if(seen.has(c.group))return null;seen.add(c.group);const members=items.filter(x=>x.group===c.group);return <PanelSectionRow key={c.group}>{members.length===1?render(members[0]):<DFL.Focusable className="ymcc-performance-pair" data-ymcc-performance-row={c.group} role="group" focusable={false} flow-children="row">{members.map(x=><div key={x.key}>{render(x)}</div>)}</DFL.Focusable>}</PanelSectionRow>;}return <PanelSectionRow key={c.key}>{render(c)}</PanelSectionRow>;});}
+  function rows(items:PerformanceControl[]){const seen=new Set<string>();return items.map(c=>{if(c.group){if(seen.has(c.group))return null;seen.add(c.group);const members=items.filter(x=>x.group===c.group);return <PanelSectionRow key={c.group}>{members.length===1?render(members[0]):<Focusable className="ymcc-performance-pair" data-ymcc-performance-row={c.group} role="group" focusable={false} flow-children="row">{members.map(x=><div key={x.key}>{render(x)}</div>)}</Focusable>}</PanelSectionRow>;}return <PanelSectionRow key={c.key}>{render(c)}</PanelSectionRow>;});}
   return <><PanelSectionRow><div className="ymcc-performance-context"><span>{view.scope==='game'?'游戏专属':'全局配置'} · {view.side==='ac'?'交流电 AC':view.side==='dc'?'电池 DC':'供电待确认'}</span><span className="ymcc-performance-status" role="status" aria-live="polite">{props.status??''}</span></div></PanelSectionRow>
     {rows(controls)}
     {coreControls.length>0&&<PanelSectionRow><div className="ymcc-section-heading">核心调度</div></PanelSectionRow>}

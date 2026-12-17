@@ -33,10 +33,13 @@ inline void cancelOwnerDisplayRefresh(bool preserveIdle=false) noexcept {
     if(window&&timer)KillTimer(window,timer);
 }
 template<class Current> inline void withdrawOwnerDisplayLayers(const Current& current) {
-    for(HWND h:windows)if(current()&&h)ShowWindow(h,SW_HIDE);
-    for(HWND h:buttonWindows)if(current()&&h)ShowWindow(h,SW_HIDE);
-    for(HWND h:outlines)if(current()&&h)ShowWindow(h,SW_HIDE);
-    for(HWND h:buttonOutlines)if(current()&&h)ShowWindow(h,SW_HIDE);
+    // These are owner-thread popup windows. Recheck each live HWND on both
+    // passes: release or a nested callback may have shown a layer again.
+    const auto hide=[&](HWND h){if(current()&&h&&IsWindowVisible(h))ShowWindow(h,SW_HIDE);};
+    for(HWND h:windows)hide(h);
+    for(HWND h:buttonWindows)hide(h);
+    for(HWND h:outlines)hide(h);
+    for(HWND h:buttonOutlines)hide(h);
     if(current())ymcc::customtouch::hideForTransition();
     for(auto& visual:contactVisuals)if(current())hideContactVisual(visual);
     if(current())cursorHideVisual();

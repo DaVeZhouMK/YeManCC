@@ -4352,6 +4352,42 @@ class FanNativeWriterEnvelopeTests(unittest.TestCase):
 
 
 class GyroReceiptAgeEvidenceTests(unittest.TestCase):
+    def test_neptune_capture_keys_are_local_to_generation_and_writer(self):
+        from log_lane_audit import neptune_capture_evidence
+        row = dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,writerProcessCreation100ns='123',
+                   powerGeneration=1,rawGeneration=2,capturedAt=80,t=100,sampleAgeMs=19)
+        rows = [row, dict(row,t=101), dict(row,rawGeneration=3),dict(row,powerGeneration=2),
+                dict(row,sampleAgeMs=21),dict(row,writerProcessCreation100ns='124'),dict(row,capturedAt=True)]
+        groups = neptune_capture_evidence(enumerate(rows,1),('37','123'))['byWriter']
+        self.assertEqual(groups['export-writer'],dict(rows=6,invalidRows=2,distinctCaptureKeys=3,
+                                                    missingRevSeq=4,invalidRevSeq=0,distinctReportKeys=0,repeatedReportKeys=0,
+                                                    repeatedCaptureKeys=1,minTick=100,maxTick=101,maxAgeMs=19))
+        self.assertEqual(groups['same-pid-other-birth']['distinctCaptureKeys'],1)
+        pairs = ([2,0], [2,1], [2,1], [3,1], [0,1], [1,True], [1,2**32], None)
+        rows = [dict(row,neptuneRevSeqV1=p) for p in pairs]
+        g = neptune_capture_evidence(enumerate(rows,1),('37','123'))['byWriter']['export-writer']
+        self.assertEqual((g['distinctCaptureKeys'],g['distinctReportKeys'],g['repeatedReportKeys'],g['invalidRevSeq']),
+                         (1,3,1,4))
+
+    def test_deck_selected_motion_is_independent_of_windows_sequences(self):
+        from log_lane_audit import gyro_neptune_evidence, gyro_receipt_age_evidence
+        receipt = dict(sequence=0, revision=1, powerGeneration=0, rawGeneration=3, capturedTickMs=98, ageMs=2)
+        sample = self.row(sampleTickMs=100, sourceFamily='neptune-hid', neptuneSampleCurrent=True,
+                          neptuneReceiptV1=receipt, gyroSeq=0)
+        rows = [sample, dict(sample, neptuneSampleCurrent=False, neptuneReceiptV1=None),
+                dict(sample, neptuneReceiptV1=dict(receipt, ageMs=3)),
+                dict(sample, neptuneReceiptV1=dict(receipt, sequence=True)),
+                dict(sample, neptuneReceiptV1=dict(receipt, capturedTickMs=101, ageMs=None)),
+                dict(sample, writerProcessCreation100ns='123'), self.row(sourceFamily='')]
+        samples = list(enumerate(rows,1))
+        evidence = gyro_neptune_evidence(samples, ('37', sample['writerProcessCreation100ns']))['byWriter']
+        group = evidence['export-writer']
+        self.assertEqual(group['maxSelectedAgeMs'], 2)
+        self.assertEqual({k:v['rows'] for k,v in group['states'].items()},
+                         {'current-with-receipt':1,'no-current-sample':1,'invalid':2,'clock-regressed':1,'route-unreported':1})
+        self.assertEqual(evidence['same-pid-other-birth']['states']['current-with-receipt']['rows'], 1)
+        self.assertEqual(gyro_receipt_age_evidence(samples)['unclassifiedRows']['controller-route'], 6)
+
     @staticmethod
     def row(**changes):
         row = dict(event='gyro-status-second', writerEnvelopeSchema=1, writerPid=37,
@@ -4722,7 +4758,7 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         return dict(event='gyro-status-second', writerPid=37, writerEnvelopeSchema=1,
                     writerProcessCreation100ns=self.BIRTH, **fields)
 
-    def audit(self, members, manifests=None):
+    def audit(self, members, manifests=None, *, neptune=False):
         import warnings
         manifests = [self.manifest()] if manifests is None else manifests
         with fixture_directory() as temp:
@@ -4736,8 +4772,64 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             before = path.read_bytes()
             report = audit_zip(path, {'baseEvents': []})
             self.assertEqual(path.read_bytes(), before)
+        if neptune:
+            return report['commonEvidence'].get('neptuneReportLinksV1')
         return (report['commonEvidence']['gyroSampleLaneComparison'],
                 [finding for finding in report['violations'] if finding['kind'] == self.KIND], report['files'])
+
+    def test_neptune_identity_link_requires_exact_writer_clock_context_and_report(self):
+        capture = dict(kind='controller-family-imu', family='neptune-hid', writerPid=37,
+                       writerProcessCreation100ns=self.BIRTH, powerGeneration=1, rawGeneration=2,
+                       capturedAt=80, t=100, sampleAgeMs=19, neptuneRevSeqV1=[4,0])
+        receipt = dict(sequence=0, revision=4, powerGeneration=1, rawGeneration=2, capturedTickMs=80, ageMs=20)
+        status = self.row(sourceFamily='neptune-hid', neptuneSampleCurrent=True, sampleTickMs=100, neptuneReceiptV1=receipt)
+        detail = 'input-capture.jsonl.prev'
+        periodic = 'gyro-motion-samples.log'
+        variants = [dict(capture, **delta) for delta in (dict(powerGeneration=2), dict(rawGeneration=3),
+                    dict(capturedAt=79), dict(neptuneRevSeqV1=[4,1]), dict(neptuneRevSeqV1=[5,0]),
+                    dict(writerPid=38),dict(writerProcessCreation100ns='123'))]
+        sample = (periodic,[status,status])
+        groups = self.audit([sample,(detail,variants)],neptune=True)
+        self.assertEqual((groups['captureKeys'],groups['matchedKeys'],groups['statusKeysWithoutRetainedCapture']),(5,0,1))
+        both = [(detail,[capture,capture]),sample]
+        groups = self.audit(both,neptune=True)
+        self.assertEqual((groups['matchedKeys'],groups['statusRowsWithCapture'],groups['matchedKeysWithSeveralCaptureRows']),(1,2,1))
+        self.assertIsNone(self.audit(both,manifests=[],neptune=True))
+        duplicate = self.audit([*both,both[0]],neptune=True)
+        self.assertEqual(duplicate['excludedDuplicateMembers'],[detail])
+        self.assertEqual(duplicate['matchedKeys'],0)
+        self.assertEqual(self.audit([sample,('nested/'+detail,[capture])],neptune=True)['matchedKeys'],0)
+        notice = dict(kind='sample-queue-drop',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                      reason='diagnostic-writer-backlog',dropped=3,t=120)
+        group = self.audit([sample,(detail,[notice,dict(notice,writerPid=38),dict(notice,dropped=True),
+                                           dict(notice,writerProcessCreation100ns='123'),capture])],neptune=True)
+        self.assertEqual(group['matchedKeys'],1)
+        self.assertEqual(group['captureQueueNoticesV1']['members'],
+                         {detail:dict(validRows=1,invalidRows=1,reportedEvictions=3)})
+
+    def test_neptune_link_limit_suppresses_partial_totals(self):
+        from log_lane_audit import NeptuneReportLinks
+        links = NeptuneReportLinks(['input-capture.jsonl','gyro-motion-samples.log'])
+        links.limit = 1
+        links.add('input-capture.jsonl',(1,),capture=True)
+        links.add('gyro-motion-samples.log',(1,),capture=False)
+        links.add('input-capture.jsonl',(2,),capture=True)
+        self.assertTrue(links.evidence()['keyLimitExceeded'])
+        self.assertNotIn('matchedKeys',links.evidence())
+
+    def test_neptune_queue_snapshot_needs_same_operation_writer_and_clock(self):
+        from log_lane_audit import neptune_queue_snapshot
+        op = dict(startedTickMs='300',ordinal='1')
+        record = dict(state='reported-process-operation',reported=op)
+        q = dict(wrapperState='recognized',exportWriterRelation='export-writer',snapshotTickKnown=True,
+                 snapshotTickMs=301,reported=dict(queuedRows=0,activeDrainBatches=1))
+        self.assertEqual(neptune_queue_snapshot(q,record,op)['activeDrainBatches'],1)
+        for queue, receipt, expected in (
+                (q,dict(record,reported=dict(op,ordinal='2')),'operation-unverified'),
+                (dict(q,exportWriterRelation='same-pid-other-birth'),record,'queue-unverified'),
+                (dict(q,consistencyProblems=['invalid']),record,'queue-unverified'),
+                (dict(q,snapshotTickMs=299),record,'snapshot-before-export')):
+            self.assertEqual(neptune_queue_snapshot(queue,receipt,op),{'state':expected})
 
     def test_extension_preserving_gyro_rotation_and_duplicate_exclusion(self):
         event = 'gyro-motion.1.log'
@@ -4902,6 +4994,20 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         self.assertEqual(pending['omittedMembers'],3)
         self.assertEqual(pending['members'],[
             dict(file=name,rows=10,exampleLines=list(range(6,14))) for name,_ in items[:8]])
+
+    def test_active_files_do_not_inherit_rotation_gaps_or_witnesses(self):
+        other = dict(self.row(),event='gyro-start')
+        view, findings, _ = self.audit([(self.EVENT,[other]),(self.EVENT+'.1',[{}]),(self.SAMPLE,[self.row()])])
+        self.assertFalse(findings)
+        self.assertIsNone(view['confirmedEventCarrierSampleRows'])
+        self.assertIn('unclassified-event-lines',view['comparisonGaps'])
+        self.assertEqual(view['activeFilesV1']['confirmedEventCarrierSampleRows'],0)
+        view, _, _ = self.audit([(self.EVENT,[other]),(self.SAMPLE+'.1',[self.row()])])
+        self.assertIsNone(view['activeFilesV1']['confirmedEventCarrierSampleRows'])
+        self.assertIn('no-dedicated-sample-witness',view['activeFilesV1']['comparisonGaps'])
+        view, findings, _ = self.audit([(self.EVENT,[self.row()]),(self.SAMPLE,[self.row()])])
+        self.assertEqual(view['activeFilesV1']['confirmedEventCarrierSampleRows'],1)
+        self.assertEqual(len(findings),1)
 
     def test_zero_requires_current_event_coverage(self):
         other = {**self.row(), 'event':'gyro-start'}
@@ -12193,6 +12299,30 @@ class PhysicalIdentityLaneTests(unittest.TestCase):
         self.assertNotIn(key, files['native-detail.log'])
         self.assertNotIn(key, files.get('nested/native-lifecycle.log', {}))
 
+    def test_lifecycle_invalidation_survives_missing_virtual_slots_and_separates_writers(self):
+        from log_lane_audit import physical_identity_generation_evidence, load_rows
+        first = dict(self.state, **self.fixed, powerGeneration=0, deviceInstanceId='instance',
+                     baseContainerDeviceInstanceId='base', vendorId=1, productId=2, usagePage=1, usage=5,
+                     sourceGenerationInvalidationV1='host-clear')
+        rows = [first, dict(first, sourceGeneration=8, sourceGenerationInvalidationV1='visibility-restore'),
+                dict(first, writerProcessCreation100ns='124'), dict(first, pid=38),
+                dict(first, sourceGenerationNotification='device-tree-change'),
+                dict(first, sourceGenerationInvalidationV1='private-path'),
+                dict(first, sourceGenerationInvalidationV1=[]), dict(first, pid=True)]
+        raw = b''.join(json.dumps(row).encode() + b'\n' for row in rows)
+        def origins(writer):
+            return physical_identity_generation_evidence(raw, load_rows(raw)[0], writer)['generationOriginsByWriterV1']
+        groups = origins(('37', '123'))
+        self.assertEqual(groups['export-writer'], {
+            'first-reported-identity': {'host-clear': 1},
+            'additional-reported-generation': {'visibility-restore': 1},
+            'same-reported-generation': {'conflictingFields': 1, 'invalid': 2}})
+        for bucket in ('same-pid-other-birth', 'other-writer'):
+            self.assertEqual(groups[bucket], {'first-reported-identity': {'host-clear': 1}})
+        self.assertEqual(groups['writer-unresolved'], {'unverified': {'host-clear': 1}})
+        self.assertNotIn('private-path', json.dumps(groups))
+        self.assertNotIn('export-writer', origins(None))
+
     def test_interleaved_gamepad_interfaces_keep_separate_source_generations(self):
         first = dict(self.state, **{self.marker: 1}, hidPathV1=1, powerGeneration=4,
                      deviceInstanceId=r'HID\VID_045E&PID_028E&IG_01\9&FIXTURE&0&0000',
@@ -12884,6 +13014,44 @@ class AuditTests(unittest.TestCase):
                 {'reason': 'busy', 'state': 'retained', 'descriptorEncoding': 'JSON-UTF8-prefix-as-hex',
                  'descriptorBytes': len(descriptor), 'prefixBytes': len(descriptor), 'prefixHex': descriptor.hex(), 'descriptorComplete': True},
                 {'reason': 'capacity', 'state': 'not-observed'}]}
+
+    def test_virtual_rejection_links_only_complete_keys_of_same_export(self):
+        from log_lane_audit import virtual_rejected_key_evidence, export_operation_record
+        op = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns='134393820000419716',
+                  ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        begin = dict(exportOperation=op,writerPid=37,writerProcessCreation100ns=op['writerProcessCreation100ns'])
+        descriptor = dict(model={'family':'fixture'},identity={'serial':1},category='virtual-step-witness')
+        row = dict(category=descriptor['category'],uniqueKey=dict(descriptor,schema=1))
+        witness = dict(reason='busy',state='retained-complete-descriptor',descriptor=descriptor)
+        store = dict(store='facts',rejectedOffers=dict(state='reported',witnesses=[witness]))
+        coverage = dict(families=[dict(family='virtualAdaptation',stores=[store])])
+        def read(body,complete=True,header=begin):
+            session = (list(enumerate([header,*body,{}],1)),dict(completeRetainedSnapshotClaimSupported=complete))
+            return virtual_rejected_key_evidence(coverage,session,export_operation_record(begin),op)
+        self.assertEqual(read([row])['byReason']['busy'],'same-key-retained')
+        self.assertFalse(read([row])['sameAttemptProven'])
+        session = ([(1,begin),(2,dict(row,firstSample={'value':1})),(3,{})],
+                   dict(completeRetainedSnapshotClaimSupported=True))
+        old = dict(row,writerPid=37,writerProcessCreation100ns='123',firstSample={'value':True})
+        linked = virtual_rejected_key_evidence(coverage,session,export_operation_record(begin),op,
+                    ([(14,old)],),dict(state='compared-retained-members'))
+        self.assertEqual(linked['retainedKeyDetails']['busy'],dict(sessionLine=2,journalMatches=1,
+                         journalLine=14,journalWriter='same-pid-other-birth',sampleEqual=False,
+                         equalExcludingCaptureTick=False))
+        old['firstSample'] = {'value':1,'capturedTickMs':100}
+        detail = virtual_rejected_key_evidence(coverage,session,export_operation_record(begin),op,
+                    ([(14,old)],),dict(state='compared-retained-members'))['retainedKeyDetails']['busy']
+        self.assertTrue(detail['equalExcludingCaptureTick'])
+        self.assertFalse(detail['sampleEqual'])
+        self.assertEqual(read([row,row])['byReason']['busy'],'ambiguous-key')
+        self.assertEqual(read([],False)['byReason']['busy'],'incomplete-snapshot')
+        self.assertEqual(read([{}])['byReason']['busy'],'incomplete-snapshot')
+        changed = dict(row,uniqueKey=dict(row['uniqueKey'],identity={'serial':True}))
+        self.assertEqual(read([changed])['byReason']['busy'],'key-absent-from-snapshot')
+        self.assertEqual(read([row],header=dict(begin,writerPid=38))['state'],'session-operation-unverified')
+        self.assertEqual(read([row],header=dict(begin,exportOperation=dict(op,ordinal='2')))['state'],'session-operation-unverified')
+        witness['state']='retained-prefix-only'
+        self.assertEqual(read([row])['byReason']['busy'],'retained-prefix-only')
 
     def test_rejected_offer_descriptors_decode_without_counter_or_input_claims(self):
         from log_lane_audit import facts_rejected_offer_evidence
@@ -17743,6 +17911,71 @@ class AuditTests(unittest.TestCase):
         rows, quality = load_rows(raw)
         return process_export_envelope_evidence([(name, rows, {'archiveEntryOccurrence': 0}, quality, raw)])['members'][0]
 
+    def test_virtual_slot_usage_separates_generations_without_paths(self):
+        records = self.envelope_fixture(capacity=512)
+        for row, generation in zip(records[1:-1], (1, 2, True)):
+            row['category'] = 'virtual-step-witness'
+            row['uniqueKey'] = dict(category=row['category'], identity=dict(
+                event='physical-controller-identity', sourcePath='private-path', sourceGeneration=generation))
+        for row, notice in zip(records[1:-1], ('device-tree-change', 'raw-input-device-change', [])):
+            row['firstSample']['producer'] = dict(sourceGenerationNotification=notice)
+        usage = self.envelope_read(records, 'virtual-adaptation-session.jsonl')['virtualSlotUsageV1']
+        self.assertEqual(usage['physicalSampleNotificationFields'], dict(deviceTree=1, rawInput=1, missingOrOther=1))
+        self.assertEqual(usage['remainingSlots'], 509)
+        self.assertEqual(usage['slotsByKey']['physicalIdentity'], 3)
+        self.assertEqual(usage['physicalKeysMissingPathOrGeneration'], 1)
+        self.assertEqual(usage['distinctPathsWithGeneration'], 1)
+        self.assertEqual(usage['distinctGenerationsWithPath'], 2)
+        self.assertNotIn('private-path', json.dumps(usage))
+
+    def test_virtual_slot_usage_requires_consistent_available_snapshot(self):
+        for records in (self.envelope_fixture((), available=False), self.envelope_fixture((1, 1))):
+            self.assertNotIn('virtualSlotUsageV1', self.envelope_read(records, 'virtual-adaptation-session.jsonl'))
+        self.assertNotIn('virtualSlotUsageV1', self.envelope_read(self.envelope_fixture()))
+
+    def test_sd_reserved_capacity_is_a_subset_and_internal_tags_are_bounded(self):
+        records = self.envelope_fixture(tuple(range(1,449)), capacity=512)
+        records[0]['capacityDropsAtSnapshot'] = 4
+        for row, origin in zip(records[1:4], ('host-clear', 'private-name', [])):
+            row['category'] = 'virtual-step-witness'
+            row['uniqueKey'] = dict(category=row['category'], identity=dict(event='physical-controller-identity'))
+            row['firstSample']['producer'] = dict(sourceGenerationInvalidationV1=origin)
+        def read():
+            return self.envelope_read(records, 'virtual-adaptation-session.jsonl')['virtualSlotUsageV1']
+        self.assertEqual(read()['reservationCounterState'], 'absent')
+        for bad in (True, 5, -1, None):
+            records[0]['sdReservedCapacityDropsV1'] = bad
+            self.assertEqual(read()['reservationCounterState'], 'invalid')
+        records[0]['sdReservedCapacityDropsV1'] = 3
+        self.assertEqual(read()['sdReservedCapacityDropsV1'], 3)
+        self.assertEqual(read()['reservationOriginsState'], 'absent')
+        for bad in ({'host-clear': 2}, {'private-path': 3}, {'host-clear': True, 'invalid': 2}, [], None):
+            records[0]['sdReservedOriginsV1'] = bad
+            self.assertEqual(read()['reservationOriginsState'], 'invalid')
+            self.assertIsNone(read()['sdReservedOriginsV1'])
+        records[0]['sdReservedOriginsV1'] = {'host-clear': 2, 'not-reported': 1}
+        self.assertEqual(read()['reservationOriginsState'], 'consistent')
+        self.assertEqual(read()['internalInvalidationFieldsV1'], {'host-clear': 1, 'invalid': 2})
+
+    def test_virtual_full_drops_require_full_table_and_exact_subset_even_with_omissions(self):
+        name = 'virtual-adaptation-session.jsonl'
+        full = dict(otherPhysical=0, releaseReceipt=1, otherStep=0, submit=0, sdk=0, other=0,
+                    sdPhysical={'host-clear': 2})
+        records = self.envelope_fixture(tuple(range(1,512)), omissions=({'slotOrdinal':512,'reason':'row-byte-budget'},), capacity=512)
+        records[0].update(sdReservedCapacityDropsV1=4, capacityDropsAtSnapshot=7, virtualFullDropsV1=full)
+        result = self.envelope_read(records, name)
+        self.assertNotIn('virtualSlotUsageV1', result)
+        self.assertEqual(result['virtualHeaderCountersV1']['virtualFullDropsV1'], full)
+        partial = self.envelope_fixture(tuple(range(1,512)), capacity=512)
+        partial[0].update(sdReservedCapacityDropsV1=4, capacityDropsAtSnapshot=7, virtualFullDropsV1=full)
+        self.assertEqual(self.envelope_read(partial, name)['virtualSlotUsageV1']['fullDropState'], 'invalid')
+        for bad in (None, [], dict(full, releaseReceipt=True), dict(full, sdk=1), dict(full, sdPhysical={'private':2}),
+                    dict(full, sdPhysical={'host-clear':-1}), dict(full, extra=0)):
+            records[0]['virtualFullDropsV1'] = bad
+            evidence = self.envelope_read(records, name)['virtualHeaderCountersV1']
+            self.assertIsNone(evidence['virtualFullDropsV1'])
+            self.assertEqual(evidence['fullDropState'], 'invalid')
+
     def test_process_envelope_clean_omitted_busy_and_empty_have_distinct_meaning(self):
         for name in ('virtual-adaptation-session.jsonl', 'model-adaptation-session.jsonl', 'model-adaptation-signals-session.jsonl'):
             item = self.envelope_read(self.envelope_fixture(), name)
@@ -17833,6 +18066,20 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(evidence['excludedRows']['operation-limit-rows'], 2)
         self.assertEqual(evidence['operations'][0]['terminalState'], 'ambiguous-retained-terminal-rows')
         self.assertIsNone(evidence['operations'][0]['terminal'])
+
+    def test_virtual_sample_relation_separates_time_location_and_writer(self):
+        from log_lane_audit import virtual_sample_relation
+        sample = {'capturedTickMs':22,'firstSample':{'producer':{'ok':True}}}
+        previous = dict(sample['firstSample'],capturedTickMs=22)
+        def compare(old):
+            return virtual_sample_relation(sample,old,'same-session-writer')
+        self.assertEqual(compare(previous),'same-tick-payload-equal')
+        self.assertEqual(compare(dict(previous,capturedTickMs=24)),'different-tick-payload-equal')
+        self.assertEqual(compare(dict(previous,producer={'ok':1})),'same-tick-payload-different')
+        self.assertEqual(compare(dict(previous,capturedTickMs=True)),'time-unverified')
+        self.assertEqual(virtual_sample_relation(sample,previous,'other-writer'),'payload-equal')
+        sample['firstSample']['capturedTickMs']=22
+        self.assertEqual(compare(previous),'ambiguous-time-fields')
 
     def test_virtual_journal_comparison_uses_only_unique_root_members_and_exact_samples(self):
         records = self.envelope_fixture(witnesses=(1, 2, 3, 4), capacity=512)
@@ -18781,6 +19028,20 @@ class AuditTests(unittest.TestCase):
                                   item['unresolvedWriterRows'],item['incompleteRead']),
                                  (exact,observed,unresolved,incomplete))
 
+    def test_sample_clear_between_snapshots(self):
+        from log_lane_audit import sample_delete_interval
+        first = dict(streamAcceptedLines=317,activeFileDeletesV1=dict(
+            state='reported',count=1,acceptedAtLast=205,counterSaturated=False))
+        def view(n,at):
+            return sample_delete_interval(first,dict(streamAcceptedLines=359,activeFileDeletesV1=dict(
+                count=n,acceptedAtLast=at,scope='local-deleteCurrent-or-domainClear;active-file-only')))
+        self.assertEqual(view(1,205),dict(state='reported',additionalActiveDeletes=0,acceptedSinceLastDeleteAtOpen=154))
+        self.assertEqual(view(2,350),dict(state='reported',additionalActiveDeletes=1,acceptedSinceLastDeleteAtOpen=9))
+        self.assertEqual(view(3,359)['acceptedSinceLastDeleteAtOpen'],0)
+        for n,at in ((0,0),(1,206),(2,316),(2,360),(True,205),((1<<53)-1,317)):
+            self.assertNotIn('additionalActiveDeletes',view(n,at))
+        self.assertEqual(sample_delete_interval(first,{}),{'state':'unreported'})
+
     def test_virtual_sample_open_delta_requires_matching_source_and_clock(self):
         from log_lane_audit import virtual_sample_open_delta
         op = json.loads(GyroSampleLaneComparisonTests().manifest().split('exportOperation=')[1])
@@ -18835,8 +19096,12 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(check_gyro(dict(both,files=[file,dict(gyro_file,copyObservation=file['copyObservation'])])),
                              {'state':'unconfirmed-boundary'})
             dual = Path(folder)/'dual.zip'
+            clear = dict(count=0,acceptedAtLast=0,scope='local-deleteCurrent-or-domainClear;active-file-only')
+            both['gyroSampleOpenV1'] = dict(gyro_record,activeFileDeletesV1=dict(clear,count=1,acceptedAtLast=325))
+            both['virtualSampleOpenV1'] = dict(record,activeFileDeletesV1=clear)
             dual_receipt = dict(exportOperation=op,bufferedNativeLogEvidence=self.buffered_sink_wrapper(
-                [self.buffered_sink_slot(n,appendActivityV1=activity) for n in (gyro,name)],domainSnapshotTickMs='99421'))
+                [self.buffered_sink_slot(n,appendActivityV1=dict(activity,activeFileDeletesV1=clear))
+                 for n in (gyro,name)],domainSnapshotTickMs='99421'))
             with zipfile.ZipFile(dual,'x') as z:
                 z.writestr('YeManCC-export-manifest.txt',GyroSampleLaneComparisonTests().manifest())
                 z.writestr('log-export-availability.json',json.dumps(dual_receipt))
@@ -18852,6 +19117,12 @@ class AuditTests(unittest.TestCase):
             self.assertEqual([streams[n]['openDeltaV1']['additionalStreamAcceptedLines'] for n in (gyro,name)],[11,42])
             self.assertEqual(verify_report_lane_counts(dual_report)['state'],'verified')
             self.assertEqual(verify_periodic_sample_counts(dual_report,[dual])['state'],'verified')
+            self.assertEqual(streams[gyro]['openDeltaV1']['deleteIntervalV1']['acceptedSinceLastDeleteAtOpen'],3)
+            self.assertEqual(streams[name]['openDeltaV1']['deleteIntervalV1']['additionalActiveDeletes'],0)
+            mutation = item['commonEvidence']['sampleSinkActivityV1']['sinks'][gyro]['openDeltaV1']['deleteIntervalV1']
+            mutation['additionalActiveDeletes'] = 0
+            self.assertEqual(verify_periodic_sample_counts(dual_report,[dual])['countsByState'],{'gyro-open-delta-mismatch':1})
+            mutation['additionalActiveDeletes'] = 1
             for target in (gyro,name):
                 for copies, reason in ((0,'missing'),(2,'ambiguous')):
                     with self.subTest(target=target,copies=copies):
@@ -18980,6 +19251,18 @@ class AuditTests(unittest.TestCase):
         def view(pending=0,**fields):
             return slot(pendingRows=pending,appendActivityV1={**activity,**fields})['appendActivityV1']
         self.assertEqual(view(),dict(activity,state='reported',counterSaturated=False))
+        def deletion(n, at, **fields):
+            raw = dict(count=n,acceptedAtLast=at,scope='local-deleteCurrent-or-domainClear;active-file-only')
+            return view(activeFileDeletesV1=raw,**fields)['activeFileDeletesV1']
+        self.assertEqual(deletion(1,3)['acceptedSinceLast'],1)
+        self.assertIsNone(deletion(0,0)['acceptedSinceLast'])
+        self.assertIsNone(deletion(1,3,calls=9007199254740991,streamAcceptedLines=9007199254740991)['acceptedSinceLast'])
+        for n, at in ((True,0),(0,1),(1,5),(1,False),(-1,0)):
+            self.assertEqual(deletion(n,at),{'state':'invalid-fields'})
+        for bounded,state in ((0,'none'),(3,'partial'),(5,'all'),(6,'invalid-fields'),(True,'invalid-fields')):
+            self.assertEqual(view(batch4096Calls=bounded)['batch4096State'],state)
+        self.assertEqual(view(calls=0,streamAcceptedLines=0,batch4096Calls=0)['batch4096State'],'no-calls')
+        self.assertEqual(view(calls=9007199254740991,batch4096Calls=1)['batch4096State'],'saturated')
         self.assertTrue(view(calls=9007199254740991)['counterSaturated'])
         for invalid in (view(pending=5),view(calls=True),view(streamAcceptedLines=False),
                         view(streamAcceptedLines=6),view(calls=1<<53),view(scope='durable')):
@@ -23207,6 +23490,32 @@ class AuditTests(unittest.TestCase):
         selections={n:{'status':'selected' if n==name else 'missing','selectedOccurrence':0 if n==name else None}
             for n in ('log-export-snapshot.json','steam/steam-log-export.json')}
         return copy_observation_evidence({name:{'files':rows}},selections)
+
+    def test_motion_copy_receipts_survive_bounded_listing_and_reject_duplicates(self):
+        from log_lane_audit import copy_observation_evidence
+        carrier = 'input-capture.jsonl'
+        previous = carrier + '.prev'
+        gyro = 'gyro-motion-samples.log'
+        active = dict(self.copy_observation_row(inputCaptureWriterBoundary='captured-under-writer-lock'),entry=carrier)
+        sample = dict(self.copy_observation_row(gyroMotionSamplesWriterBoundary='flush-failed'),entry=gyro)
+        rows = [self.copy_observation_row() for _ in range(80)]
+        rows[35:38] = [active, dict(self.copy_observation_row(),entry=previous), sample]
+        name = 'log-export-snapshot.json'
+        selections = {name:dict(status='selected',selectedOccurrence=0),
+                      'steam/steam-log-export.json':dict(status='missing',selectedOccurrence=None)}
+        def read():
+            return copy_observation_evidence({name:{'files':rows}},selections,
+                retained_members={carrier:[8],previous:[7],gyro:[8,8]})['motionCopiesV1']
+        copies = read()
+        self.assertTrue(copies[carrier]['sizeMatches'])
+        self.assertFalse(copies[previous]['sizeMatches'])
+        self.assertNotIn('writerBoundary',copies[previous])
+        self.assertEqual(copies[gyro]['writerBoundary'],'flush-failed')
+        self.assertEqual(copies[gyro]['memberState'],'duplicate-member')
+        self.assertNotIn('sizeMatches',copies[gyro])
+        rows.append(active)
+        self.assertEqual(read()[carrier]['copyState'],'duplicate-receipt')
+        self.assertNotIn('sizeMatches',read()[carrier])
 
     def test_copy_observation_exact_uint64_and_known_empty_are_distinct(self):
         large=self.copy_observation_row(sourceBytesAtOpen=(1<<53)+1,successfulReadBytes=(1<<53)+1,successfulWriteBytes=(1<<53)+1,readCalls=(1<<37)+1,writeCalls=(1<<37)+1)
@@ -41731,6 +42040,29 @@ class SteamRecoveryTerminalCopyTests(unittest.TestCase):
 
 
 class SteamRecoveryPrefixTests(unittest.TestCase):
+    def test_tracker_refusal_birth_order_requires_exact_writer_and_lossless_times(self):
+        from log_lane_audit import steam_recovery_writer_evidence
+        writer = ('37', '134419083554055715')
+        steam = dict(pid=16344, birthFileTime='134419084236168165')
+        fresh = dict(stage='fact-key', reason='tracker-fact-key-unavailable')
+        read = dict(complete=False, bindingStatus='unknown', log=dict(sharedFresh=fresh))
+        state = dict(event='state', schema='ymcc.steam-original-recovery.v1', writerPid=37,
+                     writerProcessCreation100ns=writer[1], engineDispatched=False, steam=steam,
+                     phase='unqualified', reason='shared-tracker-read-unavailable', trackerRead=read)
+        times = ['134419064087362252', '134419084236168164', steam['birthFileTime'],
+                 '134419084236168166', 134419084236168164, None, '0', '00001', '9' * 30]
+        records = [dict(state, target=dict(pid=22868, birthFileTime=t, path='private-path')) for t in times]
+        records.extend([dict(state, target=steam), dict(records[0], writerProcessCreation100ns='123'),
+                        dict(records[0], trackerRead=dict(read, complete=True)), dict(records[0], engineDispatched=True),
+                        dict(records[0], trackerRead=dict(read, log=dict(sharedFresh=[])))])
+        data = b''.join((json.dumps(row) + '\n').encode() for row in records)
+        result = steam_recovery_writer_evidence(data, list(enumerate(records, 1)), writer)
+        groups = {group['relationToExportWriter']: group for group in result}
+        field = 'reportedFactKeyBirthOrderV1'
+        self.assertEqual(groups['export-writer'][field], dict(targetEarlier=2, targetLater=1, equal=1, unknown=6))
+        self.assertNotIn(field, groups['same-pid-other-birth'])
+        self.assertNotIn('private-path', json.dumps(result))
+
     def test_writer_birth_is_required_and_root_rotations_keep_original_byte_witnesses(self):
         pid, birth = 37, '134401550065218553'
         operation = dict(schema=1, id='37-400-1', writerPid=pid, writerProcessCreation100ns=birth,

@@ -1,10 +1,27 @@
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cwchar>
 
 // The host supplies Win32 declarations. This policy is also compiled with
 // deterministic Win32 fixtures; it never changes the taskbar or foreground.
 namespace ymcc::windowlayout {
+// Both normal docking and Windows maximize negotiate physical monitor pixels.
+// The caller supplies the editor width policy (read-only during WM_GETMINMAXINFO).
+template<class Width>
+inline bool dockRect(const RECT& area, int baseW, int baseH, bool left, Width scaleWidth, RECT& out) {
+    const int w = area.right - area.left, h = area.bottom - area.top;
+    if (baseW <= 0 || baseH <= 0 || w <= 0 || h <= 0) return false;
+    const double ratio = static_cast<double>(baseW) / baseH;
+    const double requested = std::round(h * ratio);
+    const int height = requested > w ? static_cast<int>(std::round(w / ratio)) : h;
+    const int width = scaleWidth(requested > w ? w : static_cast<int>(requested), w);
+    if (width <= 0 || width > w || height <= 0) return false;
+    const int x = left ? area.left : area.right - width;
+    const int y = area.top + (h - height) / 2;
+    out = {x, y, x + width, y + height};
+    return true;
+}
 struct TaskbarProbe {
     HMONITOR monitor;
     RECT monitorRect;

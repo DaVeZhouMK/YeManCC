@@ -1,6 +1,6 @@
 /* Legacy gradient choices stay loadable, with no full-screen mask surface. */
-.gamepadhomerecentgames_RecentGamesBackgroundContainer_QNkOt,
-.gamepadhomerecentgames_RecentGamesBackgroundImages_30D-8 {
+:is(.gamepadhomerecentgames_RecentGamesBackgroundContainer_QNkOt,.Ii-H-52Dzjw-),
+:is(.gamepadhomerecentgames_RecentGamesBackgroundImages_30D-8,.PNqI-7IfIqw-) {
     -webkit-mask-image: none!important;
     mask-image: none!important;
 }
@@ -8,4 +8,4 @@
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-3d0f488bddd1ee0f: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-a37db5d2e2e2e988: 1; }
+:root { --ymcc-content-f54272aa447461e8: 1; }

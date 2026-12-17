@@ -1,4 +1,5 @@
 // Included by main.cpp after the existing process/path/file helpers.
+#include "rtss/app_guard.h"
 #include "rtss/overlay_power_wire.h"
 #include "rtss/overlay_native_anchor.h"
 #include "rtss/profile_power.h"
@@ -17,10 +18,12 @@ static void nativeRtssRequireCurrent(const std::function<bool()>& current) {
 
 static json nativeRtssReloadProfiles(const std::wstring& dllPath, const std::function<bool()>& current = {},
         bool refreshFrameLimitUi = false, bool requireFrameLimitUi = false,
-        const ymcc::sleeppower::RevocationMirrors::Registration* original = nullptr) {
+        const ymcc::sleeppower::RevocationMirrors::Registration* original = nullptr,
+        const std::function<bool()>& verifyHost = {}) {
     nativeRtssRequireCurrent(current);
     std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
     nativeRtssRequireCurrent(current);
+    if(verifyHost&&!verifyHost())return {{"ok",false},{"error","HOST_RETIRED"}};
     const auto path = fspath::path(dllPath);
     if (!path.is_absolute() || ascii_lower(W2U(path.filename().wstring())) != "rtsshooks64.dll" ||
         !file_exists(dllPath) || !file_exists((path.parent_path() / L"RTSS.exe").wstring()))
@@ -446,7 +449,8 @@ static json nativeRtssMissingBridge(const std::wstring& dir) {
 // Apply only the two RTSS executable profiles. The OS INI API preserves the
 // existing profile encoding; its writes stay in an owned temporary file until
 // the original sleep/Boot owner authorizes each independent publish.
-static json nativeRtssPrepareExclusions(const std::wstring& dir,const std::function<bool()>& current){
+static constexpr unsigned rtssBrowserBit=8u,rtssAppBit=4u;
+static json nativeRtssPrepareExclusions(const std::wstring& dir,const std::function<bool()>& current,unsigned mask=15u){
     using ymcc::sleeppower::remote::KernelHandle;
     const auto allowed=[&]() noexcept {try{return current&&current();}catch(...){return false;}};
     unsigned committed=0,verified=0;
@@ -475,9 +479,11 @@ static json nativeRtssPrepareExclusions(const std::wstring& dir,const std::funct
     }
     if(attrs==INVALID_FILE_ATTRIBUTES||!(attrs&FILE_ATTRIBUTE_DIRECTORY)||(attrs&FILE_ATTRIBUTE_REPARSE_POINT))
         return reply("RTSS_EXCLUSION_INVALID_PATH");
-    static constexpr const wchar_t* names[]={L"NieRAutomata.exe.cfg",L"NieRAutomataCompat.exe.cfg"};
+    static constexpr const wchar_t* names[]={L"NieRAutomata.exe.cfg",L"NieRAutomataCompat.exe.cfg",L"YeManCC.exe.cfg",L"msedgewebview2.exe.cfg"};
     static std::uint64_t sequence=0; // serialized by g_rtssBridgeMx
-    for(unsigned i=0;i<std::size(names);++i){
+    // Keep wire bit positions stable. A broken game profile must not block browser protection.
+    for(unsigned i:{3u,2u,0u,1u}){
+        if(!(mask&(1u<<i)))continue;
         if(!allowed())return expired();
         const auto path=(fspath::path(profiles)/names[i]).wstring();
         WIN32_FILE_ATTRIBUTE_DATA before{};
@@ -515,6 +521,33 @@ static json nativeRtssPrepareExclusions(const std::wstring& dir,const std::funct
     }
     return allowed()?reply(""):expired();
 }
+// Browser recovery has no ownership of game profiles. Try both targets independently.
+static json nativeRtssProtectBrowser(const std::wstring& dir,const std::function<bool()>& current,bool startup,
+        const ymcc::sleeppower::RevocationMirrors::Registration* original){
+    const auto image=(fspath::path(dir)/L"RTSS.exe").wstring();
+    const auto host=nativeRtssStartupCensus(image);
+    if(!host.known||!host.matched.pid)return {{"ok",false},{"errorCode",host.known?"HOST_OFFLINE":"HOST_UNCONFIRMED"}};
+    auto web=nativeRtssPrepareExclusions(dir,current,rtssBrowserBit);
+    auto app=nativeRtssPrepareExclusions(dir,current,rtssAppBit);
+    const unsigned verified=web.value("exclusionVerifiedMask",0u)|app.value("exclusionVerifiedMask",0u);
+    const unsigned changed=web.value("exclusionCommittedMask",0u)|app.value("exclusionCommittedMask",0u);
+    json result={{"ok",false},{"exclusionVerifiedMask",verified},{"exclusionCommittedMask",changed},
+        {"browserError",web.value("errorCode","")},{"appError",app.value("errorCode","")}};
+    if(!current()){result["errorCode"]="POWER_EXPIRED";return result;}
+    const bool complete=web.value("ok",false)&&app.value("ok",false);
+    if(!verified||(startup&&!changed&&!ymcc::rtssguard::loaded())){result["ok"]=complete;return result;}
+    const auto sameHost=[&]{
+        if(!current())return false;
+        const auto live=nativeRtssStartupCensus(image);
+        return live.known&&live.matched.pid==host.matched.pid&&live.matched.birth100ns==host.matched.birth100ns&&current();
+    };
+    const auto reload=nativeRtssReloadProfiles((fspath::path(dir)/L"RTSSHooks64.dll").wstring(),current,false,false,original,sameHost);
+    const bool dispatched=reload.value("ok",false)&&sameHost();
+    result["reloadOk"]=dispatched;
+    result["ok"]=complete&&dispatched;
+    if(!dispatched)result["reloadError"]=reload.value("error","HOST_RETIRED");
+    return result;
+}
 // Startup never invokes the compatibility script: the held suspended child
 // is the only object retired on a lost grant. Existing RTSS is not stopped.
 static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>& current,
@@ -522,6 +555,12 @@ static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>&
     using ymcc::sleeppower::remote::KernelHandle;
     const auto allowed=[&]() noexcept {try{return current&&current();}catch(...){return false;}};
     const auto denied=[](const char* error){return json{{"ok",false},{"errorCode",error}};};
+    // The logon path has no WebView to prepare exclusions before launching RTSS.
+    if(beforeLogonDispatch && allowed()){
+        if(!beforeLogonDispatch())return denied("RTSS_LOGON_TASK_RETIRED");
+        auto exclusions=nativeRtssPrepareExclusions(dir,current);
+        if(!exclusions.value("ok",false))return exclusions;
+    }
     if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
     std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
     if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
@@ -554,6 +593,8 @@ static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>&
     }
     const auto bridge=nativeRtssProvisionBridgeLocked(fspath::path(dir),current,true);
     if(!bridge.value("ok",false))return bridge;
+    if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
+    (void)ymcc::rtssguard::protect(true);
     if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
     STARTUPINFOW startup{sizeof startup};startup.dwFlags=STARTF_USESHOWWINDOW;startup.wShowWindow=SW_HIDE;
     PROCESS_INFORMATION child{};

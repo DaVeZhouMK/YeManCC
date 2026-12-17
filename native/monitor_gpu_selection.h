@@ -37,6 +37,8 @@ struct Device {
     Identity key; std::uint32_t sensorIndex=0;
     double power=-1,clock=-1,load=-1,temperature=-1;
     int powerRank=0,loadRank=0,memoryUsedRank=0;
+    // Keep the two distinct same-adapter counters for Steam Deck routing.
+    double d3dLoad=-1,memoryUsageMb=-1;
     monitorvoltage::Reading voltage;
     monitormemory::Memory memory;
     int fallbackRank()const{return key.fallbackRank()*10+(memory.used>=0?2:0)+(memory.available>=0?2:0)+(memory.load>=0?1:0);}
@@ -81,6 +83,7 @@ class Readings {
                 if(tail=="ore temperature")return Metric::Temperature;
                 if(tail=="lock"||tail=="ore clock"||tail=="lock (effective)")return Metric::Clock;
                 if(tail=="ore load")return Metric::Load;
+                if(tail=="ore power"||tail=="ore power (vddcr_gfx)"||tail=="ore power (svi2 tfn)")return Metric::Power;
                 break;
             case 'v':
                 if(tail=="oltage")return Metric::Voltage;
@@ -225,7 +228,7 @@ public:
         if(metric==Metric::Memory){admitted=unit=="%"?((name=="gpu memory usage"||name=="gpu memory load")&&monitormemory::percent(value)?value:-1):monitormemory::toMb(unit,value);}
         else if(metric==Metric::Voltage){admitted=unit=="mv"?value/1000.0:unit=="v"?value:-1;if(!monitorvoltage::valid(admitted))admitted=-1;priority=name=="gpu voltage"?1:2;}
         else if(metric==Metric::Temperature)admitted=monitortemperature::celsius(monitortemperature::sourceUnit(readingType,unit.bytes()),value);
-        else if(metric==Metric::Power){const auto w=monitorunits::watts(unit,value,readingType);if(w>=0&&w<2000)admitted=w;priority=(name=="gpu power"||name=="total graphics power")?4:name=="gpu asic power"?2:name=="gpu chip power"?1:3;}
+        else if(metric==Metric::Power){const auto w=monitorunits::watts(unit,value,readingType);if(w>=0&&w<2000)admitted=w;priority=(name=="gpu power"||name=="total graphics power")?4:name=="gpu asic power"?2:name=="gpu chip power"?1:name.startsWith("gpu core power")?0:3;}
         else if(metric==Metric::Clock){const auto mhz=monitorunits::clockMHz(unit,value);if(mhz>=0&&mhz<=10000)admitted=mhz;}
         else if(metric==Metric::Load){if(unit=="%"&&monitormemory::percent(value))admitted=value;priority=name=="gpu core load"?3:name=="gpu utilization"?2:1;}
         if(admitted<0)return true;
@@ -239,7 +242,9 @@ public:
             added->sensorIndex=index;added->key=resolve(index);++count_;
         }
         lastSlot_=slot;lastIndex_=index;auto& d=devices_[slot].value;
-        if(metric==Metric::Memory){if(unit=="%")d.memory.load=admitted;
+        if(metric==Metric::Memory){
+            if(name=="gpu memory usage"&&unit!="%")d.memoryUsageMb=admitted;
+            if(unit=="%")d.memory.load=admitted;
             else if(name=="gpu memory allocated"||name=="gpu memory usage"){const int rank=name=="gpu memory allocated"?2:1;if(rank>=d.memoryUsedRank){d.memory.used=admitted;d.memoryUsedRank=rank;}}
             else if(name=="gpu memory available")d.memory.available=admitted;
             else if(name=="gpu memory total")d.memory.total=admitted;
@@ -247,7 +252,10 @@ public:
         else if(metric==Metric::Temperature)d.temperature=(std::max)(d.temperature,admitted);
         else if(metric==Metric::Power)choose(d.power,d.powerRank,admitted,priority);
         else if(metric==Metric::Clock)d.clock=(std::max)(d.clock,admitted);
-        else if(metric==Metric::Load)choose(d.load,d.loadRank,admitted,priority);
+        else if(metric==Metric::Load){
+            if(name=="gpu d3d usage")d.d3dLoad=(std::max)(d.d3dLoad,admitted);
+            choose(d.load,d.loadRank,admitted,priority);
+        }
         return true;
     }
 };

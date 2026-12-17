@@ -468,7 +468,33 @@ void runSample(const std::string& name, const fs::path& source, compat::ModuleKi
     }
     std::cerr << "FINISHED " << name << " totalCases=" << cases.size() << '\n';
 }
+// Compare the resolver's compact index with the independent linear lookup.
+static bool importCoverageMatchesLinearScan() {
+    const compat::Image image{};
+    const compat::GraphImport fixture[]{
+        {0x128,0x228,0x300,0x400,0x200,0x100,0x500,"a.dll","foo"},
+        {0x108,0x208,0x310,0x400,0x200,0x100,0x500,"a.dll","bar"},
+        {0x130,0x130,0x320,0x414,0,0x130,0x510,"b.dll","baz"}
+    };
+    for (std::size_t count=0;count<=std::size(fixture);++count) {
+        compat::GraphSpec spec{};
+        spec.imports={fixture,count};
+        compat::graph_detail::Resolver resolver(image,spec);
+        for (const auto& item:spec.imports)
+            if (!compat::graph_detail::importShape(item)) return false;
+        resolver.prepareImportCoverage();
+        for (std::uint64_t start=0;start<0x520;++start) {
+            for (std::size_t bytes:{0u,1u,8u,21u,512u}) {
+                if (resolver.protectedRange(start,bytes)!=compat::graph_detail::importProtected(spec,start,bytes))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 void coreCases() {
+    check("core/import-coverage-prefixes-overlaps-and-gaps",importCoverageMatchesLinearScan());
     unsigned char expected[]{1,2,3,4};
     const compat::Range good{0x20, expected, sizeof(expected)};
     compat::Image image{[&](std::uint64_t rva, void* p, std::size_t bytes) {

@@ -75,6 +75,24 @@ ProcessExportFile exportRetainedSnapshot(const std::filesystem::path& root,Proce
             {"clockScope","snapshotTickMs=export-request;capturedTickMs=original-first-sample;Windows-boot-monotonic"},
             {"historyScope","current-native-process-only;original-permanent-journal-unchanged"},
             {"durabilityInferred",false},{"completeHistory",false}};
+        if constexpr(Capacity==512){
+            header["sdReservedCapacityDropsV1"]=snapshot.available?Json(snapshot.sdReservedDrops):Json(nullptr);
+            if(snapshot.available){
+                auto& origins=header["sdReservedOriginsV1"];
+                origins=Json::object();
+                for(size_t i=0;i<sdReservationOrigins.size();++i)
+                    if(snapshot.sdOrigins[i])origins[std::string(sdReservationOrigins[i])]=snapshot.sdOrigins[i];
+                const auto& full=snapshot.fullDrops;
+                auto& counts=header["virtualFullDropsV1"];
+                counts={{"otherPhysical",full.otherPhysical},{"releaseReceipt",full.releaseReceipt},
+                    {"otherStep",full.otherStep},{"submit",full.submit},{"sdk",full.sdk},{"other",full.other},
+                    {"sdPhysical",Json::object()}};
+                for(size_t i=0;i<sdReservationOrigins.size();++i)
+                    if(full.sdPhysical[i])counts["sdPhysical"][std::string(sdReservationOrigins[i])]=full.sdPhysical[i];
+                header["virtualFullDropScopeV1"]="offer attempts at 512 occupied slots;excludes reserved refusals and busy drops";
+            }
+            header["sdReservationScopeV1"]="subset of capacityDropsAtSnapshot;last 64 slots protected from repeated Steam Deck physical paths";
+        }
         if(operation)header["exportOperation"]=*operation;
         const auto begin=header.dump();
         unsigned long long bytes=begin.size()+1;

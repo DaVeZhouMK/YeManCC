@@ -18,6 +18,7 @@ param(
  [long]$DeadlineEpochMs=0,
  [int]$CleanupReserveMs=0,
  [string]$DeadlineReceiptPath='',
+ [switch]$WatchPlanStorage,
  [switch]$WatchFixtureStorage
 )
 $ErrorActionPreference='Stop'
@@ -464,10 +465,11 @@ function Complete-OwnedTestJob($OwnedJob,[uint32]$TerminateCode) {
 }
 $eventName='Local\YMCC-Global-Owned-Test-'+[Guid]::NewGuid().ToString('N')
 $storageFailure=$null
+if($WatchPlanStorage -and !$WatchFixtureStorage){throw 'FIXTURE_STORAGE_INVALID_PLAN_GUARD'}
 if($WatchFixtureStorage){
  . (Join-Path $PSScriptRoot '..\optimization\fixture-storage.ps1')
  $storageSampleMs=(Get-FixtureStoragePolicy).sampleMs
- Assert-FixtureRunBudget $env:YMCC_SIM_MANAGED_RUN
+ Assert-FixtureRunBudget $env:YMCC_SIM_MANAGED_RUN -PlanOnly:$WatchPlanStorage
  if(!$DeadlineReceiptPath -or $DeadlineEpochMs -le 0 -or ![IO.Path]::GetFullPath($DeadlineReceiptPath).StartsWith($env:YMCC_SIM_MANAGED_RUN+'\',[StringComparison]::OrdinalIgnoreCase)){
   throw 'FIXTURE_STORAGE_INVALID_GUARD'
  }
@@ -530,7 +532,7 @@ try {
    $remaining=$DeadlineEpochMs-$CleanupReserveMs-[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
    if($remaining -le 0){$deadlineExpired=$true;$code=124;break}
    $exited=$process.WaitForExit([int][Math]::Min([long]$storageSampleMs,$remaining))
-   try{Assert-FixtureRunBudget $env:YMCC_SIM_MANAGED_RUN}
+   try{Assert-FixtureRunBudget $env:YMCC_SIM_MANAGED_RUN -PlanOnly:$WatchPlanStorage}
    catch{
     $storageFailure=$_.Exception.Message
     [Console]::Error.WriteLine("FIXTURE_STORAGE_STOP: $storageFailure")

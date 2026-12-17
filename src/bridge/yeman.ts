@@ -3808,7 +3808,7 @@ function parseRtssLimit(txt: string): number {
 let rtssConfigWriteQueue: Promise<void> = Promise.resolve();
 let rtssExclusionVerifiedDir: string | undefined;
 let rtssExclusionAppliedHost: string | undefined;
-const RTSS_EXCLUSION_PROFILES = ['NieRAutomata.exe.cfg', 'NieRAutomataCompat.exe.cfg'] as const;
+const RTSS_EXCLUSION_PROFILES = ['NieRAutomata.exe.cfg', 'NieRAutomataCompat.exe.cfg', 'YeManCC.exe.cfg', 'msedgewebview2.exe.cfg'] as const;
 type RtssOutputCurrent = (() => Promise<boolean>) & { readonly bootContext?: import('./bootModeGlobalPreferences').BootPreferenceContext; readonly startupPower?: OriginalTaskPower };
 const rtssOutputOptions=(current?:RtssOutputCurrent):BootPreferenceWrite=>current?.bootContext?{origin:'boot-mode',bootContext:current.bootContext}:{};
 type RtssOverlayCurrent = RtssOutputCurrent & { readonly power: TaskPower };
@@ -3858,7 +3858,7 @@ function hasCanonicalRtssExclusion(text: string | null): boolean {
 }
 
 async function prepareRtssInjectionBlacklist(dir: string, current: RtssOverlayCurrent): Promise<void> {
-  // Read back both warm profiles; cached verification is not a lifetime grant.
+  // Read back all warm profiles; cached verification is not a lifetime grant.
   if (rtssExclusionVerifiedDir === dir) {
     const files = await Promise.all(RTSS_EXCLUSION_PROFILES.map(name =>
       fs.readTextFile(rtssFilePath(dir, `Profiles\\${name}`), 64 << 10, { textEncoding: 'windows-config' }).catch(() => null)));
@@ -3869,7 +3869,7 @@ async function prepareRtssInjectionBlacklist(dir: string, current: RtssOverlayCu
   rtssExclusionVerifiedDir = rtssExclusionAppliedHost = undefined;
   const exclusion = await rtss.prepareExclusions(dir,rtssOverlayOptions(current));
   await requireRtssOutputCurrent(current);
-  if (!exclusion?.ok || exclusion.exclusionVerifiedMask !== 3) {
+  if (!exclusion?.ok || exclusion.exclusionVerifiedMask !== (1 << RTSS_EXCLUSION_PROFILES.length) - 1) {
     const detail = exclusion?.error || exclusion?.errorCode || (exclusion?.win32Error ? `Win32 ${exclusion.win32Error}` : '缺少校验回执');
     throw Error(`RTSS 注入排除规则未确认：${detail}`);
   }
@@ -4380,12 +4380,10 @@ function rtssFailureDetail(result: RtssReloadResult | undefined, fallback: strin
   if (result?.path) detail += `；文件：${result.path}`;
   return detail;
 }
-async function prepareRtssOverlay(dir: string, current: RtssOverlayCurrent, offlineLayout?: string,
-  beforeProvisioning?: () => void): Promise<void> {
+async function prepareRtssOverlay(dir: string, current: RtssOverlayCurrent, offlineLayout?: string): Promise<void> {
   if(current)await requireRtssOutputCurrent(current);
   current.power.check();
   const options = rtssOverlayOptions(current);
-  beforeProvisioning?.();
   const result = await rtss.prepareOverlay(dir, PC_DIR, options, offlineLayout);
   if(current)await requireRtssOutputCurrent(current);
   if (!result?.ok) {
@@ -4416,7 +4414,13 @@ function installRtssOverlay(power: TaskPower, beforeProvisioning?: () => void): 
       if (error instanceof RtssNotInstalledError) return false;
       throw error;
     }
-    await prepareRtssOverlay(dir, current, undefined, beforeProvisioning);
+    // Also runs when a browser crash recreates the frontend. Never start a stopped host.
+    const host = await observeRtssFrameHost(dir);
+    power.check();
+    if (host === undefined) throw Error('RTSS_START_HOST_UNCONFIRMED');
+    beforeProvisioning?.();
+    await ensureRtssExclusions(dir, !!host, current, host ?? undefined);
+    await prepareRtssOverlay(dir, current);
     await power.confirm();
     return true;
   });

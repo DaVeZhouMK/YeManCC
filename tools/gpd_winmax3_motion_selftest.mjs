@@ -106,7 +106,7 @@ static HcMotionSelectorReceipt g_hcMotionSelector;
 static RealStickTestConfig g_realStickTest;
 static std::string sgRegSZ(HKEY,const wchar_t*,const wchar_t*) { std::abort(); }
 static bool inputCaptureMotionTriggerPressed(const std::string&,const XINPUT_GAMEPAD&) { std::abort(); }
-${['trim_ascii','normalizeHcDmi','ymccResolveFamily','inputCaptureSensorProviderKey',
+${['trim_ascii','normalizeHcDmi','ymccResolveFamily','inputCaptureSensorProviderKey','inputCaptureSensorProviderPair',
     'inputCaptureGenericHcMotionRecipe','inputCaptureResolveGenericHcMotionSelector','inputCaptureGenericHcMotionSelectorBound',
     'inputCaptureDefaultHcMotionIdentity','inputCaptureResolveDefaultHcMotionSelector','inputCaptureDefaultHcMotionSelectorBound',
     'inputCaptureResolveNewHcMotionSelector','inputCaptureNewHcMotionSelectorBound',
@@ -256,6 +256,21 @@ int main(){
     view.submission.bindingGeneration=6;
     for(auto& part:view.parts){part.usable=true;part.generation=6;part.timestamp100ns=1;part.sequence=1;part.receipt=1000;}
     check(inputCaptureWindowsStrictPairCurrent(view,true,1350),"MAX3 current exact pair");
+    {
+        std::array<std::string,2> pair{"old","old"};
+        const auto comparePair=[&](const std::string& gyro,const std::string& accel) {
+            inputCaptureSensorProviderPair(pair,gyro,accel);
+            check(pair[0]==inputCaptureSensorProviderKey(gyro)&&pair[1]==inputCaptureSensorProviderKey(accel),
+                  "provider pair agrees with independent parsing");
+        };
+        comparePair(view.metadata.gyroDeviceId,view.metadata.accelDeviceId);
+        const std::string hid="HID#pad#one#{09485f5a-759e-42c2-bd4b-a349b75c8643}";
+        comparePair(hid,hid+"other");
+        comparePair(hid,hid+"ACPI#bosc0200#2#{class}");
+        comparePair(hid,"HID#pad#two#{09485f5a-759e-42c2-bd4b-a349b75c8643}");
+        comparePair("unknown-source#{class}","unknown-source#{other}");
+        comparePair(hid,"");comparePair("",hid);comparePair("","");
+    }
     for(const auto age:{351,422,438,485})check(!inputCaptureWindowsStrictPairCurrent(view,true,1000+age),"stale samples never admitted");
     // WinMax3 2026-12-09 15:13:19-21: gyro seq 9230 was fixed while accel advanced.
     // Replay receipt ages in virtual ticks; not evidence of the cause of the stalled stream.

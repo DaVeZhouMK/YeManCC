@@ -26,6 +26,10 @@ try {
  & (Join-Path $project 'tools\rtss_overlay_install_selftest.ps1') -WorkspaceRoot $WorkspaceRoot
  Copy-Item -LiteralPath (Join-Path $products 'YMCCOverlayBridge.dll') -Destination (Join-Path $hostDir 'Plugins\Client\YMCCOverlayBridge.dll') -Force
  Copy-Item -LiteralPath (Join-Path $products 'YMCCOverlayBridge.dll'),(Join-Path $products 'YMCCRtssProfileHelper.exe') -Destination $out -Force
+ foreach($mode in @('--guard-control','--guard-only')){
+  & (Join-Path $out 'client_test.exe') $mode
+  if($LASTEXITCODE -ne 0){throw "Native RTSS $mode failed ($LASTEXITCODE)"}
+ }
  foreach($mode in @('--prepare-only','--upgrade-only')){
   & (Join-Path $out 'client_test.exe') $mode $hostDir (Join-Path $project 'PowerControl')
   if($LASTEXITCODE -ne 0){throw "Native RTSS $mode failed ($LASTEXITCODE)"}

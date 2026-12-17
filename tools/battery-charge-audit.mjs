@@ -65,7 +65,10 @@ export function assessFirmware(route, firmware = {}) {
   }
   if (gate.kind === 'exact-board-firmware') {
     if (!Number.isInteger(firmware.boardId) || !Number.isInteger(firmware.firmware)) return 'unknown';
-    return gate.pairs.some(pair => pair.boardId === firmware.boardId && pair.firmware === firmware.firmware)
+    const match = gate.pairs.find(pair => pair.boardId === firmware.boardId && pair.firmware === firmware.firmware);
+    if (match?.biosVersions && (!firmware.boardProduct || !firmware.bios)) return 'unknown';
+    return match && (!match.biosVersions || (String(firmware.boardProduct).trim().toUpperCase() === match.boardProduct.toUpperCase()
+      && match.biosVersions.includes(String(firmware.bios).trim())))
       ? 'source-predicate-matched' : 'source-predicate-rejected';
   }
   if (gate.kind === 'exact-reviewed-firmware') {

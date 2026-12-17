@@ -20,7 +20,7 @@ const root = path.resolve(rootArgument || path.join(coreEvidence, 'Build', 'Cust
 const within = (base, file) => { const relative = path.relative(base, file); return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative); };
 assert([build, coreEvidence].some(base => within(base, root)) && !fs.existsSync(root), 'Use a fresh isolated legacy Build or Testing/YMCC/Evidence directory');
 fs.mkdirSync(root, { recursive: true });
-const preparationInputs=['tools/custom_steam_library_virtual_input_selftest.mjs','tools/custom_steam_library_virtual_input_fixture.cpp','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','native/radial_input_isolation.h','native/dsu_server.cpp','native/controller_persona.h','native/custom-steam-library/workspace_host.cpp','native/dsu_frame.h','native/dsu_server.h','native/gamepad_ui_gate_evidence.h','deps/json/json.hpp'].map(relative=>{
+const preparationInputs=['tools/custom_steam_library_virtual_input_selftest.mjs','tools/custom_steam_library_virtual_input_fixture.cpp','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','native/presentation_power_scope.h','native/touch_haptic_dispatch.h','native/radial_input_isolation.h','native/dsu_server.cpp','native/controller_persona.h','native/custom-steam-library/workspace_host.cpp','native/dsu_frame.h','native/dsu_server.h','native/gamepad_ui_gate_evidence.h','deps/json/json.hpp'].map(relative=>{
  const bytes=fs.readFileSync(path.join(repo,relative)),snapshot=path.join(root,'preparation-inputs',relative);fs.mkdirSync(path.dirname(snapshot),{recursive:true});fs.writeFileSync(snapshot,bytes,{flag:'wx'});return{relative,snapshot,sha256:createHash('sha256').update(bytes).digest('hex')};
 });
 const mainFile = path.join(repo, 'native/main.cpp');
@@ -89,8 +89,9 @@ assert(!outputGates.includes('CustomSteamLibraryInputPhase'), 'Child phase must 
 const child = fs.readFileSync(path.join(repo, 'native/custom-steam-library/workspace_host.cpp'), 'utf8');
 assert(child.includes('if (parentInputModeEnabled()) {') && /g_launchOptions\.inputOwner\s*==\s*L"host"\s*&&\s*!g_updateHealthOnly/.test(child),
   'Parent integration must not start a second child XInput poller');
-const propertiesStart = source.indexOf('static constexpr wchar_t kCustomSteamLibraryInputOwnerProperty[]');
+const propertiesStart = source.indexOf('static std::atomic<UINT> g_customSteamLibraryClassAtom');
 const propertiesEnd = source.indexOf('static ULONG_PTR customSteamLibraryWindowProperty(', propertiesStart);
+assert(propertiesStart >= 0 && propertiesEnd > propertiesStart && source.includes('customSteamLibraryInitClassAtom(g_hwnd);'));
 const radialHelpers='#include "radial_input_isolation.h"\n'+['g_radialUiOwnsInput','g_radialReturning','g_radialInputIsolation','g_radialInputIsolationSourceRevision','g_radialInputIsolationHostEpoch','g_radialInputIsolationSuspendSerial'].map(declaration).join('\n')+'\n'+block('static bool radialInputIsolationBindingCurrent() {')+'\n'+['radialInputIsolationInvalidate','radialInputIsolationOwnership','radialInputIsolationObserve'].map(name=>block('static void '+name+'(')).join('\n')+'\n'+block('static bool radialHasInputOwner() {');
 const windowHelpers = [
   'static bool focusMainWindowIsForeground(', 'static bool refocusWebView(', 'static HWND customSteamLibraryWindow(',
@@ -120,8 +121,8 @@ const replacements = {
     declaration('g_controllerFrontendIsolationEnabled') + '\n' + block('static bool controllerFrontendIsolationSetting(') + '\n' +
     declaration('g_inputReleaseRequired') + '\n' + declaration('g_customSteamLibraryInputPhase') + '\n' + declaration('g_customSteamLibraryInputDeadline') + '\n' +
     source.slice(propertiesStart, propertiesEnd),
-  '//__PRODUCTION_WINDOW_HELPERS__': radialHelpers+'\n'+windowHelpers,
-  '//__PRODUCTION_UI_GLOBALS__': source.slice(uiStart, uiEnd) + '\n' + declaration('g_gamepadAxisNeutralAdmissionRequired'),
+  '//__PRODUCTION_WINDOW_HELPERS__': declaration('g_gameOverlaySurface')+'\n'+radialHelpers+'\n'+windowHelpers,
+  '//__PRODUCTION_UI_GLOBALS__': block('struct ShortcutSliderHold {', true) + '\n' + source.slice(uiStart, uiEnd) + '\n' + declaration('g_gamepadAxisNeutralAdmissionRequired'),
   '//__PRODUCTION_UI_LOG_RECOVERY_MEMO__': block('struct UiOutputLogRecoveryMemo', true),
   '//__PRODUCTION_OUTPUT_GATES__': block('enum class FocusDecision', true) + '\n' + block('struct FocusPlan {', true) + '\n' + block('static bool msiUiBoundTargetAdmitted(') + '\n' + block('static const char* virtualUiBoundPersona(') + '\n' + outputGates + '\n' + block('static void virtualUiOutputNote(') + '\n' + block('static FocusPlan focusIsolationPlanTick(') + '\n' + block('static void dsuUiOutputNote('),
   '//__PRODUCTION_FRAME_ASSEMBLY__': block('static constexpr float inputHostNormalizeAxis(') + '\n' +

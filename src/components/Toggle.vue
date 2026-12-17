@@ -19,6 +19,7 @@ function toggle(event:MouseEvent){
 <template>
   <div v-bind="rootAttrs" class="toggle-row" :class="{disabled,compact,standalone:!label&&!description}" @click="toggle">
     <div v-if="label||description" class="toggle-text"><div v-if="label" class="toggle-label">{{label}}</div><div v-if="description" class="toggle-desc muted">{{description}}</div></div>
+    <slot name="before-switch"/>
     <SwitchControl :model-value="modelValue" :mixed="mixed" :label="accessibleLabel" :disabled="disabled" :color="color" :gp-row="gpRow" :gp-col="gpCol" :commit="commit" :aria-describedby="attrs['aria-describedby']" :title="attrs.title" @update:model-value="value=>emit('update:modelValue',value)" />
   </div>
 </template>

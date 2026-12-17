@@ -47,7 +47,9 @@ static std::atomic<bool> g_desktopMouseBackendSelected{false};
 static std::atomic<bool> g_desktopMouseFeeding{false};
 static bool applicationPowerReady=true,applicationPhysicalDeck=false;
 static std::string mouseModeSelectedBackend(){return "joyxoff";}
-static bool desktopMousePhysicalDeck(){return applicationPhysicalDeck;}
+static bool steamPhysical=false;
+static bool physicalDeckSteamMouse(){return steamPhysical;}
+static bool desktopMouseDeckUnsupported(bool=true){return applicationPhysicalDeck;}
 static bool desktopMouseYmccForeground(){return applicationForeground.ymcc;}
 static bool desktopMouseFocusCurrent(const ymcc::mousePolicy::Context& c){
  return c.window&&c.window==applicationWindow&&c.pid==applicationForeground.pid;
@@ -455,6 +457,13 @@ static void applicationScopeCases(){
  applicationPowerReady=false;
  need(std::string_view(decide(Mode::On,observe("c:\\apps\\ordinary.exe")).reason)=="power_not_ready","compatibility-manual-on-checks-shared-power");
  applicationPowerReady=true;applicationPhysicalDeck=true;
+ steamPhysical=true;
+ for(const auto mode:{Mode::Auto,Mode::On,Mode::Off}){
+   auto physical=mouseModeObserveForeground();
+   need(physical.steam&&!decide(mode,physical).on&&std::string_view(decide(mode,physical).reason)=="steamdeck_managed",
+       "physical Deck gives Steam ownership independent of saved mode");
+ }
+ steamPhysical=false;
  need(std::string_view(decide(Mode::On,observe("c:\\apps\\ordinary.exe")).reason)=="physical_steamdeck","compatibility-manual-on-yields-on-physical-deck");
  applicationPhysicalDeck=false;g_desktopMouseSummonUntil=GetTickCount64()+10000;
  need(std::string_view(decide(Mode::On,observe("c:\\apps\\ordinary.exe")).reason)=="ymcc_foreground_paused","compatibility-manual-on-honors-ymcc-summon");
@@ -605,6 +614,13 @@ namespace requestRegression {
  static std::vector<std::pair<std::wstring,ymcc::sleeppower::SharedPowerV1>> shortcutSounds;
  static void keyFeedbackRequest(std::wstring_view cue,const ymcc::sleeppower::SharedPowerV1& power){shortcutSounds.emplace_back(cue,power);}
  namespace GamepadSerialEvent {
+  struct Brightness {
+   struct Steps { int delta; unsigned long long sequence=0; };
+   std::shared_ptr<Steps> steps;
+   std::function<void()> run;
+   unsigned long long generation=0,suspend=0,notification=0,publication=0,revision=0;
+   void operator()() const {run();}
+  };
   inline std::atomic<unsigned long long> ConfigurationRevision{1};
   inline unsigned long long BoundRevision=0;
   inline auto captureRevision(){return ConfigurationRevision.load();}
@@ -632,7 +648,9 @@ namespace requestRegression {
  static void ZeroMemory(void* p,std::size_t n){std::memset(p,0,n);}
  static struct {void release(){} void cancelWhileHeld(){}} g_defaultSummonHold;
  static std::uint64_t gpKbHoldStart=0,gpKxHoldStart=0,gpKyHoldStart=0,gpLastBPress=0,
-  g_bClosePendingSince=0,g_bCloseReadyAt=0,s_dpHeldStart=0,s_dpLastEmit=0,s_brightnessHeldStart=0,s_brightnessLastEmit=0;
+  g_bClosePendingSince=0,g_bCloseReadyAt=0;
+ using ULONGLONG=std::uint64_t;
+ #include "mouse_slider_hold.inc"
  static std::uint64_t gpKyFirstThresholdGateDeniedTick=0;
  static const char* gpKyFirstThresholdGateDeniedReason=nullptr;
  static bool gpKbArmed=true,gpKxArmed=true,gpKyArmed=true,gpPrevB=false,g_bClosePending=false,
@@ -829,7 +847,8 @@ namespace requestRegression {
   configured("queued-recording-or-exit-cancel",[]{g_shortcutRecordingActive=true;});g_shortcutRecordingActive=false;
   configured("queued-controller-owner-or-return",[]{g_inputReleaseRequired=true;},0,false,1);g_inputReleaseRequired=false;
   configured("queued-radial-owner-or-return",[]{fixtureRadialOwner=true;});fixtureRadialOwner=false;
-  configured("queued-shared-power-retired",[]{++fixtureNoticeSequence;});
+  // The serial queue now rejects a changed notification before the inner shortcut runs.
+  configured("queued-power-scope-retired",[]{++fixtureNoticeSequence;});
   need(nativeYmccShortcutSubmit([]{}),"configured-unrelated-job-still-admitted");
   fixtureRadialOwner=true;pendingSerial();fixtureRadialOwner=false;
   need(shortcutCancels.size()==10,"configured-unrelated-job-does-not-write-mouse-cancel");
@@ -1284,8 +1303,21 @@ int main(int argc,char** argv){try{
     L"C:\\apps\\TITLE.EXE.EXE",L"C:/games\\EXPLICIT-Tool.ExE",L"Steam.EXE",L"RPCS3-Nightly.exe",
     L"rpcs3.exe.exe",L"D:/apps/CK3.exe",L"E:/apps/AbC7.EXE",L"Z:/apps/\u00c9XAMPLE.EXE",
     std::wstring(260,L'X')+L"/AbC0.ExE",L"C:/"+std::wstring(198,L'A')+L".EXE"};
+   const auto parsed=mouseAutoRulesParse(json{{"blacklist",{"TITLE.EXE.EXE","steam.exe","Steam.EXE"}},
+                                                {"whitelist",{"ck3.exe","ABC7.exe"}}},42);
+   need(parsed->overrides.validatedExeNames&&parsed->data["blacklist"]==json::array({"title.exe.exe","steam.exe"}),
+        "validated rules preserve stored suffix and deduplicate before publication");
+   auto rawRules=parsed->overrides;
+   rawRules.validatedExeNames=false;
+   const auto partial=mouseAutoRulesParse(json{{"blacklist",{"steam.exe","bad/path.exe"}}},43);
+   need(!partial->overrides.valid&&!partial->overrides.validatedExeNames,"partial lists keep raw matcher");
    for(const auto& image:names){
     const auto executable=autoOverrideName(image);
+    Context known;known.identityKnown=true;known.customRule=17;
+    need(applyAutoOverrides(known,image,AutoOverrides{}).customRule==(image.empty()?17:0),
+         "empty lists clear prior verdict only for usable images");
+    need(applyAutoOverrides(known,image,parsed->overrides)==applyAutoOverrides(known,image,rawRules),
+         "validated and raw list matching agree");
     const auto& catalog=ymcc::gameApplications::gameLibraries();
     const auto original=ymcc::gameApplications::normalizeExecutableName(std::wstring(applicationFilename(image)));
     need(manualMouseGameLibraryName(executable)==(std::find(catalog.begin(),catalog.end(),original)!=catalog.end()),

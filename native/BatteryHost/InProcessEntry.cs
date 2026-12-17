@@ -124,7 +124,7 @@ internal sealed class InProcessRuntime
         TraceLog.Write("in-process-start",new {identity.Manufacturer,identity.BoardProduct,identity.SystemProduct,identity.Processor,identity.Bios,identity.EcMajor,identity.EcMinor,
             powerRoot,stateRoot,pollingIntervalMs=(int)PollingInterval.TotalMilliseconds},true);
         return new HostDomainRouter(
-            ()=>new Controller(identity,new Store(stateRoot,RequestOwnerCurrent),route=>Providers.Open(route,powerRoot),power,ready,RequestOwnerCurrent,powerReader.BatteryPresentForAdmission),
+            ()=>new Controller(identity,new Store(stateRoot,RequestOwnerCurrent),route=>Providers.Open(route,powerRoot,identity),power,ready,RequestOwnerCurrent,powerReader.BatteryPresentForAdmission),
             domainReady=>new SecondaryDisplayController(identity,new Store(stateRoot,RequestOwnerCurrent),ready:domainReady),ready);
     }
 

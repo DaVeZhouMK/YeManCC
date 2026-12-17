@@ -18,7 +18,7 @@ foreach($raw in $RelativePath){
     $name -match '\./|/(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|/)' -or !$names.Add($name)){throw "SNAPSHOT_INPUT_PATH: $name"}
 }
 $run=Join-Path (Join-Path $policy.root 'Runs') $RunName
-Invoke-FixtureStorageRun $run {
+Invoke-FixtureStorageRun $run -SourceSnapshot -Action {
  # ZIP timestamps must not make identical source sets look different.
  $stamp=[DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)
  $buffer=[IO.MemoryStream]::new()

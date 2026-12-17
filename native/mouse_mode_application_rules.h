@@ -6,6 +6,8 @@ namespace ymcc::mousePolicy {
 struct AutoOverrides {
  bool valid=true;std::uint64_t epoch=0;
  std::vector<std::wstring> blacklist,whitelist;
+ // Set only after validating both lists. Raw and partially parsed rules keep the path-aware matcher.
+ bool validatedExeNames=false;
 };
 // Match the same basename as gameApplications::base without making a copy.
 inline wchar_t autoOverrideLower(wchar_t c){return static_cast<wchar_t>(towlower(c));}
@@ -33,9 +35,9 @@ inline std::wstring_view autoOverrideName(std::wstring_view path){
     [](wchar_t a,wchar_t b){return a==autoOverrideLower(b);}))path.remove_suffix(suffix.size());
  return path;
 }
-inline bool matchesAutoOverrideName(std::wstring_view name,const std::vector<std::wstring>& rules){
+inline bool matchesAutoOverrideName(std::wstring_view name,const std::vector<std::wstring>& rules,bool validatedExeNames){
  return std::any_of(rules.begin(),rules.end(),[&](const auto& rule){
-  const auto other=autoOverrideName(rule);
+  const auto other=validatedExeNames?std::wstring_view(rule).substr(0,rule.size()-4):autoOverrideName(rule);
   return std::equal(name.begin(),name.end(),other.begin(),other.end(),
    sameMouseImageChar);
  });
@@ -80,8 +82,9 @@ inline bool nativeMouseLibrarySurface(const Context& context,std::wstring_view e
 inline void applyAutoOverrideName(Context& context,std::wstring_view name,bool imagePresent,const AutoOverrides& rules){
  context.customRulesKnown=rules.valid;context.customRulesEpoch=rules.epoch;
  if(!context.identityKnown||!imagePresent)return;
- context.customRule=matchesAutoOverrideName(name,rules.blacklist)?-1:
-  matchesAutoOverrideName(name,rules.whitelist)?1:0;
+ if(rules.blacklist.empty()&&rules.whitelist.empty()){context.customRule=0;return;}
+ context.customRule=matchesAutoOverrideName(name,rules.blacklist,rules.validatedExeNames)?-1:
+  matchesAutoOverrideName(name,rules.whitelist,rules.validatedExeNames)?1:0;
 }
 inline Context applyAutoOverrides(Context context,std::wstring_view image,const AutoOverrides& rules){
  const bool usable=context.identityKnown&&!image.empty();

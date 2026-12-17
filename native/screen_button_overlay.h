@@ -173,7 +173,7 @@ inline unsigned buttonSnapshot() {
     if(activeProfile.load()==1 || ((bits&3u) && getConfig().standaloneSpecialMode==StandaloneSpecialMode::SteamDeck))bits&=~3u;
     return bits;
 }
-inline void handleButtonCaptureLoss(int index,UINT32 id,bool all=false) {
+inline void handleButtonCaptureLoss(int index,UINT32 id,bool all=false,ULONGLONG retiredExpiry=0) {
     if(index<0||index>=7)return;
     AutoHideTouchScope activity{false};
     if(index==0){activity.enabled=buttonContacts[0]!=0 && (all || buttonContacts[0]==id);
@@ -186,7 +186,10 @@ inline void handleButtonCaptureLoss(int index,UINT32 id,bool all=false) {
     if(buttonFeedbackContacts[index] && (all || buttonFeedbackContacts[index]==id))
         buttonFeedbackEvent(index,buttonFeedbackContacts[index],2,0,0,0,0);
     if((index==1||index==2)&&(all||buttonContacts[index]==id))standaloneButtonPress(index)={};
-    if(index==2&&(all||buttonContacts[index]==id))quickAccessActivation={};
+    // A new DOWN can reclaim a lost UP after this button has just activated.
+    // Only keep an activation strictly newer than the retired contact's deadline.
+    if(index==2&&(all||buttonContacts[index]==id)&&
+       (!retiredExpiry||quickAccessActivation.tick<=retiredExpiry))quickAccessActivation={};
     if((all||buttonContacts[index]==id)&&buttonContacts[index]&&quickAccessEdgeObserver)quickAccessEdgeObserver(-1,false);
     if(all||buttonContacts[index]==id){buttonContacts[index]=0;buttonArmed[index]=false;if(index)screenButtonMask.fetch_and(~(1u<<(index-1)),std::memory_order_release);}
 }
@@ -198,7 +201,7 @@ inline bool steamMenuContact(const Config& cfg,int index) {
 inline void retireExpiredMenuContact(const Config& cfg,int index) {
     if(!steamMenuContact(cfg,index)||!buttonContacts[index])return;
     const auto expiry=menuSignalExpires[index-1].load(std::memory_order_acquire);
-    if(!expiry||GetTickCount64()>=expiry)handleButtonCaptureLoss(index,buttonContacts[index]);
+    if(!expiry||GetTickCount64()>=expiry)handleButtonCaptureLoss(index,buttonContacts[index],false,expiry);
 }
 inline bool buttonEventAtHit(const Config& cfg,int index,UINT32 id,int phase,bool inside,bool canceled=false,UINT_PTR* summonToken=nullptr) {
     if(index<0 || index>=7 || !id)return false;
@@ -241,7 +244,23 @@ inline bool buttonEventAtHit(const Config& cfg,int index,UINT32 id,int phase,boo
         if(phase==1) {buttonArmed[index]=inside;return false;}
         ScreenQuickAccessPress press;
         if(index==1||index==2){auto& held=standaloneButtonPress(index);press=held;held={};}
-        if(index==2)quickAccessActivation={};
+        if(index==2){
+            // WM_ACTIVATE may arrive after DOWN. Only acknowledge a transition
+            // from the exact captured window to this button. Never recapture
+            // the game, power, or deadline on UP.
+            const auto activation=std::exchange(quickAccessActivation,QuickAccessActivation{});
+            auto& origin=press.origin;
+            if(press.action==StandaloneAction::SteamQuickAccess&&!origin.touchButton&&
+               activation.button&&activation.button==buttonWindows[2]&&
+               activation.previous==origin.window&&activation.previousPid==origin.windowPid&&
+               activation.previousThread==origin.windowThread&&activation.tick>=origin.edgeTick&&
+               activation.edgeTime>=origin.edgeTime&&origin.edgeTime&&origin.edgeTick){
+                origin.touchButton=activation.button;
+                origin.touchButtonPid=GetCurrentProcessId();
+                origin.touchButtonActivated=activation.tick;
+                origin.touchButtonLimit=kMenuSignalMaxMs;
+            }
+        }
         const bool fresh=press.action!=StandaloneAction::SteamQuickAccess || GetTickCount64()<menuSignalExpires[1].load(std::memory_order_acquire);
         const bool clicked=buttonArmed[index] && !canceled && inside && fresh;
         bool summon=false;

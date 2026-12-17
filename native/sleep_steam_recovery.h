@@ -980,7 +980,8 @@ static Foreground foreground(const Game& game,const Session& client) {
     const auto separator=normalized.find_last_of('\\');
     const auto base=separator==std::string::npos?normalized:normalized.substr(separator+1);
     if(f.pid==client.pid&&f.created==client.created)f.role="steam-client";
-    else if(normalized.rfind(root,0)==0&&(base=="steamwebhelper.exe"||base=="gameoverlayui.exe"))f.role="steam-ui";
+    else if((normalized.rfind(root,0)==0&&(base=="steamwebhelper.exe"||base=="gameoverlayui.exe"))||
+            (!client.root.empty()&&base=="gameoverlayui64.exe"&&normalized==root+base))f.role="steam-ui";
     else {
         wchar_t windows[MAX_PATH]{};if(GetWindowsDirectoryW(windows,MAX_PATH)&&normalized==pathKey(W2U(std::wstring(windows)+L"\\explorer.exe")))f.role="windows-shell";
     }
@@ -1391,6 +1392,7 @@ static void captureSuspend(unsigned long long generation,const std::shared_ptr<C
                 else SleepRecoveryAuto::captureReady(generation);
             } catch (...) {}
         }
+        if(repeatedOriginal)sleepBatteryHistory::repeatedSuspend(value.powerBoundaryFileTime,originalBoundary);
         sgRecordFact("sleep-steam-original-captured",{{"generation",generation},{"boundaryGeneration",value.boundaryGeneration},
             {"boundaryFileTime100ns",value.powerBoundaryFileTime},{"pid",value.game.pid},{"created",std::to_string(value.game.created)},
             {"identityAvailable",value.game.pid!=0},{"boundary",value.boundary},{"originalRetainedForRepeatedSuspend",repeatedOriginal},

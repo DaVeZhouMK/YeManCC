@@ -161,7 +161,11 @@ if($ready.Contains($latestEntryCall) -or $s0Case.Groups['before'].Value.Contains
         $ready='static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG,ULONGLONG*);'+"`n"+$ready
     }
 }
-$publish+="`nstatic LRESULT fanSharedS0(WPARAM w, LPARAM l) {"+$s0Case.Groups['before'].Value+"const auto applySharedWakePolicy=[&]() -> LRESULT {fanStartupEligible=fixtureAcceptUserS0&&w==1;return fixtureSharedS0Policy(w,l);};`n"+$s0Case.Groups['after'].Value+"}`n"
+# Exercise the production veto, including the exact original button exception.
+$negative=[regex]::Match($s0Arms[0].Groups['body'].Value,'(?ms)^        const auto noSleepUs=wakeReason==1 .*?^            \}\r?$(?=\n            // The corroborating broadcast)')
+if(!$negative.Success){throw 'production no-sleep veto missing'}
+$negativePolicy='const auto eventFileTime=displayExitAt;const auto hasOriginalButtonWake=[&]{return g_sgKernelCycles.originalButtonWakeCurrent(eventFileTime,fanDeliveryGeneration);};'+$negative.Value+"`n}"
+$publish+="`nstatic LRESULT fanSharedS0(WPARAM w, LPARAM l) {"+$s0Case.Groups['before'].Value+"const auto applySharedWakePolicy=[&]() -> LRESULT {${negativePolicy}fanStartupEligible=fixtureAcceptUserS0&&w==1;return fixtureSharedS0Policy(w,l);};`n"+$s0Case.Groups['after'].Value+"}`n"
 $readyDispatch=[regex]::Match($native,'(?ms)^    case WM_POWER_RESUME_READY: \{(?<body>.*?)^    \}\r?$')
 $publicFan=[regex]::Match($native,'(?ms)^(?:    constexpr unsigned fanBit=512;|    // \[LIFECYCLE:FAN:POST-GATE\] Continue the original F5 owner after Native)(?<body>(?:(?!^\}).)*?)^    // A cancelled suspend can publish admitted Ready')
 $cancelTail=[regex]::Match($native,'(?ms)^    deliverReady\("input-host-rearm", \[&\]\{inputHostRequestPowerRearm\(nativeGeneration, "sleep-intent-canceled"\);\}\);\r?\n(?<body>.*?)^\}\r?\n\r?\n// Idle owns no periodic wakeup')
@@ -222,6 +226,10 @@ foreach($needle in ($entryNeedles + @('fanHostQueueSuspend("kernel-power-506-phy
 $utf8=New-Object Text.UTF8Encoding($false)
 $queuePath=Join-Path $EvidenceRoot 'fan_physical_wake_native_queue.inc'
 $publishPath=Join-Path $EvidenceRoot 'fan_physical_wake_native_publish.inc'
+$retryKind=[regex]::Matches($native,'(?m)^enum class SgRetryKind : uint8_t \{[^\r\n]+\};')
+if($retryKind.Count -ne 1){throw 'sleep retry kind missing or ambiguous'}
+$requestMarker=$retryKind[0].Value+"`n"+(Get-ProductionFunction 'struct SgInternalSleepRequestState {')+';'
+[IO.File]::WriteAllText((Join-Path $EvidenceRoot 'fan_sleep_request_marker.inc'),$requestMarker)
 $factPath=Join-Path $EvidenceRoot 'fan_physical_wake_native_fact.inc'
 $gatesPath=Join-Path $EvidenceRoot 'fan_physical_wake_native_gates.inc'
 $lifecyclePath=Join-Path $EvidenceRoot 'fan_physical_wake_native_lifecycle.inc'

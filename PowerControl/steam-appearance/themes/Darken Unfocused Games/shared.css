@@ -6,8 +6,8 @@
 
 /* Preserve legacy parameter files but do not apply image-processing effects.
    A steady native/Round outline is sufficient to identify the selected game. */
-.BasicUI .appportrait_LibraryItemBox_WYgDg,
-.BasicUI .appportrait_LibraryItemBox_WYgDg .libraryassetimage_Image_24_Au {
+.BasicUI :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-),
+.BasicUI :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-) :is(.libraryassetimage_Image_24_Au,.K8IaOsBnrKc-) {
     filter: none!important;
     backdrop-filter: none!important;
     box-shadow: none!important;
@@ -22,4 +22,4 @@
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-2ec8ffe6c8f63bf7: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-79423d593918733e: 1; }
+:root { --ymcc-content-1e6b95cd7b1e0c43: 1; }

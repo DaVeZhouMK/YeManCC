@@ -52,6 +52,9 @@ enum class YmccFamily { MsiClaw, Ayanero, Aokzoe, Gpd, OneXPlayer, Rog };
 struct Machine { YmccFamily family=YmccFamily::MsiClaw; std::string deviceClass="HandheldCompanion.Devices.ClawA2VM"; } g_machineIdentity;
 ${block(/^enum class OemProducerId[^\n]+/m)}
 ${block(/^static constexpr uint64_t kOemBitM1[^\n]+/m)}
+${block(/^static constexpr uint64_t kOemBitKeyboard[^\n]+/m)}
+${block(/^static constexpr uint64_t kOemBitSpecial[^\n]+/m)}
+${block(/^static const char\* onexX2ClickName\([^\n]+\n[\s\S]*?\n\}/m)}
 constexpr uint64_t extra=1ull<<25;
 struct OemVirtualKeyboardSample { bool observed=false; };
 struct OemProducerTokens {

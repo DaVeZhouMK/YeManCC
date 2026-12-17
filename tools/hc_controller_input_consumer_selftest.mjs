@@ -8,7 +8,8 @@ const sourceGroup=path.dirname(repo), mainline=path.dirname(sourceGroup);
 const workspace=path.basename(sourceGroup).toLowerCase()==='yemancc-source'&&path.basename(mainline).toLowerCase()==='mainline'
   ? path.dirname(mainline) : repo;
 const args=process.argv.slice(2);
-if(args.length&&(args.length!==2||args[0]!=='--out'||!args[1]))throw Error('Usage: [--out fresh workspace evidence directory]');
+const faultsOnly=args.length===1&&args[0]==='--faults-only';
+if(!faultsOnly&&args.length&&(args.length!==2||args[0]!=='--out'||!args[1]))throw Error('Usage: [--out fresh workspace evidence directory | --faults-only]');
 
 function checkOutput(raw){
  const root=path.parse(raw).root;
@@ -32,7 +33,7 @@ function checkOutput(raw){
  return target;
 }
 
-const keepEvidence=args.length!==0;
+const keepEvidence=!faultsOnly&&args.length!==0;
 const requested=keepEvidence?checkOutput(args[1]):null;
 if(requested){
  const relative=path.relative(repo,requested);
@@ -40,9 +41,9 @@ if(requested){
   throw Error('CONTROLLER_INPUT_FRESH_EXTERNAL_OUTPUT_REQUIRED');
  }
 }
-const preferred=checkOutput(path.join(workspace,'Temp'));
-const parent=fs.existsSync(preferred)?preferred:workspace;
-const scratch=fs.mkdtempSync(path.join(parent,'frame-catalog-'));
+import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+await withCalibrationRun(workspace,true,async scratch=>{
+const parent=path.dirname(scratch);
 const original=fs.lstatSync(scratch,{bigint:true});
 function requireOwnedScratch(){
  if(path.dirname(scratch)!==parent||checkOutput(scratch)!==scratch)throw Error('CONTROLLER_INPUT_SCRATCH_SCOPE_CHANGED');
@@ -50,10 +51,6 @@ function requireOwnedScratch(){
  if(current.dev!==original.dev||current.ino!==original.ino)throw Error('CONTROLLER_INPUT_SCRATCH_REPLACED');
 }
 const removeTree=target=>fs.rmSync(target,{recursive:true,maxRetries:5,retryDelay:100});
-process.once('exit',()=>{
- try{requireOwnedScratch();removeTree(scratch);
- }catch(error){console.error(error.message);process.exitCode=1;}
-});
 const temporary=path.join(scratch,'tmp');
 fs.mkdirSync(temporary);
 const out=requested??path.join(scratch,'out');
@@ -72,13 +69,26 @@ function reclaimLocalPhase(target){
  removeTree(target);
  reclaimedPhases++;
 }
-const childEnv={...process.env,TEMP:temporary,TMP:temporary,TMPDIR:temporary,NODE_DISABLE_COMPILE_CACHE:'1',
+const reviewed=JSON.parse(fs.readFileSync(path.join(repo,'tools/ymcc_sim/global/capability-catalog/toolchain-inputs.json'),'utf8'));
+const sdkRoot=checkOutput(path.join(workspace,'Environment/Toolchains/dotnet-sdk',reviewed.sdkVersion));
+const childEnv={...process.env,DOTNET_ROOT:sdkRoot,DOTNET_ROOT_X64:sdkRoot,DOTNET_MULTILEVEL_LOOKUP:'0',
+ DOTNET_NOLOGO:'1',DOTNET_SKIP_FIRST_TIME_EXPERIENCE:'1',DOTNET_GENERATE_ASPNET_CERTIFICATE:'false',
+ TEMP:temporary,TMP:temporary,TMPDIR:temporary,NODE_DISABLE_COMPILE_CACHE:'1',
  DOTNET_CLI_HOME:temporary,DOTNET_CLI_TELEMETRY_OPTOUT:'1',DOTNET_CLI_USE_MSBUILD_SERVER:'0',MSBUILDDISABLENODEREUSE:'1',UseSharedCompilation:'false',
  NUGET_PACKAGES:path.join(temporary,'pkg'),NUGET_HTTP_CACHE_PATH:path.join(temporary,'http'),
  NUGET_PLUGINS_CACHE_PATH:path.join(temporary,'plugins'),NUGET_SCRATCH:path.join(temporary,'nuget')};
-const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex'),inputs=controllerInputTestDefinition(repo),sources=[...new Set([...inputs.sources.map(f=>path.join(repo,f)),...inputs.artifacts])];
+const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+for(const reference of reviewed.roslynReferences){
+ const file=path.join(sdkRoot,'sdk',reviewed.sdkVersion,'Roslyn/bincore',reference.file);
+ if(path.relative(file,fs.realpathSync.native(file))||sha(file)!==reference.sha256)throw Error('CONTROLLER_ROSLYN_IDENTITY_MISMATCH');
+}
+const originalRoot=process.env.DOTNET_ROOT;
+let inputs;
+try{process.env.DOTNET_ROOT=sdkRoot;inputs=controllerInputTestDefinition(repo);}
+finally{if(originalRoot===undefined)delete process.env.DOTNET_ROOT;else process.env.DOTNET_ROOT=originalRoot;}
+const sources=[...new Set([...inputs.sources.map(f=>path.join(repo,f)),...inputs.artifacts])];
 // Pin the full frame projection, including the prepared envelope and restoration cases.
-const expectedFrame=Object.freeze({cases:338+2,assertions:5906+14});
+const expectedFrame=Object.freeze({cases:341,assertions:5932});
 const before=sources.map(file=>({path:file,sha256:sha(file)})),positives=[],faults=[];let failure=null;
 const mainInput=before.find(row=>row.path===path.join(repo,'native/main.cpp'));
 if(!mainInput)throw Error('CONTROLLER_INPUT_MAIN_PIN_MISSING');
@@ -86,10 +96,27 @@ const checkMain=phase=>{if(sha(mainInput.path)!==mainInput.sha256)throw Error('C
 const call=(exe,argv,dir,log,timeout=120000)=>{const result=spawnSync(exe,argv,{cwd:dir,env:childEnv,windowsHide:true,encoding:'utf8',timeout,maxBuffer:8*1024*1024});const text=(result.stdout??'')+(result.stderr??'')+(result.error?.stack??'');fs.writeFileSync(path.join(dir,log),text);if(!keepEvidence&&result.status!==0&&!(log==='execute.log'&&result.status===1))console.error(log+': '+text.slice(-4000));return result;};
 const load=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 try {
+ let baseline;
+ if(faultsOnly){
+  const target=path.join(out,'frame');
+  const generated=call(process.execPath,[path.join(repo,'tools/input_frame_submission_selftest.mjs'),'--out',target,'--prepare-only'],out,'prepare.log');
+  if(generated.status!==0)throw Error('CONTROLLER_FRAME_PREPARATION_FAILED');
+  const runs=fs.readdirSync(target,{withFileTypes:true}).filter(e=>e.isDirectory());
+  if(runs.length!==1)throw Error('CONTROLLER_FRAME_RUN_COUNT');
+  baseline=path.join(target,runs[0].name);
+  const prepared=load(path.join(baseline,'PREPARED.json'));
+  const captured=new Map(before.map(item=>[item.path,item.sha256]));
+  for(const row of prepared.resolvedInputs){
+   if(captured.get(row.path)!==row.sha256)throw Error('CONTROLLER_PREPARED_INPUT_CHANGED:'+row.name);
+  }
+  if(prepared.actualCompiles!==0||prepared.actualExecutions!==0||sha(path.join(baseline,'fixture.cpp'))!==prepared.generatedFixture.sha256)
+   throw Error('CONTROLLER_FRAME_PREPARATION_CHANGED');
+  checkMain('prepare');
+ }else{
  const generated=call(process.execPath,[path.join(repo,'tools/hc_capability_catalog_generate.mjs'),'--check','--out',path.join(out,'catalog-check')],out,'catalog-check.log');checkMain('catalog-check');if(generated.status!==0)throw Error('CONTROLLER_TOTAL_CATALOG_NOT_CURRENT');reclaimLocalPhase(path.join(out,'catalog-check'));
  for(const [id,script]of [['frame','input_frame_submission_selftest.mjs'],['pipe','input_frame_pipe_issue_selftest.mjs'],['power','input_power_gate_r122_selftest.mjs'],['msi-read','msi_canonical_submission_r123_selftest.mjs']]) {
   const target=path.join(out,id),execution=call(process.execPath,[path.join(repo,'tools',script),'--out',target,...(id==='pipe'?['--case-group','original']:[])],out,id+'.log');
-  checkMain(id);if(execution.status!==0)throw Error('CONTROLLER_ACTUAL_CONSUMER_FAILED:'+id);
+  checkMain(id);if(execution.status!==0){console.error(String(execution.stderr||execution.stdout||execution.error).slice(-1400));throw Error('CONTROLLER_ACTUAL_CONSUMER_FAILED:'+id);}
   const report=load(path.join(target,'LATEST.json'));
   const configs=report.results??report.profiles,expected=id==='pipe'?['Release','Checked']:['Release-diagnostic-off','Release-diagnostic-on','Checked-diagnostic-off','Checked-diagnostic-on'];
   if(!configs||(id!=='pipe'&&report.passed!==true)||report.sourceChangedDuringRun?.length||report.sourceChanged?.length||Object.keys(configs).length!==expected.length||expected.some(name=>!configs[name]?.passed||!configs[name].assertions)||(id==='frame'&&Object.values(configs).some(r=>r.cases!==expectedFrame.cases||r.assertions!==expectedFrame.assertions)))throw Error('CONTROLLER_ORIGINAL_CONFIGURATIONS_NOT_PROVEN:'+id);
@@ -97,7 +124,9 @@ try {
   if(id!=='frame')reclaimLocalPhase(target);
   console.log(id+': PASS in '+expected.length+' configurations');
  }
- const baseline=positives[0].run,originalCpp=fs.readFileSync(path.join(baseline,'fixture.cpp'),'utf8'),oldInclude='#include '+JSON.stringify(path.join(baseline,'controller-input/HcControllerInputCapabilityCatalog.h').replaceAll('\\','/'));
+ baseline=positives[0].run;
+ }
+ const originalCpp=fs.readFileSync(path.join(baseline,'fixture.cpp'),'utf8'),oldInclude='#include '+JSON.stringify(path.join(baseline,'controller-input/HcControllerInputCapabilityCatalog.h').replaceAll('\\','/'));
  if(originalCpp.split(oldInclude).length!==2)throw Error('CONTROLLER_FIXTURE_PREAMBLE_NOT_UNIQUE');
  const header=fs.readFileSync(path.join(baseline,'controller-input/HcControllerInputCapabilityCatalog.generated.h'),'utf8');
  const spec=[
@@ -124,7 +153,8 @@ try {
   const detected=configurations.every(c=>c.detected);faults.push({id,status:detected?'PASS':'FAIL',actualSemanticDetection:detected,configurations});console.log(id+': '+(detected?'DETECTED':'FAIL'));if(!detected)throw Error('CONTROLLER_BINDING_FAULT_NOT_DETECTED:'+id);reclaimLocalPhase(dir);
  }
 }catch(error){failure=error.message;}
-const changes=before.filter(row=>sha(row.path)!==row.sha256),status=!failure&&!changes.length&&positives.length===4&&faults.length===5?'PASS':'FAIL';
+const changes=before.filter(row=>sha(row.path)!==row.sha256),status=!failure&&!changes.length&&positives.length===(faultsOnly?0:4)&&faults.length===5?(faultsOnly?'FAULTS_ONLY_DETECTED':'PASS'):'FAIL';
 function tree(dir){return fs.readdirSync(dir,{withFileTypes:true}).flatMap(entry=>entry.isDirectory()?tree(path.join(dir,entry.name)):[path.join(dir,entry.name)]);}
 const result={schemaVersion:1,status,positives,faults,failure,sourceInputs:before,sourceChanges:changes,outputEvidence:keepEvidence?tree(out).map(file=>({file,sha256:sha(file)})):[],claims:{actualClassifierAndOriginalConsumers:status==='PASS',deviceIo:false,realHostOrDriver:false,sourceHidingChanged:false,wholeControllerDomainComplete:false,performanceReductionMeasured:false}};
-fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({status,positiveConsumers:positives.length,compiledBindingFaults:faults.length,reclaimedPhases,failure,sourceChanges:changes.length,changedPaths:changes.map(row=>row.path)}));if(status!=='PASS')process.exitCode=1;
+fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({status,positiveConsumers:positives.length,compiledBindingFaults:faults.length,reclaimedPhases,failure,sourceChanges:changes.length,changedPaths:changes.map(row=>row.path)}));if(status==='FAIL')process.exitCode=1;
+});

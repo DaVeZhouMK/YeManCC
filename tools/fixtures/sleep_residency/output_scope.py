@@ -50,9 +50,18 @@ def simulator_output(parser, workspace, raw):
     return target
 
 
+def require_scratch_space(workspace):
+    # Use the same free-space floor as the local simulator. Do not scan the
+    # entire evidence tree for every short-lived unit-test directory.
+    if os.name == 'nt' and workspace == Path('G:/YeManCC-Work'):
+        if shutil.disk_usage(workspace).free <= 20 * 1024**3:
+            raise RuntimeError('FIXTURE_STORAGE_FREE_SPACE')
+
+
 def scratch_parent(parser, workspace):
     areas = simulator_areas(parser, workspace)
     if areas:
+        require_scratch_space(workspace)
         parent = checked_output(parser, workspace, areas[0])
         if len(areas) > 1:
             parent.mkdir(parents=True, exist_ok=True)
@@ -261,3 +270,5 @@ def bind_output_environment(out,env=None):
     for name in ('NODE_OPTIONS','NODE_V8_COVERAGE','NODE_COMPILE_CACHE','CL','_CL_','LINK','_LINK_'):
         env.pop(name,None)
     env['NODE_DISABLE_COMPILE_CACHE']='1'
+    env['PYTHONDONTWRITEBYTECODE']='1'
+    env.pop('PYTHONPYCACHEPREFIX',None)

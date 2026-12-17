@@ -3672,6 +3672,7 @@ internal sealed partial class RealHcBackend : IDisposable
         _ => ["aggregate"],
     };
     internal bool TemperatureWritesBlockedForSelfTest => AreTemperatureWritesBlocked();
+    internal void ObserveRawOpenEventsRiskForSelfTest() => BeginLegacyCallbackFanReturnRisk(rawOpenEvents: true);
     internal static bool IsAclWriteUnsafeForSelfTest(FileSystemRights rights) => HasUnsafeWriteRights(rights);
 
     private static FanRoute? ResolveRoute(string? factoryType) => CapabilityRoutes.Resolve(factoryType)?.Consumer;
@@ -8676,6 +8677,26 @@ internal sealed partial class RealHcBackend : IDisposable
                 TrySubmitMaximumFanDuty(submittedFan is null ? null : GetMember(submittedFan, "fanSpeeds") as double[],
                     msiAdmissionEpoch ?? Volatile.Read(ref suspendGateEpoch));
             UpdateExactDefaultHcRogLedger(callbackPhase);
+            // Snapshot only while the existing Deck owner is open and power is admitted.
+            // ReadFanDuty returns tachometer RPM on Deck. Zero can also mean a failed read.
+            if (callbackPhase == "F3-controlled" && Route?.Precondition == FanRoutePrecondition.DeviceOpenAndSupported &&
+                device is { } deck && deck.GetType().FullName == "HandheldCompanion.Devices.SteamDeck")
+            {
+                int? rpm = null;
+                var status = "unavailable";
+                try
+                {
+                    if (GetMember(deck,"IsOpen") is true && GetMember(deck,"IsSupported") is true && RequireCurrentPublicPower() &&
+                        Invoke(deck,"ReadFanDuty") is float value && RequireCurrentPublicPower())
+                    {
+                        if (value is > 0 and <= 10000) { rpm = (int)value; status = "observed"; }
+                        else status = value == 0 ? "stopped-or-unreadable" : "invalid";
+                    }
+                }
+                catch (Exception) { status = "read-failed"; }
+                EmitDiagnostic("deck.fan-tachometer", () => new { fanRpm = rpm, fanRpmObserved = rpm.HasValue,
+                    source = "deck-fnrl-fnrh", status, targetMatched = (bool?)null });
+            }
             EmitDiagnostic("hc.fan-dispatch.callback-returned", () => new
             {
                 phase = callbackPhase,
@@ -9980,6 +10001,11 @@ internal sealed partial class RealHcBackend : IDisposable
                 var aliasedFactory = SelectLegacyFanFactoryAlias(manufacturer, product, options.HcDeviceType,
                     BoardValue("SystemModel") as string);
                 var factory = SelectLegacyFanFactory(manufacturer, product, aliasedFactory, options.HcDeviceType, Diagnostic);
+                // SteamDeck.Open runs in the HC constructor and again after suspend.
+                // Pin this dedicated Host's resource directory before either factory path.
+                if (ConfigureSteamDeckFanResources(manufacturer, product, BoardValue("SystemModel") as string,
+                    factory, hcRuntimeDirectory!))
+                    Diagnostic?.Invoke("deck.fan-resources-ready", new { source = "verified-hc-runtime" });
                 if (string.IsNullOrWhiteSpace(factory))
                 {
                     RunHcInitializationStage("device.get-current", () =>
@@ -10487,6 +10513,25 @@ internal sealed partial class RealHcBackend : IDisposable
         var path = Path.Combine(hcRuntimeDirectory ?? assemblyDirectory, name.Name + ".dll");
         return File.Exists(path) ? AssemblyLoadContext.Default.LoadFromAssemblyPath(path)
             : YeMan.SharedRuntime.DeviceCoreSharedDependencies.Resolve(_, name, hcRuntimeDirectory ?? assemblyDirectory);
+    }
+
+    internal static bool ConfigureSteamDeckFanResources(string? manufacturer, string? product,
+        string? model, string? factory, string runtimeRoot)
+    {
+        var deck = YeManFanBackend.Capabilities.FanCapabilityCatalog.MatchSteamDeckFan(manufacturer, product, model);
+        if (deck is null || (!string.IsNullOrWhiteSpace(factory) && factory != deck.FactoryType)) return false;
+
+        // The split runtime is bound to the payload before device selection.
+        // Even on a deployment cache hit, reject missing or substituted InpOut.
+        const string expected = "5f27ed4d5cd58a1ee23deeb802e09e73f3a1d884ce2135f6e827f67b171269e7";
+        if (!Path.IsPathFullyQualified(runtimeRoot)) throw new InvalidOperationException("STEAM_DECK_FAN_RUNTIME_ROOT_INVALID");
+        var resources = Path.Combine(runtimeRoot, "Resources");
+        var library = Path.Combine(resources, "inpoutx64.dll");
+        if (!File.Exists(library) || (File.GetAttributes(resources) & FileAttributes.ReparsePoint) != 0 ||
+            (File.GetAttributes(library) & FileAttributes.ReparsePoint) != 0 || Sha256(library) != expected)
+            throw new InvalidOperationException("STEAM_DECK_FAN_INPOUT_MISSING_OR_CHANGED");
+        Directory.SetCurrentDirectory(runtimeRoot);
+        return true;
     }
 
     private void ConfigureHcRuntime()
@@ -12867,6 +12912,10 @@ internal sealed partial class RealHcBackend : IDisposable
             {
                 HostDiagnosticLog.SelfTestCaptureEnabled = false;
                 HostDiagnosticLog.ResetSelfTestCapture();
+                // The retry was deliberately left armed by the last assertion.
+                engine.ResolveUncertainStateForSelfTest();
+                engine.Close();
+                engine.Dispose();
             }
         }
 
@@ -18057,6 +18106,7 @@ internal sealed partial class FanHostEngine : IDisposable
         {
             // 责任无法绑定（周期被拒/已终态/持久化不可用）⇒ **不报假接受**：native 保持
             // fail-closed，既不新开窗口，也不制造第二 owner。
+            QueueLocalSourceCloseAfterExhaustion();
             diagnostics.Write("parent-exit-handoff.unbound", new
             {
                 acceptingHostInstanceId = diagnostics.HostInstanceId,
@@ -20712,6 +20762,9 @@ internal sealed partial class FanHostEngine : IDisposable
     {
         lock (gate)
         {
+            // End the injected retry before the next independent watchdog case
+            // takes ownership of the shared self-test journal.
+            StopRecoveryRetry();
             recoveryReopenRequired = false;
             recoveryReopenCount = 0;
             reopenBinding = null;
@@ -23692,11 +23745,11 @@ internal static class FanRouteEvidenceSelfTest
         }
         checks.Add("fan934-legacy-asus-scope-on-non-asus-fails-fixed-route-contract-passes");
 
-        // ⑪ §6.5 恢复合同矩阵：用户口径"12 类恢复合同"= FanRestoreStrategy 枚举 12 值（合同类型全集）；
-        //    注册表实际只用其中 11 类（GenericEcDutyRegister 目前未登记任何路线——口径差异单列，
-        //    不得把"枚举有 12 值"读成"12 组都各有条目"）。且只有 ASUS 组声明 ASUS 作用域收据。
-        if (Enum.GetValues<FanRestoreStrategy>().Length != 12)
-            throw new InvalidOperationException("FAN-934: fan restore contract enum must expose 12 kinds");
+        // PinnedSourceAutomatic is selected by the source descriptor outside
+        // the legacy route dictionary. Keep both inventories explicit.
+        if (Enum.GetValues<FanRestoreStrategy>().Length != 13 ||
+            !Enum.IsDefined(FanRestoreStrategy.PinnedSourceAutomatic))
+            throw new InvalidOperationException("FAN-934: expected 12 legacy strategies plus pinned source");
         var byStrategy = routes.GroupBy(pair => pair.Value.RestoreStrategy)
             .ToDictionary(group => group.Key, group => group.ToList());
         var expectedStrategies = new[]
@@ -23730,9 +23783,9 @@ internal static class FanRouteEvidenceSelfTest
             throw new InvalidOperationException(
                 "FAN-934: RestoreStrategy.None (GPD WinMini + SteamDeck) needs its own reviewed compat-callback entries");
         checks.Add(
-            $"fan934-registry-{byStrategy.Count}-registered-groups-of-12-contract-kinds " +
+            $"fan934-registry-{byStrategy.Count}-registered-groups-of-12-legacy-contract-kinds-plus-pinned-source " +
             $"(none={noneGroup.Count} asus={byStrategy[FanRestoreStrategy.AsusAcpiCurves].Count} " +
-            $"unused={string.Join(',', Enum.GetValues<FanRestoreStrategy>().Except(byStrategy.Keys))})");
+            $"unused={string.Join(',', Enum.GetValues<FanRestoreStrategy>().Except(byStrategy.Keys).Except(new[]{FanRestoreStrategy.PinnedSourceAutomatic}))})");
 
         // ⑫ §4.C 命令通道：按 provider 定义，不再对全部厂商硬填 CPU/GPU/Mid。
         //    变异守卫"所有厂商一律 CPU/GPU/Mid"：只有 ASUS 允许出现 Mid（第三命令点）；
@@ -23984,6 +24037,7 @@ internal static class FanRouteEvidenceSelfTest
             {
                 using var backend = NewRestoreEntryHarness(
                     route, useOpenLib: true, deviceIsOpen: true, out _, out var boundary);
+                backend.ObserveRawOpenEventsRiskForSelfTest();
                 var boom = new InvalidOperationException("selftest-hc-callback-threw");
                 boundary.CallbackFailure = boom;
                 var failure = CaptureRestoreFailure(backend);
@@ -24018,6 +24072,7 @@ internal static class FanRouteEvidenceSelfTest
                     useOpenLib: !openLibRoute,
                     deviceIsOpen: openLibRoute,
                     out _, out var boundary);
+                backend.ObserveRawOpenEventsRiskForSelfTest();
                 var failure = CaptureRestoreFailure(backend);
                 if (backend.OemRestoreVerified)
                     throw new InvalidOperationException(
@@ -27386,7 +27441,8 @@ internal static class FanHostSelfTest
                     throw new InvalidOperationException(
                         "fan934: a Close with an un-proven OEM release must fail honestly, not report success");
                 var reopened = successor.ReadRecoveryCycleForSelfTest();
-                if (!reopened.Found || reopened.CycleId == legacyCycleId || reopened.Attempts != 0 ||
+                // ScheduleRecoveryRetry persists the first reservation before arming its timer.
+                if (!reopened.Found || reopened.CycleId == legacyCycleId || reopened.Attempts != 1 ||
                     reopened.RemainingMs < fullWindow - 5_000 || reopened.Replacements > 1)
                     throw new InvalidOperationException(
                         "fan934: a caller-visible explicit retry must open a fresh BOUNDED cycle after an exhausted " +
@@ -27417,7 +27473,7 @@ internal static class FanHostSelfTest
                     throw new InvalidOperationException(
                         "fan934: a different parent episode must not be over-refused by an unrelated persisted cycle");
                 var own = other.ReadRecoveryCycleForSelfTest();
-                if (!own.Found || own.CycleId == legacyCycleId || own.Attempts != 0 || own.Replacements != 0)
+                if (!own.Found || own.CycleId == legacyCycleId || own.Attempts != 1 || own.Replacements != 0)
                     throw new InvalidOperationException(
                         "fan934: a different episode must open its OWN fresh cycle (not inherit/reuse the refused one): " +
                         $"found={own.Found} id={own.CycleId} attempts={own.Attempts} replacements={own.Replacements}");

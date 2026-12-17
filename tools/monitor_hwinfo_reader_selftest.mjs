@@ -470,6 +470,41 @@ int main(int argc,char**argv){
         NativeMonitorHw frame;
         pass("local frame-only read preserves health and skips dashboard data",monitorReadHWiNFO(frame,&reuse,{},false)&&
             frame.sharedOk&&!frame.cpuTempValid&&frame.producerPollTime&&frame.producerPeriodMs==result.producerPeriodMs);
+        if(argc>2&&std::string_view(argv[2])=="--fps-targets"){
+            // Diagnostic only. Keep application paths and arbitrary captions out of the report.
+            const auto classify=[](std::string_view caption){
+                using namespace ymcc::monitorpresented;
+                if(targetMatches(caption,L"dwm"))return "desktop";
+                if(targetMatches(caption,L"ChatGPT"))return "chat";
+                if(targetMatches(caption,L"JianyingPro"))return "editor";
+                if(targetMatches(caption,L"steam++"))return "accelerator";
+                if(targetMatches(caption,L"METAPHOR"))return "metaphor";
+                if(targetMatches(caption,L"javaw"))return "javaw";
+                return "other-or-unknown";
+            };
+            unsigned distinct=0,foreign=0;
+            std::uint64_t last=0;
+            for(unsigned i=0;i<13;++i){
+                if(i)Sleep(1000);
+                NativeMonitorHw current;
+                if(!monitorReadHWiNFO(current,&reuse,{},false)||!current.sharedOk||current.producerPollTime<=last)continue;
+                last=current.producerPollTime;
+                ++distinct;
+                const auto report=[&](const char* lane,std::string_view caption,double avg){
+                    using namespace ymcc::monitorpresented;
+                    const bool other=match(caption,L"metaphor")==TargetMatch::Foreign &&
+                                     match(caption,L"javaw")==TargetMatch::Foreign;
+                    if(avg>=1 && other){
+                        ++foreign;
+                    }
+                    std::cout<<"poll="<<last<<" "<<lane<<" target="<<classify(caption)<<" foreign="<<other<<" avg="<<avg<<"\n";
+                };
+                report("presented",current.fpsTargetCaption.data(),current.fps);
+                report("displayed",current.displayedTargetCaption.data(),current.displayedFps);
+            }
+            std::cout<<"distinctPolls="<<distinct<<" checkedBackgroundRows="<<foreign<<"\n";
+            pass("live FPS background coverage",distinct>=2 && foreign>0);
+        }
     }
     std::cout<<tests<<" passed, "<<failures<<" failed\n";
     return failures?2:0;
@@ -480,7 +515,7 @@ const vcvars = 'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/V
 const batch = calibrationToolchainPreamble(vcvars, {boundInheritedPath:true}) + [
   'cl /nologo /std:c++20 /utf-8 /O2 /EHsc /W4 reader.cpp',
   'if errorlevel 1 exit /b %errorlevel%',
-  `reader.exe${process.argv.includes('--live') ? ' --live' : ''}`,
+  `reader.exe${process.argv.includes('--live') ? (process.argv.includes('--fps-targets')?' --live --fps-targets':' --live') : ''}`,
   'exit /b %errorlevel%',
   '',
 ].join('\r\n');

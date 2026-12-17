@@ -12,24 +12,17 @@ for(let i=ephemeral?1:2;i<args.length;i++){
 }
 const sourceFile=path.resolve(process.env.YMCC_LIGHTING_MAIN_SOURCE||path.join(repo,'native/main.cpp'));
 if(ephemeral&&(selectedCase!=='selector'||prepareOnly))throw Error('--ephemeral requires --case selector without --prepare-only');
+import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+await withCalibrationRun(path.resolve(repo,'../../..'),ephemeral,async (scratch,retire)=>{
 let out;
 if(ephemeral){
- const workspace=path.resolve(repo,'../../..'),temp=path.join(workspace,'Temp');
- if(fs.realpathSync.native(temp).toLowerCase()!==temp.toLowerCase())throw Error('Scratch root redirects outside its workspace path');
- out=fs.mkdtempSync(path.join(temp,'lighting-selector-'));
+ out=scratch;
  for(const key of ['TMP','TEMP','TMPDIR'])process.env[key]=out;
  console.error('Scratch: '+out);
 }else{
  out=path.resolve(args[1]);if(selectedCase&&fs.existsSync(path.join(out,'selection.json')))throw Error('Existing directed attempt/evidence must not be overwritten');fs.mkdirSync(out,{recursive:true});
 }
 const mainBytes=fs.readFileSync(sourceFile),main=mainBytes.toString('utf8').replace(/\r\n/g,'\n');
-function recycleSelectorScratch(){
- if(fs.realpathSync.native(out).toLowerCase()!==out.toLowerCase())throw Error('Scratch directory redirected');
- const files=fs.readdirSync(out).map(name=>{const full=path.join(out,name),stat=fs.lstatSync(full);if(!stat.isFile())throw Error('Unexpected scratch entry: '+name);return {full,bytes:stat.size};});
- for(const file of files)fs.unlinkSync(file.full);
- fs.rmdirSync(out);
- return {files:files.length,bytes:files.reduce((total,file)=>total+file.bytes,0)};
-}
 const sha=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex'),sourceHash=createHash('sha256').update(mainBytes).digest('hex');
 const extractedFunctions=new Map(),includedSources=new Map();
 const compilerInputs=new Map(),dependencyReports=new Set();
@@ -117,7 +110,7 @@ int main(){int checks=0;std::vector<std::string> actual,failures;
   if(!prepareOnly){result=JSON.parse(run(path.join(out,'candidate.exe'),[],'candidate-execute'));if(result.status!=='PASS'||JSON.stringify(result.actual)!==JSON.stringify(selected))throw Error('Apex discovery actual selection differs');const negative=JSON.parse(run(path.join(out,'missing-evidence-negative.exe'),[],'missing-evidence-negative-execute',1));if(!negative.failures.some(s=>s.includes('ordinary-log-receipt-required')))throw Error('Missing-evidence fault did not fail the expected assertion');result.semanticNegative={compiled:true,exitCode:1,detected:true,expectedAssertion:'ordinary-log-receipt-required'};}
   const current=fs.readFileSync(sourceFile,'utf8').replaceAll('\r\n','\n');for(const [signature,expected] of extractedFunctions)if(fragmentHash(extract(current,signature))!==expected)throw Error('Actual discovery source changed during test: '+signature);if(!current.includes(globals))throw Error('Discovery state changed during test');for(const [relative,expected] of includedSources)if(sha(path.join(repo,relative))!==expected)throw Error('Discovery included source changed: '+relative);for(const input of compilerInputs.values())if(sha(input.path)!==input.sha256)throw Error('Actual compiler dependency changed: '+input.path);
   fs.writeFileSync(path.join(out,'native-compiler-inputs.json'),JSON.stringify({files:[...compilerInputs.values()],reports:[...dependencyReports]},null,2),{flag:'wx'});
-  fs.writeFileSync(path.join(out,'result.json'),JSON.stringify({...result,selector:selectedCase,sourceHash,defaultExecuted:false,steps,elapsedMs:Date.now()-entryStarted,hardwareIo:false,fullProcessHostExecuted:false},null,2),{flag:'wx'});console.log(JSON.stringify({status:result.status,selector:selectedCase,cases:result.cases,checks:result.checks,semanticNegative:result.semanticNegative}));process.exit(0);
+  fs.writeFileSync(path.join(out,'result.json'),JSON.stringify({...result,selector:selectedCase,sourceHash,defaultExecuted:false,steps,elapsedMs:Date.now()-entryStarted,hardwareIo:false,fullProcessHostExecuted:false},null,2),{flag:'wx'});console.log(JSON.stringify({status:result.status,selector:selectedCase,cases:result.cases,checks:result.checks,semanticNegative:result.semanticNegative}));return;
  }catch(error){fs.writeFileSync(path.join(out,'failure.json'),JSON.stringify({status:'FAIL',error:String(error.stack??error),steps,defaultExecuted:false,hardwareIo:false},null,2),{flag:'wx'});throw error;}
 }
 
@@ -515,8 +508,8 @@ json report={{"status",failures.empty()?"PASS":"FAIL"},{"cases",actual.size()},{
   fs.writeFileSync(path.join(out,'native-compiler-inputs.json'),JSON.stringify({files:[...compilerInputs.values()],reports:[...dependencyReports]},null,2),{flag:'wx'});
   fs.writeFileSync(path.join(out,'result.json'),JSON.stringify({...result,selector:selectedCase,sourceFile,sourceHash,semanticNegative:bad?{status:'EXPECTED_REJECTION',exitCode:1,failures:bad.failures}:null,ownerRearmNegative:ownerBad?{status:'EXPECTED_REJECTION',exitCode:1,failures:ownerBad.failures}:null,windowsSessionBindings:selectedCase==='aya-lifecycle'?'COMPILED_LINKED_NOT_EXECUTED':null,producer:{path:fileURLToPath(import.meta.url),sha256:sha(fileURLToPath(import.meta.url)),nodePath:process.execPath,nodeSha256:sha(process.execPath),toolchainPreambleSha256:sha(path.join(repo,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'))},steps,defaultExecuted:false,scope:'actual native setLed + AYA context/owner/worker/session wrappers; Windows notifications/settings/transport are memory ports',elapsedMs:Date.now()-entryStarted},null,2),{flag:'wx'});
   const summary={status:result.status,selector:selectedCase,cases:result.cases,checks:result.checks,semanticNegative:bad?.failures??null};
-  if(ephemeral)Object.assign(summary,{models:result.models,hardwareIo:result.hardwareIo,sourceHash,removedScratch:recycleSelectorScratch()});
-  console.log(JSON.stringify(summary));process.exit(0);
+  if(ephemeral)Object.assign(summary,{models:result.models,hardwareIo:result.hardwareIo,sourceHash,removedScratch:retire()});
+  console.log(JSON.stringify(summary));return;
  }catch(error){fs.writeFileSync(path.join(out,'failure.json'),JSON.stringify({status:'FAIL',error:String(error.stack??error),steps,hardwareIo:false},null,2),{flag:'wx'});throw error;}
 }
 
@@ -589,7 +582,7 @@ static std::wstring U2W(const std::string& text){return {text.begin(),text.end()
 namespace ymcc::superjoy_owner {struct Admission{std::string token;std::wstring path;};static bool sourceModel(const std::string&){return false;}}
 static bool superJoyLightingRouteAdmitted(){return false;}
 static std::optional<ymcc::superjoy_owner::Admission> superJoyLightingAdmit(std::string&){return std::nullopt;}
-static json actualAdmissionAndCommand(bool enabled,const std::string& mode,BYTE r1,BYTE g1,BYTE b1,BYTE r2,BYTE g2,BYTE b2,int speed,int brightness,const std::string& presetId={}){
+static json actualAdmissionAndCommand(bool enabled,const std::string& mode,BYTE r1,BYTE g1,BYTE b1,BYTE r2,BYTE g2,BYTE b2,int speed,int brightness,const std::string& presetId={},bool restoreOem=false){
 `+admissionAndCommand+String.raw`
  return json{{"preparedCommand",W2U(cmdText)},{"ownerAdmitted",ownerAdmitted},{"action",action},{"independentCore",independentCore}};
 }
@@ -618,6 +611,15 @@ static json actualAdmissionAndCommand(bool enabled,const std::string& mode,BYTE 
  }
 `;
  const snapshotChecks=String.raw`
+ modelReset();g_onexX2Transport.state.initialized=false;g_onexX2Transport.state.writePending=false;
+ check(!oxp3OwnerAdmit(3,ownerReason)&&ownerReason=="owner-initialization-not-complete"&&
+       !g_oxp3OwnerLease.active.load()&&eventCreates==0,"owner:init-timeout-no-reservation");
+ modelReset();g_onexX2Transport.state.initialized=false;
+ bool gateOpen=false;
+ std::thread finishInit([&]{while(fakeNow.load()<2)std::this_thread::yield();
+    std::lock_guard lock(g_onexX2OwnerMx);gateOpen=onexX2OwnerWriteAllowed();g_onexX2Transport.state.initialized=true;});
+ const bool initAdmitted=oxp3OwnerAdmit(100,ownerReason);finishInit.join();
+ check(initAdmitted&&gateOpen&&eventCreates==1,"owner:reinit-can-finish-before-admission");
  modelReset();ownerGettersOutsideLock=ownerGettersInsideLock=0;
  ownerGetterLockProbe=[]{return OwnerTrackedMutex::ownerDepth>0;};
  const bool lockedAdmission=oxp3OwnerAdmit(100,ownerReason);ownerGetterLockProbe={};
@@ -692,7 +694,7 @@ int main(){int checks=0;std::vector<std::string> failures,actual;std::string gro
  if(drift.length)throw Error('Directed native source drift: '+drift.join(','));
  result={...result,sourceHash,sourceScope:declared,sourceDrift:drift,steps,elapsedMs:Date.now()-started,defaultExecuted:false,fullProcessHostExecuted:false};
  fs.writeFileSync(path.join(out,'native-compiler-inputs.json'),JSON.stringify({files:[...compilerInputs.values()],reports:[...dependencyReports]},null,2)+'\n');
- fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));process.exit(0);
+ fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));return;
  } catch(error) {
   const failure={status:'FAIL',selector:selectedCase,defaultExecuted:false,error:String(error?.stack??error),hardwareIo:false,fullProcessHostExecuted:false};
   fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(failure,null,2)+'\n');throw error;
@@ -1098,3 +1100,4 @@ result.sourceScope={functions:[...extractedFunctions].map(([signature,sha256])=>
 if(scopeDrift.length)throw Error('Compiled native consumption scope changed: '+scopeDrift.join(','));
 if(prepareOnly)result.status='NOT_RUN_PREPARE_ONLY';
 fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));
+});

@@ -35,18 +35,62 @@ export function makeFreshCalibrationFixtureOutput(workspace, output) {
  }
  return out;
 }
-// Only for a default run leaf just created by this fixture. Validate the
-// entire tree before unlinking anything; explicit evidence is never passed here.
-export function reclaimCalibrationFixtureScratch(workspace, output) {
- const parent=path.resolve(workspace,'Temp'), out=path.resolve(output);
- assert(path.relative(parent,path.dirname(out))==='' && /^lc-[0-9a-f]{12}$/.test(path.basename(out)),
-   'Refusing to reclaim a non-fixture scratch leaf');
- return reclaimVerifiedFixtureTree(out);
+// The explicit output is newly allocated and retained. Both modes own child temp.
+export async function withMotionOutput(workspace, requested, run) {
+ if(requested===undefined)return withCalibrationRun(workspace,true,out=>run(out,false));
+ const {withFreshFixtureOutput}=await import('../hwinfo_fixture_output.mjs');
+ assert(requested,'Missing motion evidence directory');
+ return withFreshFixtureOutput(path.resolve(requested),async dir=>{
+   const out=path.resolve(dir);
+   const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+   const previous=keys.map(k=>process.env[k]);
+   try{
+     for(const key of keys)process.env[key]=out;
+     return await run(out,true);
+   }finally{
+     keys.forEach((k,i)=>{if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i]});
+   }
+ },{boundedOutput:true});
+}
+// Retained outputs have their own caller and lifetime. Only our temporary leaf
+// can be retired here, even when setup fails before the fixture's try block.
+export async function withCalibrationRun(workspace,temporary,run){
+ if(!temporary)return run();
+ const {withStandaloneOutputWriter,checkContents}=await import('../hwinfo_fixture_output.mjs');
+ const {fixtureScratchParent}=await import('../../boot_modes_fixture/harness.mjs');
+ return withStandaloneOutputWriter(async limits=>{
+   const parent=fixtureScratchParent();
+   const out=fs.mkdtempSync(path.join(parent,'lc-'));
+   const identity=fs.lstatSync(out,{bigint:true});
+   let attempted=false;
+   const retire=()=>{
+     assert(!attempted&&path.dirname(out)===parent,'Invalid calibration scratch');
+     attempted=true;
+     const usage=checkContents(out);
+     const reclaimed=reclaimOwnedFixtureScratch(workspace,out,identity,'calibration scratch');
+     if(limits){
+       assert(usage.entries<=limits.runEntries,'FIXTURE_STORAGE_RUN_ENTRIES');
+       assert(usage.bytes<=limits.runBytes,'FIXTURE_STORAGE_RUN_BYTES');
+       const {bavail,bsize}=fs.statfsSync(parent,{bigint:true});
+       assert(bavail*bsize>=BigInt(limits.minimumFreeBytes),'FIXTURE_STORAGE_FREE_SPACE');
+     }
+     return reclaimed;
+   };
+   const keys=['TMP','TEMP','TMPDIR','ESBUILD_TEMP_DIR','DOTNET_CLI_HOME','NUGET_PACKAGES','NUGET_HTTP_CACHE_PATH'];
+   const prior=keys.map(key=>process.env[key]);
+   try{
+     for(const key of keys)process.env[key]=key.startsWith('NUGET_')?path.join(out,key):out;
+     return await run(out,retire);
+   }finally{
+     keys.forEach((key,i)=>{if(prior[i]===undefined)delete process.env[key];else process.env[key]=prior[i];});
+     if(!attempted)retire();
+   }
+ },{nativeScratch:true});
 }
 // This fixed slot is reserved by an exclusive mkdir in the directed Win5
 // runner. A stale slot fails closed; a new invocation never claims it.
 export function reclaimWin5ForegroundFixtureScratch(workspace, output, identity) {
- const expected=path.resolve(workspace,'Testing/YMCC/Evidence/Build/S30-win5rv');
+ const expected=path.resolve(workspace,'Testing/YMCC/Evidence/Build/Sim/Temp/S30-win5rv');
  assert(path.relative(expected,path.resolve(output))==='', 'Refusing to reclaim a non-Win5 scratch slot');
  return reclaimOwnedFixtureScratch(workspace,expected,identity,'Win5 scratch slot');
 }

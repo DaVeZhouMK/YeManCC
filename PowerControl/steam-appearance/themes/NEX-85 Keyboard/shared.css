@@ -1,10 +1,10 @@
-.DefaultTheme .virtualkeyboard_KeyboardKey_2KhPX {
+.DefaultTheme :is(.virtualkeyboard_KeyboardKey_2KhPX,.XAg5S4OXHfs-) {
 	margin: 1px;
 	border-radius: 10px;
 }
 
 /* Flat keys have no decorative second face. Key geometry stays unchanged. */
-.DefaultTheme .virtualkeyboard_KeyboardKey_2KhPX::before {
+.DefaultTheme :is(.virtualkeyboard_KeyboardKey_2KhPX,.XAg5S4OXHfs-)::before {
     content: none!important;
 }
 
@@ -12,13 +12,13 @@
 	filter: none!important;
 }
 
-.DefaultTheme .virtualkeyboard_KeyboardKey_2KhPX span {
+.DefaultTheme :is(.virtualkeyboard_KeyboardKey_2KhPX,.XAg5S4OXHfs-) span {
 	position: relative;
 	z-index: 1;
 	margin-bottom: 5px;
 }
 
-.DefaultTheme .virtualkeyboard_KeyboardKey_2KhPX .virtualkeyboard_AltGrLabel_21WhT {
+.DefaultTheme :is(.virtualkeyboard_KeyboardKey_2KhPX,.XAg5S4OXHfs-) :is(.virtualkeyboard_AltGrLabel_21WhT,.EVlLk8shtro-) {
 	position: absolute;
 	right: 8px;
 	bottom: 6px
@@ -29,9 +29,9 @@
 	bottom: 7px;
 }
 
-.DefaultTheme .virtualkeyboard_KeyboardEnter_IunX6 span,
+.DefaultTheme :is(.virtualkeyboard_KeyboardEnter_IunX6,.oVZO8OHOzcU-) span,
 .DefaultTheme .virtualkeyboard_KeyboardRightShift_iMZ3T span,
-.DefaultTheme .virtualkeyboard_KeyboardBackspace_3LsB3 span,
+.DefaultTheme :is(.virtualkeyboard_KeyboardBackspace_3LsB3,._8Xe-3vN1R00-) span,
 .DefaultTheme .virtualkeyboard_KeyboardTabKey_3Gfcs span,
 .DefaultTheme .virtualkeyboard_KeyboardCapsKey_NGv5F span,
 .DefaultTheme .virtualkeyboard_KeyboardLeftShift_2ye7Y span {
@@ -44,9 +44,9 @@
 }
 
 
-.DefaultTheme .virtualkeyboard_KeyboardKey_2KhPX,
-.DefaultTheme .virtualkeyboard_KeyboardKey_2KhPX::before,
-.DefaultTheme .virtualkeyboard_KeyboardKey_2KhPX img,
+.DefaultTheme :is(.virtualkeyboard_KeyboardKey_2KhPX,.XAg5S4OXHfs-),
+.DefaultTheme :is(.virtualkeyboard_KeyboardKey_2KhPX,.XAg5S4OXHfs-)::before,
+.DefaultTheme :is(.virtualkeyboard_KeyboardKey_2KhPX,.XAg5S4OXHfs-) img,
 .DefaultTheme .virtualkeyboard_KeyboardEmojiHeader_Qihxj img {
     filter: none!important;
     backdrop-filter: none!important;
@@ -56,7 +56,7 @@
     transition: none!important;
     will-change: auto!important;
 }
-.DefaultTheme .virtualkeyboard_KeyboardKey_2KhPX.virtualkeyboard_Focused_21EoN {
+.DefaultTheme :is(.virtualkeyboard_KeyboardKey_2KhPX,.XAg5S4OXHfs-):is(.virtualkeyboard_Focused_21EoN,.KYyL28hMlIs-) {
     outline: 2px solid var(--key-pointer-background-color, #b8c4d8)!important;
     outline-offset: -2px;
 }
@@ -67,4 +67,4 @@
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-fe39a7ee339d8970: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-ff6f71d896bba082: 1; }
+:root { --ymcc-content-b72e331cefeb0d8f: 1; }

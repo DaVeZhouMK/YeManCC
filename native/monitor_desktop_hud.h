@@ -94,6 +94,7 @@ struct Config {
  sleeppower::Reader readFramePower=nullptr;
  void (*stackRepair)(const Json&)=nullptr;
  void (*windowShown)(const Json&)=nullptr;
+ void (*dragEnded)(const Json&)=nullptr;
 };
 class Carrier {
 #if defined(YMCC_RADIAL_NATIVE_TEST) || defined(YMCC_MONITOR_NOTICE_NATIVE_TEST)
@@ -144,6 +145,8 @@ class Carrier {
    hudserialization::DesktopLayoutKey<Json> layoutKey;
    std::optional<Viewport> lastViewport;
    unsigned long long viewportRetrySeq=0;
+   bool fitRetried=false;
+   double fitScale=1;
  };
  std::shared_ptr<State> current;
  ComPtr<ICoreWebView2Environment> environment;
@@ -263,6 +266,11 @@ class Carrier {
  }
  void emit(const std::shared_ptr<State>& s,const std::string& name,const char* closeTrigger=nullptr){
    if(!config.notify)return;Json value={{"id",s->id},{"nonce",s->nonce},{"reason",s->reason},{"ready",s->ready},{"armed",s->armed},{"visible",s->hwnd&&IsWindowVisible(s->hwnd)},{"seq",s->seq},{"visibilityRevision",s->visibilityRevision}};
+   if(name=="desktopHud.unavailable"){
+     value["fitScale"]=s->fitScale;value["panelWidth"]=s->width;value["panelHeight"]=s->height;
+     value["windowDpi"]=s->hwnd?GetDpiForWindow(s->hwnd):0u;
+     if(s->lastViewport)value["viewport"]=s->lastViewport->message();
+   }
    if(name=="desktopHud.closed"&&s->inputWithdrawal.is_object()){try{value["inputWithdrawal"]=s->inputWithdrawal;}catch(...){/* Diagnostic allocation cannot block ownership cleanup. */}}
    if(name=="desktopHud.closed"){try{value["inputRelease"]={{"inputDestroyed",!s->inputWindow||!IsWindow(s->inputWindow)},
      {"displayDestroyed",!s->hwnd||!IsWindow(s->hwnd)},{"surfaceReleased",s->input.terminalReleased()},
@@ -380,7 +388,9 @@ class Carrier {
      s->mouseContact=true;s->mousePointerId=pointerId;
      // A missing remote UP must never turn this background panel into a
      // desktop-wide mouse owner. Native bounded hit-testing owns every frame.
-     TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};TrackMouseEvent(&track);return true;
+     TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};
+     if(!TrackMouseEvent(&track))windowMouse(raw,hwnd,WM_CAPTURECHANGED,0,0);
+     return true;
    }
    if(!s->mouseContact)return true;
    if(message==WM_MOUSEMOVE&&(buttons&MK_LBUTTON)){dispatch(screeninput::Phase::Move);return true;}
@@ -442,7 +452,11 @@ class Carrier {
      // Window movement can queue a stale LEAVE. Keep a drag only while the
      // physical cursor is still over its current bounded input rectangle.
      if(s&&s->mouseContact){POINT point{};RECT rect{};
-       if(!GetCursorPos(&point)||!GetWindowRect(h,&rect)||!PtInRect(&rect,point))windowMouse(s,h,WM_CAPTURECHANGED,0,0);
+       // LEAVE consumes the one-shot registration even if the HWND has
+       // already followed the cursor back under the current contact.
+       TRACKMOUSEEVENT tracking{sizeof(tracking),TME_LEAVE,h,0};
+       if(!GetCursorPos(&point)||!GetWindowRect(h,&rect)||!PtInRect(&rect,point)||WindowFromPoint(point)!=h||!TrackMouseEvent(&tracking))
+         windowMouse(s,h,WM_CAPTURECHANGED,0,0);
      }return 0;
    }
    if(m==WM_POINTERCAPTURECHANGED){
@@ -543,7 +557,9 @@ class Carrier {
    }
    s->radialContact=false;s->radialArmed=false;s->radialContactPower=nullptr;owner->send(s,{{"event","desktopHud.radialHold"},{"data",{{"active",false}}}});
    if(scoped&&up&&!samePlacementPower(s->placementPower,interactionPower))cancelled=true;
-   auto r=s->drag.end(e.id,p.x,p.y,at,cancelled,GetDoubleClickTime());
+   const auto a=s->placementArea;
+   auto r=s->drag.release(e.id,p.x,p.y,at,cancelled,GetDoubleClickTime(),
+     a.left,a.top,a.right-a.left,a.bottom-a.top,s->width,s->height);
    if(!s->drag.contact())KillTimer(s->hwnd,holdTimer);
    if(r.switchTemplate&&owner->owns(s)&&s->armed&&!owner->radialSuspended&&IsWindowVisible(s->hwnd)){
      const bool targetB=s->activeTemplate=="A";
@@ -561,7 +577,18 @@ class Carrier {
    }
 
    if(r.commit)owner->finishPlacement(s);
-   if(r.ended){owner->interaction(s);owner->refresh(s);}
+   if(r.ended){
+     owner->interaction(s);owner->refresh(s);
+     if(owner->config.dragEnded&&owner->owns(s)){
+       try{
+         const auto& area=s->placementArea;
+         owner->config.dragEnded({{"id",s->id},{"seq",s->seq},{"cancelled",cancelled},{"proposed",r.commit&&s->drag.unsettled()},
+           {"workWidth",area.right-area.left},{"workHeight",area.bottom-area.top},{"panelWidth",s->width},{"panelHeight",s->height},
+           {"rightGap",area.right-s->panel.right},{"bottomGap",area.bottom-s->panel.bottom},{"crosshair",s->crosshair},
+           {"placement",placement(*s)},{"windowDpi",GetDpiForWindow(s->hwnd)}});
+       }catch(...){/* A diagnostic must not interrupt release. */}
+     }
+   }
    if(!s->drag.contact()){
      s->placementTapPower=cancelled?Json{}:std::move(s->placementPower);
      s->placementTapStartSeq=s->placementStartSeq;
@@ -669,7 +696,10 @@ class Carrier {
      RECT reserved{};if(summonArea(reserved))p=hudplacement::avoidInitialOverlap(p,area(reserved),s->width,s->height);
    }
    s->placementArea={p.area.left,p.area.top,p.area.right,p.area.bottom};
-   if(s->drag.position.placed){p.x=p.area.left+(int)std::min(std::max(0,p.area.right-p.area.left-s->width),(int)std::lround(s->drag.position.x*(p.area.right-p.area.left)));p.y=p.area.top+(int)std::min(std::max(0,p.area.bottom-p.area.top-s->height),(int)std::lround(s->drag.position.y*(p.area.bottom-p.area.top)));}
+   if(s->drag.position.placed){
+     p.x=p.area.left+huddrag::placedAxis(s->drag.position.x,p.area.right-p.area.left,s->width);
+     p.y=p.area.top+huddrag::placedAxis(s->drag.position.y,p.area.bottom-p.area.top,s->height);
+   }
    const bool panelChanged=s->panel.left!=p.x||s->panel.top!=p.y||s->panel.right!=p.x+s->width||s->panel.bottom!=p.y+s->height;
    s->panel={p.x,p.y,p.x+s->width,p.y+s->height};
    int outputWidth=s->width,outputHeight=s->height;
@@ -680,6 +710,15 @@ class Carrier {
      p.area=area(screen);p.x=screen.left;p.y=screen.top;p.fits=hudplacement::fits(area(work),s->width,s->height);
      outputWidth=screen.right-screen.left;outputHeight=screen.bottom-screen.top;
    }
+   // One remeasure on the current work area before retiring the carrier.
+   // Never acknowledge a clipped panel or loop on a genuinely invalid size.
+   if(!p.fits&&s->global&&!s->notice&&s->lastViewport&&s->lastViewport->available&&!s->fitRetried){
+     s->fitRetried=true;s->layout=false;s->viewportRetrySeq=sequence;hideOutput(s.get(),false);
+     auto retry=s->lastViewport->message();retry["fitRetry"]=true;
+     if(placementCurrent())send(s,{{"event","desktopHud.viewport"},{"data",std::move(retry)}});
+     return;
+   }
+   if(p.fits)s->fitRetried=false;
    if(!p.fits){s->reason=s->global?"content-exceeds-global-viewport":"content-exceeds-game-window";hideOutput(s.get());emit(s,"desktopHud.unavailable");return;}
    RECT old{};GetWindowRect(s->hwnd,&old);
    const bool wasHidden=!IsWindowVisible(s->hwnd);
@@ -748,7 +787,12 @@ class Carrier {
      if(redisplayed)++s->visibilityRevision;
      if(!s->shownReported&&!s->notice&&config.windowShown){
        s->shownReported=true;
-       try{config.windowShown({{"id",s->id},{"seq",s->seq},{"visible",true},{"crosshair",s->crosshair},{"shownUtcMs",wallNow()}});}
+       try{
+         Json shown={{"id",s->id},{"seq",s->seq},{"visible",true},{"crosshair",s->crosshair},{"shownUtcMs",wallNow()},
+           {"fitScale",s->fitScale},{"panelWidth",s->width},{"panelHeight",s->height},{"windowDpi",GetDpiForWindow(s->hwnd)}};
+         if(s->lastViewport)shown["viewport"]=s->lastViewport->message();
+         config.windowShown(shown);
+       }
        catch(...){/* Diagnostic failures must not interrupt presentation. */}
        if(!placementCurrent())return;
      }
@@ -795,6 +839,8 @@ class Carrier {
          holdFrameForPower(s.get());response["result"]=true;send(s,response);return;
        }
        s->viewportRetrySeq=0;
+       const auto fit=a.value("fitScale",1.0);
+       s->fitScale=fit>0&&fit<=1?fit:1;
        s->width=(int)std::ceil(w);s->height=(int)std::ceil(h);s->position=p;s->layout=true;refresh(s);response["result"]=true;
        if(pendingCurrent(s)&&IsWindowVisible(s->hwnd)&&s->paintedSeq!=s->seq){s->paintedSeq=s->seq;emit(s,"desktopHud.painted");s->pendingOwner={};}
      }else if(cmd=="desktopHud.close"){
@@ -1099,7 +1145,7 @@ public:
      const sleeppower::SharedPowerV1* submittedPower=nullptr){
    auto s=current;if(!s||s->notice||s->id!=id||s->nonce!=nonce||!owns(s)||!s->ready||!payload.is_object())return false;
    if(!pendingCurrent(s)||!requestCurrent(owner))return false;
-   const std::string body=payload.dump();if(body.size()>65536)return false;
+   const std::string body=hudserialization::desktopFrameBody(payload);if(body.size()>65536)return false;
    const auto now=wallNow(),expires=payload.value("expiresAt",0ULL),seq=payload.value("seq",0ULL);
    if(expires<=now||expires>now+7000||seq<=s->seq||payload.value("nonce",std::string{})!=nonce||payload.value("hudId",0)!=id||
       !payload.contains("data")||payload["data"].value("source",std::string{})!="ymcc-uniform")return false;

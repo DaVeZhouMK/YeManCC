@@ -73,12 +73,12 @@ const hasWindowKeyFeedback = source.includes('struct WindowKeyIntent {');
 const hasDeckProof = source.includes('using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;');
 const hasMouseDenial = source.includes('static ULONGLONG gpKyFirstThresholdGateDeniedTick');
 const compileHeaders=[...(hasDeckProof?['desktop_mouse_deck_proof.h']:[]),
-  ...(hasWindowKeyFeedback?['touch_haptic_dispatch.h']:[]),
+  ...(hasWindowKeyFeedback?['touch_haptic_dispatch.h','neptune_gamepad.h','neptune_input_protocol.h','win5_home_evidence.h']:[]),
   'keyboard_shortcut_sequence.h','input_shortcut_toggle.h','shortcut_window_toggle.h','shortcut_frontend_button.h','shortcut_action_protocol.h',
   'keyboard_modifier_event_evidence.h','screen_special_actions.h','steam_qam_followup.h','virtual_target_policy.h','controller_persona.h',
   'boot_mode_shortcuts.h','radial_release.h','virtual_start_protection.h','msi_qs_keyboard_mirror.h','msi_rear_protocol.h','legion_motion_activation.h',
   'input_frame_submission.h','desktop_function_shortcut.h','keyboard_shortcut_sequence_runtime.h','sleep_power_state.h',
-  'win5_menu_shortcut_policy.h','msi_key_event_class.h','log_snapshot_state.h'];
+  'win5_menu_shortcut_policy.h','neptune_shortcut_source.h','virtual_output_status.h','msi_key_event_class.h','log_snapshot_state.h'];
 const pendingHeaders=[...inlineHeaders,...compileHeaders].map(file=>path.join(root,'native',file));
 pendingHeaders.push(path.join(root,'capabilities/HcOemInputCapabilityBinding.h'));
 pendingHeaders.push(path.join(root,'capabilities/OneXRearRoute.h'));
@@ -140,6 +140,10 @@ function extractType(kind, name) {
   return definition[0];
 }
 const windowKeyFixture = hasWindowKeyFeedback ? `
+#include "neptune_gamepad.h"
+#include "win5_home_evidence.h"
+static ymcc::win5Home::Evidence g_win5HomeEvidence;
+static std::atomic<ULONGLONG> g_x2TurboDisplayUntil{0},g_x2KeyboardDisplayUntil{0};
 #include "touch_haptic_dispatch.h"
 ${extractType('struct','InputCaptureGamepadSnapshot')}
 ${extractType('struct','KeyFeedbackConfirm')}
@@ -199,7 +203,7 @@ const familyEnum = source.slice(familyStart, source.indexOf('};',familyStart)+2)
 const catalogDeclarations = source.slice(source.indexOf('enum class OemKeyForm'),source.indexOf('static OemCatalogRef oemCatalogForFamily('));
 functions.push('legionHcInputReportView','oemCatalogForFamily');
 const hasOneXBindingConsumer=['oemChordProfileIdFor','oemUnifiedInputBindingFor','onexCapDescriptorFor','oemProducerPublishOnexX2Home'].every(name=>source.includes(name+'('));
-if(hasOneXBindingConsumer)functions.push('oemChordProfileIdFor','oemUnifiedInputBindingFor','onexCapDescriptorFor','oemProducerPublishOnexX2Home');
+if(hasOneXBindingConsumer)functions.push('oemChordProfileIdFor','oemUnifiedInputBindingFor','onexCapDescriptorFor','onexX2ClickName','oemProducerPublishOnexX2Home');
 if(nativeGateDependencies){
   assert(hasOneXBindingConsumer,'Gate transition selection requires actual unified binding');
   functions.push('oemBackMappingRefreshGate','oemBoundChordProfileIdFor','ymccIsRogFamily','ayaOemKeyboardEvidenceBindingFor');
@@ -537,7 +541,8 @@ static std::atomic<bool> fixtureCustomLibraryOwner{false};
 static bool customSteamLibraryInputSuppressed() { return fixtureCustomLibraryOwner; }
 // Win5 Menu's physical source and recording diagnostic have their own fixture.
 static std::atomic<bool> g_win5MenuRuleDemand{false};
-static bool win5MenuBoard() noexcept { return false; }
+static const char* fixtureGuide="";
+static const char* embeddedGuideCode(){return fixtureGuide;} static bool win5MenuBoard() noexcept { return *fixtureGuide!=0; }
 static bool win5MenuActionSourceCurrent(const ymcc::win5Menu::Source&,uint64_t,uint64_t,uintptr_t) noexcept { return false; }
 static void win5MenuRecordingDiagnostic(const char*,const char*) noexcept {}
 #include "sleep_power_state.h"
@@ -717,6 +722,9 @@ static std::atomic<int> g_oemBackProfileId{4};
 static std::atomic<uint64_t> g_oemVirtualKeyboardConsumed{0};
 static std::atomic<int> g_oemVirtualKeyboardProfile{-1};
 static std::atomic<uint64_t> g_oemKeyMask{0}, g_oemKeyMaskHid{0}, g_oemKeyMaskRog{0}, g_oemKeyMaskMsi{0}, g_oemKeyMaskMsiDinput{0};
+#if !defined(YMCC_WMI_CLICK_SOURCE) || !defined(YMCC_ROG_CLICK_SOURCE)
+static bool neptuneOemCurrent() noexcept {return false;}
+#endif
 ${hasProducer ? source.slice(source.indexOf("enum class OemProducerId"), source.indexOf("static const char* oemProducerName(")) : ""}
 ${hasWmi ? source.slice(source.indexOf("static constexpr int kMsiWmiEventClaw"), source.indexOf("static void physicalReleaseWindowToggleRequest(const char* source);", source.indexOf("static constexpr int kMsiWmiEventClaw"))).replace("static std::atomic<uint64_t> g_oemKeyMaskMsi{0};", "") + `
 static int fixtureWmiCreates = 0, fixtureWmiCloses = 0, fixtureWmiWakePosts = 0, fixtureLegacyClaw = 0;

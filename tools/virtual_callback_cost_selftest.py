@@ -13,7 +13,7 @@ def block(text,marker):
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output',type=Path,required=True);p.add_argument('--before',type=Path,required=True);a=p.parse_args();run=a.output/datetime.datetime.now().strftime('%Y%m%d-%H%M%S');run.mkdir(parents=True)
  raw=(ROOT/'native/main.cpp').read_bytes();text=raw.decode('utf-8-sig').replace('\r\n','\n')
- markers=['static inline unsigned long long tickCostEpochUs(std::chrono::steady_clock::time_point point)','static inline callbackCost::CycleSample tickCostThreadCycleSample()','static inline void tickCostRecordPreamble(','static json tickCostCallbackWindowJson()']
+ markers=['static inline unsigned long long tickCostEpochUs(std::chrono::steady_clock::time_point point)','static inline callbackCost::CycleSample tickCostThreadCycleSample() {','static inline void tickCostRecordPreamble(','static json tickCostCallbackWindowJson()']
  parts=[block(text,m) for m in markers]
  before=a.before.read_text(encoding='utf-8-sig').replace('\r\n','\n')
  accumulate=block(text,'static inline void tickCostAccumulate(')
@@ -25,11 +25,20 @@ static std::atomic<unsigned long long> g_tickCostSumUs[kCount],g_tickCostMaxUs[k
 static inline bool tickCostEnabled(){return costGate.load(std::memory_order_acquire);}
 static inline unsigned long long tickCostCyclesToUs(unsigned long long value){return value/4;}
 '''+globals.replace('namespace callbackCost = ymcc::input::callbackCost;\n','')+'\n'+accumulate
- oldStart=before[before.index('    if (tickCostEnabled()) {',before.index('static void CALLBACK inputCaptureTimerEventProc(')):before.index('    // QPC 相位步进',before.index('static void CALLBACK inputCaptureTimerEventProc('))]
- oldEnd=block(before, '    if (tickCostEnabled()) {\n        const unsigned long long cbStart =')
- newStart=text[text.index('    const callbackCost::Scope tickCostScope',text.index('static void CALLBACK inputCaptureTimerEventProc(')):text.index('    // QPC 相位步进',text.index('static void CALLBACK inputCaptureTimerEventProc('))]
+ def scope_start(source):
+  callback=block(source,'static void CALLBACK inputCaptureTimerEventProc(')
+  start=callback.index('    const bool tickCostOn =')
+  clock=callback.index('    const auto tickCostStarted =',start)
+  return callback[start:clock]+callback[callback.index(';',clock)+1:callback.index('    // The fixed 8ms timer request',clock)]
+ if 'g_tickCostCallbackStartUs' in before:
+  oldStart=before[before.index('    if (tickCostEnabled()) {',before.index('static void CALLBACK inputCaptureTimerEventProc(')):before.index('    // QPC 相位步进',before.index('static void CALLBACK inputCaptureTimerEventProc('))]
+  oldEnd=block(before, '    if (tickCostEnabled()) {\n        const unsigned long long cbStart =')
+ else:
+  oldStart=scope_start(before)
+  oldEnd='    tickCostRecordPreamble(frameStarted);'
+ newStart=scope_start(text)
  newEnd='    tickCostRecordPreamble(frameStarted);'
- prefix='static std::atomic<unsigned long long> g_tickCostCallbackStartUs{0},g_tickCostCallbackStartCycles{0};\nstatic volatile unsigned long long benchmarkSink=0;\nstatic inline unsigned long long tickCostEpochUs(){return tickCostEpochUs(std::chrono::steady_clock::now());}\nstatic inline unsigned long long tickCostThreadCycles(){unsigned long long c=0;return QueryThreadCycleTime(GetCurrentThread(),&c)?c:0;}\n'
+ prefix='static constexpr unsigned kInputCaptureGamepadPublishIntervalMs=8;\nstatic std::atomic<unsigned long long> g_tickCostCallbackStartUs{0},g_tickCostCallbackStartCycles{0};\nstatic volatile unsigned long long benchmarkSink=0;\nstatic inline unsigned long long tickCostEpochUs(){return tickCostEpochUs(std::chrono::steady_clock::now());}\nstatic inline unsigned long long tickCostThreadCycles(){unsigned long long c=0;return QueryThreadCycleTime(GetCurrentThread(),&c)?c:0;}\n'
  bench=prefix
  for name,start,end in [('baselineTick',oldStart,oldEnd),('currentTick',newStart,newEnd)]:
   bench+='static __declspec(noinline) void '+name+'(){\n    const auto tickCostStarted=std::chrono::steady_clock::now();\n'+start+'\n    const auto frameStarted=std::chrono::steady_clock::now();\n'+end+'\n    benchmarkSink=tickCostEpochUs(tickCostStarted)+tickCostEpochUs(frameStarted);\n}\n'

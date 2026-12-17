@@ -1,8 +1,8 @@
 // Exact original quickapp owner; file/process/shell boundaries are strictly in memory.
 import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {root} from './decky_task_paths.mjs';
 const require=createRequire(path.join(root,'package.json')),{transformSync}=require('esbuild');
-function load(text,modules={},globals={}){const module={exports:{}};vm.runInNewContext(transformSync(text,{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone,console,AbortController,Uint8Array,btoa:value=>Buffer.from(value,'binary').toString('base64'),require:name=>{assert.ok(Object.hasOwn(modules,name),'Unmocked original LS dependency '+name);return modules[name];},...globals});return module.exports;}
-export function createOriginalLosslessMemoryOwner({withProfile=true,uiReadable=true,initialRunning=false,settingsXml}={}){
+function load(text,modules={},globals={}){const module={exports:{}};vm.runInNewContext(transformSync(text,{loader:'ts',format:'cjs',supported:{'dynamic-import':false}}).code,{module,exports:module.exports,structuredClone,console,AbortController,Uint8Array,btoa:value=>Buffer.from(value,'binary').toString('base64'),require:name=>{assert.ok(Object.hasOwn(modules,name),'Unmocked original LS dependency '+name);return modules[name];},...globals});return module.exports;}
+export function createOriginalLosslessMemoryOwner({withProfile=true,uiReadable=true,initialRunning=false,settingsXml,initialization}={}){
  const profiles=load(fs.readFileSync(path.join(root,'src/bridge/losslessProfiles.ts'),'utf8'));
  const file='Q:\\LocalData\\Lossless Scaling\\Settings.xml',exe='C:\\SOFT\\Lossless.Scaling\\LosslessScaling.exe';
  const xml='<Settings><Unknown>retained</Unknown><GameProfiles><Profile><Title>Game</Title><Path>C:\\Games\\Game.exe</Path><AutoScale>true</AutoScale><ScalingType>FSR</ScalingType><FrameGeneration>LSFG3</FrameGeneration></Profile></GameProfiles></Settings>';
@@ -31,7 +31,12 @@ export function createOriginalLosslessMemoryOwner({withProfile=true,uiReadable=t
  power.onSharedPowerLifecycle(()=>{});listeners.get('power.lifecycleChanged')({...ready});
  const runtime=load(fs.readFileSync(path.join(root,'src/bridge/losslessRuntimeState.ts'),'utf8'),{'./api':api,'./ipc':ipc,'./powerLifecycleState':power,'./gamePolicyTarget':{subscribePolicyGameStatus:()=>()=>{}}});
  const unexpectedOpti=()=>{throw Error('Unrelated OptiScaler action');};
- const owner=load(fs.readFileSync(path.join(root,'src/bridge/quickapp.ts'),'utf8'),{'./api':api,'./losslessProfiles':profiles,'./losslessRuntimeState':runtime,'./powerLifecycleState':power,'./gamedetect':{},'./yeman':{captureTaskBatchPower:unexpectedOpti,executePowerScoped:unexpectedOpti},'./optiscalerClientSync':{syncOptiClientGame:unexpectedOpti,flushOptiClientGames:unexpectedOpti}});
+ const resources={};
+ if(initialization){
+  resources['../assets/apps/lossless-default.xml?raw']=fs.readFileSync(path.join(root,'src/assets/apps/lossless-default.xml'),'utf8');
+  initialization({api,file,files,exe});
+ }
+ const owner=load(fs.readFileSync(path.join(root,'src/bridge/quickapp.ts'),'utf8'),{...resources,'./api':api,'./losslessProfiles':profiles,'./losslessRuntimeState':runtime,'./powerLifecycleState':power,'./gamedetect':{},'./yeman':{captureTaskBatchPower:unexpectedOpti,executePowerScoped:unexpectedOpti},'./optiscalerClientSync':{syncOptiClientGame:unexpectedOpti,flushOptiClientGames:unexpectedOpti}});
  return {owner,power,setObservedRuntime:next=>{if('running' in next)running=next.running;if('title' in next)title=next.title;if('button' in next)button=next.button;runtime.invalidateLosslessRuntime();},failActivations:(count,timeout=false,reason='scaling-paused')=>{failures=count;timeoutFailure=timeout;failureReason=reason;},readLosslessProgram:runtime.readLosslessProgram,setUiReadable:value=>{assert.equal(typeof value,'boolean');uiReadable=value;runtime.invalidateLosslessRuntime();},setCloseDenied:value=>{assert.equal(typeof value,'boolean');closeDenied=value;},replaceProcess:({pid=pidValue,processCreated=birth}={})=>{pidValue=pid;birth=processCreated;runtime.invalidateLosslessRuntime();},readMemoryXml:()=>files.get(file),setLaunchDenied:value=>{assert.equal(typeof value,'boolean');launchDenied=value;},stats:()=>({running,events:[...events],returnTargets:structuredClone(returnTargets),profileXmlUnchanged:files.get(file)===initialXml,memoryProfileWrites:memoryWrites,profilePresent:!!profiles.matchLsProfile(profiles.parseLsProfiles(files.get(file)),'C:\\Games\\Game.exe'),profileEnabled:profiles.matchLsProfile(profiles.parseLsProfiles(files.get(file)),'C:\\Games\\Game.exe')?.enabled===true,realFilesWritten:0,realProcessesStarted:0,physicalHardwareWrites:0})};
 }
 
@@ -48,7 +53,7 @@ export function createLosslessTopActions(ownerFixture,game,speedOwner=null){
  const same=originalSession.isGameTargetSame;
  const program=load(fs.readFileSync(path.join(root,'src/bridge/losslessProgramState.ts'),'utf8'));
  const losslessMenu={render:()=>null},document={body:{}};document.activeElement=document.body;
- const modules={vue:{...vue,onMounted(){},onBeforeUnmount(){}},
+ const modules={'./gameMenuPoster.webp':'fixture:poster','@/bridge/ipc':{invoke:async()=>null},'@/robust/frontendDiagnostics':{observeQuickPauseRead(){}},'@/bridge/sharedGameMedia':{sharedGameMedia:{lookup:async()=>null}},vue:{...vue,renderSlot:(slots,name,props,fallback)=>slots?.[name]?.(props)??fallback?.()??null,onMounted(){},onBeforeUnmount(){}},
    '@/bridge/mouseModeState':load(fs.readFileSync(path.join(root,'src/bridge/mouseModeState.ts'),'utf8'),{vue,'./mouseModePresentation':load(fs.readFileSync(path.join(root,'src/bridge/mouseModePresentation.ts'),'utf8'))}),
   '@/bridge/losslessProgramState':program,'@/bridge/losslessRuntimeState':{retainLosslessObservation:()=>()=>{},readLosslessProgram:ownerFixture.readLosslessProgram},
   '@/bridge/quickapp':ownerFixture.owner,'@/bridge/powerLifecycleState':ownerFixture.power,'@/bridge/gamePolicyTarget':{getPolicyGame:()=>game},

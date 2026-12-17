@@ -19,6 +19,16 @@ try{
  const bundle=path.join(out,'presentation.cjs');require('esbuild').buildSync({entryPoints:[path.join(repo,'src/bridge/controllerFeatureStatus.ts')],bundle:true,platform:'node',format:'cjs',outfile:bundle,logLevel:'silent'});
  const {normalizeOemInputUsage:normalize,controllerFeatureStatuses:statuses,oneXOemObservationKeys:observationKeys}=require(bundle);
  const run=(id,fn)=>{fn();checks.push({id,status:'PASS'});};
+ run('deck-native-session-status',()=>{
+  const buttons=['Steam','QAM','L4','R4','L5','R5'].map(name=>({name,captureImplemented:true,pressedThisSession:['L4','Steam'].includes(name)}));
+  const nativeButtons={source:'neptune-hid',buttons,current:true};
+  const view=()=>statuses({usage:normalize({schemaVersion:1,familyId:'valve-steam-deck',deviceClass:'HandheldCompanion.Devices.SteamDeck',supported:true,keys:[],runtime:{nativeButtons}})});
+  assert.deepEqual(view().slice(0,2).map(s=>s.value),['已收到 1/4','已收到 1/2']);
+  nativeButtons.current=false;
+  assert.equal(view()[0].value,'等待输入');
+  buttons.pop();
+  assert.notEqual(view()[0].value,'等待输入');
+ });
  const keys=[{keyId:'m1',label:'M1',backIndex:1,captureImplemented:true,physicalForm:'keyboard-vk'},{keyId:'m2',label:'M2',backIndex:2,captureImplemented:true,physicalForm:'keyboard-vk'},{keyId:'claw',label:'CLAW',backIndex:0,captureImplemented:true,triggerCapability:'click-only'},{keyId:'qs',label:'QS',backIndex:0,captureImplemented:true,triggerCapability:'click-only'}];
  const raw={schemaVersion:1,familyId:'msi-claw',deviceClass:'HandheldCompanion.Devices.ClawCG3EM',supported:true,keys,runtime:{keyboardActive:true,msiWmiState:2,msiWmiCurrent:true,nativeRearAutomaticMapping:'held'},officialFrontend:{}};
  const context={usage:normalize(raw),virtualEnabled:false,persona:'disabled',gyroEnabled:false,gyroSupported:false,observedKeys:[]};
@@ -81,7 +91,23 @@ try{
  run('no dedicated listing is not a claim that physical hardware has no key',()=>{const usage=normalize({...raw,keys:keys.slice(0,2)});assert.match(feature({...context,usage},'dedicated').detail,/不能据此断言硬件不存在/);});
  const page=fs.readFileSync(path.join(repo,'src/views/ButtonMappingView.vue'),'utf8');
  run('page never requests gyro detection for presentation',()=>assert(!page.includes('gyro.windowsSensors.get')));
- run('virtual gyro telemetry remains passive and scoped to the active virtual page',()=>{assert(page.includes("on<{ sensorPresent?: boolean; gamepadMotionPlane?: unknown }>('gyro.telemetry'"));assert(page.includes('if (!controllerActive || !channelPowerReady || !displayTargetEnabled.value) return;'));});
+ run('built-in Deck motion is independent of virtual persona and mapping',()=>{
+   for(const persona of ['disabled','elite','steamdeck','dualsense-edge'])for(const live of [true,false]){
+     const r=feature({...context,virtualEnabled:persona!=='disabled',persona,deckMotionCurrent:live},'gyro');
+     assert.equal(r.value,'内置陀螺仪');assert.equal(r.hint,live?'当前有读数':'等待读数');
+     assert.equal(r.tone,live?'on':'pending');
+   }
+   const usage=normalize({...raw,deviceClass:'HandheldCompanion.Devices.SteamDeck',familyId:'valve-steam-deck'});
+   assert.equal(feature({...context,usage},'gyro').hint,'等待读数');
+   assert.equal(feature({...context,persona:'steamdeck'},'gyro').value,'需虚拟手柄');
+ });
+ run('passive Deck telemetry precedes virtual gate but follows active and power checks',()=>{
+   const block=page.slice(page.indexOf('stopPhysicalGyro = on<'),page.indexOf('setGyroTelemetryInterest(physicalGyroSupported, true)'));
+   let i=-1;
+   for(const token of ['!controllerActive || !channelPowerReady','gyroTelemetryReceiptCurrent','state?.neptuneBuiltIn === true','deckMotionCurrent.value = state.sensorPresent === true','if (!displayTargetEnabled.value) return;','physicalGyroSupported.value = true']){
+     const next=block.indexOf(token);assert(next>i,token);i=next;
+   }
+ });
  const main=fs.readFileSync(path.join(repo,'native/main.cpp'),'utf8'),begin=main.indexOf('    ipc_on("oem.keys.status",'),end=main.indexOf('\n    // MSI-only controller shield.',begin);assert(begin>=0&&end>begin);const endpoint=main.slice(begin,end).trim();fs.writeFileSync(path.join(out,'actual-endpoint.cpp.inc'),endpoint);
  const logBegin=main.indexOf('static bool nativeLifecycleEventIsBase(const char* event) {');assert(logBegin>=0);const baseLogPredicate=main.slice(logBegin,main.indexOf('\n}',logBegin)+2);fs.writeFileSync(path.join(out,'actual-log-predicate.cpp.inc'),baseLogPredicate);
  run('read-only endpoint consumes existing total binding and source snapshots only',()=>{assert(endpoint.includes('oemUnifiedInputBindingFor('));assert(endpoint.includes('oemKeyCaptureImplemented('));assert(!/SwitchMode|SetFeature|CreateFile|setEnabled|QueueLifecycle|SetValue|StartContinuousCalibration/.test(endpoint));});
@@ -110,6 +136,13 @@ try{
  const aokzoeKeys=[...aokzoeBody.matchAll(/\{"([^"]+)", "([^"]+)", (\d+), OemKeyForm::(\w+), (true|false)\}/g)].map(m=>({keyId:m[1],label:m[2],backIndex:Number(m[3])}));assert.equal(aokzoeKeys.length,6);
  const scope=main.match(/^struct PowerWriteAdmissionRejected [\s\S]*?^};/m)?.[0],permit=main.match(/^class PowerPolicyWriteScope [\s\S]*?^};/m)?.[0];assert(scope&&permit);
  const scopedFixture=`
+#include "${repo.replaceAll('\\','/')}/capabilities/SteamDeckCapability.h"
+#include "${repo.replaceAll('\\','/')}/native/onex_x2_protocol.h"
+namespace ymcc::neptune_source{
+inline std::atomic<unsigned> observedButtons{0};
+bool chassis(){return false;}
+bool online(){return false;}
+}
 namespace sleep=ymcc::sleeppower;
 static sleep::SharedPowerV1 fact;
 static sleep::RevocationMirrors mirrors;

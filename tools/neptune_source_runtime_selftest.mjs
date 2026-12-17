@@ -29,12 +29,13 @@ const spans={
   WAKE:fragment('static bool inputHostWakePhysicalHandshakeReady() {','    // GP-MSIG3E-3-R1'),
   EMPTY:fragment('static bool inputHostCanCreateTargetWithoutPhysicalSource() {','    // Keep the existing XInput mask'),
   SLOT:fragment('    const bool deckVirtual = !externalPriority','    g_xinputAdmittedMask = admittedMask;'),
-  ADMIT:fragment('    const bool neptuneCollection = !allowLegionMotionCollection','    if (!gamepadUsage'),
+  ADMIT:fragment('    const bool neptuneSignature =','    out.resolved = true;'),
   RAW:fragment('    if (ymcc::neptune_source::collection(resolved.vendorId','\n}\n\nstatic bool hidHideGetPhysicalIdentities'),
+  PADS:fragment('static void queueNeptunePadFeedback(ymcc::neptune_source::PadFeedback event) {','using FeedbackSetState='),
   STOP:fragment('    if(target.deckMotor){','    if(target.msi) {'),
-  MOTOR:fragment('    if(game && gameCommand && expected && expected->backend==Backend::Neptune){','else if(source){\n        const auto& record=*source;')
+  MOTOR:fragment('    const bool deckManual=!game','else if(source){\n        const auto& record=*source;')
 };
-for(const file of ['native/neptune_source_runtime.h','native/neptune_gamepad.h','native/neptune_input_protocol.h',
+for(const file of ['native/neptune_source_runtime.h','native/neptune_shortcut_source.h','native/neptune_gamepad.h','native/neptune_input_protocol.h',
   'native/touch_haptic_dispatch.h','native/virtual_output_status.h','capabilities/SteamDeckCapability.h',
   'capabilities/HcControllerFeedbackCapabilityCatalog.h','capabilities/HcControllerFeedbackCapabilityCatalog.generated.h']){
   fs.writeFileSync(path.join(out,path.basename(file)),load(file));

@@ -6,7 +6,7 @@ Run from the mainline source root:
 node tools/hc_onex_x2_session_selftest.mjs
 ```
 
-All generated source copies, binaries, logs and JSON receipts are written to a fresh directory below `G:/YeManCC-Work/Build/Validation/HC-ModelCapabilities-20261017/OneXApplication/Session-R3`. `--out` is confined to that tree and refuses to overwrite an existing receipt. `--vcvars` may select an already installed local MSVC environment. No downloads or packages are required.
+Default runs reclaim their private Sim/Temp directory. Use `--out` for a new retained Sim/Temp or Sim/Runs directory. The default reader inspects the pinned HidLibrary constructor in the local dependency via Mono.Cecil. Use `--verify-framing-archive` to require the original archived DLL and all three historical text fingerprints. `--vcvars` may select an already installed local MSVC environment. No downloads or packages are required.
 
 The tested objects are frozen copies of the actual `native/onex_x2_session.h` and its pure protocol dependency. MSVC Release and Checked are compiled with C++17 `/W4 /WX /permissive-`; Checked also uses `/RTC1` and checked iterators. Test checks remain enabled in Release. The candidate headers and all oracle/test inputs are hashed before and after execution; concurrent header edits invalidate the run instead of being silently accepted.
 

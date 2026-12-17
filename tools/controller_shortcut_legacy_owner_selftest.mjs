@@ -1,15 +1,17 @@
 // Replays production rule selection and the actual LB+RB hold branch.
 // The OS window/action, configuration and clock are in-memory seams only.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import {createRequire} from 'node:module';import {createHash} from 'node:crypto';
-const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Build/Tasks/ControllerSummonRebind-20261031/native');fs.mkdirSync(out,{recursive:true});
+import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+const root=path.resolve(import.meta.dirname,'..');
+await withMotionOutput(path.resolve(root,'../../..'),process.argv[2],async out=>{
 const sourceFile=process.argv[3]||path.join(root,'native/main.cpp'),source=fs.readFileSync(sourceFile,'utf8');
 function extract(name){const regex=new RegExp('^static [^\\n;]*\\b'+name+'\\([^]*?\\n\\}','m'),match=regex.exec(source);assert(match,'Missing '+name);return match[0]}
 function extractTray(name){const regex=new RegExp(String.raw`^    static void ${name}\([^\r\n;]*\) \{[^]*?\n    \}`,'m'),match=regex.exec(source);assert(match,'Missing '+name);return match[0]}
 const trayStart=source.indexOf('    case WM_TRAYICON:');const trayEnd=source.indexOf('\n    //',source.indexOf('    case WM_COMMAND:',trayStart));assert(trayStart>0&&trayEnd>trayStart);
 const trayCommands=source.match(/^#define (?:WM_TRAYICON|ID_TRAY_(?:SHOW|MIN|EXIT)) [^\r\n]+/gm);assert.equal(trayCommands?.length,4);
 const structure=source.match(/struct NativeKeyboardShortcutRule \{[\s\S]*?\n\};/)[0];
-const funcs=['nativeKeyboardShortcutMaskBit','nativeKeyboardShortcutDuration','nativeKeyboardShortcutRequiredMask','nativeKeyboardShortcutAllInputs','nativeYmccShortcutAction','nativeYmccShortcutDelta','nativeShortcutLegacyDefaultSlot','nativeShortcutLegacyTemplateMatches','nativeShortcutLegacyDefaultAllowed','nativeKeyboardShortcutsRefresh'].map(extract);
-const legacyStart=source.indexOf('    // Reuse the existing hold tick');assert(legacyStart>0);const legacyEnd=source.indexOf('\n    // ── Start +',legacyStart);assert(legacyEnd>legacyStart);const legacy=source.slice(legacyStart,legacyEnd);
+const funcs=['nativeKeyboardShortcutMaskBit','nativeKeyboardShortcutDuration','nativeKeyboardShortcutRequiredMask','nativeKeyboardShortcutAllInputs','nativeYmccSliderShortcut','nativeYmccShortcutAction','nativeYmccShortcutDelta','nativeShortcutLegacyDefaultSlot','nativeShortcutLegacyTemplateMatches','nativeShortcutLegacyDefaultAllowed','nativeKeyboardShortcutsRefresh'].map(extract);
+const legacyStart=source.indexOf('    // Reuse the existing hold tick');assert(legacyStart>0);const legacyEnd=source.indexOf('\n    // Use the FPS slider cadence',legacyStart);assert(legacyEnd>legacyStart);const legacy=source.slice(legacyStart,legacyEnd);
 const serial=source.match(/^struct GamepadSerialEvent\s*\{[\s\S]*?^\};/m)[0];
 const serialFence=serial.slice(serial.indexOf('    static inline std::atomic<unsigned long long> ConfigurationRevision'));
 // Use the frontend's real default rows so native ownership cannot drift from the editor.
@@ -50,6 +52,11 @@ const cpp=String.raw`
 #include "input_shortcut_toggle.h"
 #include "keyboard_shortcut_sequence.h"
 #include "shortcut_window_toggle.h"
+#include "win5_menu_shortcut_policy.h"
+#include "presentation_power_scope.h"
+#include <functional>
+#include "touch_haptic_dispatch.h"
+${source.match(/^struct WindowKeySource \{[\s\S]*?^\};/m)[0]}
 #include "shortcut_action_protocol.h"
 #if __has_include("desktop_function_shortcut.h")
 #include "desktop_function_shortcut.h"
@@ -58,7 +65,9 @@ const cpp=String.raw`
 #include "boot_mode_shortcuts.h"
 using json=nlohmann::json;
 namespace ymcc::radial{static bool userAvailable(){return false;}static bool userActionAvailable(const std::string& s){return s!="radial.summon";}}
-static constexpr int kOemProducerCount=8;
+static const char* embeddedGuideCode(){return ymcc::win5Menu::keyId;} static bool win5MenuBoard(){return false;}
+static std::atomic<bool> g_win5MenuRuleDemand{false};
+static constexpr int kOemProducerCount=9;
 ${structure}
 static std::vector<NativeKeyboardShortcutRule> g_nativeKeyboardShortcuts;
 ${source.match(/^static bool g_nativeShortcutNeedsLiveOem.*?;/m)?.[0]||''}
@@ -91,11 +100,14 @@ static std::shared_ptr<const json> ymSettingsSectionView(const char* section, bo
 }
 static bool nativeInputShortcutDesktopKeys(const json&,std::vector<WORD>&){return false;}
 static bool nativeKeyboardShortcutVirtualKey(const std::string&,const std::string&,WORD&,bool&){return false;}
+${extract('nativeDesktopMouseKey')}
+${extract('nativeDesktopChordInputKey')}
 ${funcs.join('\n')}
 static ymcc::DefaultSummonHold g_defaultSummonHold;
 static bool g_summonEnabled=true;
 static HWND g_hwnd=reinterpret_cast<HWND>(1);
-struct FocusTargetSnapshot{bool valid=false;};static FocusTargetSnapshot g_pendingSummonTarget;
+struct FocusTargetSnapshot{bool valid=false;DWORD pid=0;};static FocusTargetSnapshot g_pendingSummonTarget;
+static int cloakReadsAtShow=-1;
 static int legacySummons=0,summonProbes=0,cloakReads=0,shortcutReturns=0,shortcutOpens=0;
 static bool g_webviewReady=true,g_ctrl=true,g_view=true,g_deferFirstShow=false,g_webviewRecoveryInProgress=false;
 static bool fixtureVisible=false,fixtureIconic=false,fixtureZoomed=false,fixtureCloakReadOk=true;
@@ -120,22 +132,42 @@ static HRESULT fixtureDwmGetWindowAttribute(HWND,DWORD,PVOID out,DWORD){++cloakR
 #define DwmGetWindowAttribute fixtureDwmGetWindowAttribute
 static void focusShortcutInputEvidence(const char* phase,ULONGLONG,bool){if(std::string_view(phase)=="before-decision")++legacySummons;}
 static void gameOverlayStop(const char*){overlayActive=false;++overlayStops;}
-static void focusBeginReturnToPreviousWindow(ULONGLONG){++shortcutReturns;}
+static void focusBeginReturnToPreviousWindow(ULONGLONG,bool){++shortcutReturns;}
 static void focusPrepareIsolationBeforeShow(){}
 enum class GameOverlayAttempt {Ordinary,Begun,Refused};
-static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot&,bool,bool& rogFse){rogFse=false;return GameOverlayAttempt::Ordinary;}
+static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot&,bool,bool& rogFse,const std::function<bool()>*){rogFse=false;return GameOverlayAttempt::Ordinary;}
 static bool focusSummonExcludesSteamLight(const FocusTargetSnapshot&,bool){return false;}
-static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot&,ULONGLONG){return json::object();}
+static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot&,ULONGLONG,const ymcc::sleeppower::SharedPowerV1&){return json::object();}
 static void ipc_emit(const char*,const json& = json::object()){}
-static void queueSummonGameRegistration(const FocusTargetSnapshot&,ULONGLONG){}
+static void queueSummonGameRegistration(const FocusTargetSnapshot&,ULONGLONG,const ymcc::sleeppower::SharedPowerV1&){}
 static void focusEndIsolationOnUi(){}
 static bool focusLightNoGameQualified(ULONGLONG){return false;}
 static bool focusLightIsolationCurrent(){return false;}
 static std::atomic<bool> g_focusIsolationGameOpen{false};
 static struct {bool lightNoGame=false;} g_focusSession;
-static void bringToFront(HWND,bool,bool){++shortcutOpens;}
+static void bringToFront(HWND,bool,bool,const std::function<bool()>*,bool* committed){cloakReadsAtShow=cloakReads;++shortcutOpens;if(committed)*committed=true;}
 static bool g_mainWindowWasMaximized=false;
-static bool shortcutSummonWaitForRender(const FocusTargetSnapshot&,bool){return false;}
+static void nativeShortcutFeedback(const char*,const char*,const char*,const char*){}
+static bool focusMainWindowIsForeground();
+static bool focusTargetHasPauseMarker(DWORD){return false;}
+static bool gameOverlaySurfacePrepareMainShow(){return true;}
+static void gameOverlaySurfaceDismiss(const char*,const char*){gameOverlayStop("fixture");}
+static std::atomic<unsigned long long> g_quickGamePresentation{},g_keyFeedbackPresentationRevision{};
+static std::atomic<bool> g_keyFeedbackSoundEnabled{false};
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* p,uint32_t size){
+ if(!p||size!=sizeof(*p))return 0;
+ *p={};p->generation=fixturePower;p->flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;p->publicationRevision=1;return 1;
+}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& v){return ymcc::presentationpower::current(&readSharedSystemPower,v);}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& v){return ymcc::presentationpower::capture(&readSharedSystemPower,v);}
+namespace ymcc::screenpads{static bool summonPowerCurrent(const ymcc::sleeppower::SharedPowerV1&){throw std::logic_error("unexpected screen input");}}
+// No writable feedback device or accessory on this isolated shoulder path.
+struct WindowKeyIntent{int strength=0;};
+struct WindowKeyFeedbackScope{WindowKeyFeedbackScope(WindowKeyIntent,bool){}};
+static WindowKeyIntent windowKeyIntent(const WindowKeySource&){return {};}
+static WindowKeySource windowKeySource(const void*){return {};}
+static void keyFeedbackPresentation(bool,const ymcc::sleeppower::SharedPowerV1&){throw std::logic_error("unexpected feedback");}
+static bool shortcutSummonWaitForRender(const FocusTargetSnapshot&,bool,WindowKeyIntent,const ymcc::sleeppower::SharedPowerV1&,bool){return false;}
 static void shortcutSummonClearRenderWait(){}
 ${extract('shortcutSummonRenderBusy')}
 ${extract('readShortcutWindowVisibility')}
@@ -166,6 +198,7 @@ ${source.slice(trayStart,trayEnd)}
 }return -1;}
 #undef PostMessageW
 static void legacyTick(WORD w,ULONGLONG now){const auto shoulderBits=XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER;const bool both=(w&shoulderBits)==shoulderBits;const bool shoulderDown=(w&shoulderBits)!=0;
+const WindowKeySource shoulderPress{};const void* windowKeySample=nullptr;
 ${legacy}
 }
 static int configuredSummons=0;
@@ -175,7 +208,12 @@ static bool nativeKeyboardSequenceOwnsKey(WORD){return false;}
 static ymcc::input::desktopFunction::KeyboardKeys g_desktopChordKeys;
 static auto nativeDesktopChordPhysicalKeys(){return g_desktopChordKeys;}
 template<class... Args> static void nativeOemVirtualConsumeMatched(Args&&...){}
+${source.match(/^static constexpr ULONGLONG GP_UI_EDIT_REPEAT_.*;$/gm).join('\n')}
+${extract('gamepadUiEditRepeatInterval')}
+${extract('shortcutSliderRepeatInterval')}
 static void configuredTick(uint64_t oemMask,ULONGLONG now){
+ const void* windowKeySample=nullptr;
+ const bool desktopRule=false;
  const bool oemRule=true;const uint64_t controllerMask=0;
  for(auto& rule:g_nativeKeyboardShortcuts){
 const uint32_t desktopBit=0;
@@ -249,18 +287,18 @@ int main(){try{
  load(json::array({defaultSummon()}));g_webviewReady=false;fixtureVisible=fixtureZoomed=true;
  legacyTick(both,20000);legacyTick(both,20250);check(legacySummons==1,"closing an open UI never waits for WebView readiness");
  shortcutOpens=shortcutReturns=cloakReads=0;fixtureCloak=DWM_CLOAKED_SHELL;
- check(!nativeDefaultSummonTry({true})&&shortcutReturns==0&&shortcutOpens==0,"cloaked maximized window must wait, not return to the previous game");
+ check(!nativeDefaultSummonTry({true},{})&&shortcutReturns==0&&shortcutOpens==0,"cloaked maximized window must wait, not return to the previous game");
  g_webviewReady=true;fixtureForeground=false;
- check(nativeDefaultSummonTry({true})&&shortcutReturns==0&&shortcutOpens==1&&cloakReads==2,"default replay 14:52:14: one cloak read per decision; show and never return");
+ check(nativeDefaultSummonTry({true},{})&&shortcutReturns==0&&shortcutOpens==1&&cloakReadsAtShow==2&&cloakReads==3,"default replay 14:52:14: one cloak read per decision and one post-show feedback read");
  check(nativeYmccShortcutSummon({true},true)&&shortcutReturns==0&&shortcutOpens==2,"configured shortcut also shows a cloaked window");
  fixtureCloak=0;
- check(nativeDefaultSummonTry({true})&&shortcutReturns==1&&shortcutOpens==2,"presentable maximized background window still toggles off");
+ check(nativeDefaultSummonTry({true},{})&&shortcutReturns==1&&shortcutOpens==2,"presentable maximized background window still toggles off");
  fixtureCloak=DWM_CLOAKED_SHELL;fixtureCloakReadOk=false;
- check(nativeDefaultSummonTry({true})&&shortcutReturns==2,"failed DWM read cannot assert cloak, even if the output buffer changed");
+ check(nativeDefaultSummonTry({true},{})&&shortcutReturns==2,"failed DWM read cannot assert cloak, even if the output buffer changed");
  fixtureIconic=true;fixtureCloakReadOk=true;const int beforeMinimized=cloakReads;
- check(nativeDefaultSummonTry({true})&&shortcutReturns==2&&shortcutOpens==3&&cloakReads==beforeMinimized,"minimized window shows without a DWM query");
+ check(nativeDefaultSummonTry({true},{})&&shortcutReturns==2&&shortcutOpens==3&&cloakReads==beforeMinimized,"minimized window shows without a DWM query");
  overlayActive=true;
- check(nativeDefaultSummonTry({true})&&overlayStops==1&&cloakReads==beforeMinimized,"game overlay toggles without inspecting the ordinary window");
+ check(nativeDefaultSummonTry({true},{})&&overlayStops==1&&cloakReads==beforeMinimized,"game overlay toggles without inspecting the ordinary window");
 
  fixtureVisible=fixtureIconic=fixtureForeground=false;fixtureCloak=0;
  actualTrayDispatch(WM_TRAYICON,0,WM_LBUTTONUP);
@@ -328,3 +366,4 @@ const sdk='C:/Program Files (x86)/Windows Kits/10',version='10.0.26100.0';const 
 fs.writeFileSync(batch,'@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" '+version+' >nul\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 '+['um','shared','ucrt'].map(p=>'/I"'+sdk+'/Include/'+version+'/'+p+'"').join(' ')+' /I"'+root+'/native" /I"'+root+'/deps/json" "'+generated+'" /Fo"'+out+'/summon-rebind.obj" /Fe"'+exe+'" /link /LIBPATH:"'+sdk+'/Lib/'+version+'/um/x64" /LIBPATH:"'+sdk+'/Lib/'+version+'/ucrt/x64"\r\nexit /b %errorlevel%\r\n');
 const build=spawnSync('cmd.exe',['/d','/c',batch],{cwd:out,encoding:'utf8',windowsHide:true});fs.writeFileSync(path.join(out,'BUILD.log'),(build.stdout||'')+(build.stderr||''));assert.equal(build.status,0,build.stdout+build.stderr);
 const run=spawnSync(exe,[],{cwd:out,encoding:'utf8',windowsHide:true});fs.writeFileSync(path.join(out,'RUN.log'),(run.stdout||'')+(run.stderr||''));console.log((run.stdout||'')+(run.stderr||''));const report={pass:run.status===0,exit:run.status,result:run.stdout,source:sourceFile,sourceSha256:createHash('sha256').update(source).digest('hex'),actualRuleParser:true,actualLegacyShoulderHandler:true,actualTriggerStateMachine:true,hardwareIo:false,installedSettingsWritten:false};fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify(report,null,2));assert.equal(run.status,0,'Production summon binding regression');
+});

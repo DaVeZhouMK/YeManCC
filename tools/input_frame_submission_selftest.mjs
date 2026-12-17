@@ -54,29 +54,17 @@ function latestIn(directory){
  return target;
 }
 const evidenceRetained=out!==null;
+import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+await withCalibrationRun(workspace,!evidenceRetained,async scratch=>{
 if(evidenceRetained){out=checkedOutput(out);latestIn(out);}
-else {
- const preferred=checkedOutput(path.join(workspace,'Temp'));
- const scratch=fs.existsSync(preferred)?preferred:workspace;
- out=fs.mkdtempSync(path.join(scratch,'frame-submission-'));
- const original=fs.lstatSync(out,{bigint:true});
- const owned=out;
- process.once('exit',()=>{
-  try{
-   assert(path.dirname(owned)===scratch&&checkedOutput(owned)===owned,'FRAME_SCRATCH_SCOPE_CHANGED');
-   const current=fs.lstatSync(owned,{bigint:true});
-   assert(current.dev===original.dev&&current.ino===original.ino,'FRAME_SCRATCH_REPLACED');
-   fs.rmSync(owned,{recursive:true});
-  }catch(error){console.error(error.message);process.exitCode=1;}
- });
-}
+else out=scratch;
 if(commonHidRuntimeOnly){
  const {runCommonHidRuntime,win5KeptWakeCase}=await import(new URL('./lib/common_hid_runtime_fixture.mjs',import.meta.url).href);
  assert(commonHidRuntimeCase!==win5KeptWakeCase||!seenArguments.has('--MainFile'),'WIN5_KEPT_WAKE_DOES_NOT_CONSUME_MAIN_FILE');
  const inherited=commonHidRuntimeCase===win5KeptWakeCase&&process.env.YMCC_SIM_GLOBAL_RUN==='1';
  const inheritedDeadlineEpochMs=inherited?Number(process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS):undefined;
  const result=await runCommonHidRuntime({repo,out,mainFile,headerRoot,prepareOnly,runtimeCase:commonHidRuntimeCase??'all',inheritedDeadlineEpochMs});
- console.log(JSON.stringify({status:result.status,run:result.run,evidenceRetained}));process.exit(process.exitCode??0);
+ console.log(JSON.stringify({status:result.status,run:result.run,evidenceRetained}));return;
 }
 const candidateFixture=path.join(path.dirname(fileURLToPath(import.meta.url)),'fixtures/input_frame_submission_fixture.cpp');
 const sourcePath=name=>name==='tools/input_frame_submission_selftest.mjs'?fileURLToPath(import.meta.url):name==='tools/fixtures/input_frame_submission_fixture.cpp'?path.join(path.dirname(fileURLToPath(import.meta.url)),'fixtures/input_frame_submission_fixture.cpp'):name==='native/main.cpp'?mainFile:
@@ -100,12 +88,8 @@ function publishLatest(receipt){
 }
 const identity=p=>({path:fs.realpathSync(p),bytes:fs.statSync(p).size,sha256:sha(fs.readFileSync(p))});
 let phase='freeze';
-process.on('uncaughtException',error=>{
-  const receipt={passed:false,status:'FAIL',run,phase,error:String(error.stack??error),elapsedMs:performance.now()-started};
-  save('FAILURE.json',receipt);publishLatest(receipt);
-  console.error(receipt.error);process.exitCode=1;
-});
-const headerNames=['native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/controller_hid_source_lane.h',
+try{
+const headerNames=['native/neptune_gamepad.h','native/neptune_input_protocol.h','native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/controller_hid_source_lane.h',
   'native/input_host_recovery_health.h','native/controller_axis_calibration.h',
   'native/windows_motion_submission.h','native/legion_motion_source.h','native/virtual_output_status.h',
   'native/controller_persona.h','native/canonical_frame_fingerprint_memo.h','native/msi_virtual_report_diagnostic.h','native/input_host_shared_power.h','native/input_host_compact_frame_reply.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','deps/json/json.hpp'];
@@ -235,7 +219,7 @@ if(prepareOnly){
   resolvedInputs:[...bytes].map(([name,value])=>({name,path:sourcePath(name),bytes:value.length,sha256:sha(value)})),
   generatedFixture:identity(path.join(run,'fixture.cpp')),actualCompiles:0,actualExecutions:0,originalFourProfilesNotRun:true,
   actualWindowsEventsPrepared:true,noDeviceIo:true,fullParentExecuted:false,sourceReady:false});
- console.log(JSON.stringify({status:'PREPARED_NOT_COMPILED_NOT_EXECUTED',run,evidenceRetained}));process.exit(0);
+ console.log(JSON.stringify({status:'PREPARED_NOT_COMPILED_NOT_EXECUTED',run,evidenceRetained}));return;
 }
 const vc=process.env.YMCC_VCVARS64??'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
 assert(fs.existsSync(vc));const results={};
@@ -254,7 +238,12 @@ for(const profile of ['Release','Checked'])for(const diag of [false,true]){
     (diag?' /DYMCC_MSI_REPORT_CHAIN_DIAGNOSTIC':'')+(commonHidOnly?' /DYMCC_COMMON_HID_DIRECTED':'')+' /I'+quote(inc)+' '+quote(path.join(run,'fixture.cpp'))+
     ' /Fo'+quote(path.join(dir,'fixture.obj'))+' /Fe'+quote(exe)+' /link /VERBOSE:LIB advapi32.lib\r\nexit /b %errorlevel%\r\n');
   let r=spawnSync('cmd.exe',['/d','/c',cmd],{cwd:dir,env:childEnv,encoding:'utf8',timeout:60000});
-  fs.writeFileSync(path.join(dir,'build.log'),(r.stdout??'')+(r.stderr??''));assert.equal(r.status,0,'Execution/build failed; see '+dir);
+  fs.writeFileSync(path.join(dir,'build.log'),(r.stdout??'')+(r.stderr??''));if(r.status!==0&&!evidenceRetained){
+    const lines=(String(r.stdout??'')+'\n'+String(r.stderr??'')).split(/\r?\n/);
+    const diagnostics=lines.filter(line=>/\b(?:warning|error|fatal error)\s+[A-Z]+\d+/i.test(line));
+    console.error((diagnostics.length?diagnostics.slice(0,12):lines.slice(-10)).join('\n').slice(0,4096));
+  }
+  assert.equal(r.status,0,'Execution/build failed: '+label+(evidenceRetained?' see '+dir:''));
   const cl=fs.readFileSync(path.join(dir,'cl-path.txt'),'utf8').trim().split(/\r?\n/)[0];
   for(const p of [cl,...['link.exe','c1xx.dll','c2.dll','mspdb140.dll'].map(n=>path.join(path.dirname(cl),n))])if(fs.existsSync(p))tools.set(p,identity(p));
   const dependencies=new Map();
@@ -267,7 +256,12 @@ for(const profile of ['Release','Checked'])for(const diag of [false,true]){
   fs.writeFileSync(path.join(dir,'dependencies.json'),JSON.stringify([...dependencies.values()],null,2)+'\n');
   r=spawnSync(exe,[],{cwd:dir,env:childEnv,encoding:'utf8',timeout:15000});
   fs.writeFileSync(path.join(dir,'results.json'),r.stdout??'');fs.writeFileSync(path.join(dir,'execute.stderr.log'),r.stderr??'');
-  assert.equal(r.status,0,'Execution/build failed; see '+dir);const j=JSON.parse(r.stdout);assert.equal(j.failures.length,0);
+  if(r.status!==0&&!evidenceRetained){
+    const lines=(String(r.stdout??'')+'\n'+String(r.stderr??'')).split(/\r?\n/);
+    const diagnostics=lines.filter(line=>/\b(?:warning|error|fatal error)\s+[A-Z]+\d+/i.test(line));
+    console.error((diagnostics.length?diagnostics.slice(0,12):lines.slice(-10)).join('\n').slice(0,4096));
+  }
+  assert.equal(r.status,0,'Execution/build failed: '+label+(evidenceRetained?' see '+dir:''));const j=JSON.parse(r.stdout);assert.equal(j.failures.length,0);
   assert(j.issuedCommands.length>0,'Actual issued envelopes required');
   const issuedPath=path.join(dir,'issued-submit-frames.jsonl');
   fs.writeFileSync(issuedPath,j.issuedCommands.map(row=>JSON.stringify(row)+'\n').join(''));
@@ -297,3 +291,9 @@ const summary={passed:true,status:'PASS_SELECTED_SCOPE',run,results,sourceChange
   fullPhysicalToConsumerAcceptance:false,elapsedMs:performance.now()-started};
 save('RESULT.json',summary);publishLatest(summary);
 console.log(evidenceRetained?'Evidence: '+run:'Temporary evidence removed on exit');
+}catch(error){
+  const receipt={passed:false,status:'FAIL',run,phase,error:String(error.stack??error),elapsedMs:performance.now()-started};
+  save('FAILURE.json',receipt);publishLatest(receipt);
+  console.error(receipt.error);process.exitCode=1;
+}
+});

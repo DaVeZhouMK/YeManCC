@@ -80,7 +80,7 @@ export const fs = {
   writeTextFileAtomic: async (path: string, content: string, timeoutMs?: number, options?: {
     expectedContent?: string | null; fanDeploymentRecord?: boolean; powerScope?: SharedPowerWriteScope; powerPublicationRevision?: number;
     requireExactPowerPublication?: boolean;
-    gameCustomWriteTicket?: number; losslessSettingsWriteTicket?: number; signal?: AbortSignal;
+    gameCustomWriteTicket?: number; losslessSettingsWriteTicket?: number; losslessCreateOnly?: boolean; signal?: AbortSignal;
   } & BootPreferenceWrite): Promise<void> => {
     const submitted=captureBootPreferenceWrite(options??{});
     if(options?.fanDeploymentRecord&&!submitted.bootContext)throw Error('FAN_DEPLOYMENT_BOOT_CONTEXT_REQUIRED');
@@ -92,6 +92,7 @@ export const fs = {
       ...(options?.powerPublicationRevision!==undefined?{powerPublicationRevision:options.powerPublicationRevision}:{}),
       ...(options?.requireExactPowerPublication?{requireExactPowerPublication:true}:{}),
       ...(options?.gameCustomWriteTicket!==undefined?{gameCustomWriteTicket:options.gameCustomWriteTicket}:{}),
+      ...(options?.losslessCreateOnly ? {losslessCreateOnly:true} : {}),
       ...(options?.losslessSettingsWriteTicket!==undefined?{losslessSettingsWriteTicket:options.losslessSettingsWriteTicket}:{}) }, { timeoutMs, signal:options?.signal });
     if (!ok) throw new Error(`原子写入失败: ${path}`);
   },
@@ -193,6 +194,8 @@ export interface LosslessActivation { ok:boolean;enabled:boolean|null;invoked:bo
 type LosslessControlPower = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>['wire'];
 // LS launch and UIA share exact process identity. No generic focus/input fallback.
 export const losslessRuntime = {
+  initialHdr: (target?: {pid:number;processCreated:string;path:string}) =>
+    invoke<boolean>('lossless.initialHdr', target ? {pid:target.pid,processCreated:target.processCreated,path:target.path} : {}, {timeoutMs:1500}),
   detect: () => invoke<LosslessRuntimeReceipt>('lossless.detect', {}, {timeoutMs:4000}),
   watch: (active:boolean,detailed:boolean,signal?:AbortSignal) => invoke<boolean>('lossless.watch', {active,detailed}, {timeoutMs:3000,signal}),
   ensureRunning: (exe: string, power: LosslessControlPower) => invoke<{ok:boolean;started:boolean;reused:boolean;pid:number;processCreated:string;path:string;reason:string;win32Error:number}>(
@@ -479,6 +482,7 @@ export interface LedFeedbackCapabilities {
   /** 不可用原因（可空），供 UI 直显与支持反馈。 */
   ledReason?: string;
   vibrationReason?: string;
+  vibrationBackend?: string;
   /** 机型库（HC DeviceCapabilities）是否授予灯光能力；仅 ROG 等已实现后端机型可见面板。 */
   familySupportsLighting?: boolean;
   /** YMCC 是否已实现该机型的灯光后端（当前仅 ROG Aura 端口）。 */

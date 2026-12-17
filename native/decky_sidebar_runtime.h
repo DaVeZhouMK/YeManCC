@@ -98,6 +98,55 @@ inline std::wstring officialLoaderSearchPath(const std::wstring& source) {
     return result;
 }
 
+// The shell launch path fails before Loader runs above 32768 UTF-16 units.
+// Keep normal blocks intact. First drop inherited build settings on overflow,
+// then retain only the child runtime environment if that still does not fit.
+inline size_t boundLoaderEnvironment(std::map<std::wstring,std::wstring>& vars,bool* compactPath=nullptr){
+    if(compactPath)*compactPath=false;
+    constexpr size_t limit=32768; // includes the final double NUL
+    size_t units=1;
+    for(const auto& [key,value]:vars)units+=key.size()+value.size()+2;
+    const auto original=units;
+    for(int pass=0;pass<2&&units>limit;++pass){
+        for(auto it=vars.begin();it!=vars.end();){
+            const auto& k=it->first;
+            const bool build=k.starts_with(L"CODEX_")||k.starts_with(L"VSCODE_")||k.starts_with(L"NPM_CONFIG_")||
+                k==L"INCLUDE"||k==L"LIB"||k==L"LIBPATH"||k==L"CL"||k==L"_CL_"||k==L"LINK";
+            const bool runtime=k==L"PATH"||k==L"SYSTEMROOT"||k==L"WINDIR"||k==L"COMSPEC"||k==L"USERPROFILE"||
+                k==L"LOCALAPPDATA"||k==L"APPDATA"||k==L"PROGRAMDATA"||k.starts_with(L"DECKY_")||
+                k==L"PRIVILEGED_PATH"||k==L"UNPRIVILEGED_PATH"||k==L"SERVER_HOST"||k==L"SERVER_PORT"||
+                k==L"LIVE_RELOAD"||k==L"TEMP"||k==L"TMP"||k==L"USERNAME"||k==L"USERDOMAIN"||
+                k==L"PROGRAMFILES"||k==L"PROGRAMFILES(X86)"||k==L"PATHEXT"||k==L"OS"||
+                k==L"COMPUTERNAME"||k==L"HOMEDRIVE"||k==L"HOMEPATH"||k==L"NUMBER_OF_PROCESSORS"||
+                k==L"PROCESSOR_ARCHITECTURE"||k==L"HTTPS_PROXY"||k==L"HTTP_PROXY"||k==L"NO_PROXY"||
+                k==L"SSL_CERT_FILE"||k==L"SSL_CERT_DIR"||k==L"REQUESTS_CA_BUNDLE";
+            if(pass==0?!build:runtime){++it;continue;}
+            units-=it->first.size()+it->second.size()+2;
+            it=vars.erase(it);
+        }
+    }
+    if(units>limit){
+        // A long inherited search list can outlive both filters. Loader and its
+        // working directory are absolute. Keep complete OS paths only, never
+        // a cut-off entry or the empty path (which can resolve to the CWD).
+        auto path=vars.find(L"PATH");
+        if(path!=vars.end()&&path->second.size()>limit/2&&path->second.find(L';')!=std::wstring::npos){
+            wchar_t system[MAX_PATH]{},windows[MAX_PATH]{};
+            const auto a=GetSystemDirectoryW(system,MAX_PATH),b=GetWindowsDirectoryW(windows,MAX_PATH);
+            if(a&&a<MAX_PATH&&b&&b<MAX_PATH){
+                const std::wstring shortened=std::wstring(system)+L";"+windows;
+                const auto reduced=units-path->second.size()+shortened.size();
+                if(reduced<=limit){
+                    path->second=shortened;units=reduced;
+                    if(compactPath)*compactPath=true;
+                }
+            }
+        }
+    }
+    if(units>limit)throw std::runtime_error("loader-environment-too-large");
+    return original;
+}
+
 // Read-only owned Job membership hints. Callers must verify PID/birth/path.
 struct DiagnosticProcessIds {
     static constexpr DWORD capacity = 16;
@@ -435,7 +484,7 @@ class Runtime {
         ++wakeState_->generation;
         if(wake_){CloseHandle(wake_);wake_=nullptr;}
     }
-    static std::vector<wchar_t> environment(const std::wstring& home,const std::wstring& temporary) {
+    static std::vector<wchar_t> environment(const std::wstring& home,const std::wstring& temporary,size_t* original=nullptr,bool* compactPath=nullptr) {
         std::map<std::wstring, std::wstring> vars;
         LPWCH block = GetEnvironmentStringsW();
         if (!block) throw std::runtime_error("environment-unavailable");
@@ -459,6 +508,8 @@ class Runtime {
         vars[L"SERVER_PORT"] = L"1337";
         vars[L"LIVE_RELOAD"] = L"0";
         vars[L"TEMP"] = temporary;vars[L"TMP"] = temporary; // Own extraction scope, not global TEMP.
+        const auto units=boundLoaderEnvironment(vars,compactPath);
+        if(original)*original=units;
         std::vector<wchar_t> result;
         for (const auto& [key, value] : vars) {
             const auto entry = key + L"=" + value;
@@ -1280,11 +1331,14 @@ class Runtime {
             std::wstring command=L"\""+config_.executable+L"\"";
             try{
                 const auto temp=temporary.prepare(config_.home);
+                size_t originalUnits=0;
+                bool compactPath=false;
+                auto env=environment(config_.home,temp,&originalUnits,&compactPath);
 #ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
                 bindingDiagnostic({{"scope","loader-environment"},{"bootstrapStage","loader-temp-prepared"},
-                    {"tempPathUnits",temp.size()},{"tempShortRoot",temporary.usedShortRoot()}},"diagnostic");
+                    {"compactSearchPath",compactPath},{"environmentUnits",env.size()},{"originalEnvironmentUnits",originalUnits},{"tempPathUnits",temp.size()},{"tempShortRoot",temporary.usedShortRoot()}},"diagnostic");
 #endif
-                auto env=environment(config_.home,temp);
+
                 const auto directory=std::filesystem::path(config_.executable).parent_path().wstring();
                 if(!launchAllowed(intent)||!powerCurrent()){retirePower();return;}
                 const auto launch=ymcc::deckylaunch::create(config_.executable,command,env.data(),directory,startup,child);
@@ -1337,7 +1391,10 @@ class Runtime {
                     stage=="loader-temp-short-root-create-failed"||stage=="loader-temp-path-too-long"||stage=="loader-temp-base-failed"||
                     stage=="loader-temp-base-not-ordinary"||stage=="loader-temp-home-not-ordinary"||stage=="loader-temp-run-create-failed"||
                     stage=="loader-temp-random-failed"||stage=="loader-temp-name-collision"||stage=="loader-temp-run-still-owned";
-                closeOwned("environment-failed");publish("failed","environment-failed",stage=="loader-temp-path-too-long"?ERROR_FILENAME_EXCED_RANGE:0,0,false,attempts,tempFailure?stage:"");
+                const bool oversized=stage=="loader-environment-too-large";
+                closeOwned("environment-failed");publish("failed","environment-failed",oversized?ERROR_BUFFER_OVERFLOW:
+                    stage=="loader-temp-path-too-long"?ERROR_FILENAME_EXCED_RANGE:0,0,false,attempts,
+                    (tempFailure||oversized||stage=="environment-unavailable")?stage:"");
             }catch(...){closeOwned("environment-failed");publish("failed","environment-failed");}
         };
 #ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE

@@ -1472,7 +1472,13 @@ static bool inputHostStart() {
                                               GetTickCount64() - prepareStartedTick);
         }
     }
-    const bool neutralized = prepared && inputHostRequestLocked("SUBMIT_NEUTRAL", json::object(), "neutral-accepted", 2000);
+    // Steam may still be opening the newly created Elite on Neptune. Keep
+    // the one original submission and reserve the final second for XInput.
+    const bool deckElite = prepared && inputHostBuildPersonaSnapshot()=="elite" && inputHostNeptuneJournalLocked();
+    const auto prepareAge = GetTickCount64() - prepareStartedTick;
+    const DWORD neutralBudget = deckElite && prepareAge < 12000
+        ? static_cast<DWORD>((std::min)(6000ULL,14000ULL-prepareAge)) : 2000;
+    const bool neutralized = prepared && inputHostRequestLocked("SUBMIT_NEUTRAL", json::object(), "neutral-accepted", neutralBudget);
     if(prepared)inputHostTargetReturnRetryPsWitnessLocked();
     g_inputHostNeutralized = neutralized;
     if (neutralized) g_inputHostLifecycle = "neutralized";
@@ -1495,14 +1501,16 @@ static bool inputHostStart() {
             return false;
         }
         const bool sameIntent = std::strcmp(inputHostPersona(), "elite") == 0;
-        inputHostStopLocked("xbox-startup-xinput-unavailable");
+        const char* failure = deckElite && !neutralized ? "xbox-startup-neutral-unconfirmed" : "xbox-startup-xinput-unavailable";
+        inputHostStopLocked(failure);
         if (sameIntent) g_inputHostFaultHoldsStart.store(true, std::memory_order_release);
         appendNativeLifecycleLog("input-host-xbox-startup", {
             {"phase", "physical-fallback"}, {"automaticRetryStopped", true},
+            {"neutralBudgetMs",neutralBudget},{"neutralized",neutralized},{"reason",failure},
             {"cleanupReleased", !g_hidHideVisibilityJournal.active && g_inputHostProcess == nullptr},
             {"physicalUsability", "see-release-readback-and-device-test"}
         });
-        inputHostSwitchAuditRejected("xbox-startup-xinput-unavailable");
+        inputHostSwitchAuditRejected(failure);
         return false;
     }
     // P0-3（2026-09-13 用户裁决，HC 严格）：删除 SUSPEND/journal/recovery

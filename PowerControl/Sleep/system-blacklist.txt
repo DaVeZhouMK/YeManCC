@@ -30,6 +30,7 @@ Start11Srv.exe
 # 此分类由程序共享的 game_library_blacklist_entries.h 提供；旧版个人文件中的同名规则仍兼容。
 
 # ---- 游戏加速 / 串流 / 远程游戏工具 ----
+steam++.exe
 uu.exe
 uu_ball.exe
 uu_cloudsyn.exe

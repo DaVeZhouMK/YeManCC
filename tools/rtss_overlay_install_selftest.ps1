@@ -36,7 +36,7 @@ $config = Join-Path $rtss 'Profiles\Config'
 Require (-not (Test-Path -LiteralPath $bridge)) 'boot-script fixture begins without deployed bridge'
 Prepare
 Require ((Test-Path -LiteralPath $bridge -PathType Leaf) -and (Hash $bridge) -eq (Hash $source)) 'boot script installs missing bridge from retained program file'
-foreach ($name in @('NieRAutomata.exe','NieRAutomataCompat.exe')) {
+foreach ($name in @('NieRAutomata.exe','NieRAutomataCompat.exe','YeManCC.exe','msedgewebview2.exe')) {
     $profile = Join-Path $rtss ('Profiles\' + $name + '.cfg')
     Require ((Get-Content -LiteralPath $profile -Raw) -match '(?m)^EnableHooking=0\r?$') "boot provisions RTSS-only exclusion for $name"
 }

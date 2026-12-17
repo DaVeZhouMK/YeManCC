@@ -545,11 +545,14 @@ void run(App& app){
     SendMessageW(drag,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(82,74));
     const RECT moved=rectangle(display),movedDrag=rectangle(drag);
     check(moved.left==start.left+42&&moved.top==start.top+34&&EqualRect(&moved,&movedDrag)&&!commits,"drag preview moved both native surfaces without saving");
-    SendMessageW(drag,WM_LBUTTONUP,0,MAKELPARAM(40,40));
+    SendMessageW(drag,WM_LBUTTONUP,0,MAKELPARAM(45,47));
+    const RECT released=rectangle(display),releasedDrag=rectangle(drag);
+    check(released.left==moved.left+5&&released.top==moved.top+7&&EqualRect(&released,&releasedDrag),
+        "last coalesced movement on UP must move both native surfaces");
     check(commits==1&&saved.placed&&saved.revision>prior&&prior==locked.revision&&!GetCapture(),"button-up committed the new position once without capturing mouse");
     saved.locked=true;
     overlay.configure(app.owner,true,saved,commit,current);pump();
-    check(!IsWindow(drag)&&visual()==display&&WindowFromPoint(filledButton(moved))==app.owner,"relocking retires input, keeps the float, and restores hit-through");
+    check(!IsWindow(drag)&&visual()==display&&WindowFromPoint(filledButton(released))==app.owner,"relocking retires input, keeps the float, and restores hit-through");
     quietBetweenUpdates();
 
     const auto beforeDisconnect=posts;
@@ -559,7 +562,7 @@ void run(App& app){
     quietBetweenUpdates();
     overlay.offer(app.owner,frame,admitted);pump();
     const auto restored=rectangle(visual());
-    check(visual()==display&&EqualRect(&restored,&moved),"reconnect must retain the same window and committed placement");
+    check(visual()==display&&EqualRect(&restored,&released),"reconnect must retain the same window and committed placement");
     pad.wButtons=XINPUT_GAMEPAD_X;
     overlay.offer(app.owner,project(true,pad,false,0),admitted);
     ++admitted[2];pump();

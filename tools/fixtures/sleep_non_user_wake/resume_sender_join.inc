@@ -6528,6 +6528,20 @@ static void joinManualWakeJournal506(){
   check(g_sleepPowerDispatch.callback(PBT_APMRESUMESUSPEND,nowTick,[](const auto& receipt){
    fixtureForwardedInteractive=receipt.sequence;return true;
   },nowFile)&&fixtureForwardedInteractive,"pre-dispatch interactive receipt missing");
+  joinDispatchHook=[]{at(nowTick+200);};
+  joinAfterCallHook=[]{
+   const auto sent=g_sgInternalSleepRequest.dispatchFileTime;
+   const auto floor=g_sgInternalSleepRequest.wakeFloor();
+   check(floor>sent&&floor==nowFile,"sender did not publish the wake floor before Windows reentry");
+   const auto spent=g_sgAutomaticSleepBudget.requests();
+   const auto previousResumes=resumeCount;
+   joinKernelXml=timeoutXml(507,1,floor-1,false);
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+   handle507Native(1,floor-1);drainActualWake();
+   check(sgSleepRetryActive()&&g_sgInternalSleepRequest.wakeFloor()==floor&&
+         g_sgAutomaticSleepBudget.requests()==spent&&resumeCount==previousResumes&&requestCount==1,
+         "button one tick before Windows reentry canceled the in-flight request");
+  };
   requestAccepted=true;dispatch();
   const auto sent=g_sgInternalSleepRequest.dispatchFileTime;
   const auto spent=g_sgAutomaticSleepBudget.requests();
@@ -6548,6 +6562,25 @@ static void joinManualWakeJournal506(){
   check(sgSleepRetryActive()&&g_sgInternalSleepRequest.dispatchFileTime==sent&&
         g_sgAutomaticSleepBudget.requests()==spent&&frozen==paused&&resumeCount==returned&&requestCount==1,
         "pre-dispatch button retired accepted retry or refunded its charge");
+  check(nowFile>sent+1000000ULL,"sender delay did not separate marker and Windows call");
+  const auto during=sent+500000ULL;
+  for(const auto type:{PBT_APMRESUMESUSPEND,PBT_APMRESUMEAUTOMATIC,PBT_APMRESUMECRITICAL,PBT_APMQUERYSUSPENDFAILED}){
+   ymcc::sleeppower::Dispatch::Receipt r{};
+   r.type=type;r.sequence=g_sgInternalSleepRequest.notificationSequenceAtDispatch+1;
+   r.callback=true;r.tick=nowTick;r.fileTime100ns=during;
+   check(sgIgnorePowerReturnBeforeCurrentIntent(r),"late preparation broadcast crossed the call boundary");
+   r.fileTime100ns=nowFile;
+   check(!sgIgnorePowerReturnBeforeCurrentIntent(r),"current broadcast blocked by previous preparation");
+  }
+  const auto oldWakeTick=g_sgLastS0WakeTick;
+  handle507Native(7,during);drainActualWake();
+  check(sgSleepRetryActive()&&g_sgInternalSleepRequest.dispatchFileTime==sent&&
+        g_sgLastS0WakeTick==oldWakeTick&&g_sgAutomaticSleepBudget.requests()==spent&&requestCount==1,
+        "automatic exit during preparation reached the next attempt");
+  deliver(sent+1000000ULL);
+  check(sgSleepRetryActive()&&g_sgInternalSleepRequest.dispatchFileTime==sent&&
+        g_sgAutomaticSleepBudget.requests()==spent&&frozen==paused&&resumeCount==returned&&requestCount==1,
+        "button during sender preparation retired accepted retry or refunded its charge");
   at(nowTick+119900);resumeInteractive();drainActualWake();
   check(!fixtureForwardedInteractive&&sgSleepRetryActive()&&g_sgInternalSleepRequest.dispatchFileTime==sent&&
         g_sgAutomaticSleepBudget.requests()==spent&&frozen==paused&&resumeCount==returned&&!timerDue&&requestCount==1,

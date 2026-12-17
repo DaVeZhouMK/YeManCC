@@ -17,7 +17,8 @@ for(let i=2;i<process.argv.length;++i){
 assert(!fs.existsSync(path.join(opts.out,'summary.json')),'Preserve completed evidence; use a new --out.');
 fs.mkdirSync(opts.out,{recursive:true});
 const evidenceRoot=opts.out;
-const out=path.join(evidenceRoot,'runs',new Date().toISOString().replace(/[:.]/g,'-'));fs.mkdirSync(out,{recursive:true});
+const runs=path.join(evidenceRoot,'runs');fs.mkdirSync(runs,{recursive:true});
+const out=fs.mkdtempSync(path.join(runs,new Date().toISOString().replace(/[:.]/g,'-')+'-'));
 const sourceFile=path.join(repo,'native/main.cpp');
 const fixtureFile=path.join(repo,'tools/fixtures/xinput_capture_freshness_r122/fixture.cpp');
 const extractorFile=path.join(repo,'tools/fixtures/owned_return_settlement_r120/source-binding.mjs');
@@ -38,7 +39,7 @@ function pureSharedInputFunction(name,bindings){
 
 function bind(s){
  const text=s.text,bindings=[];
- const readStart=text.indexOf('static void gamepadReadStateUnlocked(bool publishUi) {');assert(readStart>=0);
+ const readStart=text.indexOf('static void gamepadReadStateUnlocked(bool publishUi,');assert(readStart>=0);
  const readEnd=text.indexOf('\nstatic ',readStart+10);assert(readEnd>readStart);
  function fragment(name,start,end){
   const a=text.indexOf(start,readStart),b=text.indexOf(end,a);assert(a>readStart&&b>a&&b<readEnd,'Missing bounded source anchors: '+name);
@@ -51,7 +52,7 @@ function bind(s){
   if(kind!=='enum')return extract(text,kind,name,s.file,bindings);
   // The existing extractor does not accept enum underlying types. Capture the
   // actual single-line declaration including that type, without rewriting it.
-  const matches=[...text.matchAll(new RegExp('^enum class '+name+'\\b[^\\r\\n]*;','gm'))];assert.equal(matches.length,1,name);
+  const matches=[...text.matchAll(new RegExp('^enum class (?=.*[{])'+name+'\\b[^\\r\\n]*;','gm'))];assert.equal(matches.length,1,name);
   const m=matches[0],a=m.index,b=a+m[0].length;
   bindings.push({file:s.file,kind:'exact-enum-declaration',symbol:name,startLine:text.slice(0,a).split('\n').length,endLine:text.slice(0,b).split('\n').length,sha256:sha(m[0]),startUtf8Byte:Buffer.byteLength(text.slice(0,a)),endUtf8ByteExclusive:Buffer.byteLength(text.slice(0,b))});return m[0];
  };
@@ -73,11 +74,12 @@ function bind(s){
   PHYSICAL_READER_SAMPLE:physicalSample,
   TYPES:[definition('enum','PowerLifecycle'),definition('enum','XInputSlotIdentity'),definition('struct','InputCaptureGamepadSnapshot'),...(/^struct MsiCanonicalReadProof\s*\{/m.test(text)?[definition('struct','MsiCanonicalReadProof')]:[])].join('\n'),
   CONSTANTS:['kXInputSlotReprobeBackoffMs','kXInputSlotDiscoveryIntervalMs','kXInputPermissiveAnyConnectedInput','kInputStickCenterDeadzone'].map(constant).join('\n'),
-  METHODS:['ascii_lower','inputCaptureBindStandardInput','currentPowerGeneration','sgVirtualWriterAllowedNow','xinputNonVirtualConnectedMask','xinputPhysicalConnectedMask','xinputSlotIdentityVerdict','xinputSlotsMarkDiscoveryDirty','hidHideUpper','hidHideIsVirtualIdentity','xinputFeedbackIdentityProbe','inputCanonicalizeStickAxis','inputCanonicalizeGamepad','msiControllerNeutralCleanupAllowed','inputHostPhysicalPublicationSourceAdmitted','inputHostFrameSubmissionSample','inputHostFrameSubmissionCurrent',...(/^static void msiDinputApplyCanonicalReadProof/m.test(text)?['msiDinputApplyCanonicalReadProof']:[])].map(name=>definition('function',name)).join('\n\n'),
+  METHODS:['ascii_lower','inputCaptureBindStandardInput','inputCaptureReadBindingOrdinal','currentPowerGeneration','sgVirtualWriterAllowedNow','xinputNonVirtualConnectedMask','xinputPhysicalConnectedMask','xinputSlotIdentityVerdict','xinputSlotsMarkDiscoveryDirty','hidHideUpper','hidHideIsVirtualIdentity','xinputFeedbackIdentityProbe','inputCanonicalizeStickAxis','inputCanonicalizeGamepad','msiControllerNeutralCleanupAllowed','inputHostPhysicalPublicationSourceAdmitted','inputHostFrameSubmissionSample','inputHostFrameSubmissionCurrent',...(/^static void msiDinputApplyCanonicalReadProof/m.test(text)?['msiDinputApplyCanonicalReadProof']:[])].map(name=>definition('function',name)).join('\n\n'),
   READ_PREFIX:fragment('XInput read-start + clear + four-slot GetState loop + discovery bookkeeping','    GpReadScope gpReadCost;','    // L3（需求单）'),
   ADMISSION:fragment('XInput physical source admission','    const DWORD physicalMask = xinputPhysicalConnectedMask();','    // R10-R2 M3'),
   SELECTION:fragment('XInput single-source canonical selection','    bool multipleActive = false;','    // GP-MSIG3E-3（Layer B）'),
-  STAMP:fragment('snapshot assignment + read-start provenance + readContextStable','        g_inputCaptureGamepadSnapshot = {live, pad, g_xinputPrimarySlot, admittedMask, inputSource};','        g_inputCaptureGamepadSnapshot.readContinuityGeneration =')
+  ATTEMPT:fragment('canonical read attempt sequence','    static ULONGLONG nextDiagnosticReadSequence=0;', '    win5MenuDiagnosticObserve('),
+  STAMP:fragment('snapshot assignment + read-start provenance + readContextStable','        g_inputCaptureGamepadSnapshot = {live, pad, g_xinputPrimarySlot, admittedMask, std::string(inputSource)};','        g_inputCaptureGamepadSnapshot.readContinuityGeneration =')
  };
  assert(parts.READ_PREFIX.includes('g_xinputPads.fill(XINPUT_GAMEPAD{});'));
  assert(!parts.READ_PREFIX.includes('msiDinputCanonicalSnapshot'));
@@ -102,9 +104,9 @@ const sourceBinding={
  sourceSHA:source.sha256,sourceFile,sourceRanges:extracted.bindings,
  extractor:{file:extractorFile,sha256:extractor.sha256},fixture:{file:fixtureFile,sha256:fixture.sha256},selftest:{file:scriptFile,sha256:script.sha256},
  dependencies:dependencies.map(({file,sha256})=>({file,sha256})),sourceSubstitutions:[],fullReadStateExtracted:false,
- exactness:'Complete named helper definitions use the existing R120 extractor. Four contiguous ReadState blocks use unique exact anchors; original bytes and statements are inserted unchanged. No handwritten replacement sampling, freshness, lifecycle or ticket algorithm.',
+ exactness:'Complete named helper definitions use the existing R120 extractor. Five contiguous ReadState blocks use unique exact anchors; original bytes and statements are inserted unchanged. No handwritten replacement sampling, freshness, lifecycle or ticket algorithm.',
  exclusions:['MSI canonical/fallback/permit/cache','ReadState physical-drop/reconfirmation and other OEM fallbacks','snapshot mutex/continuity/diagnostic/UI/consumer paths','real Win32 XInput and device-internal freshness','Host transport/device/Steam/services/system sleep and field logs'],
- standins:['Fake GetState returns include deliberately unchanged packet and failure with stale output bytes. No Windows/XInput import is linked.','Fake clock and external lifecycle/power/topology/identity/Host-ready facts. Actual sgVirtualWriterAllowedNow, frame Current/Sample and production header decide/source execute.','Standby policy decision input is stubbed, not the actual machine-family/platform detector.','Log sink inert. Actual identity observe/disconnect runs; feedback scheduler is a throwing guard.','Feedback source-stamping callback is inert; actual SourceToken layout is included, no physical feedback writer is admitted.','Capture/virtual requested and persona-match facts are explicit shim inputs. Physical-reader/ROG-raw ports are explicitly inactive; the actual Sample layout and unchanged stamp assignments execute. No physical-reader runtime is tested.','Public reader has controlled Native phase/generation/flags; exact pure input-use capture/admission executes, not Scope/events/registry or the real publisher.','Single thread, no production lock. Static read-sequence storage in shim; actual assignment and stable predicate unchanged.','tickCostEnabled=false throughout; backend spans cannot record elapsed time. No benchmark.'],
+ standins:['Non-XInput lanes are disabled. Win5 diagnostics, desktop mouse, external priority and Deck use inert ports.','Fake GetState returns include deliberately unchanged packet and failure with stale output bytes. No Windows/XInput import is linked.','Fake clock and external lifecycle/power/topology/identity/Host-ready facts. Actual sgVirtualWriterAllowedNow, frame Current/Sample and production header decide/source execute.','Standby policy decision input is stubbed, not the actual machine-family/platform detector.','Log sink inert. Actual identity observe/disconnect runs; feedback scheduler is a throwing guard.','Feedback source-stamping callback is inert; actual SourceToken layout is included, no physical feedback writer is admitted.','Capture/virtual requested and persona-match facts are explicit shim inputs. Physical-reader/ROG-raw ports are explicitly inactive; the actual Sample layout and unchanged stamp assignments execute. No physical-reader runtime is tested.','Public reader has controlled Native phase/generation/flags; exact pure input-use capture/admission executes, not Scope/events/registry or the real publisher.','Single thread, no production lock. Static read-sequence storage in shim; actual assignment and stable predicate unchanged.','tickCostEnabled=false throughout; backend spans cannot record elapsed time. No benchmark.'],
  driftPolicy:'Compare named slices and dependencies at end; unrelated main.cpp full-file drift is recorded without claiming whole-file acceptance.'
 };
 json('source-binding.json',sourceBinding);
@@ -120,10 +122,19 @@ function command(label,exe,args,expected){
  assert(!r.error&&r.status===expected,label+' failed; see '+out);return r.stdout;
 }
 if(opts.prepareOnly){json('prepared-only.json',{passed:false,status:'PREPARED_ONLY',sourceBinding,generated:path.join(out,'fixture.generated.cpp')});console.log(JSON.stringify({passed:false,status:'PREPARED_ONLY',out}));process.exit(0);}
-command('build','cmd.exe',['/d','/c',batch],0);
-const dependencyGraph=JSON.parse(fs.readFileSync(path.join(out,'compile-dependencies.json'),'utf8').replace(/^\uFEFF/,''));json('actual-compile-inputs.json',[dependencyGraph.Data.Source,...dependencyGraph.Data.Includes].map(file=>{const bytes=fs.readFileSync(file);return {file,bytes:bytes.length,sha256:sha(bytes)};}));
-const results=JSON.parse(command('execute',path.join(out,'fixture.exe'),[],0));
-assert.equal(results.caseCount,24);assert.equal(results.failedCases,0);assert(results.checks>=85);
+let results;
+try {
+ command('build','cmd.exe',['/d','/c',batch],0);
+ const dependencyGraph=JSON.parse(fs.readFileSync(path.join(out,'compile-dependencies.json'),'utf8').replace(/^\uFEFF/,''));json('actual-compile-inputs.json',[dependencyGraph.Data.Source,...dependencyGraph.Data.Includes].map(file=>{const bytes=fs.readFileSync(file);return {file,bytes:bytes.length,sha256:sha(bytes)};}));
+ results=JSON.parse(command('execute',path.join(out,'fixture.exe'),[],0));
+} finally {
+ // Only the two private build outputs of this invocation. Preserve failed logs.
+ for(const leaf of ['fixture.obj','fixture.exe']){
+  const file=path.join(out,leaf);
+  if(fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()) fs.unlinkSync(file);
+ }
+}
+assert.equal(results.caseCount,28);assert.equal(results.failedCases,0);assert(results.checks>=130);
 json('results.json',results);
 const end=load(sourceFile),atEnd=bind(end);
 const changed=extracted.bindings.filter(b=>!atEnd.bindings.some(v=>v.symbol===b.symbol&&v.sha256===b.sha256));

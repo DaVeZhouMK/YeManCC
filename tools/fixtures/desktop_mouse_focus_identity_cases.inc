@@ -147,7 +147,8 @@ static std::atomic<const decltype(mouseAutoRules)*> g_mouseAutoRules{&mouseAutoR
 static std::atomic<std::uint64_t> g_desktopMouseSummonUntil{0};
 static int simulatedLeaseState=1;
 static bool mouseModeSteamDeckBlocked(){return false;}
-static bool desktopMousePhysicalDeck(){return false;}
+static bool physicalDeckSteamMouse(){return false;}
+static bool desktopMouseDeckUnsupported(bool=true){return false;}
 static std::uint64_t desktopMouseDeckPower(const SharedPowerV1& power){return power.generation;}
 static bool desktopMouseYmccPresentation(){return false;}
 static bool desktopMouseYmccForeground(){return false;}

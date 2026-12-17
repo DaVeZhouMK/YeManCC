@@ -132,7 +132,7 @@ inline bool logPulseImmediately(bool touch,bool ok) noexcept {return !touch||!ok
 // not individually serialized/flushed to disk. One summary at a contact end.
 enum class FailureAttempt { Unknown,NotAttempted,Attempted };
 struct Summary {
-    std::uint64_t sent=0,dropped=0,failed=0,xinput=0,msi=0,minimal=0,medium=0,strong=0;
+    std::uint64_t sent=0,dropped=0,failed=0,xinput=0,msi=0,neptune=0,minimal=0,medium=0,strong=0;
     std::uint64_t outputBaselineAttempts=0,outputBaselineAccepted=0;
     std::uint64_t attemptedFailures=0,notAttemptedFailures=0,unknownAttemptFailures=0;
     std::array<std::uint64_t,static_cast<std::size_t>(Reason::Count)> reasons{};
@@ -150,11 +150,11 @@ struct Summary {
     void record(const Receipt& r)noexcept {
         outputBaselineAttempts+=r.outputBaselineAttempted;outputBaselineAccepted+=r.outputBaselineAccepted;
         if(!r.ok){failure(r.reason,false,r.attempted?FailureAttempt::Attempted:FailureAttempt::NotAttempted);const auto index=static_cast<std::size_t>(r.reason);if(index<errors.size())errors[index]=r.error;return;}
-        record(true,r.backend==Backend::Msi,r.strength);
+        record(true,r.backend==Backend::Msi,r.strength,r.backend==Backend::Neptune);
     }
     bool empty()const noexcept{return !(sent||dropped||failed);}
-    void record(bool ok,bool msiBackend,int strength=kStrengthPercent) noexcept {
-        if(!ok){++failed;++unknownAttemptFailures;return;}++sent;if(msiBackend)++msi;else ++xinput;
+    void record(bool ok,bool msiBackend,int strength=kStrengthPercent,bool deckBackend=false) noexcept {
+        if(!ok){++failed;++unknownAttemptFailures;return;}++sent;if(deckBackend)++neptune;else if(msiBackend)++msi;else ++xinput;
         if(strength==kStrengthPercent)++minimal;
         else if(strength==kMediumStrengthPercent)++medium;
         else if(strength==kStrongStrengthPercent)++strong;

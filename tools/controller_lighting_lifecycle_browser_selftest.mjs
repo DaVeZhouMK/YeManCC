@@ -6,9 +6,10 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 const repo=process.cwd(),args=process.argv.slice(2),outputArg=args.shift(),requestedColorCaseIds=[];
 assert(typeof outputArg==='string'&&outputArg.trim()&&!outputArg.startsWith('--'),'A fresh evidence directory is required');
-let componentSource,ownershipOnly=false;
+let componentSource,ownershipOnly=false,busyOnly=false;
 for(let i=0;i<args.length;i++){
  const option=args[i];
+ if(option==='--busy-only'){assert(!busyOnly);busyOnly=true;continue;}
  if(option==='--ownership-only'){assert(!ownershipOnly,'Repeated ownership selection');ownershipOnly=true;continue;}
  assert(option==='--component-source'||option==='--color-case','Unsupported argument: '+option);
  const value=args[++i];
@@ -16,6 +17,7 @@ for(let i=0;i<args.length;i++){
  if(option==='--component-source'){assert(componentSource===undefined,'Duplicate --component-source');componentSource=value;}
  else{assert(!requestedColorCaseIds.includes(value),'Duplicate --color-case: '+value);requestedColorCaseIds.push(value);}
 }
+assert(!busyOnly||(!ownershipOnly&&!requestedColorCaseIds.length));
 assert(!ownershipOnly||requestedColorCaseIds.length===0,'Ownership and color selections are mutually exclusive');
 // Expand the original admitted catalog row/effect/height cases before any output or browser execution.
 const catalogPath=path.join(repo,'capabilities/hc-device-catalog.json'),catalogBefore=fs.readFileSync(catalogPath);
@@ -46,7 +48,8 @@ replace('return structuredClone(window.f.settings)};export async function saveSe
  'const result=structuredClone(window.f.settings);if(window.__deferSettings)await new Promise(resolve=>window.__pendingSettings.push(resolve));scope.check();return result};export async function saveSettingsSection');
 
 const apiPath=path.join(repo,'src/bridge/api.ts'),apiBefore=fs.readFileSync(apiPath);
-const ipcMemory=String.raw`export function on(){return ()=>{}}
+const ipcMemory=String.raw`export function emitNativeEvent(){}
+export function on(){return ()=>{}}
 export async function invoke(cmd,args={},options={}){
  (window.__ipcLedger??=[]).push({cmd,args:structuredClone(args),options:structuredClone(options)});
  if(cmd==='gamepad.feedbackCapabilities'){
@@ -54,7 +57,7 @@ export async function invoke(cmd,args={},options={}){
   if(window.__deferCaps)return await new Promise(resolve=>window.__pendingCaps.push(()=>resolve(result)));
   return result;
  }
- if(cmd==='gamepad.setLed'){window.f.applies.push(structuredClone(args));(window.__ownershipLedger??=[]).push({op:'apply',args:structuredClone(args)});return args.ownership==='oem'?(window.__ownershipReply??{ok:true,ownershipRequestCompleted:true,physicalEffectVerified:false}):{ok:true}}
+ if(cmd==='gamepad.setLed'){window.f.applies.push(structuredClone(args));(window.__ownershipLedger??=[]).push({op:'apply',args:structuredClone(args)});if(window.__holdLed)await new Promise(resolve=>window.__releaseLed=resolve);if(window.__failedLed)return {ok:false,reason:'write-failed'};if(window.__busyLed>0){window.__busyLed--;return {ok:false,reason:'owner-lease-busy'}}return args.ownership==='oem'?(window.__ownershipReply??{ok:true,ownershipRequestCompleted:true,physicalEffectVerified:false}):{ok:true}}
  if(cmd==='gamepad.vibrate'){(window.__vibrations??=[]).push(args.strength);return {ok:true}}
  if(cmd==='clipboard.writeText')return {};
  throw Error('Unexpected actual API command: '+cmd);
@@ -68,13 +71,13 @@ replace("async function saveSettingsSection(section,value){window.f.saved.push",
 replace('app=createApp({setup()',`if(window.__ownershipSetup){Object.assign(window.f.caps,window.__ownershipSetup.caps);Object.assign(window.f.settings.gamepad.feedback.lighting,window.__ownershipSetup.light)}app=createApp({setup()`);
 
 // Reuse the production navigation slice and its real geometry/focus helpers.
-const navigationInputs=['src/gamepad/engine.ts','src/gamepad/focus.ts','src/gamepad/spatial.ts','src/gamepad/performanceNavigation.ts'];
+const navigationInputs=['src/gamepad/engine.ts','src/gamepad/focus.ts','src/gamepad/spatial.ts','src/gamepad/performanceNavigation.ts','src/gamepad/controlScope.ts','src/bridge/keyFeedback.ts'];
 const navigationBefore=Object.fromEntries(navigationInputs.map(p=>[p,hash(fs.readFileSync(path.join(repo,p)))]));
 const engine=fs.readFileSync(path.join(repo,navigationInputs[0]),'utf8');
 const focusStart=engine.indexOf('function focusables('),focusEnd=engine.indexOf('function isRangeInput(',focusStart);
 assert(focusStart>=0&&focusEnd>focusStart,'Production focus slice boundary');
 const engineFunction=signature=>{const start=engine.indexOf(signature),end=engine.indexOf('\n}',start);assert(start>=0&&end>start);return engine.slice(start,end+2)};
-const navModule=`import{focusGamepadElement,setGamepadFocused,recoverGamepadFocus}from ${JSON.stringify(path.join(repo,'src/gamepad/focus.ts'))};import{spatialNavigationTarget,createSpatialMeasurements,type SpatialMeasurements}from ${JSON.stringify(path.join(repo,'src/gamepad/spatial.ts'))};import{performancePanelTarget}from ${JSON.stringify(path.join(repo,'src/gamepad/performanceNavigation.ts'))};const FOCUSABLE='button:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), input:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), select:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), [tabindex]:not([tabindex="-1"]):not([data-gp-ignore])';let sliderEditMode=false;export const isMouseModeSuppressed=()=>false;${engineFunction('function offerPageCommand(')}\n${engineFunction('function activeFanNodeEditor(')}\n${engine.slice(focusStart,focusEnd)}\nexport{moveFocus as testMoveFocus,focusables as testFocusables,focusGamepadElement as testFocus};`;
+const navModule=`import{GAMEPAD_DROPDOWN_MENU,gamepadTargetInCurrentLayer,isGamepadFocusCandidate,openGamepadDropdown,topGamepadModal}from ${JSON.stringify(path.join(repo,'src/gamepad/controlScope.ts'))};import{feedbackOnGamepadFocusMove}from ${JSON.stringify(path.join(repo,'src/bridge/keyFeedback.ts'))};import{focusGamepadElement,setGamepadFocused,recoverGamepadFocus}from ${JSON.stringify(path.join(repo,'src/gamepad/focus.ts'))};import{spatialNavigationTarget,createSpatialMeasurements,type SpatialMeasurements}from ${JSON.stringify(path.join(repo,'src/gamepad/spatial.ts'))};import{performancePanelTarget}from ${JSON.stringify(path.join(repo,'src/gamepad/performanceNavigation.ts'))};const FOCUSABLE='button:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), input:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), select:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), [tabindex]:not([tabindex="-1"]):not([data-gp-ignore])';let sliderEditMode=false;export const isMouseModeSuppressed=()=>false;${engineFunction('function keepFanNodeEditorIn(')}\n${engineFunction('function offerPageCommand(')}\n${engine.slice(focusStart,focusEnd)}\nexport{moveFocus as testMoveFocus,focusables as testFocusables,focusGamepadElement as testFocus};`;
 replace('const bundle=await build(',`mocks['@/gamepad/focus']=${JSON.stringify('export * from '+JSON.stringify(path.join(repo,'src/gamepad/focus.ts'))+';')};mocks['@/gamepad/engine']=${JSON.stringify(navModule)};\nconst bundle=await build(`);
 replace("import{createApp,h,KeepAlive,ref}from'vue';import Card", "import{createApp,h,KeepAlive,ref}from'vue';import*as Nav from'@/gamepad/engine';window.__lightingNavigation=Nav;import Card");
 // Reuse the catalog rows resolved above; no separate case registration.
@@ -144,18 +147,50 @@ const colorTests=String.raw`
  }finally{if(directedColorCases)saveColorControls(true);}
  await page.evaluate(()=>{window.__lightingRow=undefined;window.unmount()});
 `;
-const defaultTests=' const directedColorCases='+JSON.stringify(directedColorCases)+';\n const requestedColorCaseIds='+JSON.stringify(requestedColorCaseIds)+';\n const expectedColorCaseIds='+JSON.stringify(expectedColorCaseIds)+';\n'+colorTests.replace('LIGHTING_ROWS',JSON.stringify(lightingRows.map(({name,deviceClass,brightness,secondColor,declaredEffects,presetDeclared,presetAvailable,presets,fixedSpeed,presetSecondColor})=>({name,deviceClass,brightness,secondColor,declaredEffects,presetDeclared,presetAvailable,presets,fixedSpeed,presetSecondColor}))))+(directedColorCases?'':String.raw`
+const defaultTests=' const directedColorCases='+JSON.stringify(directedColorCases)+';\n const requestedColorCaseIds='+JSON.stringify(requestedColorCaseIds)+';\n const expectedColorCaseIds='+JSON.stringify(expectedColorCaseIds)+';\n'+(busyOnly?'':colorTests.replace('LIGHTING_ROWS',JSON.stringify(lightingRows.map(({name,deviceClass,brightness,secondColor,declaredEffects,presetDeclared,presetAvailable,presets,fixedSpeed,presetSecondColor})=>({name,deviceClass,brightness,secondColor,declaredEffects,presetDeclared,presetAvailable,presets,fixedSpeed,presetSecondColor})))))+(directedColorCases?'':String.raw`
  const lifecycle=[];
  const record=(id,height,actual,expected)=>lifecycle.push({id:id+'-'+height,viewport:{width:1280,height},actual,expected,status:JSON.stringify(actual)===JSON.stringify(expected)?'PASS':'FAIL',hardwareIo:false});
  async function resetCase(options={}){
   await page.evaluate(options=>{
    window.unmount();window.__useKeepAlive=!!options.keepAlive;
    window.__deferCaps=!!options.deferCaps;window.__deferSettings=!!options.deferSettings;
-   window.__pendingCaps=[];window.__pendingSettings=[];window.mount('mini');
+   window.__pendingCaps=[];window.__pendingSettings=[];window.mount(options.busy?'x2mini':'mini');
   },options);
  }
  for(const height of [720,800]){
   await page.setViewportSize({width:1280,height});
+  await page.evaluate(()=>{window.__holdLed=true;window.__releaseLed=null});
+  await resetCase({busy:true});
+  await page.waitForFunction(()=>!!window.__releaseLed);
+  for(const name of ['呼吸','常亮']){
+   await page.locator('.effect-field button').first().click();
+   await page.getByRole('option',{name,exact:true}).click();
+   await page.waitForTimeout(400);
+  }
+  assert.equal(await page.evaluate(()=>window.f.applies.length),1,'Only one helper may run');
+  await page.evaluate(()=>{window.__holdLed=false;window.__releaseLed()});
+  await page.waitForFunction(()=>window.f.applies.length===2);
+  record('busy-latest-only',height,await page.evaluate(()=>window.f.applies[1].mode),'solid');
+  await page.evaluate(()=>window.__busyLed=2);
+  await resetCase({busy:true});
+  await page.waitForFunction(()=>window.f.applies.length===3);
+  record('busy-retry',height,await page.evaluate(()=>new Set(window.f.applies.map(a=>JSON.stringify(a))).size),1);
+  await page.evaluate(()=>window.__busyLed=1);
+  await resetCase({busy:true});
+  await page.waitForFunction(()=>window.f.applies.length===1);
+  await page.evaluate(()=>window.unmount());
+  await page.waitForTimeout(400);
+  record('busy-unmount',height,await page.evaluate(()=>window.f.applies.length),1);
+  await page.evaluate(()=>window.__busyLed=20);
+  await resetCase({busy:true});
+  await page.getByText(/灯光应用失败.*owner-lease-busy/).waitFor({timeout:6000});
+  record('busy-limit',height,await page.evaluate(()=>window.f.applies.length),5);
+  await page.evaluate(()=>{window.__busyLed=0;window.__failedLed=true});
+  await resetCase({busy:true});
+  await page.getByText(/灯光应用失败.*write-failed/).waitFor();
+  record('no-uncertain-retry',height,await page.evaluate(()=>window.f.applies.length),1);
+  await page.evaluate(()=>window.__failedLed=false);
+  if(busyOnly)continue;
   for(const keepAlive of [false,true]){
    await resetCase({keepAlive});
    await page.waitForFunction(()=>window.f.applies.length===1);
@@ -220,12 +255,14 @@ const defaultTests=' const directedColorCases='+JSON.stringify(directedColorCase
   record('active-settings-still-consumed',height,await page.evaluate(()=>({brightness:window.f.applies[1].brightness,stored:window.f.settings.gamepad.feedback.lighting.brightness})),{brightness:83,stored:83});
  }
  await page.evaluate(()=>window.unmount());
+ if(!busyOnly){
  const ledger=await page.evaluate(()=>window.__ipcLedger);
  for(const [cmd,timeout] of [['gamepad.feedbackCapabilities',2000],['gamepad.setLed',35000],['gamepad.vibrate',3000]]){
   const rows=ledger.filter(row=>row.cmd===cmd);
   assert(rows.length>0&&rows.every(row=>row.options.timeoutMs===timeout),'Actual API command and timeout contract: '+cmd);
  }
  fs.writeFileSync(path.join(out,'ipc-ledger.json'),JSON.stringify({actualProductionApi:true,calls:ledger,nativeIo:false},null,2));
+ }
  fs.writeFileSync(path.join(out,'lifecycle-cases.json'),JSON.stringify({status:lifecycle.every(c=>c.status==='PASS')?'PASS':'FAIL',caseCount:lifecycle.length,failedCount:lifecycle.filter(c=>c.status==='FAIL').length,cases:lifecycle,hardwareIo:false,consumer:'actual Vue component lifecycle -> settings/debounce -> gamepadFeedback.setLed memory boundary'},null,2));
  assert.equal(lifecycle.filter(c=>c.status==='FAIL').length,0,'leaving lighting controls must revoke queued and pending initialization writes');
 `);
@@ -304,14 +341,14 @@ const ownershipTests=String.raw`
  assert.deepEqual(ownershipCases,[720,800].flatMap(height=>[...ownershipRows.map(r=>r.deviceId+'-'+height),'unsupported-'+height,'other-family-'+height]));
  await page.evaluate(()=>{window.__ownershipSetup=undefined;window.unmount()});
 ` .replace('OWNERSHIP_ROWS',JSON.stringify(ownershipRows));
-const tests=ownershipOnly?ownershipTests:defaultTests;
+const tests=ownershipOnly?ownershipTests:'const busyOnly='+JSON.stringify(busyOnly)+';\n'+defaultTests;
 
-if(directedColorCases||ownershipOnly){
+if(directedColorCases||ownershipOnly||busyOnly){
  replace(";window.mount('onex');",';');
  const start=script.indexOf(" await page.locator('.preset-field').waitFor();"),end=script.indexOf(' assert.deepEqual(errors,[]);',start);
  assert(start>=0&&end>start,'Baseline operation scenario boundary changed');
  script=script.slice(0,start)+script.slice(end);
- replace('JSON.stringify({ok:true,cases,errors,browserPort:','JSON.stringify({ok:true,cases,errors,colorCaseSelection:{requestedCaseIds:requestedColorCaseIds,expectedCaseIds:expectedColorCaseIds,actualCaseIds:actualColorCaseIds},browserPort:');
+ if(!busyOnly)replace('JSON.stringify({ok:true,cases,errors,browserPort:','JSON.stringify({ok:true,cases,errors,colorCaseSelection:{requestedCaseIds:requestedColorCaseIds,expectedCaseIds:expectedColorCaseIds,actualCaseIds:actualColorCaseIds},browserPort:');
  replace(",null,2));console.log('LIGHTING_OPERATIONS_BROWSER_OK",",null,2),{flag:'wx'});console.log('LIGHTING_OPERATIONS_BROWSER_OK");
 }
 replace(' assert.deepEqual(errors,[]);',tests+' assert.deepEqual(errors,[]);');
@@ -322,6 +359,6 @@ const child=spawnSync(process.execPath,[probe,out],{cwd:repo,encoding:'utf8',tim
 fs.writeFileSync(path.join(out,'stdout.log'),child.stdout??'',{flag:'wx'});fs.writeFileSync(path.join(out,'stderr.log'),child.stderr??'',{flag:'wx'});
 const colorReceiptPath=path.join(out,'catalog-color-controls.json'),colorCaseSelection=fs.existsSync(colorReceiptPath)?JSON.parse(fs.readFileSync(colorReceiptPath,'utf8')).selection:null;
 const stable=sourceClosure.every(p=>hash(fs.readFileSync(path.join(repo,p)))===sourceHashes[p])&&hash(fs.readFileSync(component))===hash(sourceBefore)&&hash(fs.readFileSync(apiPath))===hash(apiBefore)&&hash(fs.readFileSync(catalogPath))===hash(catalogBefore)&&navigationInputs.every(p=>hash(fs.readFileSync(path.join(repo,p)))===navigationBefore[p]);
-fs.writeFileSync(path.join(out,'summary.json'),JSON.stringify({allPassed:child.status===0&&stable,ownershipOnly,fullUiAccepted:false,sourceHashes,exit:child.status,signal:child.signal,error:child.error?.message,source:component,sourceSha256:hash(sourceBefore),apiSource:apiPath,apiSourceSha256:hash(apiBefore),sourceStable:stable,colorCaseSelection,fixtureBaselineSha256:hash(fs.readFileSync(path.join(repo,'tools/controller_lighting_operations_browser_selftest.mjs'))),hardwareIo:false,installedApplicationStarted:false,scope:'Real Vue/controls and production API wrappers at 1280x720 and 1280x800; only IPC/settings are in memory; no native/physical device acceptance'},null,2),{flag:'wx'});
+fs.writeFileSync(path.join(out,'summary.json'),JSON.stringify({allPassed:child.status===0&&stable,ownershipOnly,busyOnly,fullUiAccepted:false,sourceHashes,exit:child.status,signal:child.signal,error:child.error?.message,source:component,sourceSha256:hash(sourceBefore),apiSource:apiPath,apiSourceSha256:hash(apiBefore),sourceStable:stable,colorCaseSelection,fixtureBaselineSha256:hash(fs.readFileSync(path.join(repo,'tools/controller_lighting_operations_browser_selftest.mjs'))),hardwareIo:false,installedApplicationStarted:false,scope:'Real Vue/controls and production API wrappers at 1280x720 and 1280x800; only IPC/settings are in memory; no native/physical device acceptance'},null,2),{flag:'wx'});
 console.log('LIGHTING_LIFECYCLE',child.status===0&&stable?'PASS':'FAIL','evidence='+out);
 if(child.status!==0||!stable)process.exitCode=1;

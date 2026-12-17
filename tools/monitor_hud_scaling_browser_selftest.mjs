@@ -10,12 +10,14 @@ const requested=process.env.YMCC_SCALING_TEST_OUT;
 if(requested)resolveHwinfoOutput(requested);
 assert.equal(path.relative('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC',process.cwd()),'','Run from the sole mainline');
 const verifyBundle=process.argv[2]==='--verify-bundle';
+const localEdge=process.argv[2]==='--local-edge';
+if(localEdge)assert(process.argv.length===3&&!requested&&!process.env.YMCC_UI_BROWSER_EXE&&!process.env.YMCC_HUD_INSTALLED_STAGE&&!process.env.YMCC_MONITOR_SCALING_BASELINE,'Local Edge is for current mainline scratch replay only');
 if(verifyBundle)assert(process.argv.length===3&&!requested&&!process.env.YMCC_HUD_INSTALLED_STAGE&&!process.env.YMCC_MONITOR_SCALING_BASELINE,'Bundle verification requires current mainline without output or replay');
 const requireDriver=createRequire(process.env.YMCC_UI_BROWSER_MODULE_DIR
   ? path.join(process.env.YMCC_UI_BROWSER_MODULE_DIR,'_scaling.cjs') : import.meta.url);
 const driver=verifyBundle?null:hudPackageFile(requireDriver.resolve('playwright'));
-if(!verifyBundle)assert(process.env.YMCC_UI_BROWSER_EXE,'Set YMCC_UI_BROWSER_EXE to the workspace browser');
-const executablePath=verifyBundle?null:resolveHwinfoInput(process.env.YMCC_UI_BROWSER_EXE);
+if(!verifyBundle&&!localEdge)assert(process.env.YMCC_UI_BROWSER_EXE,'Set YMCC_UI_BROWSER_EXE to the workspace browser');
+const executablePath=verifyBundle||localEdge?null:resolveHwinfoInput(process.env.YMCC_UI_BROWSER_EXE);
 if(verifyBundle)await run();
 else if(requested)await withHwinfoFixtureOutput(requested,'hud-scale',run);
 else await withBrowserFixtureOutput(null,run);
@@ -35,7 +37,7 @@ const baselinePlugin={name:'scaling-before-source-replay',setup(b){if(!baselineR
   if(!priorRelative.startsWith('..')){for(const file of [full,full+'.ts',full+'.vue'])if(fs.existsSync(file))return {path:file};const current=path.join(root,priorRelative);for(const file of [current,current+'.ts',current+'.vue'])if(fs.existsSync(file))return {path:file};}
  });
 }};
-const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:`${installedStage?'':"import './src/monitorHudOutputEntry.ts';"}import {makeHudFixture,normalizeMonitorOutput,HUD_METRICS,hudDataPresetFields} from './src/bridge/monitorHudModel.ts';let seq=0,prefs=normalizeMonitorOutput();let data={...makeHudFixture(),source:'ymcc-uniform'};window.__scaleSet=(layout,scale,all=false,preset='standard',crosshair='none',fpsSource='hwinfo-presented',sample)=>{window.__crosshairOn=crosshair!=='none';prefs=normalizeMonitorOutput({ymcc:{layout,scale,crosshair,fields:hudDataPresetFields(preset)}});if(all)for(const m of HUD_METRICS)prefs.ymcc.fields[m.id]=true;const at=Date.now();data={...data,values:{...data.values,...sample},fpsSource,fpsObservedAt:at,fpsTarget:'explicit-scaling-fixture-target',freshUntil:Object.fromEntries(['hardware','fps','fps1','cores','batteryStatus','batteryPower','batteryTime','fpsLimit','fan','fileSystem','gpu','frametime'].map(f=>[f,at+5000]))};window.__emit({type:'desktop-hud',protocol:1,hudId:1,nonce:'scaling-native-fixture-20261011',seq:(window.__nativeFrameSeq=++seq),expiresAt:Date.now()+6000,show:true,preferences:prefs,data});};window.__samples=()=>{for(let i=0;i<20;i++)window.__emit({type:'desktop-hud',protocol:1,hudId:1,nonce:'scaling-native-fixture-20261011',seq:(window.__nativeFrameSeq=++seq),expiresAt:Date.now()+6000,show:true,preferences:prefs,data:{...data,coreUsage:data.coreUsage.map(v=>v==null?null:(v+i)%101)}});};window.__normalizedScale=scale=>normalizeMonitorOutput({ymcc:{scale}}).ymcc.scale;`},outfile:path.join(out??root,'scaling-bundle.js'),bundle:true,write:false,metafile:verifyBundle,platform:'browser',format:'iife',nodePaths:[path.join(root,'node_modules')],plugins:[{name:'display-only-ipc-fixture',setup(b){b.onResolve({filter:/(^|\/)ipc(\.ts)?$/},()=>({path:'ipc-fixture',namespace:'fixture'}));b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:`export const isNativeRuntime=true;export function on(command,fn){if(command==='desktopHud.viewport'){window.__viewport=fn;return ()=>{window.__viewport=()=>{}}}if(['desktopHud.interaction','desktopHud.radialHold','desktopHud.radialTransition'].includes(command))return ()=>{};if(command!=='desktopHud.frame')throw Error('unexpected event '+command);window.__emit=fn;return ()=>{window.__emit=()=>{}}}export async function invoke(command,args){return window.__nativeInvoke(command,args)}`,loader:'ts'}));}},baselinePlugin,monitorHudVuePlugin(root)]});
+const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:`${installedStage?'':"import './src/monitorHudOutputEntry.ts';"}import {makeHudFixture,normalizeMonitorOutput,HUD_METRICS,hudDataPresetFields} from './src/bridge/monitorHudModel.ts';let seq=0,prefs=normalizeMonitorOutput();let data={...makeHudFixture(),source:'ymcc-uniform'};window.__scaleSet=(layout,scale,all=false,preset='standard',crosshair='none',fpsSource='hwinfo-presented',sample,appearance={})=>{window.__crosshairOn=crosshair!=='none';prefs=normalizeMonitorOutput({ymcc:{layout,scale,crosshair,fields:hudDataPresetFields(preset),...appearance}});if(all)for(const m of HUD_METRICS)prefs.ymcc.fields[m.id]=true;const at=Date.now();data={...data,values:{...data.values,...sample},fpsSource,fpsObservedAt:at,fpsTarget:'explicit-scaling-fixture-target',freshUntil:Object.fromEntries(['hardware','fps','fps1','cores','batteryStatus','batteryPower','batteryTime','fpsLimit','fan','fileSystem','gpu','frametime'].map(f=>[f,at+5000]))};window.__emit({type:'desktop-hud',protocol:1,hudId:1,nonce:'scaling-native-fixture-20261011',seq:(window.__nativeFrameSeq=++seq),expiresAt:Date.now()+6000,show:true,preferences:prefs,data});};window.__samples=()=>{for(let i=0;i<20;i++)window.__emit({type:'desktop-hud',protocol:1,hudId:1,nonce:'scaling-native-fixture-20261011',seq:(window.__nativeFrameSeq=++seq),expiresAt:Date.now()+6000,show:true,preferences:prefs,data:{...data,coreUsage:data.coreUsage.map(v=>v==null?null:(v+i)%101)}});};window.__normalizedScale=scale=>normalizeMonitorOutput({ymcc:{scale}}).ymcc.scale;`},outfile:path.join(out??root,'scaling-bundle.js'),bundle:true,write:false,metafile:verifyBundle,platform:'browser',format:'iife',nodePaths:[path.join(root,'node_modules')],plugins:[{name:'display-only-ipc-fixture',setup(b){b.onResolve({filter:/(^|\/)ipc(\.ts)?$/},()=>({path:'ipc-fixture',namespace:'fixture'}));b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:`export const isNativeRuntime=true;export function on(command,fn){if(command==='desktopHud.viewport'){window.__viewport=fn;return ()=>{window.__viewport=()=>{}}}if(command==='desktopHud.interaction'){window.__interaction=fn;return ()=>{}}if(['desktopHud.radialHold','desktopHud.radialTransition'].includes(command))return ()=>{};if(command!=='desktopHud.frame')throw Error('unexpected event '+command);window.__emit=fn;return ()=>{window.__emit=()=>{}}}export async function invoke(command,args){return window.__nativeInvoke(command,args)}`,loader:'ts'}));}},baselinePlugin,monitorHudVuePlugin(root)]});
 const css=bundle.outputFiles.filter(f=>f.path.endsWith('.css')).map(f=>f.text).join('\n')||fs.readFileSync('src/styles/monitorHudOutput.css','utf8');const html=`<!doctype html><meta charset="utf-8"><title>TEST ONLY — native resize/scale loop fixture</title><style>${css}</style><div id="hud"></div><script>${bundle.outputFiles.find(f=>!f.path.endsWith('.css')).text.replaceAll('</script','<\\/script')}</script>`;
 if(verifyBundle){
  const linked=new Set(Object.values(bundle.metafile.outputs).flatMap(output=>
@@ -69,6 +71,101 @@ try{
   await page.goto('http://127.0.0.1:'+server.address().port+'/?hudId=1&nonce=scaling-native-fixture-20261011');await page.waitForFunction(()=>window.__scaleSet && document.querySelector('#hud').style.width);
   await page.evaluate(()=>window.__scaleSet('corner',1));await wait(40);await resizeQueue;await page.evaluate(()=>{window.__scaleJump(3001);window.__scaleSet('corner',1);});await wait(80);await resizeQueue;assert.equal(await page.locator('[data-hud-metric=fps]').count(),1);
   assert.equal(await page.evaluate(()=>window.__normalizedScale(2)),2);assert.equal(await page.evaluate(()=>window.__normalizedScale(3)),2);assert.equal(await page.evaluate(()=>window.__normalizedScale(-1)),.2);
+  // SD 2026-12-17: even a single oversized intermediate receipt closes the native carrier.
+  for(const [layout,scale,preset,all] of [['capsule',.5,'minimal',false],['singleRow',.7,'simple',false],['singleRow',2,'simple',true],['capsule',.5,'minimal',false]]){
+    const start=calls.length;
+    await page.evaluate(([kind,zoom,level,showAll])=>window.__scaleSet(kind,zoom,showAll,level,'none','hwinfo-presented',{},{
+      gap:8,textScale:1.2,hideUnavailable:true,underlay:'ac8-pink',showCpuName:false,showGpuName:false
+    }),[layout,scale,preset,all]);
+    await wait(150);await resizeQueue;
+    const sent=calls.slice(start).filter(c=>c.command==='desktopHud.layout');
+    assert(sent.length&&sent.every(({args})=>args.width>0&&args.width<=area.width&&args.height>0&&args.height<=area.height),JSON.stringify(sent));
+    const rect=await page.locator('[data-monitor-hud]').boundingBox();
+    assert(rect&&rect.width<=lastLayout.width+.1&&rect.height<=lastLayout.height+.1);
+    cases.push(area.width+' SD switch '+layout+' '+scale+' all receipts fit');
+  }
+  // Replay a live rotation, including the SD report's 1280x672 work area.
+  // Simulate the 416x193 receipt for a 50% board. Playwright's boundingBox
+  // reads browser geometry independently of the DOM API patched here.
+  await page.evaluate(()=>{
+    const rect=Element.prototype.getBoundingClientRect;
+    const scale=Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype,'scale');
+    Object.defineProperty(CSSStyleDeclaration.prototype,'scale',{configurable:true,get:()=>'',set:()=>{}});
+    window.__restoreHudRect=()=>{
+      Element.prototype.getBoundingClientRect=rect;
+      if(scale)Object.defineProperty(CSSStyleDeclaration.prototype,'scale',scale);
+      else delete CSSStyleDeclaration.prototype.scale;
+    };
+    Element.prototype.getBoundingClientRect=function(){
+      const r=rect.call(this);
+      if(!this.hasAttribute('data-monitor-hud'))return r;
+      const zoom=Number(getComputedStyle(this).zoom)||1;
+      return new DOMRect(r.x,r.y,r.width/zoom,r.height/zoom);
+    };
+  });
+  // Capture every actual HWND request: a transient full-width panel also pins drag.
+  const short=area.width===1280?800:1080;
+  for(const [portrait,inset] of [[false,false],[false,true],[true,false],[true,true],[false,false]]){
+    const width=portrait?short:area.width,height=portrait?area.width:short;
+    const left=portrait&&inset?36:0;
+    const workArea={left,top:0,width:width-left,height:height-(inset?(area.width===1280?128:48):0)};
+    await page.evaluate(v=>window.__viewport(v),{id:1,width,height,workArea});
+    await wait(90);await resizeQueue;
+    for(const [layout,scale,all] of [['singleRow',.7,false],['singleRow',2,true],['capsule',.5,false]]){
+      const start=calls.length;
+      await page.evaluate(([layout,scale,all])=>window.__scaleSet(layout,scale,all,layout==='capsule'?'minimal':'simple','none','hwinfo-presented',{},{
+        dragLocked:false,dragX:0.00078125,dragY:.0625,gap:8,textScale:1.2,hideUnavailable:true,underlay:'ac8-pink',showCpuName:false,showGpuName:false
+      }),[layout,scale,all]);
+      await wait(150);await resizeQueue;
+      const sent=calls.slice(start).filter(c=>c.command==='desktopHud.layout');
+      const rect=await page.locator('[data-monitor-hud]').boundingBox();
+      const geometry={width,height,workArea,layout,scale,w:lastLayout.width,h:lastLayout.height};
+      console.log('DRAG '+JSON.stringify(geometry));
+      const contained=await page.locator('[data-monitor-hud]').evaluate(el=>{
+        const panel=el.parentElement.getBoundingClientRect();
+        return [...el.querySelectorAll('.hud-group')].every(g=>{
+          const r=g.getBoundingClientRect();
+          return r.left>=panel.left-1&&r.top>=panel.top-1&&r.right<=panel.right+1&&r.bottom<=panel.bottom+1;
+        });
+      });
+      assert(contained&&lastLayout.height>=16,JSON.stringify(geometry));
+      assert(rect&&Math.abs(rect.width-lastLayout.width)<=1&&Math.abs(rect.height-lastLayout.height)<=1,JSON.stringify(geometry));
+      for(const args of [lastLayout,...sent.map(c=>c.args)]){
+        assert(args.width<=Math.ceil(workArea.width*7/8)&&args.height<=Math.ceil(workArea.height*7/8),JSON.stringify({geometry,args}));
+      }
+      cases.push(width+'x'+height+' drag travel '+layout+' '+scale);
+    }
+  }
+  await page.evaluate(v=>window.__viewport({...v,id:1}),area);await wait(100);await resizeQueue;
+  for(const [width,height] of [[area.width,short],[short,area.width],[720,1280],[area.width,area.height]]){
+    activeArea={width,height};
+    const workArea={left:width<height?32:0,top:12,width:width-(width<height?32:0),height:height-72};
+    await page.evaluate(v=>window.__viewport(v),{id:1,width,height,workArea,fitRetry:width===720});
+    for(const layout of ['singleRow','capsule','transparent','honeycomb','verticalLedger','cinema']){
+      await page.evaluate(k=>window.__scaleSet(k,k==='capsule'?.5:.7,false,k==='capsule'?'minimal':'simple','dot','hwinfo-presented',{},{
+        dragLocked:false,dragX:0,dragY:0,hideUnavailable:true,underlay:'ac8-pink'
+      }),layout);
+      await wait(150);await resizeQueue;
+      for(const [dragX,dragY] of [[1,1],[0,1],[1,0],[0,0]]){
+        await page.evaluate(p=>window.__interaction({id:1,nonce:'scaling-native-fixture-20261011',seq:window.__nativeFrameSeq,dragging:true,placement:p}),{dragX,dragY,dragLocked:false,dragRevision:1});
+        const r=await page.locator('[data-monitor-hud]').boundingBox();
+        const x=workArea.left+dragX*(workArea.width-lastLayout.width);
+        const y=workArea.top+dragY*(workArea.height-lastLayout.height);
+        assert(r&&Math.abs(r.width-lastLayout.width)<=1&&Math.abs(r.height-lastLayout.height)<=1&&Math.abs(r.x-x)<=1&&Math.abs(r.y-y)<=1,JSON.stringify({workArea,layout,r,x,y,lastLayout}));
+        cases.push(width+'x'+height+' corner '+dragX+','+dragY+' '+layout);
+      }
+    }
+  }
+  activeArea={...area};
+  await page.evaluate(v=>window.__viewport({...v,id:1}),area);await wait(100);await resizeQueue;
+  await page.evaluate(()=>window.__restoreHudRect());
+  const retryStart=calls.length;
+  await page.evaluate(v=>{window.__viewport({...v,id:1,fitRetry:true,workArea:{left:0,top:0,width:640,height:360}});window.__scaleSet('singleRow',2,true);},area);
+  await wait(200);await resizeQueue;
+  const retried=calls.slice(retryStart).filter(c=>c.command==='desktopHud.layout');
+  assert(retried.length&&retried.every(c=>c.args.width<=632&&c.args.height<=352),JSON.stringify(retried));
+  await page.evaluate(v=>window.__viewport({...v,id:1}),area);await wait(100);await resizeQueue;
+  cases.push(area.width+' SD viewport retry and restore');
   for(const layout of ['corner','capsule','bar']){
    let baseline=null;
    for(const scale of [1,1.1,1.4,2,1,2]){

@@ -166,6 +166,9 @@ inline void attachSnapshotRequestSource(Json& detail,const Json& input) noexcept
         const auto& value=field->get_ref<const std::string&>();
         for(const auto* source:{"socket-open","socket-open-probe","demand-start","demand-stop","connection-probe","hud-peer-ready","hidden-snapshot","operation-timeout"})
             if(value==source){detail["requestSource"]=source;break;}
+        // Advisory history on a completed subscription, never current readiness.
+        if(value=="demand-stop"&&input.value("subscribe",Json())==false&&
+           input.value("qamHadReadyCommit",Json())==true)detail["qamHadReadyCommit"]=true;
     }catch(...){/* Optional logging never changes request acceptance. */}
 }
 inline void snapshotReadFailureFacts(Json& result,const Json& input) {
@@ -963,6 +966,10 @@ inline Json record(const std::string& event,const Json& detail) {
         // Consumer lifecycle facts only. Never export TEMP itself, dialog bodies,
         // inherited environment blocks, bootstrap credentials or request contents.
         if(detail.contains("tempPathUnits")&&detail["tempPathUnits"].is_number_unsigned()&&detail["tempPathUnits"].get<unsigned long long>()<=32767ull)result["tempPathUnits"]=detail["tempPathUnits"];
+        if(detail.value("scope",Json{})=="loader-environment")
+            for(const auto* k:{"environmentUnits","originalEnvironmentUnits"})
+                if(detail.contains(k)&&detail[k].is_number_unsigned()&&detail[k].get<unsigned long long>()<=16777216ull)result[k]=detail[k];
+        if(detail.value("scope",Json{})=="loader-environment"&&detail.contains("compactSearchPath")&&detail["compactSearchPath"].is_boolean())result["compactSearchPath"]=detail["compactSearchPath"];
         if(detail.contains("tempShortRoot")&&detail["tempShortRoot"].is_boolean())result["tempShortRoot"]=detail["tempShortRoot"];
         if(detail.contains("loaderUptimeMs")&&detail["loaderUptimeMs"].is_number_unsigned())result["loaderUptimeMs"]=(std::min)(detail["loaderUptimeMs"].get<unsigned long long>(),604800000ull);
         if(detail.contains("crashFailures")&&detail["crashFailures"].is_number_unsigned()&&detail["crashFailures"].get<unsigned long long>()<=5ull)result["crashFailures"]=detail["crashFailures"];
@@ -988,6 +995,12 @@ inline Json record(const std::string& event,const Json& detail) {
         }
     }
     if(event=="managed-lifecycle"){
+        if(detail.value("reason",Json{})=="decky-managed-completion-unconfirmed"&&
+           detail.contains("managedConfirmFailure")&&detail["managedConfirmFailure"].is_string()){
+            const auto& cause=detail["managedConfirmFailure"].get_ref<const std::string&>();
+            for(const auto* known:{"history-invalid","reservation-other-host","document-unchanged","unconfirmed"})
+                if(cause==known){result["managedConfirmFailure"]=cause;break;}
+        }
         // One fixed inspect refusal, never identities, versions or raw history.
         if(detail.contains("managedInspectFailure")&&detail["managedInspectFailure"].is_string()){
             const auto& stage=detail["managedInspectFailure"].get_ref<const std::string&>();

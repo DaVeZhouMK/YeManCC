@@ -3,7 +3,7 @@ param([Parameter(Mandatory)][string]$RtssDirectory)
 
 $ErrorActionPreference = 'Stop'
 # RTSS executable profiles only; independent of YMCC game detection and policy.
-$blockedExecutables = @('NieRAutomata.exe', 'NieRAutomataCompat.exe')
+$blockedExecutables = @('NieRAutomata.exe', 'NieRAutomataCompat.exe','YeManCC.exe','msedgewebview2.exe')
 if (-not [IO.Path]::IsPathRooted($RtssDirectory)) { throw 'RTSS directory must be absolute' }
 $root = (Resolve-Path -LiteralPath $RtssDirectory).ProviderPath
 if (-not (Test-Path -LiteralPath (Join-Path $root 'RTSS.exe') -PathType Leaf)) { throw 'RTSS.exe not found' }

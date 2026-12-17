@@ -64,7 +64,7 @@ export interface TopMonData {
   gpuName?: string | null;
   gpuSelectionPinned?: boolean;
   gpuSelectionPresent?: boolean;
-  gpuMemorySource?: 'hwinfo' | 'hwinfo-d3d-dedicated' | 'hwinfo-d3d-shared' | 'unavailable';
+  gpuMemorySource?: 'hwinfo' | 'hwinfo-d3d-dedicated' | 'hwinfo-d3d-deck' | 'hwinfo-deck-usage' | 'hwinfo-d3d-shared' | 'unavailable';
   gpuMemoryUsedMb?: number | null;
   gpuMemoryTotalMb?: number | null;
   physicalMemoryUsedMb?: number | null;

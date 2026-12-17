@@ -93,7 +93,14 @@ inline HANDLE WINAPI createFile(LPCWSTR name,DWORD access,DWORD share,LPSECURITY
 }
 inline BOOL WINAPI closeHandle(HANDLE h){{std::lock_guard<std::mutex> guard(mx);handles.erase(h);}return CloseHandle(h);}
 inline bool stage(HANDLE h){std::lock_guard<std::mutex> guard(mx);const auto i=handles.find(h);return i!=handles.end()&&i->second.find(L".identity-next-")!=std::wstring::npos;}
-inline BOOL WINAPI readFile(HANDLE h,LPVOID p,DWORD n,LPDWORD read,LPOVERLAPPED over){bool canonicalRead=false;{std::lock_guard<std::mutex> guard(mx);const auto i=handles.find(h);canonicalRead=i!=handles.end()&&i->second==clean(canonical);}if(active&&fault=="read"&&canonicalRead){++faults;if(read)*read=0;SetLastError(ERROR_READ_FAULT);return FALSE;}return ReadFile(h,p,n,read,over);}
+inline BOOL WINAPI readFile(HANDLE h,LPVOID p,DWORD n,LPDWORD read,LPOVERLAPPED over){bool canonicalRead=false;{std::lock_guard<std::mutex> guard(mx);const auto i=handles.find(h);canonicalRead=i!=handles.end()&&i->second==clean(canonical);}if(active&&fault=="read"&&!canonicalRead){
+ // The media reader can open the file through NT directly, outside createFile.
+ // Restrict the fault to the same fixture file on that path too.
+ wchar_t path[32768];
+ const auto n=GetFinalPathNameByHandleW(h,path,32768,FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);
+ canonicalRead=n&&n<32768&&clean(std::wstring(path,n))==clean(canonical);
+ }
+ if(active&&fault=="read"&&canonicalRead){++faults;if(read)*read=0;SetLastError(ERROR_READ_FAULT);return FALSE;}return ReadFile(h,p,n,read,over);}
 inline BOOL WINAPI writeFile(HANDLE h,LPCVOID p,DWORD n,LPDWORD written,LPOVERLAPPED over){if(active&&stage(h)&&(fault=="write"||fault=="short")){++faults;if(written)*written=0;SetLastError(ERROR_WRITE_FAULT);return fault=="short"?TRUE:FALSE;}return WriteFile(h,p,n,written,over);}
 inline BOOL WINAPI flush(HANDLE h){if(active&&stage(h)&&fault=="flush"){++faults;SetLastError(ERROR_WRITE_FAULT);return FALSE;}return FlushFileBuffers(h);}
 inline BOOL WINAPI move(LPCWSTR from,LPCWSTR to,DWORD flags){const bool commit=active&&clean(to)==clean(canonical)&&clean(from).find(L".identity-next-")!=std::wstring::npos;

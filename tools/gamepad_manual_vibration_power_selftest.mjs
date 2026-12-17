@@ -5,7 +5,7 @@ import { transformSync } from 'esbuild';
 
 const card = fs.readFileSync(new URL('../src/components/ControllerFeedbackCapabilitiesCard.vue', import.meta.url), 'utf8');
 const api = fs.readFileSync(new URL('../src/bridge/api.ts', import.meta.url), 'utf8');
-const trigger = card.slice(card.indexOf('function feedbackWritePowerKey()'), card.indexOf('// 能力探测进行中'));
+const trigger = card.slice(card.indexOf('async function triggerVibration('), card.indexOf('// 能力探测进行中'));
 const vibrate = api.match(/^  vibrate: [\s\S]*?\n\};/m)?.[0].slice(0, -3);
 assert(trigger.includes('async function triggerVibration(') && vibrate);
 const ready = {known:true, phase:'ready', generation:3, suspendSerial:2, observedNotificationSequence:10, publicationRevision:7};
@@ -24,6 +24,13 @@ const initial = () => {
     window:{setTimeout:fn => (timers.add(fn),fn),clearTimeout:fn => timers.delete(fn)},
   };
   context.getSharedPowerLifecycle = () => context.power;
+  context.captureSharedPowerPublicationPermit = () => {
+    const p=context.power;
+    const wire={powerScope:context.sharedPowerWriteScope(p),powerPublicationRevision:p.publicationRevision};
+    return {wire,current:()=>context.sharedPowerOperationKey(context.power)===wire.powerScope.join(':') &&
+      context.power.publicationRevision===wire.powerPublicationRevision};
+  };
+  context.confirmSharedPowerPublication=async permit=>permit.current();
   vm.createContext(context);
   vm.runInContext(transformSync(`const gamepadFeedback = {${vibrate}}; ${trigger}`, {loader:'ts'}).code,context);
   return {context,calls,timers,confirmed:() => confirmed};

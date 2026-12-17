@@ -1,13 +1,13 @@
 /* Fill the first details screen while keeping Steam's full action row and footer.
    Native action row: 5rem; controller footer: 2.625rem; breathing room: .5rem.
    Only the hero grows: lower tabs remain reachable through normal scrolling. */
-.BasicUI .appdetails_Header_2gZXh {
+.BasicUI :is(.appdetails_Header_2gZXh,.tBc3IiNaaho-) {
     --ymcc-details-hero-height: max(12rem, calc(100vh - 8.125rem));
     height: var(--ymcc-details-hero-height) !important;
     min-height: var(--ymcc-details-hero-height) !important;
     flex-shrink: 0;
 }
-.BasicUI .appdetails_Header_2gZXh .sharedappdetailsheader_TopCapsule_2meE3 {
+.BasicUI :is(.appdetails_Header_2gZXh,.tBc3IiNaaho-) :is(.sharedappdetailsheader_TopCapsule_2meE3,.i9KcRmbfbvg-) {
     --header-height: var(--ymcc-details-hero-height);
     height: var(--ymcc-details-hero-height) !important;
     min-height: var(--ymcc-details-hero-height) !important;
@@ -15,9 +15,9 @@
 
 
 /* Layout above is the original approved ratio. No blur, shade or hero fade. */
-.BasicUI .appdetails_Header_2gZXh,
-.BasicUI .appdetails_Header_2gZXh .sharedappdetailsheader_TopCapsule_2meE3,
-.BasicUI .appdetails_Header_2gZXh .libraryassetimage_Image_24_Au {
+.BasicUI :is(.appdetails_Header_2gZXh,.tBc3IiNaaho-),
+.BasicUI :is(.appdetails_Header_2gZXh,.tBc3IiNaaho-) :is(.sharedappdetailsheader_TopCapsule_2meE3,.i9KcRmbfbvg-),
+.BasicUI :is(.appdetails_Header_2gZXh,.tBc3IiNaaho-) :is(.libraryassetimage_Image_24_Au,.K8IaOsBnrKc-) {
     filter: none!important;
     backdrop-filter: none!important;
     -webkit-mask-image: none!important;
@@ -29,13 +29,13 @@
 }
 
 /* Skip the native artwork fade, not Steam's transform or Decky's wallpaper. */
-.BasicUI .appdetails_Header_2gZXh .sharedappdetailsheader_TopCapsule_2meE3 .sharedappdetailsheader_HeaderBackgroundImage_1sarA:not([data-ymcc-wallpaper-target]) {
+.BasicUI :is(.appdetails_Header_2gZXh,.tBc3IiNaaho-) :is(.sharedappdetailsheader_TopCapsule_2meE3,.i9KcRmbfbvg-) :is(.sharedappdetailsheader_HeaderBackgroundImage_1sarA,.rzNYjeGJ-u8-):not([data-ymcc-wallpaper-target]) {
     transition-property: transform!important;
 }
 
 /* Steam's separate reflected artwork can be an image or a canvas.
    Keep its box for the native hero and scroll layout, but do not paint it. */
-.BasicUI .appdetails_Header_2gZXh .sharedappdetailsheader_TopCapsule_2meE3 .sharedappdetailsheader_ImgBlurBackdrop_ooM_c {
+.BasicUI :is(.appdetails_Header_2gZXh,.tBc3IiNaaho-) :is(.sharedappdetailsheader_TopCapsule_2meE3,.i9KcRmbfbvg-) :is(.sharedappdetailsheader_ImgBlurBackdrop_ooM_c,.ArI6ZTmOyrU-) {
     visibility: hidden!important;
     filter: none!important;
     -webkit-mask-image: none!important;
@@ -48,4 +48,4 @@
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-7a458641a648f242: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-1600ea7e89521bab: 1; }
+:root { --ymcc-content-96be8c724831e952: 1; }

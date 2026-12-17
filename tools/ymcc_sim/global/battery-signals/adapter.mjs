@@ -16,7 +16,7 @@ export function getBatterySignalAdapters(){
    'native/BatteryHost/RuntimeContract.cs','native/BatteryHost/AssemblyInfo.cs','native/BatteryHost/Program.cs','native/BatteryHost/HostDomainRouter.cs','native/BatteryHost/InProcessEntry.cs','native/BatteryHost/SecondaryDisplayController.cs',
    'native/BatteryHost/battery-routes.json','native/BatteryHost/runtime-contract.json','native/BatteryHost/payload-files.json','native/BatteryHost/msi-ap-route-review.json',
    'native/ProcessEfficiency.cs','native/battery_charge_client.h','native/battery_managed_runtime.h','native/secondary_display_client.h','native/battery_host_contract.h',
-   'tools/battery_charge_contract_selftest.mjs','tools/battery-charge-contract.mjs','tools/battery_charge_browser_selftest.mjs',
+   'tools/battery_charge_contract_selftest.mjs','tools/battery-charge-contract.mjs','tools/battery_charge_browser_selftest.mjs','tools/boot_modes_fixture/harness.mjs','tools/fixtures/browser_fixture_output.mjs','tools/fixtures/hwinfo_fixture_output.mjs','tools/fixtures/fixture_failure_budget.mjs',
    'src/bridge/batteryCharge.ts','src/bridge/uiLifecycle.ts','src/bridge/powerSource.ts','src/bridge/tdpRuntimeState.ts','src/components/BatteryChargeSettings.vue','src/components/Dropdown.vue','src/components/InlineIcon.vue','src/components/AppIcon.vue','src/assets/mouse-classic.png','src/icons.ts','src/icons.json','src/styles/tokens.css',
    'deps/ymcc-shared-runtime/bin/LibreHardwareMonitorLib.dll','deps/ymcc-shared-runtime/bin/RAMSPDToolkit-NDD.dll',
    'native/BatteryHost/NativeRequestOwner.cs',

@@ -72,6 +72,7 @@ const vibrationTestMessage = ref('');
 const vibrationTestFailed = ref(false);
 let retireVibrationTest: (() => void) | undefined;
 function vibrationFailure(reason?: string): string {
+  if (reason === 'neptune-source-pending') return '等待 Steam Deck 内置手柄的实时输入，请稍后再试。';
   if (reason === 'no-xinput-physical-source' || reason === 'source-pending') return '实体手柄震动源未就绪，请待手柄恢复后再试。';
   if (reason === 'source-changed') return '实体手柄来源已变化，本次测试未完成。';
   if (reason === 'power-transition' || reason === 'cancelled') return '电源或输入状态已变化，本次测试已停止。';
@@ -187,6 +188,7 @@ const ledReasonText = computed(() => {
   return caps.value.ledReason && caps.value.ledReason !== 'ok' ? `内部原因：${caps.value.ledReason}` : '';
 });
 const vibrationReasonText = computed(() => {
+  if (caps.value.vibrationReason === 'neptune-source-pending') return '正在等待 Steam Deck 内置手柄的实时输入。';
   if (caps.value.vibrationReason === 'no-xinput-slots') return 'XInput 无槽位连接，物理手柄未就绪。';
   return caps.value.vibrationReason && caps.value.vibrationReason !== 'ok' ? `内部原因：${caps.value.vibrationReason}` : '';
 });
@@ -288,6 +290,7 @@ async function loadFeedback(permit: CapabilityPermit, current: () => boolean): P
 
 async function refreshCapabilities(epoch: number, initialApply: LightingPermit | null): Promise<void> {
   if (!currentFeedbackSession(epoch) || capabilityPermit?.current()) return;
+  cancelDeckRecheck();
   const permit = capabilityPermit = captureSharedPowerPublicationPermit();
   capsAdmitted.value = false;
   capsLoading.value = true;
@@ -306,12 +309,50 @@ async function refreshCapabilities(epoch: number, initialApply: LightingPermit |
   if (!current()) return;
   capsLoading.value = false;
   capsAdmitted.value = true;
+  if (deckInputPending()) {
+    deckRecheckTimer = window.setTimeout(() => {
+      if (current()) void recheckDeckInput();
+    }, 450);
+  }
   clampLedModeToCaps();
   clampPresetToCaps();
   if (initialize && oemLightingSelected.value && caps.value.oemRestoreAvailable !== true)
     status.value = '本机暂无经确认的原厂灯光归还通路，未应用缓存灯效。';
   if (initialize && initialApply?.current() && ledAvailable.value && settings.value.lighting.enabled && !oemLightingSelected.value)
     void applyLed(initialApply);
+}
+
+// A transient gap in the 50 ms Raw Input cache must not lock this card
+// until the next power transition. One read per activation, then user action.
+let deckRecheckTimer: number | undefined;
+const deckChecking = ref(false);
+function deckInputPending(): boolean {
+  return capsAdmitted.value && caps.value.vibrationBackend === 'neptune-hid' &&
+    !caps.value.vibrationAvailable && caps.value.vibrationReason === 'neptune-source-pending';
+}
+function cancelDeckRecheck(): void {
+  if (deckRecheckTimer !== undefined) window.clearTimeout(deckRecheckTimer);
+  deckRecheckTimer = undefined;
+  deckChecking.value = false;
+}
+async function recheckDeckInput(): Promise<void> {
+  const epoch = feedbackEpoch;
+  const permit = capabilityPermit;
+  if (!permit || !permit.current() || !feedbackActive || !isUiVisible() ||
+      !deckInputPending() || deckChecking.value) return;
+  cancelDeckRecheck();
+  deckChecking.value = true;
+  try {
+    const result = await gamepadFeedback.capabilities(permit);
+    if (!currentFeedbackSession(epoch) || capabilityPermit !== permit || !permit.current() ||
+        !isUiVisible() || !deckInputPending() || result.vibrationBackend !== 'neptune-hid' ||
+        result.vibrationAvailable !== true) return;
+    caps.value = { ...caps.value, vibrationAvailable: true, vibrationReason: result.vibrationReason };
+  } catch {
+    // Keep the explicit retry available. Never replay a vibration or LED write.
+  } finally {
+    if (currentFeedbackSession(epoch) && capabilityPermit === permit) deckChecking.value = false;
+  }
 }
 
 async function saveFeedback(patch: { lighting?: Partial<LightingSettings>; vibrationStrength?: number }, permit?: LightingPermit): Promise<boolean | undefined> {
@@ -376,6 +417,8 @@ async function copyDiagnostics(): Promise<void> {
   }
 }
 let ledApplyRequest = 0;
+// Coalesce edits behind the current IPC. A stale waiter must never replay its settings.
+let ledApplyInFlight: Promise<void> | undefined;
 async function applyLed(permit: LightingPermit): Promise<boolean> {
   if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value || !permit.current()) return false;
   const epoch = feedbackEpoch;
@@ -399,9 +442,25 @@ async function applyLed(permit: LightingPermit): Promise<boolean> {
     speed: light.speed,
     brightness: light.enabled ? (light.off ? 0 : light.brightness) : 0,
   };
-  if (!await confirmLightingPublication(permit, current) || !current() || !ledAvailable.value) return false;
+  if (ledApplyInFlight) await ledApplyInFlight;
+  if (!current() || !ledAvailable.value) return false;
+  let release!: () => void;
+  ledApplyInFlight = new Promise<void>(resolve => { release = resolve; });
   try {
-    const result = await gamepadFeedback.setLed(args, permit.wire);
+    const send = async () => {
+      if (!await confirmLightingPublication(permit, current) || !current() || !ledAvailable.value) return;
+      return gamepadFeedback.setLed(args, permit.wire);
+    };
+    let result = await send();
+    // Another window or a previous mount may still own the OneX HID helper.
+    // Retry only explicit pre-write refusals. Timeouts and uncertain writes stay terminal.
+    for (const delay of [150, 350, 750, 1250]) {
+      if (!result || result.ok || result.reason !== 'owner-lease-busy' || !current()) break;
+      await new Promise<void>(resolve => window.setTimeout(resolve, delay));
+      if (!current()) return false;
+      result = await send();
+    }
+    if (!result) return false;
     if (!await confirmLightingPublication(permit, current) || !current()) return false;
     status.value = oem
       ? result.ok && result.ownershipRequestCompleted === true
@@ -415,6 +474,9 @@ async function applyLed(permit: LightingPermit): Promise<boolean> {
   } catch (error) {
     if (!await confirmLightingPublication(permit, current) || !current()) return false;
     status.value = `灯光应用失败：${(error as Error).message}`;
+  } finally {
+    ledApplyInFlight = undefined;
+    release();
   }
   return true;
 }
@@ -598,6 +660,7 @@ function deactivateFeedback(): void {
   feedbackSavePending = false;
   ++feedbackSaveRequest;
   feedbackActive = false;
+  cancelDeckRecheck();
   retireVibrationTest?.();
   vibrationTestBusy.value = false;
   vibrationTestMessage.value = '';
@@ -637,7 +700,7 @@ onBeforeUnmount(deactivateFeedback);
       <div class="feedback-bubble rumble-bubble">
         <div class="feedback-title-row">
           <div>
-            <strong>震动</strong>
+            <strong>{{ caps.vibrationBackend === 'neptune-hid' ? 'Steam Deck 内置手柄震动' : '震动' }}</strong>
           </div>
           <span class="availability-chip" :class="vibrationAvailable && !vibrationTestFailed ? 'available' : 'unavailable'">
             {{ vibrationStateText }}
@@ -658,7 +721,10 @@ onBeforeUnmount(deactivateFeedback);
             @update:model-value="onStrength"
             @commit="commitStrength"
           />
-          <button type="button" class="vibrate-button" data-key-feedback-own-cue data-key-feedback-own-vibration :disabled="!vibrationAvailable || vibrationTestBusy" @click="triggerVibration">
+          <button v-if="deckInputPending()" type="button" class="vibrate-button" data-key-feedback-own-cue data-key-feedback-own-vibration :disabled="deckChecking" @click="recheckDeckInput">
+            {{ deckChecking ? '检查中…' : '刷新状态' }}
+          </button>
+          <button v-else type="button" class="vibrate-button" data-key-feedback-own-cue data-key-feedback-own-vibration :disabled="!vibrationAvailable || vibrationTestBusy" @click="triggerVibration">
             {{ vibrationTestBusy ? '测试中…' : '立即震动' }}
           </button>
         </div>

@@ -226,6 +226,50 @@ try {
       await page.reload();
       seq=0;
     }
+    const ally=receipt.results.after.cases.filter(c=>c.rc71lWire);
+    if(ally.length){
+      assert.deepEqual(ally.map(c=>JSON.parse(c.rc71lWire).pid),[17400,11984,2896]);
+      for(const {rc71lWire,nextWire} of ally){
+        const first=JSON.parse(rc71lWire);
+        const origin=await page.evaluate(()=>Date.now());
+        const offset=origin-first.fpsObservedAt;
+        for(const [index,text] of [rc71lWire,nextWire].entries()){
+          if(index)await page.clock.runFor(2960);
+          const wire=JSON.parse(text);
+          for(const key of ['ts','fpsObservedAt','fpsValidUntil','fps1ObservedAt','fps1ValidUntil','frameTimeTs','frameTimeValidUntil','hardwareObservedAt','hardwareValidUntil']){
+            if(wire[key]>0)wire[key]+=offset;
+          }
+          const data=await consume(JSON.stringify(wire));
+          assert.equal(data.fpsTarget,['1',first.pid,first.processCreated].join('|'));
+          await send({data,preferences});
+          assert.equal((await shape('RC71L '+first.pid+' poll '+index)).fields.fps,index?'120':'FPS');
+        }
+        checks.push('RC71L display '+first.game+' PID '+first.pid);
+      }
+      await page.reload();
+      seq=0;
+    }
+    const fast=receipt.results.after.cases.find(c=>c.fastWire)?.fastWire;
+    if(fast){
+      assert.equal(fast.length,40);
+      const offset=await page.evaluate(()=>Date.now())-JSON.parse(fast[0]).fpsObservedAt;
+      for(const [index,text] of fast.entries()){
+        if(index)await page.clock.runFor(460);
+        const wire=JSON.parse(text);
+        for(const key of ['ts','fpsObservedAt','fpsValidUntil','fps1ObservedAt','fps1ValidUntil','frameTimeTs','frameTimeValidUntil','hardwareObservedAt','hardwareValidUntil']){
+          if(wire[key]>0)wire[key]+=offset;
+        }
+        const data=await consume(JSON.stringify(wire));
+        await send({data,preferences});
+        const expected=index<6?'FPS':index%20===10||index%2?'62':'61';
+        assert.equal((await shape('500 ms update '+index)).fields.fps,expected);
+      }
+      await page.clock.runFor(6000);
+      assert.equal((await shape('500 ms silence')).fields.fps,'FPS');
+      checks.push('500 ms alternating game readings, two desktop diversions and expiry');
+      await page.reload();
+      seq=0;
+    }
     await producer.close();
   }
   await send({ nonce: 'different-hud-nonce' });

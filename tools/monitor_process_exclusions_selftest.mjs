@@ -3,7 +3,12 @@ import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/t
 // No process launch/control, sensor reads, saved settings, or Steam requests.
 import {extract as extractNative} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import cp from 'node:child_process';import assert from 'node:assert/strict';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_REPAIR_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-repair-20261015');fs.mkdirSync(out,{recursive:true});
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
+const root=process.cwd();
+await withHwinfoFixtureOutput(process.env.YMCC_MONITOR_REPAIR_OUT,'process-exclusions',(out)=>{
+ if(fs.readdirSync(out).length||/[%"\r\n]/.test(out))throw Error('Fresh ordinary fixture output required');
+ const env=bootFixtureChildEnvironment(out);
 const source=fs.readFileSync('native/main.cpp','utf8');
 const literalRuleFile=path.join(root,'native/game_rule_literal.h'),literalRuleBytes=fs.readFileSync(literalRuleFile);
 function extract(start){const i=source.indexOf(start);assert(i>=0,start);let depth=0,opened=false;for(let j=source.indexOf('{',i);j<source.length;++j){if(source[j]==='{'){depth++;opened=true}else if(source[j]==='}'&&--depth===0&&opened)return source.slice(i,j+1)}throw Error('Unclosed function '+start)}
@@ -341,6 +346,11 @@ const code=`#include <algorithm>\n#include <string>\n#include <vector>\n#include
  const auto denied=[&](const std::wstring&name,bool isWhitelisted,const std::vector<std::wstring>&userExcludes){return ${predicate};};
  for(const auto*name:{L"cl",L"clang",L"clang-cl",L"clang++",L"gcc",L"g++",L"cc1",L"cc1plus",L"link",L"lld",L"lld-link",L"ld",L"rustc",L"msbuild",L"cmake",L"ninja",L"python3",L"python3.13",L"python3.13t",L"python3.14",L"pythonw3.13",L"python",L"pythonw",L"node",L"dotnet"}){assert(denied(name,false,{}));assert(!denied(name,true,{}));}
  checks.push_back("Known build/interpreter processes are rejected by the actual shared predicate; explicit whitelist keeps precedence");
+ const auto accelerator=sgBaseName(L"Steam++.EXE");
+ assert(accelerator==L"steam++" && denied(accelerator,false,{}) && !denied(accelerator,true,{}) && !denied(L"metaphor",false,{}));
+ assert(std::count(std::begin(SG_BLACKLIST),std::end(SG_BLACKLIST),accelerator)==1);
+ assert(!denied(L"steam++game",false,{}));
+ checks.push_back("RC71L Steam++ cannot displace METAPHOR by working set, explicit whitelist remains authoritative");
  {
   using namespace ymcc::gameInventory;
   using Row = ymcc::processInventory::Entry;
@@ -393,7 +403,7 @@ const code=`#include <algorithm>\n#include <string>\n#include <vector>\n#include
 }`;
 fs.writeFileSync(path.join(out,'process-exclusions.cpp'),code);
 fs.writeFileSync(path.join(out,'build-process-exclusions.cmd'),calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',{boundInheritedPath:true})+`cl /nologo /std:c++20 /utf-8 /EHsc /W4 /DNOMINMAX /DUNICODE /D_UNICODE "${out}/process-exclusions.cpp" /I"${nativeRoot}" /Fo"${out}/process-exclusions.obj" /Fe"${out}/process-exclusions.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/process-exclusions.exe" "${out}/PROCESS-EXCLUSIONS-RESULT.json"\r\nexit /b %errorlevel%\r\n`);
-const run=cp.spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',path.join(out,'build-process-exclusions.cmd')],{encoding:'utf8',windowsHide:true});fs.writeFileSync(path.join(out,'PROCESS-EXCLUSIONS-BUILD.log'),run.stdout+run.stderr);if(run.status!==0)throw Error(run.stdout+run.stderr);
+const run=cp.spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',path.join(out,'build-process-exclusions.cmd')],{encoding:'utf8',cwd:out,env,windowsHide:true,timeout:60000,maxBuffer:3e6});fs.writeFileSync(path.join(out,'PROCESS-EXCLUSIONS-BUILD.log'),run.stdout+run.stderr);if(run.status!==0)throw Error(run.stdout+run.stderr);
 const report=JSON.parse(fs.readFileSync(path.join(out,'PROCESS-EXCLUSIONS-RESULT.json'),'utf8'));assert(report.ok);for(const [file,hash] of Object.entries(policyPins))assert.equal(crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'),hash,`Policy input changed during compile: ${file}`);
 assert.deepEqual(fs.readFileSync(literalRuleFile),literalRuleBytes,'Literal rule dependency changed during native compile/consumer');
 fs.writeFileSync(path.join(out,'PROCESS-EXCLUSIONS-PIN.json'),JSON.stringify({generatedAt:new Date().toISOString(),source:'native/main.cpp',policyPins,
@@ -401,4 +411,4 @@ fs.writeFileSync(path.join(out,'PROCESS-EXCLUSIONS-PIN.json'),JSON.stringify({ge
  workingSetSources:workingSetBodies.map(({symbol,sha256})=>({symbol,sha256})),
  pauseReaderSources:[...bodies,...structs].map(({symbol,sha256})=>({symbol,sha256})),matcherSha256:crypto.createHash('sha256').update(matcher).digest('hex'),literalRuleHeader:{path:literalRuleFile,sha256:crypto.createHash('sha256').update(literalRuleBytes).digest('hex')},exclusionsSha256:crypto.createHash('sha256').update(builtin).digest('hex')},null,2));
 console.log('Shared game exclusions PASS:',report.checks.length,'exclusion and ranking cases and',report.sleepTargetAdmission.length,'target admission cases');
-
+});

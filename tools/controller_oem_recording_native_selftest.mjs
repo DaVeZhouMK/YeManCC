@@ -2,8 +2,11 @@
 import{captureOemInputHeaders}from'./lib/hc_oem_input_fixture.mjs';
 import{fileURLToPath}from'node:url';
 import fs from'node:fs';import path from'node:path';import assert from'node:assert/strict';import{spawnSync}from'node:child_process';import{createHash}from'node:crypto';
-import{calibrationToolchainPreamble}from'./fixtures/hc_reviewed_calibration/toolchain.mjs';
-const root=process.cwd(),out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Build/Tasks/ControllerOemRecording-20261101/native');fs.mkdirSync(out,{recursive:true});const sourceFile=path.resolve(process.env.YMCC_OEM_RECORDING_MAIN_SOURCE||path.join(root,'native/main.cpp')),source=fs.readFileSync(sourceFile,'utf8');
+import{calibrationToolchainPreamble,withMotionOutput}from'./fixtures/hc_reviewed_calibration/toolchain.mjs';
+const root=process.cwd();
+assert(process.env.YMCC_OEM_RECORDING_PREPARE_ONLY!=='1'||process.argv[2],'Preparation requires a retained output directory');
+await withMotionOutput(path.resolve(import.meta.dirname,'../../../../'),process.argv[2],async out=>{
+const sourceFile=path.resolve(process.env.YMCC_OEM_RECORDING_MAIN_SOURCE||path.join(root,'native/main.cpp')),source=fs.readFileSync(sourceFile,'utf8');
 const hasDesktopFunction=source.includes('ymcc::input::desktopFunction::');
 const hasRecordedChord=source.includes('static bool nativeDesktopChordCapture(');
 const desktopFunctionHeader=path.join(path.dirname(sourceFile),'desktop_function_shortcut.h');
@@ -20,14 +23,14 @@ const editorInputsBytes=editorInputsPath?fs.readFileSync(editorInputsPath):null;
 const editorInputs=editorInputsBytes?JSON.parse(editorInputsBytes):null;
 if(editorInputs){const prefix=actionCases==='onex-editor-actions'?'HandheldCompanion.Devices.OneXPlayer':'HandheldCompanion.Devices.AYANEO';assert(Array.isArray(editorInputs)&&editorInputs.length,'Empty editor rule evidence');for(const row of editorInputs)assert(row.model?.startsWith(prefix)&&row.keyId&&row.ruleId&&row.input?.buttonMapping?.rules?.shortcutRules?.length,'Malformed editor snapshot');}
 const oemHeaders=captureOemInputHeaders({repo:root,out,source});
-const sourceInputs=['native/main.cpp','native/msi_qs_keyboard_mirror.h','native/keyboard_shortcut_sequence.h','native/gyro_telemetry_record.h',...(actionCases?['native/keyboard_shortcut_sequence_runtime.h','native/shortcut_action_protocol.h','native/shortcut_action_runtime.h']:[]),'deps/json/json.hpp','tools/controller_oem_recording_native_selftest.mjs','tools/lib/hc_oem_input_fixture.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'].map(file=>{const sourcePath=file==='native/main.cpp'?sourceFile:file.startsWith('tools/')?path.join(path.dirname(fileURLToPath(import.meta.url)),path.relative('tools',file)):path.join(root,file);return{file,sourcePath,sha256:createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex')}});
+const sourceInputs=['native/main.cpp','capabilities/OneXRearRoute.h','native/onex_x2_protocol.h','native/touch_haptic_dispatch.h','native/input_frame_submission.h','native/win5_menu_shortcut_policy.h','native/msi_qs_keyboard_mirror.h','native/keyboard_shortcut_sequence.h','native/gyro_telemetry_record.h',...(actionCases?['native/log_snapshot_state.h','native/log_frequency_policy.h','native/keyboard_shortcut_sequence_runtime.h','native/shortcut_action_protocol.h','native/shortcut_action_runtime.h']:[]),'deps/json/json.hpp','tools/controller_oem_recording_native_selftest.mjs','tools/lib/hc_oem_input_fixture.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'].map(file=>{const sourcePath=file==='native/main.cpp'?sourceFile:file.startsWith('tools/')?path.join(path.dirname(fileURLToPath(import.meta.url)),path.relative('tools',file)):path.join(root,file);return{file,sourcePath,sha256:createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex')}});
 if(hasDesktopFunction)for(const file of ['desktop_function_shortcut.h','sleep_power_state.h']){const sourcePath=path.join(path.dirname(sourceFile),file);sourceInputs.push({file:'native/'+file,sourcePath,sha256:createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex')});}
 if(vendorActions){const file='tools/fixtures/unified_oem_input/onex_vendor_actions.cpp';sourceInputs.push({file,sourcePath:path.join(root,file),sha256:createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')});}
 
 if(editorInputs){
  const seen=new Set(sourceInputs.map(x=>x.sourcePath));
  const capture=file=>{file=path.resolve(file);if(seen.has(file))return;seen.add(file);const bytes=fs.readFileSync(file);sourceInputs.push({file:path.relative(root,file),sourcePath:file,sha256:createHash('sha256').update(bytes).digest('hex')});for(const match of bytes.toString('utf8').matchAll(/^\s*#include\s+"([^"]+)"/gm)){const next=[path.resolve(path.dirname(file),match[1]),path.join(root,'native',match[1]),path.join(root,'deps/json',match[1])].find(p=>fs.existsSync(p));assert(next,'Missing fixture header '+match[1]);capture(next)}};
- for(const header of ['input_shortcut_toggle.h','shortcut_frontend_button.h','boot_mode_shortcuts.h'])capture(path.join(root,'native',header));
+ for(const header of ['shortcut_window_toggle.h','input_shortcut_toggle.h','shortcut_frontend_button.h','boot_mode_shortcuts.h'])capture(path.join(root,'native',header));
  sourceInputs.push({file:'editor-saved-inputs',sourcePath:path.resolve(editorInputsPath),sha256:createHash('sha256').update(editorInputsBytes).digest('hex')});
 }
 function fn(name){const m=new RegExp(String.raw`^static [^\n;]*\b${name}\([^;]*?\)\s*\{[\s\S]*?\n\}`,'m').exec(source);assert(m,name);return m[0]}
@@ -76,6 +79,11 @@ const cpp=String.raw`
 #include <memory>
 #include <optional>
 #include "json.hpp"
+#include "../capabilities/OneXRearRoute.h"
+#include "onex_x2_protocol.h"
+#include "touch_haptic_dispatch.h"
+#include "input_frame_submission.h"
+#include "win5_menu_shortcut_policy.h"
 #include "msi_qs_keyboard_mirror.h"
 #include "keyboard_shortcut_sequence.h"
 #include "gyro_telemetry_record.h"
@@ -93,8 +101,10 @@ ${fn('oemChordProfileIdFor')}
 ${fn('oemUnifiedInputBindingFor')}
 ${fn('oemBoundCatalogForFamily')}
 ${fn('nativeKeyboardShortcutMaskBit')}
+template<class Pressed>
+${fn('forEachGamepadOemPressedKey')}
 ${fn('gamepadOemPressedKeys')}
-static std::atomic<bool> g_shortcutRecordingActive{false},g_oemHooksWanted{true},g_oemKeyHooksActive{true},g_exitRequested{false};
+static std::atomic<bool> g_keyboardModifierRawSubscribed{false},g_shortcutRecordingActive{false},g_oemHooksWanted{true},g_oemKeyHooksActive{true},g_exitRequested{false};
 static std::atomic<uint64_t> g_shortcutRecordingOemMask{0},g_msiQsKeyboardMirrorPolicy{0},g_msiQsKeyboardMirrorSourceGeneration{0},g_msiWmiActiveGeneration{1},g_oemConsumePolicyMask{0};
 static std::atomic<int>g_oemBackProfileId{int(OemChordProfileId::None)},g_oemConsumePolicyProfile{int(OemChordProfileId::None)};
 static std::atomic<uint32_t>g_oemShortcutEdgeEpoch{1},g_oemConsumePolicyEpoch{1};
@@ -104,7 +114,8 @@ static bool msiWmiShortcutAuthoritative(){return wmi;}static bool msiClawKnownBo
 ${[...source.matchAll(/^static constexpr uint64_t kOemBit\w+ = [^\n]+/gm)].map(m=>m[0]).join('\n')}
 ${recordingDefinitions}
 struct {bool replayFault=false;}g_oemKeyboardConsume;
-static constexpr int kOemProducerCount=8;
+static constexpr int kOemProducerCount=9;
+${source.match(/^struct WindowKeySource \{[\s\S]*?^\};/m)[0]}
 ${source.match(/struct NativeKeyboardShortcutRule \{[\s\S]*?\n\};/)[0]}
 static std::vector<NativeKeyboardShortcutRule>g_nativeKeyboardShortcuts;
 ${hasDesktopFunction?String.raw`
@@ -130,7 +141,10 @@ static std::string g_oemGatePersona="disabled";
 static void oemBackMappingRefreshGate(bool,const std::string&,bool){throw std::runtime_error("RECORDED_KEYBOARD_HOOK_GATE_OUTSIDE_RECORDER_POLICY_SCOPE");}
 static ymcc::input::desktopFunction::KeyboardKeys nativeDesktopChordPhysicalKeys(){return g_desktopChordKeys;}
 `:''}
-${hasRecordedChord?fn('nativeDesktopChordKeyboardKey'):''}
+static HHOOK g_oemMouseHook=nullptr;
+static std::atomic<uint64_t> g_desktopMouseChordCancellation{0},g_desktopKeyboardChordCancellation{0};
+${['nativeDesktopMouseKey','nativeDesktopChordInputKey','nativeDesktopChordSourcesAvailable','nativeDesktopChordKeyboardKey'].map(fn).join('\n')}
+static void nativeOemVirtualPolicyPublish(){} // virtual output is not installed by the recorder
 ${fn('nativeOemKeyboardConsumePublish')}
 ${fn('oemKeyboardConsumeEligibleMask')}
 static uint64_t g_shortcutRecordingMask=0;static bool g_shortcutRecordingAwaitNeutral=false;
@@ -178,6 +192,9 @@ static void appendNativeLifecycleLog(const char* name,const json&data){edgeLogs.
 ${fn('nativeLifecycleEventIsBase')}
 ${fn('nativeOneXOemObserve')}
 ${declaration('OemProducerId')}
+${source.slice(source.indexOf('struct OemVirtualKeyboardSample {'),source.indexOf('struct OemProducerTokens {'))}
+${source.match(/^struct OemProducerState \{[\s\S]*?^\};/m)[0]}
+${source.match(/^static const char\* onexX2ClickName\([^]+?^\}/m)[0]}
 ${fn('oemProducerName')}
 ${source.match(/struct OemProducerTokens \{[\s\S]*?\n\};/)[0]}
 ${source.match(/struct OemProducerEdgeReceipt \{[\s\S]*?\n\};/)[0]}
@@ -188,15 +205,31 @@ static bool oemProducerTryPop(OemProducerEdgeReceipt& receipt){if(producerQueue.
 static bool oemProducerCurrent(OemProducerId,uint64_t generation){return producerCurrent&&generation==1;}
 static void nativeOnexX2HomeDispatch(const OemProducerEdgeReceipt&){}
 static void nativeRogClickDispatch(const OemProducerEdgeReceipt&){}
-static void nativeKeyboardShortcutsEvaluate(WORD,const XINPUT_GAMEPAD&,ULONGLONG,bool,const uint64_t*,bool,uint64_t=0,const OemProducerTokens* = nullptr${desktopFunctionParameter}){++shortcutEvaluations;}
+static void nativeKeyboardShortcutsEvaluate(WORD,const XINPUT_GAMEPAD&,ULONGLONG,bool,const uint64_t*,bool,uint64_t=0,const OemProducerTokens* = nullptr${desktopFunctionParameter},const OemProducerTokens* = nullptr){++shortcutEvaluations;}
 // Model audit sink is an observation boundary, not an input/action authority.
 static void modelAdaptationFlush(){}
 static void modelAdaptationProducer(unsigned,uint64_t,unsigned){}
+${!actionCases?`static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& v){return v.generation==1&&ymcc::sleeppower::powerAdmitted(v);}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& v){v={};v.generation=1;v.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;v.publicationRevision=1;return true;}`:''}
 ${fn('nativeOemProducerDrain')}
+${source.match(/^struct OemVirtualKeyboardEdge \{[\s\S]*?^\};/m)[0]}
+static std::array<OemVirtualKeyboardEdge,kOemProducerEdgeCapacity>g_oemVirtualKeyboardEdges{};
+${fn('oemVirtualTakeKeyboardEdge')}
+// No virtual gamepad output is connected in this recording harness.
+static uint64_t nativeOemVirtualActionObservation(OemProducerTokens&){return 0;}
 static LONG fixtureGetMessageTime(){return LONG(GetTickCount64());}
 #define GetMessageTime fixtureGetMessageTime
 ${fn('nativeKeyboardShortcutHandleOemEdge')}
 #undef GetMessageTime
+static void fixturePostedEdge(WPARAM mask,LPARAM token){
+ static uint64_t next=0;
+ const uint64_t seq=++next;
+ auto& e=g_oemVirtualKeyboardEdges[seq%g_oemVirtualKeyboardEdges.size()];
+ e={};e.sequence=seq;e.mask=mask;e.token=token;e.profile=g_oemBackProfileId.load();
+ captureSharedPowerLifecycle(e.observationPower);e.power=e.observationPower.generation;
+ nativeKeyboardShortcutHandleOemEdge(mask,static_cast<LPARAM>(seq));
+ if(e.sequence)throw std::runtime_error("keyboard receipt was not consumed");
+}
 
 static std::map<std::string,std::function<json(const json&)>>ipc;
 static json setRecording(bool active) {
@@ -213,7 +246,7 @@ static void ipc_on(const std::string& name,std::function<json(const json&)>handl
 static bool domainLogEnabled(const char*){return false;}
 static void registerIpc(){${recordIpc}
 ${oemGetIpc}}
-static void focusTick(WORD w=0){const bool customSessionSuppressed=custom;
+static void focusTick(WORD w=0){const auto suspendDefaultSummon=[]{};const bool customSessionSuppressed=custom;
 ${focus}
 }
 static json modelCatalogs=json::object();
@@ -274,23 +307,23 @@ for(const auto& model:ayaModels){
   if(!oemKeyCaptureImplemented(g_machineIdentity.family,model,key.keyId)||!nativeKeyboardShortcutMaskBit(key.keyId,bit))continue;
   ipc["shortcut.recording.set"]({{"active",false}});ipc["shortcut.recording.set"]({{"active",true}});gamepadRecordShortcutChord(0);events=json::array();displayMask=0;
   const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());const auto evaluated=shortcutEvaluations;
-  nativeKeyboardShortcutHandleOemEdge(WPARAM(bit),LPARAM(token));nativeKeyboardShortcutHandleOemEdge(0,LPARAM(token));
+  fixturePostedEdge(WPARAM(bit),LPARAM(token));fixturePostedEdge(0,LPARAM(token));
   bool captured=false,released=false;for(const auto& event:events)if(event["name"]=="shortcut.recording.gamepad")for(const auto& input:event["data"]["inputs"])if(input["source"]=="oem"&&input["code"]==key.keyId){captured=true;if(event["data"]["released"]==true)released=true;}
   check(captured&&released,"AYA posted short chord reaches recorder with neutral live state "+model+" "+key.keyId);
   check(shortcutEvaluations==evaluated,"AYA recording owns the edge without actions "+model);
   ipc["shortcut.recording.set"]({{"active",false}});events=json::array();edgeLogs=json::array();
   const auto previewToken=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());
-  nativeKeyboardShortcutHandleOemEdge(WPARAM(bit),LPARAM(previewToken));nativeKeyboardShortcutHandleOemEdge(0,LPARAM(previewToken));
+  fixturePostedEdge(WPARAM(bit),LPARAM(previewToken));fixturePostedEdge(0,LPARAM(previewToken));
   check(events.size()==1&&events[0]["name"]=="oem.keys.observed"&&events[0]["data"]["familyId"]=="ayanero"&&events[0]["data"]["deviceClass"]==model&&events[0]["data"]["observedKeys"]==json::array({key.keyId}),"AYA short edge exact family/model preview "+model);
   if(!events.empty())check(events[0]["data"]["actionExecutionProven"]==false&&events[0]["data"]["actionStatus"]=="no-configured-rule-for-observed-keys","AYA observation never claims execution or invents rules "+model);
   if(!edgeLogs.empty())check(edgeLogs.back()["event"]=="aya-oem-input-edge"&&edgeLogs.back()["data"]["observedKeys"].empty(),"AYA release receipt is neutral "+model);
   events=json::array();const auto beforeStale=shortcutEvaluations;
-  nativeKeyboardShortcutHandleOemEdge(WPARAM(bit),LPARAM(previewToken^(1ull<<32)));
+  fixturePostedEdge(WPARAM(bit),LPARAM(previewToken^(1ull<<32)));
   check(events.empty()&&shortcutEvaluations==beforeStale,"AYA stale epoch rejects preview/action "+model);
-  g_oemKeyHooksActive=false;nativeKeyboardShortcutHandleOemEdge(WPARAM(bit),LPARAM(previewToken));check(events.empty(),"AYA stopped hook rejects queued key "+model);g_oemKeyHooksActive=true;
+  g_oemKeyHooksActive=false;fixturePostedEdge(WPARAM(bit),LPARAM(previewToken));check(events.empty(),"AYA stopped hook rejects queued key "+model);g_oemKeyHooksActive=true;
   for(const bool customOwner:{false,true}){
    ipc["shortcut.recording.set"]({{"active",true}});gamepadRecordShortcutChord(0);events=json::array();custom=customOwner;eligible=customOwner;
-   const auto before=shortcutEvaluations;nativeKeyboardShortcutHandleOemEdge(WPARAM(bit),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));
+   const auto before=shortcutEvaluations;fixturePostedEdge(WPARAM(bit),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));
    check(!g_shortcutRecordingActive&&shortcutEvaluations==before,"AYA focus/owner loss cancels recording without actions "+model);
    ipc["shortcut.recording.set"]({{"active",false}});eligible=true;custom=false;
   }
@@ -305,7 +338,7 @@ for(const char* id:{"turbo","keyboard","orange"}){
  ipc["shortcut.recording.set"]({{"active",false}});ipc["shortcut.recording.set"]({{"active",true}});gamepadRecordShortcutChord(0);events=json::array();displayMask=0;
  const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());
  const auto beforeEvaluations=shortcutEvaluations;
- nativeKeyboardShortcutHandleOemEdge(WPARAM(bit),LPARAM(token));nativeKeyboardShortcutHandleOemEdge(0,LPARAM(token));
+ fixturePostedEdge(WPARAM(bit),LPARAM(token));fixturePostedEdge(0,LPARAM(token));
  bool captured=false,released=false;for(const auto& event:events)if(event["name"]=="shortcut.recording.gamepad")for(const auto& input:event["data"]["inputs"])if(input["source"]=="oem"&&input["code"]==id){captured=true;if(event["data"]["released"]==true)released=true;}
  check(captured&&released,std::string("OneX posted short chord reaches recorder with live state already neutral ")+id);
  check(shortcutEvaluations==beforeEvaluations,"recording still never executes actions");
@@ -315,21 +348,21 @@ ipc["shortcut.recording.set"]({{"active",false}});
 check(nativeLifecycleEventIsBase("onex-oem-input-edge")&&!nativeLifecycleEventIsBase("onex-oem-input-edge-forged"),"OneX receipt survives ordinary log export with exact base admission");
 uint64_t keyboardBit=0;nativeKeyboardShortcutMaskBit("keyboard",keyboardBit);
 auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());
-events=json::array();nativeKeyboardShortcutHandleOemEdge(WPARAM(keyboardBit),LPARAM(token));nativeKeyboardShortcutHandleOemEdge(0,LPARAM(token));
+events=json::array();fixturePostedEdge(WPARAM(keyboardBit),LPARAM(token));fixturePostedEdge(0,LPARAM(token));
 check(events.size()==1&&events[0]["name"]=="oem.keys.observed"&&events[0]["data"]["observedKeys"]==json::array({"keyboard"})&&events[0]["data"]["actionExecutionProven"]==false,"OneX ordinary short edge produces one observed input receipt without inventing a held state or action success");
 check(edgeLogs.back()["data"]["observedKeys"].empty(),"OneX release remains visible in ordinary evidence");
 check(events[0]["data"]["configuredRuleCount"]==0&&events[0]["data"]["actionStatus"]=="no-configured-rule-for-observed-keys","OneX unbound field keys report missing action rules without inventing defaults");
 NativeKeyboardShortcutRule observedRule;observedRule.requiredMask=keyboardBit;g_nativeKeyboardShortcuts={observedRule};
-events=json::array();nativeOneXOemObserve(keyboardBit,"keyboard-chord");
+ymcc::sleeppower::SharedPowerV1 recordedPower{};captureSharedPowerLifecycle(recordedPower);events=json::array();nativeOneXOemObserve(keyboardBit,"keyboard-chord",&recordedPower);
 check(events[0]["data"]["configuredRuleCount"]==1&&events[0]["data"]["matchingRuleCount"]==1&&events[0]["data"]["actionStatus"]=="configured-awaiting-evaluation"&&events[0]["data"]["actionExecutionProven"]==false,"OneX configured receipt still does not claim execution");
 g_nativeKeyboardShortcuts.clear();events=json::array();nativeOneXOemObserve(0,"keyboard-chord");
 check(events.empty()&&edgeLogs.back()["data"]["actionStatus"]=="neutral-observation","neutral evidence never creates a press or default action");
-events=json::array();const auto beforeStale=shortcutEvaluations;nativeKeyboardShortcutHandleOemEdge(WPARAM(keyboardBit),LPARAM(token^(1ull<<32)));
+events=json::array();const auto beforeStale=shortcutEvaluations;fixturePostedEdge(WPARAM(keyboardBit),LPARAM(token^(1ull<<32)));
 check(events.empty()&&shortcutEvaluations==beforeStale,"stale rule epoch cannot update OneX observed feedback or execute actions");
-g_oemKeyHooksActive=false;nativeKeyboardShortcutHandleOemEdge(WPARAM(keyboardBit),LPARAM(token));check(events.empty(),"disabled hook cannot create an observed OneX press");g_oemKeyHooksActive=true;
+g_oemKeyHooksActive=false;fixturePostedEdge(WPARAM(keyboardBit),LPARAM(token));check(events.empty(),"disabled hook cannot create an observed OneX press");g_oemKeyHooksActive=true;
 for(const bool customOwner:{false,true}){
  ipc["shortcut.recording.set"]({{"active",true}});gamepadRecordShortcutChord(0);events=json::array();custom=customOwner;eligible=!customOwner?false:true;
- const auto before=shortcutEvaluations;nativeKeyboardShortcutHandleOemEdge(WPARAM(keyboardBit),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));
+ const auto before=shortcutEvaluations;fixturePostedEdge(WPARAM(keyboardBit),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));
  check(!g_shortcutRecordingActive&&shortcutEvaluations==before,"OneX posted recorder still stops on focus or owner loss without actions");eligible=true;custom=false;
 }
 // Exercise current/stale vendor queue consumption through the unchanged source
@@ -337,11 +370,11 @@ for(const bool customOwner:{false,true}){
 for(const auto src:{OemProducerId::OneX,OemProducerId::OneXX2Rear,OemProducerId::OneXX2Home}){
  g_machineIdentity.deviceClass=src==OemProducerId::OneX?"HandheldCompanion.Devices.OneXPlayerApex":"HandheldCompanion.Devices.OneXPlayer3";
  uint64_t bit=0;nativeKeyboardShortcutMaskBit(src==OemProducerId::OneXX2Home?"home":"l4",bit);
- OemProducerEdgeReceipt receipt;receipt.source=src;receipt.generation=1;receipt.ruleEpoch=g_oemShortcutEdgeEpoch.load();receipt.mask=receipt.combinedMask=bit;
+ OemProducerEdgeReceipt receipt;captureSharedPowerLifecycle(receipt.observationPower);receipt.source=src;receipt.generation=1;receipt.ruleEpoch=g_oemShortcutEdgeEpoch.load();receipt.mask=receipt.combinedMask=bit;
  for(const bool fresh:{true,false}){events=json::array();producerCurrent=fresh;producerQueue.push_back(receipt);nativeOemProducerDrain();check(fresh?events.size()==1:events.empty(),"OneX vendor observation admits only the current queued source generation");}producerCurrent=true;
 }
 g_machineIdentity.family=YmccFamily::MsiClaw;g_machineIdentity.deviceClass="HandheldCompanion.Devices.ClawA1M";g_oemBackProfileId=int(OemChordProfileId::Msi);
-wmi=true;ipc["shortcut.recording.set"]({{"active",true}});gamepadRecordShortcutChord(0);events=json::array();nativeKeyboardShortcutHandleOemEdge(WPARAM(kOemBitQs),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));check(events.empty(),"MSI authoritative WMI prevents duplicate keyboard recording");ipc["shortcut.recording.set"]({{"active",false}});
+wmi=true;ipc["shortcut.recording.set"]({{"active",true}});gamepadRecordShortcutChord(0);events=json::array();fixturePostedEdge(WPARAM(kOemBitQs),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));check(events.empty(),"MSI authoritative WMI prevents duplicate keyboard recording");ipc["shortcut.recording.set"]({{"active",false}});
 // Existing ordinary-path policy and source freshness must remain unchanged after recording.
 physicalAuthority=0;g_machineIdentity.family=YmccFamily::MsiClaw;g_machineIdentity.deviceClass="HandheldCompanion.Devices.ClawA1M";g_oemBackProfileId=int(OemChordProfileId::Msi);NativeKeyboardShortcutRule rule;rule.needsNeutral=false;rule.requiredMask=kOemBitQs;rule.trigger="press";g_nativeKeyboardShortcuts={rule};nativeOemKeyboardConsumePublish();check(oemKeyboardConsumeEligibleMask()==kOemBitQs,"existing configured MSI QS mirror retains its ordinary owner");g_oemConsumePolicyEpoch=0;check(oemKeyboardConsumeEligibleMask()==0,"stale policy never consumes input");eligible=false;const auto denied=ipc["shortcut.recording.set"]({{"active",true}});check(denied["active"]==false&&!g_shortcutRecordingActive,"recording still requires foreground ownership to begin");
 json report={{"modelCatalogs",modelCatalogs},{"pass",failures.empty()},{"checks",checks},{"failures",failures},{"models",${models.length}},{"deviceIo",false},{"serviceIo",false},{"actualProductionRecorderAndIpc",true},{"actualKeyboardSuppressionPolicy",true},{"actualQueuedKeyboardConsumer",true},{"actualVendorQueueDrain",true}};std::ofstream("RESULT.json")<<report.dump(2);std::cout<<"CHECKS "<<checks<<" FAILURES "<<failures.size()<<'\n';return failures.empty()?0:1;
@@ -351,7 +384,7 @@ json report={{"modelCatalogs",modelCatalogs},{"pass",failures.empty()},{"checks"
 
 if(recordingCase==='retained-mouse-guide'){
  const mainAt=code.indexOf('int main()');assert(mainAt>0);code=code.slice(0,mainAt)+String.raw`
-static void posted(uint64_t mask){nativeKeyboardShortcutHandleOemEdge(WPARAM(mask),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));}
+static void posted(uint64_t mask){fixturePostedEdge(WPARAM(mask),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));}
 static bool recordedPair(const char* key){bool pressed=false,released=false;for(const auto& e:events)if(e["name"]=="shortcut.recording.gamepad")for(const auto& i:e["data"]["inputs"])if(i["source"]=="oem"&&i["code"]==key){pressed=pressed||!e["data"]["released"].get<bool>();released=released||e["data"]["released"].get<bool>();}return pressed&&released;}
 static void beginAynRecording(){g_machineIdentity.family=YmccFamily::Ayn;g_machineIdentity.deviceClass="HandheldCompanion.Devices.AynLoki";g_oemBackProfileId=int(oemChordProfileIdFor(g_machineIdentity.family,g_machineIdentity.deviceClass));g_oemKeyHooksActive=true;g_exitRequested=false;physicalAuthority=dinputAuthority=0;wmi=false;eligible=true;custom=false;displayMask=0;g_curW=0;g_curPad={};g_nativeKeyboardShortcuts.clear();ipc["shortcut.recording.set"]({{"active",false}});ipc["shortcut.recording.set"]({{"active",true}});gamepadRecordShortcutChord(0);events=json::array();}
 int main(){registerIpc();
@@ -367,7 +400,7 @@ int main(){registerIpc();
   if(std::strcmp(reason,"focus")==0)eligible=false;if(std::strcmp(reason,"owner")==0)custom=true;
   if(std::strcmp(reason,"exit")==0)g_exitRequested=true;if(std::strcmp(reason,"hook")==0)g_oemKeyHooksActive=false;
   const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());
-  nativeKeyboardShortcutHandleOemEdge(WPARAM(guide),LPARAM(std::strcmp(reason,"epoch")==0?token^(1ull<<32):token));
+  fixturePostedEdge(WPARAM(guide),LPARAM(std::strcmp(reason,"epoch")==0?token^(1ull<<32):token));
   check(!recordedPair("guide")&&shortcutEvaluations==count,std::string("Ayn queued Guide rejects revoked ")+reason);
   if(std::strcmp(reason,"focus")==0||std::strcmp(reason,"owner")==0)check(!g_shortcutRecordingActive,std::string("Ayn recording releases temporary owner on ")+reason);
  }
@@ -382,7 +415,7 @@ int main(){registerIpc();
 
 if(recordingCase==='retained-family-edges'){
  const mainAt=code.indexOf('int main()');assert(mainAt>0);code=code.slice(0,mainAt)+String.raw`
-static void posted(uint64_t mask){nativeKeyboardShortcutHandleOemEdge(WPARAM(mask),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));}
+static void posted(uint64_t mask){fixturePostedEdge(WPARAM(mask),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));}
 static bool recordedPair(const char* key){bool down=false,up=false;for(const auto& e:events)if(e["name"]=="shortcut.recording.gamepad")for(const auto& i:e["data"]["inputs"])if(i["source"]=="oem"&&i["code"]==key){down=down||!e["data"]["released"].get<bool>();up=up||e["data"]["released"].get<bool>();}return down&&up;}
 static void beginRecording(YmccFamily family,const char* cls){g_machineIdentity.family=family;g_machineIdentity.deviceClass=cls;g_oemBackProfileId=int(oemChordProfileIdFor(family,cls));g_oemKeyHooksActive=true;g_exitRequested=false;physicalAuthority=dinputAuthority=0;wmi=false;eligible=true;custom=false;displayMask=0;g_curW=0;g_curPad={};g_nativeKeyboardShortcuts.clear();ipc["shortcut.recording.set"]({{"active",false}});ipc["shortcut.recording.set"]({{"active",true}});gamepadRecordShortcutChord(0);events=json::array();}
 int main(){registerIpc();unsigned keyCount=0;json coverage=json::array();
@@ -397,7 +430,7 @@ int main(){registerIpc();unsigned keyCount=0;json coverage=json::array();
   for(const auto reason:{"focus","owner","exit","hook","epoch"}){
    beginRecording(model.family,model.cls);const auto count=shortcutEvaluations;
    if(std::strcmp(reason,"focus")==0)eligible=false;if(std::strcmp(reason,"owner")==0)custom=true;if(std::strcmp(reason,"exit")==0)g_exitRequested=true;if(std::strcmp(reason,"hook")==0)g_oemKeyHooksActive=false;
-   const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());nativeKeyboardShortcutHandleOemEdge(WPARAM(first),LPARAM(std::strcmp(reason,"epoch")==0?token^(1ull<<32):token));
+   const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());fixturePostedEdge(WPARAM(first),LPARAM(std::strcmp(reason,"epoch")==0?token^(1ull<<32):token));
    bool captured=false;for(const auto& e:events)if(e["name"]=="shortcut.recording.gamepad")captured=true;
    check(!captured&&shortcutEvaluations==count,std::string("retired posted source rejects ")+reason+" "+model.cls);
    if(std::strcmp(reason,"focus")==0||std::strcmp(reason,"owner")==0)check(!g_shortcutRecordingActive,std::string("temporary recorder owner stops on ")+reason+" "+model.cls);
@@ -418,7 +451,7 @@ int main(){registerIpc();unsigned keyCount=0;json coverage=json::array();
 
 if(recordingCase==='retained-fallback-recording'||recordingCase==='retained-fallback-cancel'){
  const mainAt=code.indexOf('int main()');assert(mainAt>0);code=code.slice(0,mainAt)+String.raw`
-static void posted(uint64_t mask){nativeKeyboardShortcutHandleOemEdge(WPARAM(mask),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));}
+static void posted(uint64_t mask){fixturePostedEdge(WPARAM(mask),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));}
 static bool recordedPair(const char* key){bool down=false,up=false;for(const auto& e:events)if(e["name"]=="shortcut.recording.gamepad")for(const auto& i:e["data"]["inputs"])if(i["source"]=="oem"&&i["code"]==key){down=down||!e["data"]["released"].get<bool>();up=up||e["data"]["released"].get<bool>();}return down&&up;}
 static void beginRecording(bool rog,bool neutral=true){g_machineIdentity.family=rog?YmccFamily::AsusRogAllyClassic:YmccFamily::MsiClaw;g_machineIdentity.deviceClass=rog?"HandheldCompanion.Devices.ROGAlly":"HandheldCompanion.Devices.ClawA1M";g_machineIdentity.resolved=true;g_oemBackProfileId=int(oemChordProfileIdFor(g_machineIdentity.family,g_machineIdentity.deviceClass));g_oemRawPathActive=false;g_oemKeyHooksActive=true;g_exitRequested=false;physicalAuthority=dinputAuthority=0;wmi=false;eligible=true;custom=false;displayMask=0;g_curW=0;g_curPad={};g_nativeKeyboardShortcuts.clear();ipc["shortcut.recording.set"]({{"active",false}});ipc["shortcut.recording.set"]({{"active",true}});if(neutral)gamepadRecordShortcutChord(0);events=json::array();}
 int main(){registerIpc();json coverage=json::array();
@@ -436,7 +469,7 @@ int main(){registerIpc();json coverage=json::array();
   for(const auto& key:keys){beginRecording(rog);check(oemKeyCaptureImplemented(g_machineIdentity.family,g_machineIdentity.deviceClass,key.first),label+" retains existing key "+key.first);const auto count=shortcutEvaluations;posted(key.second);posted(0);check(recordedPair(key.first),label+" short posted press/release survives neutral live state "+key.first);check(shortcutEvaluations==count&&g_nativeKeyboardShortcuts.empty(),label+" recording never dispatches or creates actions "+key.first);}
   for(const auto reason:{"focus","owner","exit","hook","epoch"}){
    beginRecording(rog);const auto count=shortcutEvaluations;if(std::strcmp(reason,"focus")==0)eligible=false;if(std::strcmp(reason,"owner")==0)custom=true;if(std::strcmp(reason,"exit")==0)g_exitRequested=true;if(std::strcmp(reason,"hook")==0)g_oemKeyHooksActive=false;
-   const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());nativeKeyboardShortcutHandleOemEdge(WPARAM(kOemBitM1),LPARAM(std::strcmp(reason,"epoch")==0?token^(1ull<<32):token));bool captured=false;for(const auto& e:events)if(e["name"]=="shortcut.recording.gamepad")captured=true;check(!captured&&shortcutEvaluations==count,label+" rejects revoked "+reason);if(std::strcmp(reason,"focus")==0||std::strcmp(reason,"owner")==0)check(!g_shortcutRecordingActive,label+" releases recording owner on "+reason);
+   const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());fixturePostedEdge(WPARAM(kOemBitM1),LPARAM(std::strcmp(reason,"epoch")==0?token^(1ull<<32):token));bool captured=false;for(const auto& e:events)if(e["name"]=="shortcut.recording.gamepad")captured=true;check(!captured&&shortcutEvaluations==count,label+" rejects revoked "+reason);if(std::strcmp(reason,"focus")==0||std::strcmp(reason,"owner")==0)check(!g_shortcutRecordingActive,label+" releases recording owner on "+reason);
   }
   beginRecording(rog,false);posted(kOemBitM1);posted(0);check(!recordedPair("m1"),label+" initial held source must reach real neutral");posted(kOemBitM1);posted(0);check(recordedPair("m1"),label+" real new press after neutral is recorded");
   beginRecording(rog);posted(kOemBitM1);eligible=false;posted(0);check(!g_shortcutRecordingActive&&recordedPair("m1"),label+" focus loss flushes admitted press before stopped");
@@ -454,9 +487,9 @@ int main(){registerIpc();json coverage=json::array();
  for(const auto authority:{"msi-dinput","msi-wmi","physical-producer","rog-raw"}){
   const bool rog=std::strcmp(authority,"rog-raw")==0;beginRecording(rog);const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());const auto bit=std::strcmp(authority,"msi-wmi")==0?kOemBitQs:kOemBitM1;
   if(std::strcmp(authority,"msi-dinput")==0)dinputAuthority=bit;if(std::strcmp(authority,"msi-wmi")==0)wmi=true;if(std::strcmp(authority,"physical-producer")==0)physicalAuthority=bit;if(rog)g_oemRawPathActive=true;
-  nativeKeyboardShortcutHandleOemEdge(WPARAM(bit),LPARAM(token));check(events.empty(),std::string("already-posted fallback message cannot survive new authority ")+authority);
+  fixturePostedEdge(WPARAM(bit),LPARAM(token));check(events.empty(),std::string("already-posted fallback message cannot survive new authority ")+authority);
  }
- for(bool rog:{false,true}){beginRecording(rog);const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());g_oemShortcutEdgeEpoch.fetch_add(1);nativeKeyboardShortcutHandleOemEdge(WPARAM(kOemBitM1),LPARAM(token));check(events.empty(),std::string("already-posted fallback message cannot survive real rule epoch change ")+(rog?"ROG":"MSI"));}
+ for(bool rog:{false,true}){beginRecording(rog);const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());g_oemShortcutEdgeEpoch.fetch_add(1);fixturePostedEdge(WPARAM(kOemBitM1),LPARAM(token));check(events.empty(),std::string("already-posted fallback message cannot survive real rule epoch change ")+(rog?"ROG":"MSI"));}
  json result={{"pass",failures.empty()},{"checks",checks},{"failures",failures},{"selection","retained-fallback-recording"},{"coverage",coverage},{"actualPostedConsumerAndRecorder",true},{"actualRogFallbackPredicate",true},{"msiAuthorityBoundary","controlled existing WMI/DInput/producer observations, not actual device/provider execution"},{"hookSuppressionExecuted",false},{"hardwareIo",false},{"virtualOutput","disabled"}};std::ofstream("RESULT.json")<<result.dump(2);std::cout<<"CHECKS "<<checks<<" FAILURES "<<failures.size()<<'\n';return failures.empty()?0:1;
 }
 `;
@@ -513,7 +546,7 @@ if(actionCases){
  assert(actionModels.length>0,'Empty selected OEM action model set');
  if(actionCases==='aokzoe-actions')assert.deepEqual([...actionModels].sort(),['AOKZOEA1','AOKZOEA1Pro','AOKZOEA1X','AOKZOEA2'].map(name=>'HandheldCompanion.Devices.'+name).sort(),'AOKZOE selection must contain exactly the four reviewed concrete models, excluding OneXAOKZOE base class');
  code=code.replace('#include <cstring>','#include <cstring>\n#include <mutex>\n#include <condition_variable>\n#include <thread>\n#include <chrono>\n#include "json.hpp"\n#include "shortcut_action_protocol.h"\n#define YMCC_SHORTCUT_FIXTURE');
- const oldEvaluator='static void nativeKeyboardShortcutsEvaluate(WORD,const XINPUT_GAMEPAD&,ULONGLONG,bool,const uint64_t*,bool,uint64_t=0,const OemProducerTokens* = nullptr'+desktopFunctionParameter+'){++shortcutEvaluations;}';
+ const oldEvaluator='static void nativeKeyboardShortcutsEvaluate(WORD,const XINPUT_GAMEPAD&,ULONGLONG,bool,const uint64_t*,bool,uint64_t=0,const OemProducerTokens* = nullptr'+desktopFunctionParameter+',const OemProducerTokens* = nullptr){++shortcutEvaluations;}';
  assert(code.includes(oldEvaluator),'existing evaluator port');
  const nativeStartupDefinitions=nativeOemActions?String.raw`
 static void check(bool,const std::string&);
@@ -566,7 +599,7 @@ static void testNativeStartupConsumers(){
   nativeInitFailure="unrelated owner failure";bool threw=false;try{inputCaptureInitializeConsumers(false);}catch(const std::runtime_error&){threw=true;}check(threw,"unrelated initialization failures retain original failure boundary");
  }
  resetNativeStartup();g_machineIdentity.family=YmccFamily::ValveSteamDeck;g_machineIdentity.deviceClass="HandheldCompanion.Devices.SteamDeck";
- check(!inputCaptureOemConsumersAvailable(),"catalog-only embedded keys cannot invent an OEM source");inputCaptureInitializeConsumers(true);check(!g_oemInputCaptureOnly&&nativeFullInits==1,"unimplemented input retains original full initialization path");
+ check(!inputCaptureOemConsumersAvailable(),"Neptune input must not select reduced OEM startup");inputCaptureInitializeConsumers(true);check(!g_oemInputCaptureOnly&&nativeFullInits==1,"native Steam/QAM retain original Deck initialization path");
  resetNativeStartup();g_machineIdentity.family=YmccFamily::Gpd;g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";inputCaptureInitializeConsumers(true);
 }
 `:'';
@@ -575,6 +608,23 @@ static const std::vector<std::string> selectedActionModels=${'{'+actionModels.ma
 static constexpr YmccFamily selectedActionFamily=YmccFamily::${actionFamily};
 static std::array<std::atomic<uint64_t>,kOemProducerCount>g_oemProducerGenerations{},g_oemProducerAuthorities{};
 static bool oemProducerContextCurrent(OemProducerId){return true;}
+static bool win5MenuActionSourceCurrent(const ymcc::win5Menu::Source&,uint64_t,uint64_t,uintptr_t)noexcept{return false;}
+#include "log_snapshot_state.h"
+static std::atomic<bool>g_keyboardModifierHookInstalled{false},g_inputSignalMouseHookInstalled{false};
+static std::atomic<uint32_t>g_oemVirtualKeyboardCapacityRefusals{0};
+${vendorActions?'':`static std::mutex g_oemProducerMx;
+static std::atomic<std::shared_ptr<const OemVirtualKeyboardSample>>g_oemVirtualKeyboardSample;
+static OemVirtualKeyboardSample g_oemVirtualKeyboardWriter;
+static void oemVirtualCaptureLocked(OemProducerTokens&,const std::shared_ptr<const OemVirtualKeyboardSample>&,ULONGLONG){}`}
+struct WindowKeyIntent{};
+struct InputCaptureGamepadSnapshot{};
+static WindowKeySource windowKeySource(const InputCaptureGamepadSnapshot*){return {};}
+static WindowKeyIntent windowKeyIntent(const WindowKeySource&){return {};}
+static void nativeOemVirtualConsumeMatched(uint64_t,uint32_t,const OemProducerTokens&,uint64_t=0,const std::vector<WORD>& = {}){}
+static uint64_t nativeOemVirtualActionObservation(OemProducerTokens&);
+${source.match(/^static constexpr ULONGLONG GP_UI_EDIT_REPEAT_.*;$/gm).join('\n')}
+${fn('gamepadUiEditRepeatInterval')}
+${fn('shortcutSliderRepeatInterval')}
 ${fn('oemProducerTokensFor')}
 ${fn('oemProducerTokensCurrent')}
 static bool g_nativeWmiAuthoritySeen=false;
@@ -602,8 +652,16 @@ static std::shared_ptr<const json> ymSettingsSectionView(const char* section, bo
 }
 static uint64_t gameInputOwnerSession(){return 1;}
 namespace ymcc{static json inputShortcutContext(const json&,uint64_t){return json::object();}}
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,uint32_t size){
+ if(!out||size!=sizeof(*out))return 0;
+ return captureSharedPowerLifecycle(*out)?1:0;
+}
+template<class... Args>static void nativeShortcutFeedback(Args&&...){}
+static void keyFeedbackRequest(const wchar_t*,const ymcc::sleeppower::SharedPowerV1&){throw std::logic_error("unexpected TDP cue");}
+static bool gamepadSerialTryPostEvent(const std::string& name,const json& data,uint64_t,uint64_t){ipc_emit(name,data);return true;}
+static void gamepadSerialPostEvent(const std::string& name,const json& data){ipc_emit(name,data);}
 static void nativeInputShortcutToggle(const std::string&,const std::string&,const json&){throw std::runtime_error("unselected input action");}
-static bool nativeYmccShortcutEmit(const std::string&,int,uint64_t,uint64_t,uint64_t,bool,OemProducerTokens){throw std::runtime_error("unselected own action");}
+static bool nativeYmccShortcutEmit(const std::string&,int,uint64_t,uint64_t,uint64_t,bool,OemProducerTokens,bool,const WindowKeyIntent&){throw std::runtime_error("unselected own action");}
 static SHORT actionAsyncKeyState(int){return 0;}
 static HWND actionForeground(){return reinterpret_cast<HWND>(uintptr_t(fixtureWindow.load()));}
 #define GetAsyncKeyState actionAsyncKeyState
@@ -636,7 +694,7 @@ ${fn('nativeKeyboardShortcutsEvaluate')}
 static void clearTrace(){std::lock_guard<std::mutex>lock(actionTraceMx);actionTrace.clear();}
 static size_t traceSize(){std::lock_guard<std::mutex>lock(actionTraceMx);return actionTrace.size();}
 static void waitReleased(){std::unique_lock<std::mutex>lock(actionTraceMx);actionTraceCv.wait_for(lock,std::chrono::milliseconds(1000),[]{return actionTrace.size()>=2;});}
-static void posted(uint64_t mask){nativeKeyboardShortcutHandleOemEdge(WPARAM(mask),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));}
+static void posted(uint64_t mask){fixturePostedEdge(WPARAM(mask),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())));}
 int main(){registerIpc();nativeShortcutActionRegisterIpc();unsigned testedKeys=0;json coverage=json::array();
  ${nativeOemActions?'testNativeStartupConsumers();':''}
  ${actionCases==='native-oem-init'?String.raw`json result={{"pass",failures.empty()},{"checks",checks},{"failures",failures},{"scope","actual native-OEM init and reconciliation consumers only; callback/full worker separate"}};std::ofstream("RESULT.json")<<result.dump(2);std::cout<<"CHECKS "<<checks<<" FAILURES "<<failures.size()<<'\n';return failures.empty()?0:1;`:''}
@@ -714,7 +772,7 @@ int main(){registerIpc();nativeShortcutActionRegisterIpc();unsigned testedKeys=0
     ipc["shortcut.recording.set"]({{"active",true}});gamepadRecordShortcutChord(0);events=json::array();eligible=!loseFocus;custom=!loseFocus;
     posted(kOemBitHome);check(!g_shortcutRecordingActive&&actionJobs.empty(),"AOKZOE recording stops on focus/owner loss "+model);eligible=true;custom=false;
    }
-   events=json::array();nativeKeyboardShortcutHandleOemEdge(WPARAM(kOemBitHome),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())^(1ull<<32)));
+   events=json::array();fixturePostedEdge(WPARAM(kOemBitHome),LPARAM(oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load())^(1ull<<32)));
    check(events.empty()&&actionJobs.empty(),"AOKZOE stale rule generation cannot create a press or action "+model);
   }
   if(selectedActionFamily==YmccFamily::Gpd){
@@ -729,10 +787,10 @@ int main(){registerIpc();nativeShortcutActionRegisterIpc();unsigned testedKeys=0
     check(captured,"GPD dedicated keyboard or legacy key works without a Win5 HID interface "+model);
     ipc["shortcut.recording.set"]({{"active",false}});events=json::array();
     const auto token=oemShortcutEdgeToken(g_oemShortcutEdgeEpoch.load(),g_gpdBackIfaceGen.load());
-    nativeKeyboardShortcutHandleOemEdge(WPARAM(bit),LPARAM(token^(1ull<<32)));
+    fixturePostedEdge(WPARAM(bit),LPARAM(token^(1ull<<32)));
     check(events.empty()&&actionJobs.empty(),"GPD stale rule generation rejects queued preview and actions "+model);
     if(win5){
-     g_gpdBackIfaceGen.fetch_add(1);nativeKeyboardShortcutHandleOemEdge(WPARAM(bit),LPARAM(token));
+     g_gpdBackIfaceGen.fetch_add(1);fixturePostedEdge(WPARAM(bit),LPARAM(token));
      check(events.empty()&&actionJobs.empty(),"Win5 retired interface generation rejects a stale queued key "+model);
      NativeKeyboardShortcutRule rule;rule.requiredMask=kOemBitGamepad;rule.outputId="gpd-authority-test";rule.virtualKey='K';
      const auto resolve=[](const std::string&,const std::string&,unsigned short& vk,bool& shift){vk='K';shift=false;return true;};
@@ -756,11 +814,16 @@ if(vendorActions){
  // Extend the existing action producer with the actual input producer, rather
  // than proving a vendor path by injecting synthetic keyboard hook messages.
  const replace=(before,after)=>{assert(code.includes(before),'vendor fixture port: '+before.slice(0,90));code=code.replace(before,after);};
- const producerStart=source.indexOf('enum class OemProducerId'),producerEnd=source.indexOf('// Only the new OneX sources use this context fence.',producerStart);
+ const producerStart=source.indexOf('enum class OemProducerId'),producerEnd=source.indexOf('static unsigned nativeOemVirtualReserveFrameLocked(',producerStart);
  assert(producerStart>0&&producerEnd>producerStart);
  const producerState=source.slice(producerStart,producerEnd);
- for(const block of [declaration('OemProducerId'),source.match(/struct OemProducerTokens \{[\s\S]*?\n\};/)[0],source.match(/struct OemProducerEdgeReceipt \{[\s\S]*?\n\};/)[0],source.match(/static constexpr size_t kOemProducerEdgeCapacity = [^\n]+/)[0],source.match(/static constexpr std::array<uint64_t, kOemProducerCount> kOemProducerMasks = \{[\s\S]*?\n\};/)[0]])replace(block,'');
- replace('static constexpr int kOemProducerCount=8;',producerState);
+ for(const block of [source.slice(source.indexOf('struct OemVirtualKeyboardSample {'),source.indexOf('struct OemProducerTokens {')),source.match(/^struct OemProducerState \{[\s\S]*?^\};/m)[0],declaration('OemProducerId'),source.match(/struct OemProducerTokens \{[\s\S]*?\n\};/)[0],source.match(/struct OemProducerEdgeReceipt \{[\s\S]*?\n\};/)[0],source.match(/static constexpr size_t kOemProducerEdgeCapacity = [^\n]+/)[0],source.match(/static constexpr std::array<uint64_t, kOemProducerCount> kOemProducerMasks = \{[\s\S]*?\n\};/)[0]])replace(block,'');
+ for(const declaration of [
+   'static std::array<std::atomic<uint64_t>,12>g_desktopFunctionCancellations{};',
+   'static std::atomic<uint64_t>g_desktopChordCancellation{0};',
+   'static std::atomic<uint64_t> g_desktopMouseChordCancellation{0},g_desktopKeyboardChordCancellation{0};'
+ ])replace(declaration,'');
+ replace('static constexpr int kOemProducerCount=9;',producerState);
  replace('static std::array<std::atomic<uint64_t>,kOemProducerCount>g_oemProducerGenerations{},g_oemProducerAuthorities{};','');
  replace('static uint64_t oemProducerAuthorityMask(){return physicalAuthority;}','static uint64_t oemProducerAuthorityMask();');
  replace('static uint64_t oemProducerActionMask(bool=false){return 0;}','static uint64_t oemProducerActionMask(bool=false,bool=false);');
@@ -772,6 +835,9 @@ if(vendorActions){
 // Legacy OneX and snapshot GPD use the production always-current context branch;
 // X2 power/topology admission is excluded from this bounded legacy-protocol case.
 static bool oemProducerContextCurrent(OemProducerId id){return id!=OemProducerId::OneXX2Rear&&id!=OemProducerId::OneXX2Home;}
+static uint64_t currentPowerGeneration();
+static unsigned char nativeKeyboardSequenceInputFenceValue(WORD) noexcept;
+${fn('oemVirtualCaptureLocked')}
 static std::atomic<int>g_oemBackState{0};static std::atomic<uint64_t>g_oemKeyMaskHid{0},g_oemKeyMaskMsiDinput{0};
 static uint64_t oemBackMergedKeyMask(){return displayMask|g_oemKeyMaskHid.load();}
 static uint64_t oemProducerPhysicalMask(${source.includes('oemProducerPhysicalMask(const ymcc::sleeppower::SharedPowerV1* previewPower')?'const ymcc::sleeppower::SharedPowerV1*':''});static uint64_t nativeOemKeyboardActionMask();
@@ -805,11 +871,14 @@ if(editorInputs){
  code=code.replace('static uint64_t gameInputOwnerSession(){return 1;}','static std::string gameInputOwnerSession(){return \"fixture-session\";}');
  code=code.replace('static void nativeKeyboardShortcutsRefresh(ULONGLONG){}','static void nativeKeyboardShortcutsRefresh(ULONGLONG);');
  code=code.replace('namespace ymcc{static json inputShortcutContext(const json&,uint64_t){return json::object();}}','');
- const parserFunctions=['nativeKeyboardShortcutDuration','nativeKeyboardShortcutRequiredMask',...(hasKeyboardDefinitions?[]:['nativeInputShortcutDesktopKey']),'nativeInputShortcutDesktopKeys','nativeKeyboardShortcutVirtualKey','nativeKeyboardShortcutAllInputs','nativeYmccShortcutAction','nativeYmccShortcutDelta','nativeShortcutLegacyDefaultSlot','nativeShortcutLegacyTemplateMatches','nativeShortcutLegacyDefaultAllowed','nativeKeyboardShortcutsRefresh'];
+ const parserFunctions=['nativeYmccSliderShortcut','nativeKeyboardShortcutDuration','nativeKeyboardShortcutRequiredMask',...(hasKeyboardDefinitions?[]:['nativeInputShortcutDesktopKey']),'nativeInputShortcutDesktopKeys','nativeKeyboardShortcutVirtualKey','nativeKeyboardShortcutAllInputs','nativeYmccShortcutAction','nativeYmccShortcutDelta','nativeShortcutLegacyDefaultSlot','nativeShortcutLegacyTemplateMatches','nativeShortcutLegacyDefaultAllowed','nativeKeyboardShortcutsRefresh'];
  const parser=String.raw`
 #include "input_shortcut_toggle.h"
 #include "shortcut_frontend_button.h"
 #include "boot_mode_shortcuts.h"
+#include "shortcut_window_toggle.h"
+static const char* embeddedGuideCode(){return ymcc::win5Menu::keyId;} static bool win5MenuBoard(){return false;}
+static std::atomic<bool>g_win5MenuRuleDemand{false};
 namespace ymcc::radial{static bool userAvailable(){return false;}static bool userActionAvailable(const std::string& action){return action!="radial.summon";}}
 static bool g_nativeShortcutRulesConfigured=false;
 static ULONGLONG g_nativeKeyboardShortcutLastRefresh=0;
@@ -873,4 +942,6 @@ int main(){registerIpc();nativeShortcutActionRegisterIpc();unsigned snapshots=0;
 }
 
 code=code.replaceAll(/ipc\["shortcut\.recording\.set"\]\(\{\{"active",(true|false)\}\}\)/g,'setRecording($1)');
-const generated=path.join(out,'oem-recording.cpp');fs.writeFileSync(generated,code);if(process.env.YMCC_OEM_RECORDING_PREPARE_ONLY==='1'){fs.writeFileSync(path.join(out,'PREPARED.json'),JSON.stringify({status:'PREPARED_ONLY',selection:recordingCase,sourceInputs,headers:oemHeaders.inputs,generatedSha256:createHash('sha256').update(code).digest('hex')},null,2));process.exit(0);}const exe=path.join(out,'oem-recording.exe'),batch=path.join(out,'build.cmd');fs.writeFileSync(batch,calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',{boundInheritedPath:true})+'cl /Bv /sourceDependencies "'+out+'/source-dependencies.json" /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /I"'+root+'/native" /I"'+root+'/deps/json" "'+generated+'" /Fo"'+out+'/oem-recording.obj" /Fe"'+exe+'"\r\nexit /b %errorlevel%\r\n');const build=spawnSync('cmd.exe',['/d','/c',batch],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,'BUILD.log'),(build.stdout||'')+(build.stderr||''));assert.equal(build.status,0,(build.stdout||'')+(build.stderr||''));const run=spawnSync(exe,[],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,'RUN.log'),(run.stdout||'')+(run.stderr||''));fs.writeFileSync(path.join(out,'SOURCE.json'),JSON.stringify({sourceFile,privateSource:sourceFile!==path.join(root,'native/main.cpp'),mainSha256:createHash('sha256').update(source).digest('hex'),generatedSha256:createHash('sha256').update(code).digest('hex'),inputs:[...sourceInputs,...oemHeaders.inputs]},null,2));assert(oemHeaders.unchanged(),'actual OEM header closure changed during recording test');assert(sourceInputs.every(r=>createHash('sha256').update(fs.readFileSync(r.sourcePath)).digest('hex')===r.sha256),'recording inputs changed during test');console.log(run.stdout+run.stderr);assert.equal(run.status,0,'Production OEM recorder regression');
+const generated=path.join(out,'oem-recording.cpp');fs.writeFileSync(generated,code);if(process.env.YMCC_OEM_RECORDING_PREPARE_ONLY==='1'){fs.writeFileSync(path.join(out,'PREPARED.json'),JSON.stringify({status:'PREPARED_ONLY',selection:recordingCase,sourceInputs,headers:oemHeaders.inputs,generatedSha256:createHash('sha256').update(code).digest('hex')},null,2));return;}
+const exe=path.join(out,'oem-recording.exe'),batch=path.join(out,'build.cmd');fs.writeFileSync(batch,calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',{boundInheritedPath:true})+'cl /Bv /sourceDependencies "'+out+'/source-dependencies.json" /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /I"'+root+'/native" /I"'+root+'/deps/json" "'+generated+'" /Fo"'+out+'/oem-recording.obj" /Fe"'+exe+'"\r\nexit /b %errorlevel%\r\n');const build=spawnSync('cmd.exe',['/d','/c',batch],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,'BUILD.log'),(build.stdout||'')+(build.stderr||''));assert.equal(build.status,0,(build.stdout||'')+(build.stderr||''));const run=spawnSync(exe,[],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,'RUN.log'),(run.stdout||'')+(run.stderr||''));fs.writeFileSync(path.join(out,'SOURCE.json'),JSON.stringify({sourceFile,privateSource:sourceFile!==path.join(root,'native/main.cpp'),mainSha256:createHash('sha256').update(source).digest('hex'),generatedSha256:createHash('sha256').update(code).digest('hex'),inputs:[...sourceInputs,...oemHeaders.inputs]},null,2));assert(oemHeaders.unchanged(),'actual OEM header closure changed during recording test');assert(sourceInputs.every(r=>createHash('sha256').update(fs.readFileSync(r.sourcePath)).digest('hex')===r.sha256),'recording inputs changed during test');console.log(run.stdout+run.stderr);assert.equal(run.status,0,'Production OEM recorder regression');
+});

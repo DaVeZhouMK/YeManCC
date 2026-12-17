@@ -105,6 +105,12 @@ inline nlohmann::json exportSummary(nlohmann::json machine, int profile, bool mi
     const char* stages[]={"keyboard","vendor","deckMapped","deckFrame","deckAccepted","deckRejected"};
     for(unsigned i=0;i<6;++i)rear["processStates"][stages[i]]=(states>>(4*i))&15u;
     rear["stateBits"]="1=neutral,2=left,4=right,8=both;0=unknown";
+    // Values accumulate independently per slot across the process. Each
+    // witness compares all relevant stages in one submitted Deck frame.
+    rear["sameFrameSlots"]={{"mappedMissingFromFrame",(states>>24)&3u},
+        {"frameMissingFromEffective",(states>>26)&3u},{"mappedAndAccepted",(states>>28)&3u},
+        {"mappedAndRejected",(states>>30)&3u},{"slotBits","1=L5,2=R5,0=unobserved"},
+        {"physicalKeyProven",false},{"steamConsumptionProven",false}};
     auto side=[&](unsigned mask,unsigned route){
         J seen=J::array();
         for(unsigned i=0;i<6;++i)if((states>>(4*i))&mask)seen.push_back(stages[i]);

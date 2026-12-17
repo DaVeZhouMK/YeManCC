@@ -25,12 +25,16 @@ using json=nlohmann::json;
 using DWORD=std::uint32_t; using ULONGLONG=std::uint64_t; using SHORT=std::int16_t;
 struct XINPUT_GAMEPAD {std::uint16_t wButtons=0;std::uint8_t bLeftTrigger=0,bRightTrigger=0;SHORT sThumbLX=0,sThumbLY=0,sThumbRX=0,sThumbRY=0;};
 struct XINPUT_STATE {DWORD dwPacketNumber=0;XINPUT_GAMEPAD Gamepad{};};
-struct YmccXInputStateSecret {std::uint16_t wButtons=0;};
+struct YmccXInputStateSecret {DWORD eventCount=0;std::uint16_t wButtons=0;};
 constexpr DWORD ERROR_SUCCESS=0,ERROR_DEVICE_NOT_CONNECTED=1167;
 constexpr std::uint16_t YMCC_XINPUT_SPECIAL_XBOX=0x0400;
 constexpr int XINPUT_GAMEPAD_TRIGGER_THRESHOLD=30;
 #define ZeroMemory(p,n) std::memset(p,0,n)
 namespace ymcc::msi::virtualReportDiag {struct SourceStamp {};}
+// Other source lanes remain inactive in this direct XInput fixture.
+namespace ymcc::neptune_source { inline bool chassis() noexcept {return false;} }
+namespace ymcc::neptune_input { struct Motion {}; }
+namespace ymcc::commonhid { struct CombinedTriggerFallback {}; }
 @@TYPES@@
 @@PHYSICAL_READER_SAMPLE@@
 @@READ_OWNERS@@
@@ -104,9 +108,23 @@ static std::atomic<unsigned long long> g_inputHostVirtualIntentRevision{50};
 static std::atomic<unsigned> g_inputHostVirtualIntentWriters{0};
 static bool inputHostExitFenceRaised(){return fakeExitFence;}
 static InputCaptureGamepadSnapshot g_inputCaptureGamepadSnapshot;
-static struct { ymcc::VirtualOutputSourceWindow window; DWORD physicalMask; unsigned identity; } g_inputHostFallbackXinputRead;
+static struct { ymcc::VirtualOutputSourceWindow window; DWORD physicalMask; unsigned identity; DWORD disconnectedMask; bool discoveryPass; } g_inputHostFallbackXinputRead;
 // Feedback transport is outside this XInput read fixture; do not bind a writer.
 static void inputCaptureStampFeedbackSourceLocked(InputCaptureGamepadSnapshot& sample,ymcc::capabilities::controller::InputBinding){sample.feedbackSource={};}
+static std::atomic<bool> g_desktopMouseFeeding{false},g_shortcutRecordingActive{false},g_win5MenuRuleDemand{false};
+static std::atomic<std::uint64_t> g_desktopMouseFeedSession{0};
+static bool win5MenuDiagnosticEnabled(){return false;}
+static bool win5MenuBoard(){return false;}
+static bool g_ymccXInputGetStateSecret14=true;
+enum class Win5GuideProbe{CanonicalFailed,OrdinalUnavailable,OrdinalFailed,Down,Up};
+struct Win5GuideRead {DWORD canonicalRc=0,canonicalPacket=0,ordinalRc=0,ordinalEventCount=0;Win5GuideProbe status{};};
+static bool externalPrioritySelectSource(DWORD mask){return mask&&g_externalPriorityVirtualSuspended.load();}
+static std::uint64_t desktopMouseXboxSampleBinding(DWORD,unsigned,std::uint64_t){return 0;}
+static void desktopMouseRetireExcludedXbox(DWORD,ULONGLONG,std::uint64_t){}
+static void nativeDesktopMouseObserveXinput(const decltype(g_inputHostFallbackXinputRead)&,DWORD){}
+static auto desktopMouseObserveXboxIdentity(DWORD slot,const ymcc::input::identityRefresh::Probe& probe,ULONGLONG,std::uint64_t){
+    return g_xinputFeedbackIdentity[slot].observe(probe);
+}
 @@METHODS@@
 static void readXInputSlices(){
     ++totalReads;
@@ -115,14 +133,24 @@ static void readXInputSlices(){
     // physical-reader Sample type and original production stamp block below.
     ymcc::physicalreader::Sample physicalReaderSample{};
     const bool usedPhysicalReader=false,rogRawInputSubstitution=false;
-    const bool usedCommonHid=false;
-    const struct { std::uint64_t sequence=0, observedTick=0; bool independentTriggers=false, completeBasic=false; std::uint32_t combinedTriggerRaw=0; bool isolationSharedRead=false; } commonHidRead;
+    const bool usedCommonHid=false,msiInputSource=false,publishUi=false;
+    bool* discoveryObserved=nullptr;
+    const struct {
+        std::uint64_t revision=0, rawGeneration=0, tick=0;
+        ymcc::neptune_input::Motion motion{};
+        struct {std::uint8_t rear=0;bool quickAccess=false;} pad{};
+    } deckRead;
+    const struct { std::uint64_t sequence=0, observedTick=0; bool independentTriggers=false, completeBasic=false; std::uint32_t combinedTriggerRaw=0; bool isolationSharedRead=false;
+        unsigned nativeStickMask=0;
+        ymcc::sleeppower::SharedPowerV1 rawReportPower{};
+        ymcc::commonhid::CombinedTriggerFallback combinedTriggerFallback{};
+    } commonHidRead;
 @@READ_PREFIX@@
 @@ADMISSION@@
 @@SELECTION@@
     // The production snapshot mutex is unnecessary in this single-thread fixture.
-    // Sequence storage is local harness plumbing for the unchanged assignment.
-    static unsigned long long diagnosticReadSequence=0;
+    // Include the actual serialized attempt ID even when no Guide offer is made.
+@@ATTEMPT@@
 @@STAMP@@
 }
 using namespace ymcc::input::frameSubmission;
@@ -184,6 +212,29 @@ int main(){
   check(canonicalCalls==std::array<int,4>{},"unknown skipped outside discovery");check(g_xinputConnectedMask==0,"old connected mask cleared");
   check(std::all_of(g_xinputPads.begin(),g_xinputPads.end(),zero),"all cached pads cleared");check(zero(g_inputCaptureGamepadSnapshot.pad)&&!g_inputCaptureGamepadSnapshot.live,"no inherited buttons");
   check(g_inputCaptureGamepadSnapshot.readContextStable,"stable context alone does not imply live");check(verdict(ticket())==Verdict::SourceUnavailable,"unknown source rejected");
+ });
+ run("four-empty-slots-shared-deadline-and-disconnect-proof",[]{
+  g_xinputKnownSlotMask=0;g_xinputVirtualEndpointProbed=0;fakeApi={};
+  for(int round=1;round<=4;++round){
+   fakeTick+=100;readXInputSlices();
+   check(g_inputHostFallbackXinputRead.discoveryPass&&g_inputHostFallbackXinputRead.disconnectedMask==15,"require four explicit disconnects");
+   check(!g_inputCaptureGamepadSnapshot.live&&zero(g_inputCaptureGamepadSnapshot.pad),"empty scan cannot publish input");
+   readXInputSlices();
+   check(!g_inputHostFallbackXinputRead.discoveryPass&&!g_inputHostFallbackXinputRead.disconnectedMask,"no re-use of negative sample");
+   check(canonicalCalls==std::array<int,4>{round,round,round,round}&&ordinalCalls==std::array<int,4>{},"one probe per slot per round");
+  }
+ });
+ for(unsigned slot=1;slot<4;++slot)run(slot==1?"late-slot-1":slot==2?"late-slot-2":"late-slot-3",[=]{
+  g_xinputKnownSlotMask=0;g_xinputVirtualEndpointProbed=0;fakeApi={};
+  fakeTick+=100;readXInputSlices();
+  fakeApi[slot].rc=ERROR_SUCCESS;fakeApi[slot].pad.wButtons=0x1000;fakeApi[slot].secret=YMCC_XINPUT_SPECIAL_XBOX;
+  fakeTick+=100;readXInputSlices();
+  check(g_xinputConnectedMask==(1u<<slot)&&g_inputCaptureGamepadSnapshot.live,"nonzero first connection with no prior event");
+  check(g_inputCaptureGamepadSnapshot.pad.wButtons==0x1000&&g_xinputSpecialButtons[slot],"canonical and Guide observations");
+  check(g_inputHostFallbackXinputRead.disconnectedMask==(15u^(1u<<slot)),"do not reuse previous disconnect");
+  fakeApi[slot].pad={};fakeApi[slot].secret=0;++fakeTick;readXInputSlices();
+  check(canonicalCalls[slot]==3&&ordinalCalls[slot]==2,"connected slot sampled before next discovery");
+  check(zero(g_inputCaptureGamepadSnapshot.pad)&&!g_xinputSpecialButtons[slot],"next release delivered");
  });
  run("unknown-slot-discovery-at-100ms-control",[]{
   g_xinputKnownSlotMask=0;fakeTick+=99;readXInputSlices();check(canonicalCalls[0]==0,"99ms does not probe unknown");

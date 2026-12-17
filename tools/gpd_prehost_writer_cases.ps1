@@ -58,6 +58,14 @@ function Get-GpdPreHostWriterSelection {
         }
         $expected[$item]=@($names)
     }
+    # The shared RC71L regression runs before every pre-Host selection.
+    # Preserve the original directed inventory, in order, after its 13 checks.
+    $cycle=@('family root helper receives exact lease root and physical location',
+             'ROG legal root helper has a concrete current XUSB target')
+    $prefixChecks=$cycle+@('RC71L onboard 028E exact root cycle with no HID disable')+
+        $cycle+@('RC71L inverse root cycle returns owned paths only')+
+        (@('RC71L unverified or external 028E never hidden or cycled')*7)
+    foreach($item in $Selection){$expected[$item]=$prefixChecks+@($expected[$item])}
     return [pscustomobject]@{selections=@($Selection);expected=$expected;allowed=$allowed}
 }
 

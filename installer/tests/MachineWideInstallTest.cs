@@ -10,6 +10,11 @@ internal static class MachineWideInstallTest {
  sealed class Boundary : InstallPlatform {
   readonly string area;
   internal bool Elevated=true, RegistrationDenied, ProgramsUnavailable;
+  internal bool EarlyStartDenied;
+  internal override string PrepareEarlyStart(){
+   if(EarlyStartDenied)throw new IOException("fixture service registration denied");
+   return "fixture-ready";
+  }
   internal int RecoveryReads, RegistryWrites, VersionReads, RuntimeCalls;
   internal bool CoreBusy, FinalCoreBusy, RestartBeforeRollback, UseRealShortcutGate;
   internal bool ShortcutBundle, RtssBundle, RtssStillRunning;
@@ -108,6 +113,7 @@ internal static class MachineWideInstallTest {
     {"Profiles/Global","factory fps"}, {"Plugins/Client/Overlays/YeManOBS-W-1.ovl","factory layout"}};
    Zip(Path.Combine(path,"rtss.zip"),rtss);
    Write(Path.Combine(path,"launcher.exe"),"mock launcher");
+   Write(Path.Combine(path,Resources.CssFile),"mock CSS backend");
    return new Bundle { Version=BuildInfo.ProgramVersion, CoreVersion=BuildInfo.CoreVersion };
   }
  }
@@ -129,6 +135,22 @@ internal static class MachineWideInstallTest {
  static bool HasWarning(Receipt r,string token) { return r.Warnings.Exists(w=>w.Contains(token)); }
  static string Image(Boundary b) { return Path.Combine(b.Root,MaintenanceRegistration.MainImage); }
  static string InputArchive(Boundary b) {return Path.Combine(b.Root,@"PowerControl\redist\ymcc-input-payload.zip");}
+ static void TestCssBackend(string area){
+  var b=new Boundary(Path.Combine(area,"fresh"));
+  Run(b,false);
+  Check(File.ReadAllText(b.CssBackend)=="mock CSS backend"&&!SafeFiles.Under(b.CssBackend,b.Root),"fresh install seeds external CSS backend");
+  var settings=Path.Combine(Path.GetDirectoryName(b.CssBackend),"homebrew","settings.json");
+  Write(settings,"user settings");Write(b.CssBackend,"user backend");
+  Run(b,false);
+  Check(File.ReadAllText(b.CssBackend)=="user backend"&&File.ReadAllText(settings)=="user settings","upgrade preserves existing CSSLoader and settings");
+  var blocked=new Boundary(Path.Combine(area,"blocked"));Directory.CreateDirectory(blocked.CssBackend);
+  Check(HasWarning(Run(blocked,false),"CSSLoader")&&Directory.Exists(blocked.CssBackend),"blocked optional backend warns without failing core");
+  var c=new Boundary(Path.Combine(area,"interrupted"));
+  string work=c.Work(),backup=Path.Combine(work,"backup"),source=Path.Combine(work,"fixture");
+  Write(source,"seed");new FileTransaction(backup,work).Put(source,c.CssBackend,true);
+  Json.Save(Path.Combine(work,"result.json"),new Receipt{Root=c.Root,Phase="applying"});
+  Check(new Engine(c,s=>{}).RecoverInterrupted()==1&&!File.Exists(c.CssBackend),"interrupted CSS seed rolls back");
+ }
  static void TestLegacyInputArchive(string root) {
   var b=new Boundary(Path.Combine(root,"normal")){InputBundle="new"};
   string archive=InputArchive(b), sibling=Path.Combine(Path.GetDirectoryName(archive),"neighbor.zip");
@@ -431,6 +453,7 @@ internal static class MachineWideInstallTest {
    AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling",false);
    AppContext.SetSwitch("Switch.System.IO.BlockLongPaths",false);
    if(args.Length==2&&args[0]=="--settings-ownership"){TestUserSettingsOwnership(args[1]);return 0;}
+   if(args.Length==2&&args[0]=="--css-backend"){TestCssBackend(args[1]);return 0;}
    if(args.Length==2&&args[0]=="--rtss-upgrade"){TestRtssUpgrade(args[1]);return 0;}
    if(args.Length==6&&args[0]=="--configuration-upgrade"){
     TestConfigurationUpgrade(args[1],args[2],args[3],args[4],args[5]);return 0;
@@ -457,8 +480,10 @@ internal static class MachineWideInstallTest {
    var assessment=Engine.AssessInstall(b);
    Check(assessment.Allowed&&assessment.Action=="overwrite"&&b.RecoveryReads==0&&b.VersionReads==0&&b.RegistryWrites==0,
     "standard-user preview admits an unregistered, versionless portable installation without reading protected records");
-   b.Elevated=true; b.RegistrationDenied=true;
+   b.Elevated=true; b.RegistrationDenied=true; b.EarlyStartDenied=true;
    var r=Run(b,false);
+   Check(r.EarlyStart=="FAILED"&&HasWarning(r,"EarlyStart Service")&&r.Phase=="completed",
+    "EarlyStart failure preserves the committed program");
    Check(b.VersionReads==1&&b.RegistryWrites==1&&File.ReadAllText(Image(b))=="new core"&&File.ReadAllText(settings)=="user settings",
     "portable overwrite preserves settings and attempts registration only after installation");
    Check(r.StartMenuShortcutVerified&&r.StartMenuShortcutPath==b.StartMenuFile&&!File.Exists(b.ShortcutFile)&&!r.DesktopShortcutVerified,
@@ -472,6 +497,7 @@ internal static class MachineWideInstallTest {
    var fresh=new Boundary(Path.Combine(dir,"fresh"));
    Check(Engine.AssessInstall(fresh).Action=="install","a clean directory needs no app registration");
    r=Run(fresh,true);
+   Check(r.EarlyStart=="fixture-ready"&&!HasWarning(r,"EarlyStart Service"),"EarlyStart success has an independent receipt");
    Check(r.StartMenuShortcutVerified&&r.DesktopShortcutVerified&&File.Exists(fresh.StartMenuFile)&&File.Exists(fresh.ShortcutFile),
     "fresh install creates both common shortcuts when requested");
    r=Run(fresh,true);
@@ -528,6 +554,7 @@ internal static class MachineWideInstallTest {
    TestSteamShortcutMaintenance(Path.Combine(dir,"steam-shortcut"));
    TestLegacyInputArchive(Path.Combine(dir,"legacy-archive"));
    TestRtssUpgrade(Path.Combine(dir,"rtss-upgrade"));
+   TestCssBackend(Path.Combine(dir,"css-backend"));
    return 0;
   } catch(Exception e) { Console.Error.WriteLine(e); return 1; }
  }

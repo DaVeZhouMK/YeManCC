@@ -2,12 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 const sourceRoot=process.cwd().replaceAll(String.fromCharCode(92),'/');
-const reports=path.resolve(process.env.YMCC_EDITOR_WIDTH_OUT || path.resolve(sourceRoot,'../../Build/Validation/controller-editor-width'));
-fs.mkdirSync(reports,{recursive:true});
-const out=process.env.YMCC_EDITOR_WIDTH_OUT ? reports : fs.mkdtempSync(path.join(reports,'compile-'));
-if(out!==reports)process.once('exit',()=>{
-  if(path.dirname(out)===reports && !fs.lstatSync(out).isSymbolicLink())fs.rmSync(out,{recursive:true,maxRetries:3});
-});
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+const compileOnly=process.argv.includes('--compile-only');
+await withMotionOutput(path.resolve(import.meta.dirname,'../../../../'),process.env.YMCC_EDITOR_WIDTH_OUT,async (out,retained)=>{
 const source=fs.readFileSync(sourceRoot+'/native/main.cpp','utf8').replace(/\r\n/g,'\n');
 function slice(start,end){const a=source.indexOf(start),b=source.indexOf(end,a);if(a<0||b<a)throw Error('Production slice missing: '+start);return source.slice(a,b);}
 const layout=slice('static HWND gameOverlayLayoutWindow()', 'static int  g_effectType');
@@ -15,6 +12,7 @@ const ipc=slice('    ipc_on("window.controllerEditorWidth"', '    ipc_on("window
 const hit=slice('    case WM_NCLBUTTONDOWN:\n        // Docked windows remain fixed', '    case WM_STEAM_WALLPAPER_FOREGROUND:');
 const sizing=slice('    case WM_SIZING:\n        if (g_controllerEditorWidth.active())', '    case WM_SIZE:');
 const frame=slice('    case WM_NCCALCSIZE:\n        if (g_frameless', '    case WM_GETMINMAXINFO:');
+const maxBounds=slice('    case WM_GETMINMAXINFO: {','\n    }\n    return DefWindowProcW(h, m, w, l);');
 const generated=`#define UNICODE
 #define _UNICODE
 #define NOMINMAX
@@ -56,7 +54,10 @@ ${layout}
 std::unordered_map<std::string,std::function<json(const json&)>> commands;
 template<class F>void ipc_on(const char* name,F fn){commands[name]=fn;}
 void registerCommands(){${ipc}}
-LRESULT CALLBACK WindowProc(HWND h,UINT m,WPARAM w,LPARAM l){switch(m){${frame}${hit}${sizing}}return DefWindowProcW(h,m,w,l);}
+static json g_cfg=json::object();
+using namespace nlohmann::literals;
+namespace ymcc::screenpads {static std::atomic<bool> summonWindowOnLeft{false};}
+LRESULT CALLBACK WindowProc(HWND h,UINT m,WPARAM w,LPARAM l){switch(m){${frame}${maxBounds}${hit}${sizing}}return DefWindowProcW(h,m,w,l);}
 int failures=0;json checks=json::array();
 void check(bool result,const char* name){checks.push_back({{"name",name},{"pass",result}});if(!result)++failures;}
 RECT rect(){RECT r{};GetWindowRect(g_hwnd,&r);return r;}
@@ -82,7 +83,43 @@ int main(){
  check(!request("reentrant",true).value("ok",true)&&!g_controllerEditorWidth.active(),"publication retirement during overlay layout unwinds ownership");
  g_gameOverlaySurfaceAttached=false;g_gameOverlaySurface=nullptr;
  for(bool left:{false,true}){
+  ymcc::screenpads::summonWindowOnLeft.store(left);
+  for(const int pixels:{1200,1128,800,752}){
+   int screenWidth=pixels>800?1920:1280;
+   RECT dock{},screen{0,0,screenWidth,pixels};
+   int expected=pixels==1200?892:pixels==1128?839:pixels==800?595:559;
+   check(ymcc::windowlayout::dockRect(screen,580,780,left,controllerEditorScaledWidth,dock)&&
+     width(dock)==expected&&dock.bottom==pixels&&(left?dock.left==0:dock.right==screenWidth),
+     "16:10 physical work area honors side and taskbar without a second DPI conversion");
+  }
   dockLeft=left;check(applyFullHeightLayout(),"normal full-height layout applies");const RECT before=rect();
+  // Reproduce Windows retaining the zoomed state when a summon re-docks the HWND.
+  ShowWindow(g_hwnd,SW_MAXIMIZE);
+  check(IsZoomed(g_hwnd)!=FALSE,"real popup retains maximized state");
+  const RECT zoomedDock=rect();
+  check(EqualRect(&before,&zoomedDock),"maximize itself preserves full-height edge placement");
+  check(applyFullHeightLayout(),"re-dock after maximization");
+  RECT client{};GetClientRect(g_hwnd,&client);
+  POINT origin{};ClientToScreen(g_hwnd,&origin);
+  check(width(client)==width(before)&&origin.x==before.left&&origin.y==before.top,
+        "WebView client stays inside the dock after maximize and summon");
+  for(const double scale:{1.82,2.0}){
+   const auto opened=request("zoomed-editor",true,scale);
+   const auto expanded=rect();
+   GetClientRect(g_hwnd,&client);
+   check(opened.value("ok",false)&&width(expanded)==ymcc::editorwidth::scaledWidth(width(before),width(area),scale)
+     &&width(client)==width(expanded)&&(left?expanded.left==before.left:expanded.right==before.right),
+     "zoomed dock expands inward and client follows");
+   check(request("zoomed-editor",false).value("ok",false)&&ymcc::windowlayout::sameRect(before,rect()),
+     "zoomed dock returns to original width");
+  }
+  for(const RECT proposed:{RECT{1081,0,1920,1128},RECT{0,0,839,1128},RECT{-892,0,0,1200},RECT{685,0,1280,800}}){
+   NCCALCSIZE_PARAMS calc{};calc.rgrc[0]=proposed;
+   SendMessageW(g_hwnd,WM_NCCALCSIZE,TRUE,reinterpret_cast<LPARAM>(&calc));
+   check(EqualRect(&calc.rgrc[0],&proposed),"16:10 client uses physical proposed dock rectangle");
+  }
+  ShowWindow(g_hwnd,SW_RESTORE);
+  applyFullHeightLayout();
   POINT edge{left?before.right-1:before.left+1,before.top+20};
   check(SendMessageW(g_hwnd,WM_NCHITTEST,0,MAKELPARAM(edge.x,edge.y))==HTCLIENT,"normal docked window rejects edge resizing");
   placementReads=0;
@@ -150,29 +187,25 @@ int main(){
 fs.writeFileSync(out+'/native-window-fixture.cpp',generated);
 
 // Compile only an isolated hidden-window fixture; never start the installed app.
-const recipe=[
-  '@echo off',
-  'call "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"',
-  'if errorlevel 1 exit /b 1',
-  `cd /d "${out}"`,
-  'cl /nologo /std:c++20 /utf-8 /EHsc /MT native-window-fixture.cpp /Fe:native-window-fixture.exe /link user32.lib shell32.lib',
-  'if errorlevel 1 exit /b 1',
-  'native-window-fixture.exe > native-window-results.json',
-  'exit /b %errorlevel%',
-].join('\r\n');
+const recipe=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',{boundInheritedPath:true})+
+  'cl /nologo /std:c++20 /utf-8 /EHsc /MT native-window-fixture.cpp /Fe:native-window-fixture.exe /link user32.lib shell32.lib\r\nexit /b %errorlevel%\r\n';
 const recipePath=path.join(out,'run-native-check.cmd');
 fs.writeFileSync(recipePath,recipe);
 const offline=process.env.YMCC_OFFLINE_CL;
-let run;
-if(offline){
-  const compile=spawnSync(offline,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','native-window-fixture.cpp','/Fe:native-window-fixture.exe','/link','user32.lib','shell32.lib'],{cwd:out,encoding:'utf8',windowsHide:true});
-  run=compile.status===0?spawnSync(path.join(out,'native-window-fixture.exe'),[],{cwd:out,encoding:'utf8',windowsHide:true}):compile;
-  if(compile.status===0)fs.writeFileSync(out+'/native-window-results.json',run.stdout||'');
-  fs.writeFileSync(out+'/native-compile.log',(compile.stdout||'')+(compile.stderr||''));
-}else run=spawnSync('cmd.exe',['/d','/c',recipePath],{encoding:'utf8',windowsHide:true});
-fs.writeFileSync(path.join(reports,'native-check.log'),(run.stdout||'')+(run.stderr||''));
-if(run.status!==0){console.error(run.stdout,run.stderr);process.exit(run.status||1);}
+const options={cwd:out,encoding:'utf8',windowsHide:true,timeout:60000};
+const compiled=offline?spawnSync(offline,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','native-window-fixture.cpp','/Fe:native-window-fixture.exe','/link','user32.lib','shell32.lib'],options):
+  spawnSync('cmd.exe',['/d','/c',recipePath],options);
+const log=(compiled.stdout||'')+(compiled.stderr||'');
+fs.writeFileSync(path.join(out,'native-compile.log'),log);
+if(compiled.error)throw compiled.error;
+if(compiled.status!==0)throw Error(log.slice(0,1400));
+if(compileOnly){console.log('Native width fixture compiled. Window cases not run.');return;}
+const run=spawnSync(path.join(out,'native-window-fixture.exe'),[],options);
+fs.writeFileSync(path.join(out,'native-check.log'),run.stderr||'');
+if(run.error)throw run.error;
+fs.writeFileSync(path.join(out,'native-window-results.json'),run.stdout||'');
+if(run.status!==0)throw Error('Window checks failed '+run.status+' '+(run.stderr||run.stdout||'').slice(0,640));
 const report=JSON.parse(fs.readFileSync(path.join(out,'native-window-results.json'),'utf8'));
-if(out!==reports)fs.copyFileSync(path.join(out,'native-window-results.json'),path.join(reports,'native-window-results.json'));
-console.log(JSON.stringify({passed:report.checks.filter(check=>check.pass).length,failures:report.failures,report:path.join(reports,'native-window-results.json')}));
-if(report.failures)process.exit(1);
+console.log(JSON.stringify({passed:report.checks.filter(check=>check.pass).length,failures:report.failures,report:retained?path.join(out,'native-window-results.json'):null}));
+if(report.failures)process.exitCode=1;
+});

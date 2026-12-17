@@ -14,4 +14,4 @@ Four private source mutants target current-context admission, issue source fenci
 
 Guard success is only synchronous pre-issue/request admission. Host write/acknowledgement and game consumption are not validated. Retained run diagnoses are in retained-runs.json; no compiler/fixture runtime failure is counted as a mutant detection.
 
-The accepted 2026-10-17T09-48-58-627Z-5dc32b six-case pass is preserved. Fresh-run RESULT.json verifies its RESULT and manifest fingerprints before and after execution. The bridge resets counter must increase on the new training frame; baseline resets=0 can no longer pass.
+The default command requires both original files for the 2026-10-17T09-48-58-627Z-5dc32b six-case pass and verifies their fingerprints before and after execution. Use `--current-only` to run the current cases and fault checks independently after cleanup. That mode records historical verification as not requested. Use `--out <fresh directory under Sim/Temp or Sim/Runs>` to retain the result. Temporary builds are reclaimed on exit. The bridge resets counter must increase on the new training frame; baseline resets=0 can no longer pass.

@@ -11,11 +11,16 @@ inline bool displayInert(HWND window) noexcept {
 inline bool ensureDisplay(HWND window) noexcept {
     if(!window||!IsWindow(window))return false;
     const auto style=GetWindowLongPtrW(window,GWL_EXSTYLE);
-    if((style&displayExStyle)!=displayExStyle){
+    // No owner-thread mutation or callback between these reads. Keep the
+    // full post-repair verification whenever either property needs a write.
+    const bool styleReady=(style&displayExStyle)==displayExStyle;
+    if(styleReady){
+        if(!IsWindowEnabled(window))return true;
+    }else{
         SetLastError(ERROR_SUCCESS);
         if(!SetWindowLongPtrW(window,GWL_EXSTYLE,style|displayExStyle)&&GetLastError()!=ERROR_SUCCESS)return false;
     }
-    if(IsWindowEnabled(window))EnableWindow(window,FALSE);
+    if(styleReady||IsWindowEnabled(window))EnableWindow(window,FALSE);
     // Preserve the uploaded per-pixel bitmap. SetLayeredWindowAttributes is NOT
     // interchangeable with UpdateLayeredWindow and must not be applied here.
     return displayInert(window);

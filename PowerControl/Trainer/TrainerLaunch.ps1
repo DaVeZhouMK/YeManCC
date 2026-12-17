@@ -50,7 +50,7 @@ function Assert-TrainerLaunchOptions($Settings) {
 }
 function Resolve-TrainerLaunchPlan {
     param([ValidateSet('Trainer','Manager','CheatEngine')][string]$Mode='Trainer', [string]$TrainerPath='', [string]$TrainerFolder='', [string]$ExpectedSha256='',
-        [string]$GcmSettingsRoot=(Join-Path $env:APPDATA 'GCM Settings'), [string]$GcmDefaultRoot=(Join-Path $env:APPDATA 'GCM Trainers'),
+        [string]$GcmSettingsRoot=(Get-TrainerProfileDirectory 'GCM Settings'), [string]$GcmDefaultRoot=(Get-TrainerProfileDirectory 'GCM Trainers'),
         [string]$ManagerPath='', [string]$AppDirectory='', [string]$TrainerGameName='', [string]$TrainerOrigin='', [string]$GcmResourceId='')
     Assert-TrainerLaunchOptions (Read-TrainerJson (Join-Path $GcmSettingsRoot 'settings.json') 65536)
     $settings = Repair-TrainerGcmCePath -SettingsRoot $GcmSettingsRoot
@@ -178,7 +178,7 @@ function Invoke-TrainerLaunch {
         [string]$CacheRoot,[string]$ResultPath,[string]$RequestId,
         [int]$GameProcessId=0,[string]$GameProcessCreated='',[string]$ExpectedGameSha256='',
         [string]$TrainerGameName='',[string]$TrainerOrigin='',[string]$GcmResourceId='',[string]$AppDirectory='',
-        [string]$GcmSettingsRoot=(Join-Path $env:APPDATA 'GCM Settings'),[string]$GcmDefaultRoot=(Join-Path $env:APPDATA 'GCM Trainers'),
+        [string]$GcmSettingsRoot=(Get-TrainerProfileDirectory 'GCM Settings'),[string]$GcmDefaultRoot=(Get-TrainerProfileDirectory 'GCM Trainers'),
         [switch]$InteractiveShell)
     Assert-TrainerNotReparse $CacheRoot
     $ResultPath=Assert-TrainerChild $ResultPath (Join-Path $CacheRoot 'requests')

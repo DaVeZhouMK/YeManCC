@@ -37,7 +37,7 @@ static unsigned withdrawClassicAt=0, failCapabilitiesAt=0;
 static SgSleepMode sgPowerButtonSleepMode();
 struct {SgRetryKind retryKind=SgRetryKind::EntryFailure;unsigned retryAttempt=0;ULONGLONG retryEntryFileTime=0;} g_sgTask;
 enum class SgSuspendAdmissionKind { Retry };
-struct SgInternalSleepRequestState {SgRetryKind kind=SgRetryKind::None;ULONGLONG dispatchTick=0,dispatchFileTime=0,notificationSequenceAtDispatch=0;};
+#include "production_request_marker.inc"
 #include "sleep_retry_budget.h"
 static ymcc::sleeprepair::Budget g_sgAutomaticSleepBudget{3};
 static struct ConfirmedRetrySuspend {ULONGLONG generation=0,sequence=0,dispatchFileTime=0,requestSerial=0;} g_sgConfirmedRetrySuspend;
@@ -281,6 +281,7 @@ static void run(const std::string& label,const std::vector<Mode>& expected,bool 
     const ymcc::sleeppower::SharedPowerV1* preparation=nullptr,std::uint64_t retryGeneration=0,std::uint64_t retryNotification=0,ULONGLONG admittedRetryIntent=0,
     const std::function<bool()>& priorWakeCycleCurrent=nullptr){
     ++scenarios;selectedCases.push_back(label);
+    const auto targetBefore=g_sgAutomaticSleepTarget.load();
     // Exercise the production default arguments for the ordinary entry point.
     const auto result=first==Mode::ModernStandby && last==Mode::Sleep && !staged && !preparation && !priorWakeCycleCurrent
         ? sgRequestSystemSleep() : sgRequestSystemSleep(first,last,staged,preparation,retryGeneration,retryNotification,admittedRetryIntent,priorWakeCycleCurrent);
@@ -303,7 +304,8 @@ static void run(const std::string& label,const std::vector<Mode>& expected,bool 
             apiCall.at("win32Error")== (reply.accepted?ERROR_SUCCESS:reply.error),"receipt belongs to the actual call, including fallback and raw error");
     }
     check(callIndex==calls.size(),"every mock Windows call has exactly one route receipt");
-    check(result.accepted || g_sgAutomaticSleepTarget.load()==Mode::None,"failed request never retains a pending target");
+    check(g_sgAutomaticSleepTarget.load()==(calls.empty()?targetBefore:(accepted?target:Mode::None)),
+          "only an issued call owns the target, and a rejected call clears its own target");
     check(sgAutomaticClassicSleepPending()==(accepted && target==Mode::Sleep),"modern routing never creates a classic receipt");
     check(std::string(result.api)==(target==Mode::None ? "none" : "SetSuspendState"),"both routed modes identify the actual suspend API");
     check(totalMonitorCalls==0 && totalWindowQueries==0,"direct sleep does not depend on monitor messages or window validation");
@@ -439,7 +441,7 @@ int main(int argc,char**argv){try{
     }
     reset(true,false,false);run("AoAc-only platform directly requests triple FALSE",{Mode::ModernStandby},true,Mode::ModernStandby);
     reset();validWindow=false;g_hwnd=nullptr;run("modern direct request needs no window or monitor-off substitute",{Mode::ModernStandby},true,Mode::ModernStandby);g_hwnd=reinterpret_cast<HWND>(1);
-    reset();testCapsKnown=false;g_sgAutomaticSleepTarget=Mode::Hibernate;run("new failed selection clears stale receipt",{},false,Mode::None,ERROR_ACCESS_DENIED);
+    reset();testCapsKnown=false;g_sgAutomaticSleepTarget=Mode::ModernStandby;run("unissued selection preserves prior accepted target",{},false,Mode::None,ERROR_ACCESS_DENIED);
     reset();run("modern accepted stops all downgrade",{Mode::ModernStandby},true,Mode::ModernStandby);check(privilegeCalls==1,"modern requires shutdown privilege");
     reset();modern={false,ERROR_NOT_SUPPORTED};run("explicit modern unsupported falls to sleep",{Mode::ModernStandby,Mode::Sleep},true,Mode::Sleep);check(privilegeCalls==1,"fallback shares one successful privilege preparation");
     reset(true,false,true);modern={false,ERROR_NOT_SUPPORTED};run("absent ordinary capability never falls through to S4",{Mode::ModernStandby},false,Mode::None,ERROR_NOT_SUPPORTED);

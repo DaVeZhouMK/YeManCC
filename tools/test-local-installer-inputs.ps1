@@ -12,7 +12,36 @@ $inputs = @{}
 foreach ($field in 'SystemRootSource','WebViewBootstrapper','HwExecutable','DesktopRuntimeVersion') {
     $parameter = @($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq $field })
     if ($parameter.Count -ne 1 -or !$parameter[0].DefaultValue) { throw "Missing installer input: $field" }
-    $inputs[$field] = $parameter[0].DefaultValue.SafeGetValue()
+    $default = $parameter[0].DefaultValue
+    if ($field -eq 'SystemRootSource' -and $default -is [Management.Automation.Language.SubExpressionAst]) {
+        # Resolve the builder's two paths without executing arbitrary expressions.
+        $expected = @'
+$(if ([IO.Directory]::Exists('D:\Win11\TEST\野蛮整合优化系统')) { 'D:\Win11\TEST\野蛮整合优化系统' } else { [IO.Path]::Combine([IO.Path]::GetPathRoot([Environment]::SystemDirectory),'Win11\TEST\野蛮整合优化系统') })
+'@
+        if ($default.Extent.Text -cne $expected) { throw 'Review changed installer source selection.' }
+        $inputs[$field] = if ([IO.Directory]::Exists('D:\Win11\TEST\野蛮整合优化系统')) { 'D:\Win11\TEST\野蛮整合优化系统' }
+            else { [IO.Path]::Combine([IO.Path]::GetPathRoot([Environment]::SystemDirectory),'Win11\TEST\野蛮整合优化系统') }
+    } else { $inputs[$field] = $default.SafeGetValue() }
+}
+function Read-InstallerConstant([string]$Name) {
+    $assignments = @($ast.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq ('$'+$Name)
+    })
+    if ($assignments.Count -ne 1) { throw "Missing or ambiguous installer constant: $Name" }
+    $assignments[0].Right.Expression.SafeGetValue()
+}
+$early = Read-InstallerConstant 'earlyHashes'
+$pins = @{
+    'EarlyStart\EarlyStart.exe' = $early['EarlyStart.exe']
+    'EarlyStart\Cassia.dll' = $early['Cassia.dll']
+    'SOFT\CSSLoader Desktop\CssLoader-Standalone-Headless.exe' = Read-InstallerConstant 'cssHash'
+}
+$components = foreach ($name in $pins.Keys) {
+    $path = Join-Path $inputs.SystemRootSource "1C盘主文件\$name"
+    if ($pins[$name] -notmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $pins[$name]) {
+        throw "Installer component hash mismatch: $name"
+    }
+    [pscustomobject]@{file=$path;sha256=$pins[$name]}
 }
 $runtime = Join-Path $inputs.SystemRootSource '2系统环境包\2..NET+VC'
 $web = $inputs.WebViewBootstrapper
@@ -37,4 +66,4 @@ foreach ($name in '1C盘主文件\Program Files\HWiNFO64\HWiNFO64.INI','1C盘主
 if (!(Test-Path -LiteralPath (Join-Path $inputs.SystemRootSource '1C盘主文件\Program Files (x86)\RivaTuner Statistics Server') -PathType Container)) {
     throw 'Missing installer RTSS input.'
 }
-[pscustomobject]@{status='INSTALLER_INPUTS_VERIFIED';signed=$signed}
+[pscustomobject]@{status='INSTALLER_INPUTS_VERIFIED';signed=$signed;components=$components}

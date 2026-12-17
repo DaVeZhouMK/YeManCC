@@ -14,6 +14,8 @@
 #include <winsvc.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
+#include <devquery.h>
+#pragma comment(lib,"onecore.lib")
 #include <powrprof.h>
 #include <shlobj.h>
 #include <aclapi.h>
@@ -50,7 +52,17 @@ inline std::wstring lower(std::wstring s) {
     if(LCMapStringEx(LOCALE_NAME_INVARIANT,LCMAP_LOWERCASE,s.data(),static_cast<int>(s.size()),out.data(),static_cast<int>(out.size()),nullptr,nullptr,0)!=static_cast<int>(s.size()))return {};
     return out;
 }
-inline std::string keyName(const std::string& s) {return W2U(lower(U2W(s)));}
+inline std::string keyName(const std::string& s) {
+    // Software callers with plain printable ASCII have the same invariant
+    // lowercase spelling as the registry and command output parsers.
+    std::string folded;
+    folded.reserve(s.size());
+    for(unsigned char c:s) {
+        if(c<32||c>126)return W2U(lower(U2W(s)));
+        folded.push_back(static_cast<char>(c>='A'&&c<='Z'?c-'A'+'a':c));
+    }
+    return folded;
+}
 inline bool argValid(const std::string& s) {
     return !s.empty()&&s.size()<32700&&std::none_of(s.begin(),s.end(),[](unsigned char c){return c<32;});
 }
@@ -84,21 +96,27 @@ inline std::vector<std::string> lines(const std::string& text) {
 }
 inline bool decode(const std::string& bytes,std::string& out) {
     if(bytes.empty()){out.clear();return true;}
-    if(bytes.size()>2&&((static_cast<unsigned char>(bytes[0])==0xff&&static_cast<unsigned char>(bytes[1])==0xfe)||bytes[1]==0)) {
-        const std::size_t offset=static_cast<unsigned char>(bytes[0])==0xff?2:0;
+    const bool utf16le=bytes.compare(0,2,"\xFF\xFE")==0;
+    if(utf16le||(bytes.size()>2&&bytes[1]==0)) {
+        const std::size_t offset=utf16le?2:0;
         if((bytes.size()-offset)%2)return false;
         std::wstring w;
         for(std::size_t i=offset;i+1<bytes.size();i+=2)w.push_back(static_cast<wchar_t>(static_cast<unsigned char>(bytes[i])|(static_cast<unsigned>(static_cast<unsigned char>(bytes[i+1]))<<8)));
-        if(!w.empty()&&w.back()==0)w.pop_back();out=W2U(w);return true;
+        if(!w.empty()&&w.back()==0)w.pop_back();
+        if(w.find(L'\0')!=std::wstring::npos)return false;
+        if(!w.empty()&&!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,w.data(),
+            static_cast<int>(w.size()),nullptr,0,nullptr,nullptr))return false;
+        out=W2U(w);return w.empty()||!out.empty();
     }
     const int byteCount=static_cast<int>(bytes.size());
+    if(bytes.find('\0')!=std::string::npos)return false;
+    // Consume one stream signature only. Never normalize individual device labels.
+    const bool utf8Bom=bytes.compare(0,3,"\xEF\xBB\xBF")==0;
     if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),byteCount,nullptr,0)) {
-        // The validated UTF-8 is already in the output encoding. Preserve the
-        // leading-NUL behavior of W2U and the check for any remaining NUL.
-        if(bytes.front()=='\0')out.clear();
-        else out=bytes;
-        return out.find('\0')==std::string::npos;
+        out.assign(bytes,utf8Bom?3:0,std::string::npos);
+        return true;
     }
+    if(utf8Bom)return false;
     const UINT cp=GetOEMCP();
     const int n=MultiByteToWideChar(cp,0,bytes.data(),byteCount,nullptr,0);
     if(!n)return false;
@@ -110,7 +128,8 @@ inline bool decode(const std::string& bytes,std::string& out) {
 // including all three invariant section names, or software mutation fails closed.
 inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& out,std::string& error,
                            const std::unordered_set<std::string>* callerNames,
-                           const std::function<bool(std::string&)>& current) {
+                           const std::function<bool(std::string&)>& current,Json* mismatch=nullptr) {
+    if(mismatch)*mismatch=nullptr;
     if(!callerNames){error="override-caller-name-evidence-required";return false;}
     std::string section;std::set<std::string> sections;
     std::map<std::string,Json> parsed;
@@ -165,9 +184,16 @@ inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& o
             if(!callerNames->count(key))continue;
             ++matches;match=key;matchedFlags=flags;
         }
-        if(matches!=1){error="override-name-evidence-ambiguous-or-mismatched";return false;}
+        // Only publish classification and counts, never caller text or paths.
+        const auto reject=[&](const char* reason) {
+            if(mismatch)*mismatch={{"reason",reason},{"section",section},{"line",rows},
+                {"registryNames",callerNames->size()},{"matchedRows",parsed.size()},
+                {"nonAscii",std::any_of(line.begin(),line.end(),[](unsigned char c){return c>127;})}};
+            error="override-name-evidence-ambiguous-or-mismatched";return false;
+        };
+        if(matches!=1)return reject(matches?"multiple-prefixes":!flags?"no-recognized-flag":"no-registry-match");
         const auto insertion=parsed.lower_bound(match);
-        if(insertion!=parsed.end()&&insertion->first==match){error="override-name-evidence-ambiguous-or-mismatched";return false;}
+        if(insertion!=parsed.end()&&insertion->first==match)return reject("duplicate-caller");
         Json parsedFlags=Json::array();
         for(unsigned i=0;i<3;++i) {
             if(matchedFlags&(1u<<i))parsedFlags.push_back(flagNames[i]);
@@ -249,7 +275,18 @@ inline bool parseArmed(const std::string& text,const Inventory& inv,std::set<std
         if(validatedNodes)resolved.push_back(lookupDeviceLabel(inv,label,nullptr,&known));
         else known=std::any_of(inv.nodes.begin(),inv.nodes.end(),[&](const Node& node){return node.labels.count(label)!=0;});
         if(key.empty()){e="wake-armed-label-conversion-failed";return false;}
-        if(!known){e="wake-armed-label-not-in-inventory";return false;}
+        if(!known){
+            e="wake-armed-label-not-in-inventory";
+            // Diagnostic only. A numbered label is never an instance identifier.
+            const auto suffix=label.rfind(L" (");
+            if(suffix!=std::wstring::npos&&suffix>0&&label.back()==L')'&&
+               label.size()>suffix+3&&label.find_first_not_of(L"0123456789",suffix+2)==label.size()-1){
+                bool baseKnown=false;
+                lookupDeviceLabel(inv,label.substr(0,suffix),nullptr,&baseKnown);
+                if(baseKnown)e="wake-armed-numbered-label-base-known";
+            }
+            return false;
+        }
         parsed.insert(std::move(key)); // Unrelated duplicate labels are harmless; target resolution is unique.
     }
     names=std::move(parsed);
@@ -340,8 +377,33 @@ inline std::wstring property(HDEVINFO list,SP_DEVINFO_DATA& dev,DWORD prop) {
     w[(bytes+sizeof(wchar_t)-1)/sizeof(wchar_t)]=L'\0';
     if(type!=REG_MULTI_SZ)return w;
     std::wstring all;
-    for(std::size_t i=0;i<bytes/sizeof(wchar_t)&&w[i];) {const std::wstring v=w+i;all+=v+L";";i+=v.size()+1;}
+    // Borrow each ID from the padded property buffer until the append.
+    for(std::size_t i=0;i<bytes/sizeof(wchar_t)&&w[i];) {
+        const auto length=std::char_traits<wchar_t>::length(w+i);
+        all.append(w+i,length);
+        all.push_back(L';');
+        i+=length+1;
+    }
     return all;
+}
+// A localized description can be expensive to resolve. Only the complete
+// indirect resource string is reusable, never a device ID or friendly name.
+inline std::wstring indirectDescription(const wchar_t* id) {
+    const DEVPROPCOMPKEY key{DEVPKEY_Device_DeviceDesc,DEVPROP_STORE_SYSTEM,nullptr};
+    ULONG count=0;
+    const DEVPROPERTY* props=nullptr;
+    if(FAILED(DevGetObjectProperties(DevObjectTypeDevice,id,DevQueryFlagNone,1,&key,&count,&props)))return {};
+    struct Release {
+        ULONG n;
+        const DEVPROPERTY* data;
+        ~Release(){DevFreeObjectProperties(n,data);}
+    } release{count,props};
+    if(count!=1||!props||props->Type!=DEVPROP_TYPE_STRING_INDIRECT||!props->Buffer||
+       props->BufferSize<2*sizeof(wchar_t)||props->BufferSize>4096||props->BufferSize%sizeof(wchar_t))return {};
+    const auto* text=static_cast<const wchar_t*>(props->Buffer);
+    const auto units=props->BufferSize/sizeof(wchar_t);
+    if(text[0]!=L'@'||wcsnlen(text,units)!=units-1)return {};
+    return {text,units-1};
 }
 inline bool virtualOrFan(const Node& n) {
     const auto h=lower(n.hardware),s=lower(n.service);
@@ -432,10 +494,12 @@ struct Native {
     };
     WorkTiming planningSnapshots,strictSnapshots,writeWork,journalWork;
     WorkTiming snapshotNames,snapshotCommand,snapshotParse;
+    Json overrideMismatch;
     Json operationWorkTiming() const {
         const WorkTiming total{planningSnapshots.calls+strictSnapshots.calls,
             planningSnapshots.elapsedMs+strictSnapshots.elapsedMs};
         auto snapshot=total.evidence();
+        if(overrideMismatch.is_object())snapshot["nameMismatchV1"]=overrideMismatch;
         snapshot["byPurpose"]={{"planning",planningSnapshots.evidence()},{"strict",strictSnapshots.evidence()}};
         // Nested breakdown of the same snapshot time, not additional work.
         snapshot["phases"]={{"callerNames",snapshotNames.evidence()},
@@ -461,7 +525,39 @@ struct Native {
             if(!waitCurrent)e=outcome==WAIT_OBJECT_0?"operation-canceled":"operation-revocation-wait-failed";
         });
     }
-    bool inventoryDevice(HDEVINFO list,SP_DEVINFO_DATA& dev,Node& node,std::string& e) {
+    using Descriptions=std::map<std::wstring,std::wstring>;
+    bool inventoryDescription(HDEVINFO list,SP_DEVINFO_DATA& dev,const wchar_t* id,
+                              Descriptions* descriptions,std::wstring& value,std::string& e) {
+        if(!time(e))return false;
+        std::wstring key;
+        if(descriptions){
+            key=indirectDescription(id);
+            if(!time(e))return false;
+            if(!key.empty()){
+                const auto found=descriptions->find(key);
+                if(found!=descriptions->end()){value=found->second;return true;}
+            }
+        }
+        // Cache hits and strict reads never spend the discovery pacing budget.
+        // Extend the next admission only. The existing wait checks revocation.
+        ULONG64 begin=0,end=0;
+        const bool measured=descriptions && pacingCollection &&
+            collectionReadPace.recoveries<CollectionReadPace::maxRecoveries &&
+            QueryThreadCycleTime(GetCurrentThread(),&begin);
+        value=property(list,dev,SPDRP_DEVICEDESC);
+        if(measured && QueryThreadCycleTime(GetCurrentThread(),&end))
+            collectionReadPace.afterDescription(begin,end);
+        if(!time(e))return false;
+        if(!key.empty()&&!value.empty()&&descriptions->size()<512){
+            // Do not publish a mapping if the binding changed while resolving it.
+            const auto after=indirectDescription(id);
+            if(!time(e))return false;
+            if(after==key)descriptions->emplace(std::move(key),value);
+        }
+        return true;
+    }
+    bool inventoryDevice(HDEVINFO list,SP_DEVINFO_DATA& dev,Node& node,std::string& e,
+                         Descriptions* descriptions=nullptr) {
         // Pace the instance ID and properties together for one enumerated device.
         if (!paceCollectionRead(e)) return false;
         wchar_t id[MAX_DEVICE_ID_LEN]{};
@@ -480,7 +576,9 @@ struct Native {
         if (!read(SPDRP_SERVICE,node.service) || !read(SPDRP_HARDWAREID,node.hardware)) return false;
         for (const auto key:{SPDRP_FRIENDLYNAME,SPDRP_DEVICEDESC}) {
             std::wstring name;
-            if (!read(key,name)) return false;
+            if(key==SPDRP_DEVICEDESC&&descriptions){
+                if(!inventoryDescription(list,dev,id,descriptions,name,e))return false;
+            }else if(!read(key,name))return false;
             if (!name.empty()) node.labels.insert(lower(name));
         }
         return true;
@@ -513,10 +611,14 @@ struct Native {
         const auto now=GetTickCount64();if(now>=deadline){e="operation-deadline-180s";return false;}
         // Only the read-only global overrides snapshot gets compatibility headroom.
         // Writes and other queries stay short; both share the existing 180s deadline.
+        const bool snapshotQuery=args.size()==1&&args.front()==L"/requestsoverride";
         const DWORD timeout=static_cast<DWORD>((std::min)(
-            std::uint64_t{args.size()==1&&args.front()==L"/requestsoverride"?5000u:2500u},deadline-now));
+            std::uint64_t{snapshotQuery?5000u:2500u},deadline-now));
         if(!time(e))return false;
-        const auto run=runCapture(cmd,timeout,[this]{return isCanceled()||GetTickCount64()>=deadline;});
+        // The full override list grows during a scan. Let the child finish a
+        // typical listing without waiting for the next pipe drain interval.
+        const auto run=runCapture(cmd,timeout,[this]{return isCanceled()||GetTickCount64()>=deadline;},
+                                  nullptr,nullptr,nullptr,nullptr,snapshotQuery?64u*1024u:0u);
         if(!time(e))return false;
         // REQUIRED low-frequency failure evidence. Keep in the ordinary journal/error
         // path; never gate it on verbose logging or remove it as a cost optimization.
@@ -556,11 +658,21 @@ struct Native {
             // RegEnumValueW returns an explicit length. Reuse the scratch buffer
             // across categories and read only the characters returned for each value.
             if(!name)name=std::make_unique_for_overwrite<wchar_t[]>(nameCapacity);
+            // Keep full storage, but avoid asking Windows for a 32K name on
+            // every entry. A long name promotes the rest of this category.
+            DWORD requested=256;
             for(DWORD valueIndex=0;;++valueIndex) {
                 if(!time(e)){ok=false;break;}
-                DWORD length=nameCapacity,kind=0,bytes=0;
-                const auto value=RegEnumValueW(child,valueIndex,name.get(),&length,nullptr,&kind,nullptr,&bytes);
+                DWORD length=requested,kind=0,bytes=0;
+                auto value=RegEnumValueW(child,valueIndex,name.get(),&length,nullptr,&kind,nullptr,&bytes);
                 if(value==ERROR_NO_MORE_ITEMS)break;
+                if(value==ERROR_MORE_DATA && requested<nameCapacity){
+                    if(!time(e)){ok=false;break;}
+                    requested=nameCapacity;
+                    length=requested;kind=0;bytes=0;
+                    value=RegEnumValueW(child,valueIndex,name.get(),&length,nullptr,&kind,nullptr,&bytes);
+                    // A vanished value on retry is an incomplete scan.
+                }
                 if(value!=ERROR_SUCCESS||kind!=REG_DWORD||bytes!=sizeof(DWORD)){e="override-name-value-layout-unsupported";ok=false;break;}
                 auto key=overrideNameKey(name.get(),length,type);
                 if(key.empty()||!names.emplace(std::move(key)).second){e="override-registry-caller-ambiguous";ok=false;break;}
@@ -581,9 +693,11 @@ struct Native {
             if(!command({L"/requestsoverride"},text,e))return false;
         }
         const WorkSample parse{snapshotParse};
-        return parseOverrides(text,map,e,&callers,[this](std::string& why){return time(why);});
+        return parseOverrides(text,map,e,&callers,[this](std::string& why){return time(why);},&overrideMismatch);
     }
-    bool inventory(Inventory& out,std::string& e) {
+    bool inventory(Inventory& out,std::string& e,bool discovery=false) {
+        // Never share descriptions across inventories, strict reads or writes.
+        Descriptions descriptions;
         if(!paceCollectionRead(e))return false;
         const HDEVINFO list=SetupDiGetClassDevsW(nullptr,nullptr,nullptr,DIGCF_ALLCLASSES|DIGCF_PRESENT);
         if(list==INVALID_HANDLE_VALUE){e=winError("pnp-enumeration");return false;}
@@ -593,7 +707,7 @@ struct Native {
             SP_DEVINFO_DATA d{};d.cbSize=sizeof(d);
             if(!SetupDiEnumDeviceInfo(list,index,&d)){if(GetLastError()!=ERROR_NO_MORE_ITEMS){ok=false;e=winError("pnp-next");}break;}
             Node node;
-            if(!inventoryDevice(list,d,node,e)){ok=false;break;}
+            if(!inventoryDevice(list,d,node,e,discovery?&descriptions:nullptr)){ok=false;break;}
             const auto hardware=lower(node.hardware);
             if(hardware.find(L"pnp0c0c")!=std::wstring::npos||hardware.find(L"pnp0c0e")!=std::wstring::npos)seeds.insert(node.dn);
             out.nodes.push_back(std::move(node));
@@ -690,7 +804,16 @@ struct Native {
                 protect.push_back({{"kind","software"},{"name",name},{"type",type},{"reason",protectedReason}});
                 return;
             }
-            items.push_back({{"key",key},{"kind","software"},{"name",name},{"target",{{"type",type},{"name",name}}},{"expected",Json::array({"AWAYMODE","DISPLAY","SYSTEM"})}});
+            Json target=Json::object();
+            target.emplace("type",type);
+            target.emplace("name",name);
+            Json item=Json::object();
+            item.emplace("key",key);
+            item.emplace("kind","software");
+            item.emplace("name",name);
+            item.emplace("target",std::move(target));
+            item.emplace("expected",Json::array({"AWAYMODE","DISPLAY","SYSTEM"}));
+            items.push_back(std::move(item));
         };
         const auto addProcess=[&](DWORD pid,const wchar_t* image){
             if(!pid)return;
@@ -763,7 +886,7 @@ struct Native {
             for(const char* mode:{"AC","DC"})items.push_back({{"key","timer\n"+guid+"\n"+mode},{"kind","timers"},{"name",std::string(mode)+" wake timers"},{"target",{{"scheme",guid},{"mode",mode}}},{"expected",0u}});
         }else problem("timers",e);
         Inventory inv;std::string deviceError;
-        if(!inventory(inv,deviceError))problem("devices",deviceError);
+        if(!inventory(inv,deviceError,true))problem("devices",deviceError);
         else {
             std::string text;
             if(!command({L"/devicequery",L"wake_armed"},text,deviceError))problem("devices",deviceError);
@@ -990,36 +1113,56 @@ struct Native {
     }
     struct ProgressEncoding {
         std::string entries,history;
-        std::string dump(const Json& value) {
+        std::size_t count=0,lastOffset=0;
+        std::string dump(const Json& value,bool tailChanged=false) {
             // Same compact object order and escaping as Json::dump(), including
-            // unknown fields. Only these two arrays are invariant on progress saves.
-            if(entries.empty())entries=value.at("entries").dump();
+            // unknown fields. Only a committed prefix can survive a tail edit.
+            const auto& rows=value.at("entries");
+            if(tailChanged&&!entries.empty()&&rows.size()==count+1){
+                entries.pop_back();
+                if(count)entries.push_back(',');
+                lastOffset=entries.size();
+                entries+=rows.back().dump();
+                entries.push_back(']');
+            }else if(tailChanged&&lastOffset&&count==rows.size()&&count){
+                entries.resize(lastOffset);
+                entries+=rows.back().dump();
+                entries.push_back(']');
+            }else if(entries.empty()||tailChanged||rows.size()!=count){
+                entries=rows.dump();
+                lastOffset=0;
+            }
+            count=rows.size();
             if(history.empty())history=value.at("history").dump();
             std::string bytes;
             bytes.reserve(entries.size()+history.size()+512);
+            // One strict compact writer per document. Keep escaping and
+            // error handling identical for unknown fields and nested values.
+            nlohmann::detail::serializer<Json> writer(
+                nlohmann::detail::output_adapter<char,Json::string_t>(bytes),' ',Json::error_handler_t::strict);
             bytes.push_back('{');
             for(const auto& [key,field]:value.items()) {
                 if(bytes.size()>1)bytes.push_back(',');
-                bytes+=Json(key).dump();
+                writer.dump(Json(key),false,false,0);
                 bytes.push_back(':');
                 if(key=="entries")bytes+=entries;
                 else if(key=="history")bytes+=history;
-                else bytes+=field.dump();
+                else writer.dump(field,false,false,0);
             }
             bytes.push_back('}');
             return bytes;
         }
     } progressEncoding;
-    bool persist(const Json& value,std::string& e,bool progressOnly=false) {
+    bool persist(const Json& value,std::string& e,bool progressOnly=false,bool tailChanged=false) {
         const WorkSample sample{journalWork};
         // A normal write, failure or exception drops the previous encoding.
         auto cached=std::exchange(progressEncoding,{});
-        if(!progressOnly)cached={};
+        if(!progressOnly&&!tailChanged)cached={};
         if(!time(e)||!secureDirectory(true,e))return false;
         // REQUIRED per-item write-ahead evidence. Atomic replace + disk flush is
         // intentionally independent of all high-frequency logging preferences.
-        const bool keep=progressOnly&&smallJournal&&value.value("scanInProgress",false);
-        const auto bytes=(keep||!cached.entries.empty())?cached.dump(value):value.dump();
+        const bool keep=(progressOnly||tailChanged)&&smallJournal&&value.value("scanInProgress",false);
+        const auto bytes=(keep||!cached.entries.empty())?cached.dump(value,tailChanged):value.dump();
         if(bytes.size()>32*1024*1024){e="journal-size-budget";return false;}
         if(!time(e))return false;
         const auto temp=path+L".tmp-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
@@ -1061,6 +1204,7 @@ struct Native {
         Ports p;
         p.load=[this](Json& v,std::string& e){return load(v,e);};p.persist=[this](const Json& v,std::string& e){return persist(v,e);};
         p.persistScanProgress=[this](const Json& v,std::string& e){return persist(v,e,true);};
+        p.persistScanTail=[this](const Json& v,std::string& e){return persist(v,e,false,true);};
         p.collect=[this](Json& a,Json& b,Json& c,std::string& e){return collect(a,b,c,e);};
         p.read=[this](const Json& a,Json& b,std::string& e){return read(a,b,e);};p.write=[this](const Json& a,const Json& b,std::string& e){return write(a,b,e);};
         p.monotonicMs=[](){return static_cast<std::uint64_t>(GetTickCount64());};p.epoch=[](){return static_cast<std::uint64_t>(std::time(nullptr));};
@@ -1068,7 +1212,12 @@ struct Native {
         p.canceled=[this](){return isCanceled();};
         p.observe=[this](const Json& a,Json& b,std::string& e){return observe(a,b,e);};
         p.beginOperation=[this](){progressEncoding={};invalidateObservations();softwareCircuit.reset();};
-        p.softwareSnapshotFailure=[this](SoftwareSnapshotFailure& failure){return softwareCircuit.failure(failure);};return p;
+        p.softwareSnapshotFailure=[this](SoftwareSnapshotFailure& failure){
+            if(!softwareCircuit.failure(failure))return false;
+            if(failure.error=="override-name-evidence-ambiguous-or-mismatched")
+                failure.nameMismatch=overrideMismatch;
+            return true;
+        };return p;
     }
 };
 // This list is only a preference. Never replay targets, ownership or baseline
@@ -1218,9 +1367,9 @@ static json swGetStatus(const std::string& requestId = {},SwScanJournal* prior=n
     ymcc::staticwake::native::Native native;
     native.canceled=std::move(canceled);
     if(prior){*prior={};native.statusBytes=&prior->bytes;}
-    ymcc::staticwake::Policy policy(native.ports());
-    auto status=swStatusSummary(policy.status(false));
-    if(prior&&!prior->bytes.empty())prior->document=std::move(policy).takeLoadedJournal();
+    json document;
+    auto status=swStatusSummary(ymcc::staticwake::Policy::loadStatus(native.ports(),prior?&document:nullptr));
+    if(prior&&!prior->bytes.empty())prior->document=std::move(document);
     if(!requestId.empty())status["operation"]=g_swOperationReceipts.get(requestId);
     return status;
 }

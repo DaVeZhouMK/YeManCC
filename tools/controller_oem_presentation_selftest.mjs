@@ -6,6 +6,17 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 const root=path.resolve(import.meta.dirname,'..'),require=createRequire(path.join(root,'package.json'));
+const requested=process.argv[2];
+const observer=process.env.YMCC_DIAGRAM_OBSERVER;
+if(observer){
+ assert(requested&&path.resolve(observer)===path.resolve(requested,'observer-context.json'),'Observer output mismatch');
+ run(path.resolve(requested));
+}else{
+ const {withFreshFixtureOutput,withMonitorModelOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
+ if(requested)await withFreshFixtureOutput(path.resolve(requested),run,{boundedOutput:true});
+ else await withMonitorModelOutput(null,'controller-presentation',run);
+}
+function run(out){
 const {buildSync}=require('esbuild');
 const bundled=buildSync({stdin:{contents:"export * from './src/bridge/controllerOemPresentation'; export * from './src/bridge/controllerDeviceDiagram';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text;
 const module={exports:{}};new Function('module','exports','require',bundled)(module,module.exports,require);
@@ -57,6 +68,7 @@ check(shown.keys[0].captureImplemented===false&&shown.keys[0].captureReason==='f
 check(!diagramControlState(CONTROLLER_DIAGRAMS.steamdeck.controls.find(c=>c.code==='R5'),[],[],['m1'],['m1'],shown).available,'renaming never activates an unavailable source');
 check(formatControllerShortcutDisplayInputs([{source:'oem',code:'opaque-key'}],'steamdeck',sample)==='opaque-key','unknown inputs retain original identity');
 const unsupported=freeze({...sample,supported:false});check(controllerOemDisplayCatalog('steamdeck',unsupported)===unsupported,'unsupported catalog remains unchanged');
-const out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Build/Tasks/ControllerBackKeyDisplay-20261018');fs.mkdirSync(out,{recursive:true});
+if(out)
 fs.writeFileSync(path.join(out,'PRESENTATION-TESTS.json'),JSON.stringify({pass:true,catalogs,renamed,checks,savedInputIdsPreserved:true,hardwareIo:false,productionSettingsWritten:false,sourceHashes:Object.fromEntries(['native/main.cpp','src/bridge/controllerOemPresentation.ts','src/bridge/controllerDeviceDiagram.ts','src/bridge/controllerDiagramData.json'].map(f=>[f,createHash('sha256').update(fs.readFileSync(path.join(root,f))).digest('hex')]))},null,2));
 console.log('PASS '+checks.length+' presentation checks across '+catalogs+' actual native catalogs; '+renamed+' rear inputs mapped to Deck display names.');
+}

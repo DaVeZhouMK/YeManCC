@@ -18,6 +18,9 @@ internal static class MsiNativePortCycle
     // corresponding rejection occurs before CyclePort; old generic 3 is unknown.
     internal const int GameXusbCyclePreMutationRejected = 13;
     internal const string RogNativeRootCycle = "--rog-native-xusb-root-cycle";
+    private const string AllyClassicLocation="PCIROOT(0)#PCI(0801)#PCI(0003)#USBROOT(0)#USB(2)";
+    private static bool AllyClassicBoard(string manufacturer,string board) =>
+        manufacturer.Contains("ASUSTEK",StringComparison.OrdinalIgnoreCase) && HasModel(board,["RC71L"]);
     private const uint DnStarted = 0x00000008, DnHasProblem = 0x00000400;
     private const uint CycleWaitTimeout = 0x00000102;
     private const ulong MaxInitialCycleBudgetMs = 30000;
@@ -49,7 +52,8 @@ internal static class MsiNativePortCycle
         if(args.Length==15 && (args[7]!=GameXusbCycle || !ExactGpdXusbCycleRoot(args[1],args[8]) ||
             !TryCycleLifetimeArguments(args,out _,out _,out _)))return false;
         if(args.Length==9 && args[7]==RogNativeRootCycle &&
-            !ExactRogNativeRootTarget(args[1],args[8]))return false;
+            !ExactRogNativeRootTarget(args[1],args[8]) &&
+            !(ExactGpdXusbCycleRoot(args[1],args[8]) && args[3].Equals(AllyClassicLocation,StringComparison.OrdinalIgnoreCase)))return false;
         if(args.Length==9 && args[7]!=RogNativeRootCycle && (args[7] is not ("--game-hid" or "--game-xusb") ||
             (args[7]=="--game-hid"?!ValidGameInstance(args[8]):!ValidXusbInstance(args[8],args[1])) ||
             !args[8].AsSpan(4,17).Equals(args[1].AsSpan(4,17),StringComparison.OrdinalIgnoreCase)))return false;
@@ -334,7 +338,7 @@ internal static class MsiNativePortCycle
             // Exact current XUSB ancestry authorizes the existing USB CyclePort
             // factory; this route never calls the HID-node Disable/Enable leaf.
             var rootFacts=GameAuthorityFacts.TryCreate();
-            return ExecuteVerified(root,location,()=>lifetime.IsAlive,()=>CurrentBoardAllowed(root),CurrentLocations,
+            return ExecuteVerified(root,location,()=>lifetime.IsAlive,()=>CurrentBoardAllowed(root,true),CurrentLocations,
                 PrepareDeviceCycle,()=>CurrentGameHid(args[8],root,true,rootFacts),rootFacts);
         }
         if(args.Length==9){
@@ -392,9 +396,11 @@ internal static class MsiNativePortCycle
         if(root.StartsWith(@"USB\VID_0B05&",StringComparison.OrdinalIgnoreCase))return manufacturer.Contains("ASUSTEK",StringComparison.OrdinalIgnoreCase) && HasModel(board,["RC71L","RC72LA","RC73XA","RC73YA"]);
         return manufacturer.Contains("GPD",StringComparison.OrdinalIgnoreCase) && HasModel(board,["WIN2","G1618-03","G1618-04","G1618-05","G1617-01","G1617-02","G1619-03","G1619-04","G1619-05"]);
     }
-    private static bool CurrentBoardAllowed(string root)
+    private static bool CurrentBoardAllowed(string root,bool rogCycle=false)
     {
         using var bios=Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS",false);
+        if(rogCycle && ExactGpdXusbCycleRoot(root,root))
+            return AllyClassicBoard(bios?.GetValue("BaseBoardManufacturer") as string ?? "",bios?.GetValue("BaseBoardProduct") as string ?? "");
         return KnownMachineRoot(root,bios?.GetValue("BaseBoardManufacturer") as string ?? "",bios?.GetValue("BaseBoardProduct") as string ?? "");
     }
     // Actual production execution path. Selftests inject all I/O delegates;
@@ -991,6 +997,12 @@ internal static class MsiNativePortCycle
         var rogGame=@"HID\VID_0B05&PID_1B4C&MI_05&IG_00\ROG-SELFTEST";
         var rogArgs=new[]{Command,rogRoot,"--location",position,"--parent-pid",pid,"--once",RogNativeRootCycle,rogGame};
         Check(TryArguments(rogArgs,out var parsedRog,out _,out _) && parsedRog==rogRoot);
+        var classicArgs=new[]{Command,cycleRoot,"--location",AllyClassicLocation,"--parent-pid",pid,"--once",RogNativeRootCycle,cycleRoot};
+        Check(TryArguments(classicArgs,out _,out _,out _));
+        Check(!TryArguments(classicArgs.Select((v,i)=>i==3?position:v).ToArray(),out _,out _,out _));
+        Check(!TryArguments(classicArgs.Select((v,i)=>i==8?v+"-OTHER":v).ToArray(),out _,out _,out _));
+        Check(AllyClassicBoard("ASUSTEK COMPUTER INC.","RC71L") && !AllyClassicBoard("GPD","RC71L") &&
+            !AllyClassicBoard("ASUSTEK COMPUTER INC.","RC73XA") && !KnownMachineRoot(cycleRoot,"ASUSTEK COMPUTER INC.","RC71L"));
         Check(TryArguments(rogArgs.Select((v,i)=>i is 1 or 8?v.ToLowerInvariant():v).ToArray(),out _,out _,out _));
         Check(!TryArguments(rogArgs.Take(7).ToArray(),out _,out _,out _)); // keep MSI-only legacy root entry
         Check(TryArguments(rogArgs.Select(v=>v.Replace("1B4C","1ABE")).ToArray(),out _,out _,out _));

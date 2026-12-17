@@ -15,12 +15,31 @@ static json capturedAvailability() {
 #endif
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2 || std::filesystem::exists(argv[1])) return 1;
+    const bool clearTest=argc==3 && std::wstring_view(argv[2])==L"--clear-roundtrip";
+    if ((!clearTest && argc != 2) || std::filesystem::exists(argv[1])) return 1;
     const std::filesystem::path path(argv[1]);
     const auto backup = path.wstring() + L".1";
     const auto keep = [](const auto&, auto) {};
     const auto move = [&](const auto& active, auto) { std::filesystem::rename(active, backup); };
     const auto fail = [](const auto&, auto) { throw std::runtime_error("fixture callback failure"); };
+    if(clearTest){
+        ymcc::logging::BufferedDomainLog local;
+        for(unsigned i=0;i<3;++i)
+            if(!local.append(path.wstring(),"{}",100+i,false,4096,keep))return 23;
+        local.close();
+        if(!std::filesystem::remove(path))return 24;
+        local.activeFileDeleted();
+        if(!local.append(path.wstring(),"{}",105,true,4096,keep))return 25;
+        ymcc::logging::SampleOpenActivity opening;
+        if(!opening.observe([](const auto& capture){capture();return true;},[]{},local))return 26;
+        const auto receipt=opening.asJson<ymcc::logexport::EvidenceJson>(1);
+        if(receipt.at("activeFileDeletesV1").at("count")!=1 ||
+           receipt.at("activeFileDeletesV1").at("acceptedAtLast")!=3 ||
+           receipt.at("streamAcceptedLines")!=4)return 27;
+        local.close();
+        std::cout<<ymcc::logexport::bufferedLogEvidence("virtual-gamepad-samples.log",local.evidenceSnapshot()).dump()<<'\n';
+        return 0;
+    }
 #ifdef YMCC_ROTATION_EXPORT_FIXTURE
     auto& writer = g_domainLogStreams[4];
 #else
@@ -28,19 +47,20 @@ int wmain(int argc, wchar_t** argv) {
 #endif
     constexpr auto limit = 3ULL;
     if (writer.evidenceSnapshot().appendCalls || writer.evidenceSnapshot().acceptedLines) return 8;
-    if (!writer.append(path.wstring(), "{}", 100, true, limit, keep) ||
+    if (!writer.append(path.wstring(), "{}", 100, true, limit, keep,4096) ||
         writer.evidenceSnapshot().rotation.attempts != 0) return 2;
     if (!writer.append(path.wstring(), "{}", 200, true, limit, keep) ||
         !writer.append(path.wstring(), "{}", 201, true, limit, keep) ||
         writer.evidenceSnapshot().rotation.attempts != 1) return 3;
     if (!writer.append(path.wstring(), "{}", 1200, true, limit, move) ||
         std::filesystem::file_size(backup) != 9 || std::filesystem::file_size(path) != 3) return 4;
-    try { writer.append(path.wstring(), "{}", 1201, true, limit, fail); return 5; }
+    try { writer.append(path.wstring(), "{}", 1201, true, limit, fail,4096); return 5; }
     catch (const std::runtime_error&) {}
     writer.close();
     const auto evidence = ymcc::logexport::bufferedLogEvidence("virtual-gamepad-samples.log", writer.evidenceSnapshot());
     const auto& counts = evidence.at("rotationObservationsV1");
     const auto& activity = evidence.at("appendActivityV1");
+    if(activity.at("batch4096Calls")!=2) return 22;
     if (activity.at("calls") != 5 || activity.at("streamAcceptedLines") != 4) return 9;
     ymcc::logging::SampleOpenActivity sample;
     unsigned captures = 0;

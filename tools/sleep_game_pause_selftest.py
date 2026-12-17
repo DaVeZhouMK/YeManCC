@@ -228,7 +228,13 @@ static std::atomic<uint64_t> g_sharedPowerSuspendSerial{0};
 std::condition_variable g_sgWorkCv;
 bool g_sgWorkStop=false;
 unsigned long long g_sgWorkWakeRevision=0;
-struct NativeDetectedGame { DWORD pid=100; ULONGLONG processCreated=1234; uint64_t workingSet=768ULL*1024*1024; };
+struct NativeDetectedGame { DWORD pid=100; ULONGLONG processCreated=1234; uint64_t workingSet=768ULL*1024*1024; std::wstring path,title,name; };
+// No battery journal or game metadata is written during pause replay.
+static std::string W2U(const std::wstring&){return {};}
+namespace sleepBatteryHistory {
+static void bindGame(ULONGLONG,const json&) noexcept {}
+static void outcome(const char*,ULONGLONG) noexcept {}
+}
 struct SgSleepTarget { DWORD pid=0; ULONGLONG processCreated=0, valveGeneration=0, powerGeneration=0; bool captured=false, markerOwned=false; };
 struct SgSuspendResult { DWORD pid=0; uint64_t ws=0; bool frozen=false; };
 struct SgResumeResult { int count=0; std::string names; std::vector<DWORD> pids; };

@@ -25,6 +25,14 @@ export function generateOemConsumers({repo,out,sourcePath=path.join(repo,'native
   fragments.push({marker:name,start:match.index,sha256:sha(match[0])});return match[0];
  };
  const definitions=[block('enum class YmccFamily : int {'),block('enum OemVkBit : uint32_t {')];
+ const hookHeaders=['capabilities/OneXRearRoute.h','native/onex_x2_protocol.h','native/win5_home_evidence.h'];
+ for(const file of hookHeaders){
+  fs.copyFileSync(path.join(repo,file),path.join(out,path.basename(file)));
+  definitions.push('#include "' + path.basename(file) + '"');
+ }
+ definitions.push('using ymcc::capabilities::oem::onex::MiniRearRoute;',global('g_miniRearRoute'),
+  global('g_miniRearEvidence'),global('g_x2TurboSource'),global('g_win5HomeEvidence'),
+  'static uint64_t currentPowerGeneration(){return 1;}');
  for(const m of source.matchAll(/^static constexpr uint64_t kOemBit[^;]+;/gm))definitions.push(m[0]);
  definitions.push(block('struct OemChordRule {'),block('struct OemChordProfile {'));
  for(const m of source.matchAll(/^static const OemChordRule \w+\[\] = \{/gm))definitions.push(block(m[0]));
@@ -76,6 +84,13 @@ static void oemBackMappingSetEnabled(bool enable){++testHookBoundaryCalls;g_oemH
  definitions.push(fn('ymccIsRogFamily'),fn('oemBackHookRecompute'),fn('oemRawPathReset'),fn('oemBackMappingRefreshGate'),fn('ymccFamilyName'),fn('oemOneXCommonObserveRawTurbo'));
  if(source.includes('static void forEachGamepadOemPressedKey('))definitions.push('template<class Pressed>\n'+fn('forEachGamepadOemPressedKey'));
  definitions.push(fn('gamepadOemPressedKeys'));
+ const menuSource=path.join(repo,'native/win5_menu_shortcut_source.h'),menuBytes=fs.readFileSync(menuSource);
+ const menuText=menuBytes.toString('utf8');
+ const routeStart=menuText.indexOf('static ymcc::win5Menu::Route embeddedGuideRoute() noexcept {');
+ const routeEnd=menuText.indexOf('static bool win5MenuSourceCurrent(',routeStart);
+ if(routeStart<0||routeEnd<=routeStart)throw Error('ACTUAL_MENU_ROUTES_MISSING');
+ definitions.push(menuText.slice(routeStart,routeEnd));
+ fragments.push({marker:'embeddedGuideRoute through win5MenuBoard',start:routeStart,sha256:sha(menuText.slice(routeStart,routeEnd))});
  const ipc=source.indexOf('ipc_on("oem.keys.get",'),start=source.indexOf('[]',ipc),open=source.indexOf('{',start),end=closeBrace(source,open)+1;
  if(ipc<0||start<ipc)throw Error('ACTUAL_OEM_QUERY_MISSING');
  const query=source.slice(start,end);fragments.push({marker:'oem.keys.get:lambda',start,sha256:sha(query)});
@@ -95,7 +110,8 @@ static void oemBackMappingSetEnabled(bool enable){++testHookBoundaryCalls;g_oemH
  fs.writeFileSync(path.join(out,'actual-oem-consumers.cpp'),'#include "win5_menu_shortcut_policy.h"\n'+cpp);fs.writeFileSync(path.join(out,'main.snapshot.cpp'),bytes);
  const inputs=[{file:'native/main.cpp',path:sourcePath,sha256:sha(bytes)},{file:'capabilities/hc-device-catalog.json',path:catalogPath,sha256:sha(catalogBytes)},{file:'tools/fixtures/unified_oem_input/harness.cpp',path:harness,sha256:sha(harnessBytes)},{file:'deps/json/json.hpp',path:jsonHeader,sha256:sha(jsonBytes)},...headers.inputs.map(r=>({file:r.file,path:r.original,sha256:r.sha256}))];
  for(const file of ['tools/fixtures/unified_oem_input/generate.mjs','tools/hc_oem_input_consumer_selftest.mjs','tools/lib/hc_oem_input_fixture.mjs','tools/fixtures/hc_remaining_model_capabilities/expectations.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs']){const original=path.join(repo,file);inputs.push({file,path:original,sha256:sha(fs.readFileSync(original))});}
- for(const [original,input] of [[menuPolicy,menuPolicyBytes],[fanCatalog,fanCatalogBytes]])inputs.push({file:path.relative(repo,original),path:original,sha256:sha(input)});
+ for(const file of hookHeaders)inputs.push({file,path:path.join(repo,file),sha256:sha(fs.readFileSync(path.join(out,path.basename(file))))});
+ for(const [original,input] of [[menuPolicy,menuPolicyBytes],[menuSource,menuBytes],[fanCatalog,fanCatalogBytes]])inputs.push({file:path.relative(repo,original),path:original,sha256:sha(input)});
  const result={inputs,fragments,selections:cases.length*familyNames.length,generatedCppSha256:sha(fs.readFileSync(path.join(out,'actual-oem-consumers.cpp'))),hardwareIo:false,scope:'actual complete gate, query, pressed-key enumeration, hook recompute and raw-path reset; hook install/device identity/log sinks are memory boundaries'};
  fs.writeFileSync(path.join(out,'source-binding.json'),JSON.stringify(result,null,2)+'\n');return result;
 }

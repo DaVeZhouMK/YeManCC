@@ -66,7 +66,7 @@ namespace YeMan.Setup {
    try{driver=HidHide.Detection(new HidHidePlatform().Observe());}
    catch(Exception e){driver=new RuntimeObservation{name="HidHide 手柄驱动",error=e.Message};}
    return new {localVersion=BuildInfo.ProgramVersion,hwVersion=BuildInfo.HwVersion,root=root,installation=installation,
-    runtimes=new[]{new RuntimeObservation{name=system.Label,ready=system.Allowed,badge=system.Allowed?null:"未验证"},Runtimes.Observe("WebView2 Runtime · x64",Runtimes.WebView),Runtimes.Observe(".NET 10 桌面运行时 · x64",Runtimes.DesktopReady),Runtimes.Observe("VC++ v14 · x64",()=>Runtimes.VC("x64")),Runtimes.Observe("VC++ v14 · x86",()=>Runtimes.VC("x86")),driver}};
+    runtimes=new[]{new RuntimeObservation{name=system.Label,ready=system.Allowed,badge=system.Allowed?null:"未验证"},Runtimes.Observe("WebView2 Runtime · x64",Runtimes.WebView),Runtimes.Observe(".NET 10 桌面运行时 · x64",Runtimes.DesktopReady),Runtimes.Observe("VC++ v14 · x64",()=>Runtimes.VC("x64")),Runtimes.Observe("VC++ v14 · x86",()=>Runtimes.VC("x86")),driver,Runtimes.Observe("EarlyStart Service · Steam 高级启动",EarlyStart.Ready)}};
   }
   void Send(object data) {if(!IsDisposed&&browser.CoreWebView2!=null)browser.CoreWebView2.PostWebMessageAsJson(Json.Write(data));}
   void Notice(string text){Send(new{type="notice",message=text});}
@@ -167,7 +167,7 @@ namespace YeMan.Setup {
    string original=await browser.CoreWebView2.ExecuteScriptAsync("window.YMCCSetup.getState().scan");
    var observations=new List<object>();
    var legacyDriver=HidHide.Detection(new HidHideSnapshot{DriverPackage=true,PackageVersions={"1.1.50.0"}});
-   await browser.CoreWebView2.ExecuteScriptAsync("(()=>{const s="+original+";s.runtimes[s.runtimes.length-1]="+Json.Write(legacyDriver)+";window.YMCCSetup.receive({type:'scan',scan:s});})()");
+   await browser.CoreWebView2.ExecuteScriptAsync("(()=>{const s="+original+";s.runtimes[s.runtimes.findIndex(r=>r.name.includes('HidHide'))]="+Json.Write(legacyDriver)+";window.YMCCSetup.receive({type:'scan',scan:s});})()");
    string legacyState=await browser.CoreWebView2.ExecuteScriptAsync("(()=>{const b=[...document.querySelectorAll('.mc-runtime-row')].find(e=>e.textContent.includes('HidHide')).querySelector('.mc-badge');return {text:b.textContent,ready:b.classList.contains('ready'),nextDisabled:document.getElementById('ymcc-next').disabled};})()");
    var old=Json.Read<Dictionary<string,object>>(legacyState);
    if(Convert.ToString(old["text"])!="旧版，待修复"||Convert.ToBoolean(old["ready"])||Convert.ToBoolean(old["nextDisabled"]))throw new IOException("Legacy HidHide should be visible without disabling installation");
@@ -179,13 +179,13 @@ namespace YeMan.Setup {
    await browser.CoreWebView2.ExecuteScriptAsync("(()=>{const s="+original+";s.runtimes.slice(1).forEach(r=>{r.ready=false;r.error=null;r.badge=null;});window.YMCCSetup.receive({type:'scan',scan:s});})()");await Task.Delay(100);
    string missing=await browser.CoreWebView2.ExecuteScriptAsync("({count:document.querySelectorAll('.mc-runtime-row').length,automatic:[...document.querySelectorAll('.mc-badge')].filter(e=>e.textContent==='尝试补齐').length,offline:[...document.querySelectorAll('.mc-badge')].filter(e=>e.textContent==='可离线安装').length})");
    var missingState=Json.Read<Dictionary<string,object>>(missing);
-   if(Convert.ToInt32(missingState["count"])!=6||Convert.ToInt32(missingState["automatic"])!=4||Convert.ToInt32(missingState["offline"])!=1)throw new IOException("Compact missing-runtime state lost offline installation information");
+   if(Convert.ToInt32(missingState["count"])!=7||Convert.ToInt32(missingState["automatic"])!=5||Convert.ToInt32(missingState["offline"])!=1)throw new IOException("Compact missing-runtime state lost offline installation information");
    await CapturePage("environment-missing-SYNTHETIC-layout.png");observations.Add(new{type="SYNTHETIC_MISSING_RUNTIME_LAYOUT_ONLY",state=missingState});
    await browser.CoreWebView2.ExecuteScriptAsync("window.YMCCSetup.receive({type:'scan',scan:"+original+"})");
    await browser.CoreWebView2.ExecuteScriptAsync("(()=>{const s="+original+";s.runtimes[0].ready=null;s.runtimes[0].error='测试输入：环境读取权限不足';window.YMCCSetup.receive({type:'scan',scan:s});})()");await Task.Delay(100);
    string failedRuntime=await browser.CoreWebView2.ExecuteScriptAsync("({count:document.querySelectorAll('.mc-runtime-row').length,text:document.querySelector('.mc-runtime-row .mc-badge').textContent,nextDisabled:document.getElementById('ymcc-next').disabled})");
    var failedState=Json.Read<Dictionary<string,object>>(failedRuntime);
-   if(Convert.ToInt32(failedState["count"])!=6||Convert.ToString(failedState["text"])!="检测失败"||Convert.ToBoolean(failedState["nextDisabled"]))throw new IOException("环境读取错误使页面失去响应："+failedRuntime);
+   if(Convert.ToInt32(failedState["count"])!=7||Convert.ToString(failedState["text"])!="检测失败"||Convert.ToBoolean(failedState["nextDisabled"]))throw new IOException("环境读取错误使页面失去响应："+failedRuntime);
    await CapturePage("environment-read-error-SYNTHETIC-layout.png");observations.Add(new{type="SYNTHETIC_RUNTIME_READ_ERROR_LAYOUT_ONLY",state=failedState});
    var examples=new[]{
     new {Name="fresh",Action="install",Label="安装 YMCC "+BuildInfo.ProgramVersion,Button="开始安装 →"},
@@ -207,7 +207,7 @@ namespace YeMan.Setup {
    string script=@"(async()=>{
 const app=window.YMCCSetup,root=document.getElementById('ymcc-setup-real'),sleep=()=>new Promise(r=>setTimeout(r,60)),results=[];
 const check=(name,ok)=>{results.push({name,pass:!!ok});window.__uiVerificationPartial=results;if(!ok)throw new Error(name);};
-check('step 1 displays actual system and five environment results',app.getState().view==='home'&&root.querySelectorAll('.mc-runtime-row').length===6&&/^Windows /.test(app.getState().scan.runtimes[0].name));
+check('step 1 displays actual system and six environment results',app.getState().view==='home'&&root.querySelectorAll('.mc-runtime-row').length===7&&app.getState().scan.runtimes.some(r=>r.name.includes('EarlyStart Service'))&&/^Windows /.test(app.getState().scan.runtimes[0].name));
 check('all environment rows fit the initial viewport',(()=>{const main=root.querySelector('.mc-main').getBoundingClientRect();return [...root.querySelectorAll('.mc-runtime-row')].every(e=>{const b=e.getBoundingClientRect();return b.top>=main.top&&b.bottom<=main.bottom;});})());
 check('bundled version is visible in step 1',root.querySelector('#ymcc-package-version').textContent.includes(app.getState().scan.localVersion));
 check('product name is shown once in the title bar',root.querySelector('.mc-app-brand strong').textContent==='YeManCC 野蛮系统控制中心');

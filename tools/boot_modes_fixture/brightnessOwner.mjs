@@ -96,7 +96,10 @@ export async function runBrightnessOwner(out,args=[]){
  export const confirmSharedPowerPublication=async permit=>permit.current()&&!state.nativeRevoked;
  export const on=()=>()=>{};
  export async function loadSettings(){state.ownerReads++;return structuredClone(state.settings);}
- export async function detectPowerModeReliable(){if(state.stage==='power-read')state.change();return state.side;}
+ export async function detectPowerModeReliable(){
+  if(state.stage==='power-read'||(state.stage==='deferred-save'&&++state.sideReads===3))state.change();
+  return state.side;
+ }
  export async function getActiveScheme(){if(state.stage==='scheme-read')state.change();return PW.YEMAN;}
  export async function invoke(command,args){
   if(command==='registry.read'){if(state.stage==='registry-read')state.change();return state.brightness;}
@@ -119,10 +122,13 @@ export async function runBrightnessOwner(out,args=[]){
    build.onResolve({filter:/^\.\/yeman$/},()=>({path:'power',namespace:'owned-brightness'}));
    build.onLoad({filter:/.*/,namespace:'owned-brightness'},args=>({contents:args.path==='power'?power:memory,loader:'ts',resolveDir:root}));
   }}]});
- const file=path.join(out,'brightness-owner.mjs');fs.writeFileSync(file,built.outputFiles[0].text,{flag:'wx'});
- const api=await import(pathToFileURL(file)),m=api.state,defaults=JSON.parse(fs.readFileSync(root+'/PowerControl/settings-defaults-v1.json','utf8'));
+ const file=out?path.join(out,'brightness-owner.mjs'):null;
+ if(file)fs.writeFileSync(file,built.outputFiles[0].text,{flag:'wx'});
+ const api=await import(file?pathToFileURL(file):'data:text/javascript;base64,'+Buffer.from(built.outputFiles[0].contents).toString('base64')),m=api.state,defaults=JSON.parse(fs.readFileSync(root+'/PowerControl/settings-defaults-v1.json','utf8'));
  const inputFiles=[...new Set([...Object.keys(built.metafile.inputs).filter(name=>!name.startsWith('owned-brightness:')&&!name.startsWith('boot-')).map(name=>path.resolve(root,name)),root+'/src/bridge/yeman.ts',root+'/PowerControl/settings-defaults-v1.json'])];
- const pins=inputFiles.map(file=>({path:file,sha256:hash(file)})),raw=path.join(out,'brightness-owner-observations.jsonl');fs.closeSync(fs.openSync(raw,'wx'));const rows=[];
+ const pins=inputFiles.map(file=>({path:file,sha256:hash(file)})),raw=out?path.join(out,'brightness-owner-observations.jsonl'):null;
+ if(raw)fs.closeSync(fs.openSync(raw,'wx'));
+ const rows=[];
  for(const mode of modes)for(const side of sides)for(const stage of stages)for(const kind of kinds){
   if(Object.entries(selected).some(([key,value])=>value&&({mode,side,stage,kind})[key]!==value))continue;
   m.settings=structuredClone(defaults);m.settings.input.revision=7;m.settings.input.startupObservedBoot='brightness-owned-boot';
@@ -140,7 +146,8 @@ export async function runBrightnessOwner(out,args=[]){
   };
   let result,error='';try{result=await api.platform.applyBootBrightness(75,{origin:'boot-mode',bootContext:context});}catch(e){error=String(e);}
   const allowed=['ack','unrelated','current'].includes(kind),late=m.effects.slice(at),row={mode,side,stage,kind,changed,allowed,error,result,lateEffects:late,requests:m.requests,ownerReads:m.ownerReads};
-  fs.appendFileSync(raw,JSON.stringify(row)+'\n');assert(changed,'Original brightness boundary not reached '+JSON.stringify(row));
+  if(raw)fs.appendFileSync(raw,JSON.stringify(row)+'\n');
+  assert(changed,'Original brightness boundary not reached '+JSON.stringify(row));
   if(allowed){assert(!error,JSON.stringify(row));assert.equal(result.applied,true);assert(late.length>0);assert(m.requests.every(request=>request.bootContext),'Brightness context did not reach actual API');}
   else {assert.equal(late.length,0,'expired brightness command reached an effect: '+JSON.stringify(row));assert(error,'Expired brightness reply must not be accepted');}
   rows.push(row);
@@ -156,7 +163,7 @@ export async function runBrightnessOwner(out,args=[]){
   try{receipt=await api.platform.applyBootBrightness(75);}catch(e){error=String(e);}
   const expectedEffects={ 'no-ready':[], 'power-write':[], 'registry-read':['write'], 'after-write':['write'], 'after-activation':['write','activation'], current:['write','activation'] };
   const row={stage,receipt,error,effects:m.effects,requests:m.requests};
-  fs.appendFileSync(raw,JSON.stringify(row)+'\n');
+  if(raw)fs.appendFileSync(raw,JSON.stringify(row)+'\n');
   assert.deepEqual(row.effects,expectedEffects[stage],stage);
   if(stage==='current')assert.equal(receipt?.applied,true);
   else assert(error,stage+' accepted a retired operation');
@@ -168,9 +175,35 @@ export async function runBrightnessOwner(out,args=[]){
   }
   powerRows.push(row);
  }
+ const deferredRows=[];
+ for(const mode of modes)for(const side of sides)for(const kind of ['mode','current']){
+  m.settings=structuredClone(defaults);m.settings.input.revision=7;
+  m.settings.extensions={bootModes:{schema:1,revision:3,current:mode,boot:mode}};
+  const context=structuredClone({input:m.settings.input,extensions:m.settings.extensions});
+  m.side=side;m.sideReads=0;m.stage='deferred-save';m.effects=[];m.requests=[];
+  m.change=()=>{if(kind==='mode')m.settings.extensions.bootModes.revision++};
+  const key='ymcc.menu.brightness.restore.v1:'+side;
+  const storage=new Map([[key,'40']]);
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
+   getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)
+  }});
+  try{
+   const write=api.platform.applyBootBrightness(75,{origin:'boot-mode',bootContext:context});
+   if(kind==='mode')await assert.rejects(write,/BOOT_PREFERENCE_REQUEST_EXPIRED/);
+   else{const result=await write;assert.equal(result.saved,true);assert.equal(result.applied,false);}
+   assert.equal(m.sideReads,3);assert.deepEqual(m.effects,[]);
+   assert.deepEqual([...storage],[[key,kind==='mode'?'40':'75']]);
+   deferredRows.push({mode,side,kind});
+  }finally{
+   if(previous)Object.defineProperty(globalThis,'localStorage',previous);
+   else delete globalThis.localStorage;
+  }
+ }
  for(const pin of pins)assert.equal(hash(pin.path),pin.sha256,'Brightness source changed during execution '+pin.path);
- const result={status:'PASS',actualRows:rows.length,selected,rows,powerRows,ordinaryOwnerReads:0,sourcePins:pins,
+ const result={status:'PASS',actualRows:rows.length,selected,rows,powerRows,deferredRows,ordinaryOwnerReads:0,sourcePins:pins,
   actualPowerWriterFragments:functions.map((code,index)=>({name:['setAcValueIndex','setDcValueIndex'][index],sha256:createHash('sha256').update(code).digest('hex')})),
   scope:'Actual brightness module, exact AC/DC functions, owner assertion and API; memory native terminal',realPowercfgOrHardwareOperations:0};
- fs.writeFileSync(path.join(out,'brightness-owner-result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});return result;
+ if(out)fs.writeFileSync(path.join(out,'brightness-owner-result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
+ return result;
 }

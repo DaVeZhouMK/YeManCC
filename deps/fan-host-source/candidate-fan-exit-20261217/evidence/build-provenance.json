@@ -1,0 +1,9 @@
+{
+  "scope": "existing actual isolated mainline Release build; no rebuild or runtime execution",
+  "artifactRoot": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanExit-20261217\\build7\\bin\\YeManFanHost\\release_win-x64",
+  "buildEvidenceRoot": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\FanExit-20261217\\build7",
+  "metadataToolSha256": "a2178afefd0db5503bd85a345c0b08e8c0cc3c876b557b602903f73a27b2f11e",
+  "preparationToolSha256": "d501ecd07908d755e1c1d6d4ec77c1e22dd0b98354250ac01b252e955e6ef5a1",
+  "isolatedBuildTargetsSha256": "14a709d1fc8dfa9bfb45043a860cc76bda2d5d111668c862bc024d96d0e1feb5",
+  "projectSourceRebuildReproducibilityProven": false
+}

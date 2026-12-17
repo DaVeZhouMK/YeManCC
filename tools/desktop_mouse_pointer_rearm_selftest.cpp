@@ -1,4 +1,5 @@
 #include "../native/ymcc_desktop_mouse.h"
+#include "../native/virtual_output_status.h"
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
@@ -72,6 +73,7 @@ static bool desktopMouseDisarm(){
 }
 static int desktopMouseDispatch(const Event& e,const Frame&){return desktopMouseSend(e);}
 static int desktopMouseDispatchUnbound(const Event& e,const Frame&){return desktopMouseSend(e);}
+static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD&,Source,bool,ULONGLONG,std::uint64_t,bool=false) noexcept;
 #include "desktop_mouse_pointer_rearm_consumer.inc"
 
 static void check(bool ok,const char* label){++checks;if(!ok){++failures;std::cerr<<label<<'\n';}}

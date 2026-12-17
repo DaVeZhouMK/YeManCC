@@ -52,6 +52,7 @@ if(owners?.length!==1)throw Error('kernel observation owner changed');
 const veto=extract(kernel,'sgUnclassifiedKernelExitSupersedes');
 const timeout=fs.readFileSync('native/sleep_timeout_native.inc','utf8');
 const entryFence=extract(timeout,'sgKernelPowerWakePredatesLatestEntry');
+entryFence.code=extract(timeout,'sgButtonEntryConflicted').code+'\n'+entryFence.code;
 const entries=[extract(source,'SgSystemSleepRequestResult','struct'),...['sgAutomaticClassicSleepPending','sgUserWakeCancelsSleepIntent','sgPrepareSleepPrivilege','sgRequestSystemSleep','sgInternalSleepRequestMatches506','sgSleepRetryActive','sgRetryKindName'].map(n=>extract(source,n))];process.stdout.write(JSON.stringify({entries,kernelOwner:owners[0],veto,entryFence,timeoutSha256:crypto.createHash('sha256').update(timeout).digest('hex'),kernelSha256:crypto.createHash('sha256').update(kernel).digest('hex'),sourceSha256:crypto.createHash('sha256').update(source).digest('hex')}));'''
 extracted=subprocess.run(['node','--input-type=module','-e',js],cwd=r,capture_output=True,text=True,encoding='utf-8',check=True)
 snapshot=json.loads(extracted.stdout);entries=snapshot['entries']
@@ -61,6 +62,8 @@ assert source_hashes['native/sleep_timeout_native.inc']==snapshot['timeoutSha256
 (out/'production_entry_fence.inc').write_text(snapshot['entryFence']['code'].replace('\r\n','\n')+'\n',encoding='utf-8')
 # Reuse the original wake replay's brace-aware reader for the actual PBT branch.
 source_bytes=source_bytes_by_name['native/main.cpp'];assert source_hashes['native/main.cpp']==snapshot['sourceSha256'],'source changed during extraction'
+marker,=re.findall(rb'^struct SgInternalSleepRequestState \{.*?^\};',source_bytes,re.M|re.S)
+(out/'production_request_marker.inc').write_bytes(marker+b'\n')
 reader=r/reader_name;tree=ast.parse(source_bytes_by_name[reader_name].decode('utf-8-sig'))
 reader_functions=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ['mask_cpp','braced','unique_anchor','body_after']]
 assert len(reader_functions)==4

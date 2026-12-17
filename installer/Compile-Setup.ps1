@@ -14,6 +14,7 @@ foreach($path in @($core,$forms,$loader,$ui,$icon,$iconPng,$Payload,$BuildInfo))
 # Only the shared H5 host is compiled. The old WinForms UI remains historical source.
 $names=@('AssemblyInfo.cs','Model.cs','SafeFiles.cs','Native.cs','Runtimes.cs','HidHide.cs','DesktopShortcuts.cs','Engine.cs','InstallPlatform.cs','DefenderExclusions.cs','WorkSecurity.cs','RuntimeProtectionProbe.cs','Program.cs','WebAssets.cs','WebSetupForm.cs','BootstrapForm.cs','MaintenanceRegistration.cs','MaintenanceProgram.cs','MaintenanceRollback.cs','MaintenanceUpdate.cs')
 $sources=@($names|ForEach-Object{Join-Path $SourceRoot $_})
+$sources+=Join-Path $SourceRoot 'EarlyStart.cs'
 $common=@('/nologo','/codepage:65001','/target:winexe','/platform:x64','/optimize+','/utf8output',('/lib:'+$framework),'/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/r:System.Management.dll','/r:System.ServiceProcess.dll','/r:System.Web.Extensions.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:Microsoft.CSharp.dll',('/r:'+$core),('/r:'+$forms))
 if ($MaintenancePublicKey) {
  $keyPath=(Resolve-Path -LiteralPath $MaintenancePublicKey).Path
@@ -41,6 +42,7 @@ try {
   $memory.Position = 0
   $inner = [IO.Compression.ZipArchive]::new($memory,[IO.Compression.ZipArchiveMode]::Read,$true)
   try {
+   if($inner.Entries | Where-Object { $_.FullName -match '(^|[\\/])(EarlyStart\.exe|Cassia\.dll)$' }){throw 'EarlyStart must remain outside program.zip'}
    $mutable = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
    $null = $mutable.Add('PowerControl/yeman-settings.json')
    $null = $mutable.Add('PowerControl/yeman-settings.json.bak')
@@ -65,5 +67,9 @@ try {
 $compilerArgs=$common+@('/main:YeMan.Setup.Program',('/resource:'+$maintenance+',maintenance.exe'),('/resource:'+$Payload+',core.payload'),('/resource:'+$ui+',setup.html'),('/resource:'+$core+',wv.core'),('/resource:'+$forms+',wv.forms'),('/resource:'+$loader+',wv.loader'),('/out:'+$Output))
 $compilerArgs+=@(('/win32icon:'+$icon),('/resource:'+$icon+',app.icon'),('/resource:'+$iconPng+',app.png'))
 if(Test-Path -LiteralPath $license){$compilerArgs+=('/resource:'+$license+',wv.license')}
+foreach($item in @('EarlyStart.exe','Cassia.dll')){
+ $binary=Join-Path (Split-Path -Parent $Payload) $item
+ $compilerArgs+=('/resource:'+$binary+',early.'+$item)
+}
 & $csc @compilerArgs $BuildInfo @sources
 if($LASTEXITCODE){throw 'Shared H5 installer compilation failed'}

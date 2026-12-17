@@ -7,20 +7,23 @@ import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 const root=process.cwd(), req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'), {parse,compileScript,compileStyle}=req('vue/compiler-sfc');
-const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
 await withBrowserFixtureOutput(process.env.YMCC_UI_BROWSER_OUT, async out => {
-const {chromium}=createRequire(path.join(runtime,'_editor-responsive-selftest.cjs'))('playwright');
+const {launchBootBrowser,workspaceChromium}=await import('./boot_modes_fixture/harness.mjs');
 const baseline=process.env.YMCC_EDITOR_BASELINE;
 const styles=[];
 const mocks={
-  '@/bridge/ipc': 'export function on(){return ()=>{}};export const isNativeRuntime=false;export async function invoke(){return {}}',
-  '@/bridge/uiLifecycle': 'export function isUiVisible(){return true};export function onUiVisibilityChange(){return ()=>{}}',
+  '@/bridge/ipc': 'export class IpcTimeoutError extends Error{};export function on(){return ()=>{}};export const isNativeRuntime=false;export async function invoke(){return {}}',
+  '@/bridge/uiLifecycle': 'export function isUiVisible(){return true};export function isUiPowerReady(s){return !!s&&s.known!==false&&s.phase==="ready"&&!s.notificationPending};export function onUiVisibilityChange(){return ()=>{}}',
   '@/bridge/yeman': 'export async function summonGet(){return structuredClone(window.__fixture.gamepad)};export async function summonSet(p){window.__fixture.nativeWrites++;Object.assign(window.__fixture.gamepad,p);return summonGet()};export async function oemKeysGet(){return structuredClone(window.__fixture.oem)};export async function setShortcutRecording(){window.__fixture.recordingCalls++;return {ok:true}}',
   '@/bridge/settingsRepository': 'export async function loadSettings(){return structuredClone(window.__fixture.settings)};export async function compareAndSwapInputSettings(){window.__fixture.writes++;return {ok:false,reason:"fixture-only"}}',
   '@/bridge/api': 'export const fs={},settingsStore={},shell={},windowApi={controllerEditorWidth:async()=>({ok:false}),startResize:async()=>false}',
   '@/gamepad/focus': 'export function focusGamepadElement(node){node?.focus()};export function getGamepadPopupPlacement(){return {style:{},above:false}}',
 };
+mocks['@/bridge/yeman']+=`
+ export async function getShortcutRecordingState(){return {active:false,reason:'recording-session-mismatch'}}
+ export async function syncSummonShortcutRules(){window.__fixture.nativeWrites++;throw Error('unexpected layout write')}
+`;
 const result=await build({stdin:{resolveDir:root,loader:'ts',contents:
   "import {createApp} from 'vue';import Editor from './src/views/ControllerShortcutEditorView.vue';"+
   "import {normalizeSettings} from './src/bridge/settingsRepository.ts';"+
@@ -28,8 +31,9 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:
   "const gamepad={enabled:true,mouseBackend:'joyxoff',...Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map(d=>[d.defaultKey,true]))};"+
   "const custom=CONTROLLER_SHORTCUT_ACTIONS.filter(a=>a.available&&!NATIVE_DEFAULT_SHORTCUTS.some(d=>d.actionId===a.id)).map((a,i)=>({...newControllerShortcutRule('fixture-'+i,a.id),params:Object.fromEntries((a.parameters||[]).map(p=>[p.id,p.options?.[0]?.value??p.default])),trigger:'hold',holdMs:2000,inputs:[{source:'controller',code:'lb'},{source:'controller',code:'rb'}]}));"+
   "window.__fixture={gamepad,writes:0,nativeWrites:0,recordingCalls:0,closes:0,oem:{familyId:'fixture',supported:true,keys:[...Array.from({length:4},(_,i)=>({keyId:'back'+(i+1),label:'M'+(i+1),backIndex:i+1,triggerCapability:'all'})),{keyId:'special',label:'专用键',backIndex:null,triggerCapability:'all'}]},settings:normalizeSettings({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:[...NATIVE_DEFAULT_SHORTCUTS.map(d=>nativeDefaultRule(d.defaultKey)),...custom]}}}})};"+
+  "window.__fixture.settings.input.buttonMapping.rules.shortcutRules.unshift({...newControllerShortcutRule('mixed-control','monitor.toggle'),inputs:[{source:'controller',code:'lb'},{source:'keyboard',code:'KeyK'}]});"+
   "createApp(Editor,{onClose(){window.__fixture.closes++}}).mount('#app');"},
-  bundle:true,write:false,format:'iife',platform:'browser',target:'es2020',plugins:[{name:'real-editor-fixture',setup(b){
+  bundle:true,write:false,format:'iife',platform:'browser',target:'es2020',loader:{'.svg':'dataurl','.png':'dataurl'},plugins:[{name:'real-editor-fixture',setup(b){
     b.onResolve({filter:/^@\//},args=>mocks[args.path]?{path:args.path,namespace:'mock'}:{path:(()=>{const p=path.join(root,'src',args.path.slice(2));return [p,p+'.ts',p+'.js',path.join(p,'index.ts')].find(f=>fs.existsSync(f)&&fs.statSync(f).isFile())||p})()});
     b.onLoad({filter:/.*/,namespace:'mock'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));
     b.onLoad({filter:/\.vue$/},args=>{
@@ -45,7 +49,7 @@ const css=fs.readFileSync(path.join(root,'src/styles/tokens.css'),'utf8')+'\n'+s
 const html='<!doctype html><meta charset="utf-8"><title>Shortcut editor responsive validation</title><style>'+css+'\nbody{background:var(--bg-solid)}</style><main id="app"></main><script src="/fixture.js"></script>';
 const server=createServer((request,response)=>{if(request.url?.startsWith('/gamepad-base.png')){response.setHeader('Content-Type','image/png');response.end(fs.readFileSync(path.join(root,'public/gamepad-base.png')));return}response.setHeader('Content-Type',request.url==='/fixture.js'?'text/javascript; charset=utf-8':'text/html; charset=utf-8');response.end(request.url==='/fixture.js'?js:html)});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-const errors=[],cases=[],layouts=[],screenshots=[],visualRects=[];let browser;
+const errors=[],cases=[],layouts=[],screenshots=[],visualRects=[];let browser,session;
 const matrix=[
   {name:'1080p-100',width:1920,height:1080,dpr:1},
   {name:'1200p-100',width:1920,height:1200,dpr:1},
@@ -76,45 +80,62 @@ async function checkLayout(page,name){
     return {firstRows,client:dialog.clientWidth,scroll:dialog.scrollWidth,clipped,outside,columns:getComputedStyle(document.querySelector('.rule-list')).gridTemplateColumns,fonts:[...document.querySelectorAll('.action-trigger-grid .seg-main')].map(n=>getComputedStyle(n).fontSize)};
   });
   layouts.push({name,...layout});
-  if(!baseline){const [first,second]=layout.firstRows;const columns=layout.columns.split(' ').length;assert([1,2].includes(columns),name+': readable paged rule columns');assert(columns===1?second.y>first.y:Math.abs(first.y-second.y)<=1,name+': rules follow the displayed grid');assert((await page.locator('.rule-row').count())<=6,name+': one bounded rule page');assert(layout.scroll<=layout.client+1,name+': horizontal dialog overflow');assert.deepEqual(layout.clipped,[],name+': clipped control text');assert.deepEqual(layout.outside,[],name+': controls outside dialog');}
+  if(!baseline){const [first,second]=layout.firstRows;const columns=layout.columns.split(' ').length;assert([1,2].includes(columns),name+': readable paged rule columns');assert(columns===1?second.y>first.y:Math.abs(first.y-second.y)<=1,name+': rules follow the displayed grid');const rows=await page.locator('.rule-row').count();assert(rows>0&&rows<=10,name+': one bounded rule page');if(await page.locator('.rule-pagination button').last().isEnabled())assert.equal(rows,10,name+': full nonfinal page');assert(layout.scroll<=layout.client+1,name+': horizontal dialog overflow');assert.deepEqual(layout.clipped,[],name+': clipped control text');assert.deepEqual(layout.outside,[],name+': controls outside dialog');}
   cases.push(name+': two columns, complete control text and horizontal bounds');
+}
+async function selectRow(page,row){
+  await row.click();
+  const cancel=page.locator('.action-manage-cancel');
+  if(await cancel.isVisible())await cancel.click();
 }
 async function selectRuleByText(page,text){
   const previous=page.locator('.rule-pagination button').first(),next=page.locator('.rule-pagination button').last();
   while(await previous.isEnabled())await previous.click();
   for(let n=0;n<100;n++){
-    const rule=page.locator('.rule-row').filter({hasText:text});
-    if(await rule.count()){await rule.first().click();return;}
+    const rule=text==='mixed-control'?page.locator('[data-rule-id="'+await page.evaluate(()=>window.__fixture.settings.input.buttonMapping.rules.shortcutRules[0].id)+'"]'):page.locator('.rule-row').filter({hasText:text});
+    if(await rule.count()){await selectRow(page,rule.first());return;}
     if(!(await next.isEnabled()))break;
     await next.click();
   }
   throw new Error('Rule not reachable through pagination: '+text);
 }
 try{
-  browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+  session=await launchBootBrowser(workspaceChromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});
+  browser=session.browser;
   for(const size of matrix){
     const context=await browser.newContext({viewport:{width:size.width,height:size.height},deviceScaleFactor:size.dpr});
     const page=await context.newPage();page.on('pageerror',error=>errors.push(error.message));
     await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForSelector('.rule-row');
     await selectRuleByText(page,'虚拟手柄开关');
-    await page.locator('.edit-column .card-head').scrollIntoViewIfNeeded();
+    const modern=await page.locator('.combo-input-editor').count()>0;
+    await page.locator(modern?'.edit-column .io-flow':'.edit-column .card-head').scrollIntoViewIfNeeded();
     await checkLayout(page,size.name+' / controller');
+    if(modern){
+      await selectRuleByText(page,'mixed-control');
+      await page.locator('.mixed-notice').waitFor();
+      await checkLayout(page,size.name+' / keyboard');
+      await page.locator('.input-methods').getByRole('button',{name:'专用键 / 背键'}).click();
+      await page.locator('[data-oem-picker]').waitFor();
+      await checkLayout(page,size.name+' / oem');
+      await page.locator('.input-methods').getByRole('button',{name:'录制输入'}).click();
+    }else{
     for(const [mode,label] of [['keyboard','键盘 + 鼠标'],['oem','背部和专用']]){
       await page.getByRole('button',{name:label,exact:true}).click();await checkLayout(page,size.name+' / '+mode);
     }
     await page.getByRole('button',{name:'手柄录制',exact:true}).click();
+    }
     // Capture the default/native view for exact before/after visual comparisons.
     await selectRuleByText(page,'呼出 YMCC');
     await page.evaluate(()=>document.querySelector('.editor-dialog').scrollTop=0);
     await page.evaluate(()=>document.fonts.ready);await page.waitForTimeout(160);
-    const image=path.join(out,'editor-'+size.name+'.png');await page.screenshot({path:image});screenshots.push(image);
+    const image=path.join(out,'editor-'+size.name+'.png');if(process.env.YMCC_UI_BROWSER_OUT){await page.screenshot({path:image});screenshots.push(image);}
     visualRects.push({name:size.name,dpr:size.dpr,preview:await page.locator('.gamepad-visualizer, .viz').first().boundingBox()});
     // Every available action, including keyboard grids and multi-parameter forms.
     if(size.name==='reference-problem-150'||size.name==='1280x720-100'||size.name==='narrow-extra'){
       let actionIndex=0;
       for(let p=0;p<100;p++){
         const count=await page.locator('.rule-row').count();
-        for(let i=0;i<count;i++){await page.locator('.rule-row').nth(i).click();await checkLayout(page,size.name+' / action '+(actionIndex++))}
+        for(let i=0;i<count;i++){await selectRow(page,page.locator('.rule-row').nth(i));await checkLayout(page,size.name+' / action '+(actionIndex++))}
         const next=page.locator('.rule-pagination button').last();if(!(await next.isEnabled()))break;await next.click();
       }
     }
@@ -126,7 +147,7 @@ try{
       }
       await page.setViewportSize({width:1280,height:720});
       await checkLayout(page,size.name+' / live resize');
-      assert((await page.locator('.edit-column .card-head h3').textContent()).includes('虚拟手柄开关'));
+      assert((await page.locator(modern?'.rule-row.active':'.edit-column .card-head h3').textContent()).includes('虚拟手柄开关'));
     }
     assert.equal(await page.evaluate(()=>window.__fixture.writes),0);assert.equal(await page.evaluate(()=>window.__fixture.nativeWrites),0);
     // All bottom actions remain reachable by vertical scrolling; resize never saves.
@@ -136,5 +157,5 @@ try{
   assert.deepEqual(errors,[]);
   const report={suite:'Shortcut editor responsive UI',baseline:Boolean(baseline),passed:cases.length,cases,layouts,screenshots,visualRects,pageErrors:errors,scope:'real Vue editor and shared CSS/components, mock native/user storage; CSS viewport + DPR, not installed WebView2'};
   fs.writeFileSync(path.join(out,'browser-results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({passed:report.passed,clipped:layouts.filter(x=>x.clipped.length||x.outside.length||x.scroll>x.client+1),screenshots},null,2));
-}finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}
+}finally{try{await session?.close();}finally{await new Promise(resolve=>server.close(resolve));}}
 });

@@ -7,12 +7,10 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 const runner=fileURLToPath(import.meta.url),repo=path.resolve(path.dirname(runner),'..');
 const workspace=path.resolve(repo,'../../..');
-const root=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/LegionCalibration/Transaction');
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const args={};
 for(let i=2;i<process.argv.length;++i){const k=process.argv[i];assert(['--out','--vcvars'].includes(k)&&process.argv[i+1],k);args[k.slice(2)]=process.argv[++i];}
-const out=path.resolve(args.out||path.join(root,new Date().toISOString().replace(/[:.]/g,'-')+'-'+crypto.randomBytes(3).toString('hex')));
-assert.equal(path.dirname(out).toLowerCase(),root.toLowerCase(),'Evidence must be a fresh direct child');
-fs.mkdirSync(root,{recursive:true});assert.equal(fs.realpathSync(root).toLowerCase(),path.resolve(root).toLowerCase());fs.mkdirSync(out);
+await withMotionOutput(workspace,args.out,async (out,retained)=>{
 const rel=p=>path.relative(out,p).replaceAll('\\','/');
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const blob=b=>crypto.createHash('sha1').update(Buffer.from(`blob ${b.length}\0`)).update(b).digest('hex');
@@ -37,9 +35,10 @@ try {
   const frozen=path.join(out,'source/tools/fixtures/controller_motion_calibration');
   const reference=load(path.join(frozen,'reference/PRIMARY-SOURCE.json'));
   assert.equal(reference.commit,'06c0b9544db2b1f39abf9cd3796225ccfb096103');
-  const treeFile=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/ProtocolRecovery/historical-tree.json');
-  const treeBytes=fs.readFileSync(treeFile);assert.equal(sha(treeBytes),reference.fixedTreeSha256);fs.writeFileSync(path.join(out,'historical-tree.json'),treeBytes);
-  const tree=load(treeFile);assert.equal(tree.truncated,false);
+  const treeFile=path.join(fixture,'reference/historical-tree.json');
+  const treeBytes=fs.readFileSync(path.join(frozen,'reference/historical-tree.json'));
+  assert.equal(sha(treeBytes),reference.fixedTreeSha256);
+  const tree=JSON.parse(treeBytes);assert.equal(tree.truncated,false);assert.equal(tree.sha,reference.commit);
   for(const entry of reference.files){const b=fs.readFileSync(path.join(frozen,'reference',entry.file));const official=tree.tree.find(v=>v.path===entry.path);assert(official);assert.equal(b.length,entry.bytes);assert.equal(b.length,official.size);assert.equal(sha(b),entry.sha256);assert.equal(blob(b),entry.gitBlob);assert.equal(blob(b),official.sha);}
   const sensors=fs.readFileSync(path.join(frozen,'reference/SensorsManager.cs'),'utf8');
   const gamepad=fs.readFileSync(path.join(frozen,'reference/GamepadMotion.cs'),'utf8');
@@ -52,7 +51,7 @@ try {
   let vcvars=args.vcvars;
   if(!vcvars){const vswhere=path.join(process.env['ProgramFiles(x86)']||'C:/Program Files (x86)','Microsoft Visual Studio/Installer/vswhere.exe');const install=ok(run(vswhere,['-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath'],'toolchain-discovery.log'),'MSVC discovery').trim();assert(install&&!/[\r\n]/.test(install));vcvars=path.join(install,'VC/Auxiliary/Build/vcvars64.bat');}
   assert(fs.existsSync(vcvars)&&!/[\r\n"%&|<>^!]/.test(vcvars));const setup=path.join(out,'compiler-environment.cmd');assert(!/[\r\n"%&|<>^!]/.test(setup));
-  fs.writeFileSync(setup,`@echo off\r\ncall "${vcvars}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\nset\r\n`);
+  fs.writeFileSync(setup,calibrationToolchainPreamble(vcvars)+'set\r\n');
   const result=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',setup],{encoding:'utf8',windowsHide:true,timeout:30000});if(result.error)throw result.error;assert.equal(result.status,0);
   const env={...process.env};for(const line of result.stdout.split(/\r?\n/)){const at=line.indexOf('=');if(at<=0)continue;const k=line.slice(0,at),old=Object.keys(env).find(v=>v.toLowerCase()===k.toLowerCase());env[old||k]=line.slice(at+1);}for(const k of Object.keys(env))if(['cl','_cl_','link','_link_'].includes(k.toLowerCase()))delete env[k];
   const compiler=path.join(env.VCToolsInstallDir,'bin/Hostx64/x64/cl.exe');receipt.compiler={path:compiler,sha256:sha(fs.readFileSync(compiler)),vcvars,vcToolsVersion:env.VCToolsVersion,windowsSdkVersion:env.WindowsSDKVersion};
@@ -100,5 +99,6 @@ try {
     `Fixed HC source: ${reference.commit}. SensorsManager.cs and GamepadMotion.cs SHA256/size/Git blob are checked against the frozen official historical tree. Reset -> Stillness|SensorFusion (3) -> confidence poll -> read/set offset -> Manual (0) is source evidence only. HC's confidence == 1.0f and timeout behavior are not reproduced as acceptance policy. YMCC user policy is strict confidence > 0.99f plus transactional source/receipt/time/finiteness/persistence guards. Weight follows int(confidence*10).\n\n`+
     `No main code, Windows calibration, request registry, actual JSON persistence, real DLL, HID, hardware, sleep/PBT or deployment is executed. The fake confidence/offset values do not establish convergence of a physical sensor. Callback library/borrowed-handle lifetime, serialization and nonthrowing callbacks are caller obligations. No main/Session/Owner/older test changes. All actual compiler dependency inputs, commands, sources, hashes, logs and mutants are retained.\n\n`+
     `Header/source stability: all inputs stable; Calibration header SHA256 ${receipt.stability.calibrationHeaderSha256}. See SOURCE-PROVENANCE.json, CURRENT-SOURCE-STABILITY.json and summary.json.\n`);
-  inventory();console.log(JSON.stringify({status:receipt.status,evidence:out,configurations:receipt.configurations.map(({configuration,scenarios,checks,failures})=>({configuration,scenarios,checks,failures})),mutants:receipt.mutations.length,stability:receipt.stability},null,2));
-} catch(e) {receipt.status='failed';receipt.error=e.stack||String(e);receipt.finishedAt=new Date().toISOString();save();inventory();console.error(receipt.error);console.error('Evidence: '+out);process.exitCode=1;}
+  inventory();console.log(JSON.stringify({status:receipt.status,evidence:retained?out:null,configurations:receipt.configurations.map(({configuration,scenarios,checks,failures})=>({configuration,scenarios,checks,failures})),mutants:receipt.mutations.length,stability:receipt.stability},null,2));
+} catch(e) {receipt.status='failed';receipt.error=e.stack||String(e);receipt.finishedAt=new Date().toISOString();save();inventory();console.error(receipt.error);if(retained)console.error('Evidence: '+out);process.exitCode=1;}
+});

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,ref,watch,onActivated,onDeactivated,onMounted,onBeforeUnmount} from 'vue'
 import {readSleepHistory,sleepHistoryPoints} from '@/bridge/sleepHistoryStore'
-import {sleepSessions} from '@/bridge/sleepBattery'
+import {sleepSessions,sleepLossLabel} from '@/bridge/sleepBattery'
 import {detectedGameName} from '@/bridge/gamedetect'
 import {invoke} from '@/bridge/ipc'
 import {captureSharedPowerPublicationPermit,onSharedPowerLifecycle,sharedPowerPublicationKey} from '@/bridge/powerLifecycleState'
@@ -54,7 +54,7 @@ watch([()=>active.value?JSON.stringify([...new Set(recent.value.map(s=>s.path).f
    <span class="result" :class="{warning:s.status!=='正常睡眠'}" :title="s.reason||s.status">
     <template v-if="s.status==='正常睡眠'">{{s.duration}}</template>
     <template v-else>{{s.status}}<small>{{s.duration}}</small></template>
-   </span><b>{{s.loss===null?'—':s.loss+'%'}}</b>
+   </span><b :title="s.loss===0?'睡眠起止电量读数相同':undefined">{{sleepLossLabel(s)}}</b>
   </div>
   <button v-if="failed" @click="active=false;enter()">重新读取记录</button>
   <small v-else-if="!recent.length">暂无睡眠记录</small>
@@ -62,7 +62,7 @@ watch([()=>active.value?JSON.stringify([...new Set(recent.value.map(s=>s.path).f
 </template>
 <style scoped>
 .recent-sleep{min-width:0;padding:6px 10px;margin:0 0 8px;border:1px solid var(--console-line,#283848);border-radius:8px;background:color-mix(in srgb,var(--bg-panel,#101820) 77%,#18344b);font-size:13px;font-variant-numeric:tabular-nums}
-header,.session{display:grid;grid-template-columns:48px minmax(0,1fr) 96px 40px;gap:6px;align-items:center;text-align:right}
+header,.session{display:grid;grid-template-columns:48px minmax(0,1fr) 96px 56px;gap:6px;align-items:center;text-align:right}
 header{height:29px;color:var(--text-dim);font-size:12px;border-bottom:1px solid var(--console-line)}
 strong{grid-column:span 2;text-align:left;color:var(--text);font-size:15px}
 .session{min-height:38px}

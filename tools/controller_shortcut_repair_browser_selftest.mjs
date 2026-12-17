@@ -13,14 +13,19 @@ const focused=args.length===1;
 const selection=focused?'normalized-repairs':'full';
 // Compare only finished reports, never use a prior result to skip execution.
 function sameFailure(out,reports){
- const parent=path.dirname(fixtureOutputDirectory(out));
+ const current=path.dirname(fixtureOutputDirectory(out));
+ if(!/^scratch-[a-z0-9]{6}$/i.test(path.basename(out))||!/^boot-file-ui-[a-z0-9]{6}$/i.test(path.basename(current)))return;
+ const parent=path.dirname(current);
  let budget=4*1024*1024;
  for(const item of fs.readdirSync(parent,{withFileTypes:true})){
   if(!item.isDirectory()||!/^boot-file-ui-[a-z0-9]{6}$/i.test(item.name))continue;
-  const dir=path.join(parent,item.name);
-  if(!path.relative(out,dir))continue;
+  const owner=path.join(parent,item.name);
+  if(!path.relative(current,owner))continue;
   try{
-   fixtureOutputDirectory(dir);
+   fixtureOutputDirectory(owner);
+   const children=fs.readdirSync(owner);
+   const dir=children.length===1&&/^scratch-[a-z0-9]{6}$/i.test(children[0])
+     ?fixtureOutputDirectory(path.join(owner,children[0])):owner;
    if(reports.every(([name,bytes])=>{
     const file=path.join(dir,name);
     const stat=fs.lstatSync(file,{throwIfNoEntry:false});
@@ -68,11 +73,12 @@ const apply=async name=>{
  return result.buttonMapping.rules.shortcutRules;
 };
 async function normalizedRepairs(height){
- for(const field of ['trigger','params']){
+ for(const valid of [false,true])for(const field of ['trigger','params']){
   const trigger=field==='trigger';
-  const name='repair-'+field+'-'+height;
+  const name=(valid?'unchanged-':'repair-')+field+'-'+height;
   const expected=trigger?'press':'toggle';
-  await reset([row(trigger?{trigger:'future-trigger'}:{params:null})]);
+  const raw=valid?row({params:{operation:'toggle',future:{keep:7}}}):row(trigger?{trigger:'future-trigger'}:{params:null});
+  await reset([raw]);
   await select(0);
   const before=await writes();
   const original=(await state()).buttonMapping.rules.shortcutRules[0][field];
@@ -87,6 +93,13 @@ async function normalizedRepairs(height){
   }
   const button=page.locator('[data-editor-action=apply]');
   const disabled=await button.isDisabled();
+  if(valid){
+   const current=(await state()).buttonMapping.rules.shortcutRules[0];
+   const writeCount=await writes()-before;
+   check(disabled&&writeCount===0&&same(current,raw),name+' valid selection is a no-op');
+   receipts.push({name,disabled,writeCount,unchanged:same(current,raw)});
+   continue;
+  }
   if(!disabled){
    await button.click();
    await page.waitForFunction(n=>window.__editorPreview.writes>n,before);
@@ -99,6 +112,13 @@ async function normalizedRepairs(height){
   const outcome=disabled?'apply-disabled':writeCount!==1?'unexpected-write-count':actual!==expected?'wrong-value':'saved';
   receipts.push({name,input,original,expected,actual:actual??null,disabled,writeCount,outcome,applied:!disabled&&writeCount>0});
   check(outcome==='saved',name+' '+outcome);
+  if(outcome==='saved'){
+   const untouched=Object.keys(raw).filter(key=>key!==field);
+   check(untouched.every(key=>same(rule[key],raw[key])),name+' preserves unrelated fields');
+   await reset([rule]);
+   await select(0);
+   check(await button.isDisabled()&&await writes()===before+1,name+' clean after reopening');
+  }
  }
 }
 for(const height of[720,800]){await page.setViewportSize({width:1280,height});

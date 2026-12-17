@@ -42,6 +42,7 @@ if(globals.includes('g_monitorHWiNFOCompletedAttempt')){
    part('enum class HwInfoRecoveryDecision','static void nativeMonitorDeleteOutputs(');
  const health=part('        const unsigned long long producerAgeMs = monitorProducerAgeMs(hw.producerPollTime,','        const auto* selectedGpu=',loop);
  const response=part('        if (hwHealthy) {','        bool ac = true, hasBattery = false;',end);
+ fixture='#define HW_DISCOVERY_GATE '+Number(!baseline||admission.includes('hwRecoveryBudget.missingUntil'))+'\n'+fixture;
  fixture=fixture.replace('// ACTUAL_RECOVERY_POLICY',policy)
    .replace('// ACTUAL_RECOVERY_SAMPLE',health+consumer+response);
 }

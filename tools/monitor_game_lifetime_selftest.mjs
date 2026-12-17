@@ -1,4 +1,5 @@
 // Independent game-lifetime contracts; current production Output, no real reads.
+import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import fs from 'node:fs';import path from 'node:path';import cp from 'node:child_process';import assert from 'node:assert/strict';
 import {resolveHwinfoInput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 
@@ -19,6 +20,29 @@ withHwinfoFixtureOutput(requestedOutput,'game-lifetime',(out,env)=>{
   }
   const code=`#define NOMINMAX\n#include <windows.h>\n#include <cassert>\n#include <fstream>\n#include <iostream>\n#include "${root.replaceAll('\\','/')}/deps/json/json.hpp"\nusing json=nlohmann::json;\n#include "${header.replaceAll('\\','/')}"\nusing ymcc::monitorframe::Output;\ntemplate<class T>void bindAt(T&o,unsigned long long pid,unsigned long long birth,unsigned long long now){if constexpr(requires{o.bind(pid,birth,now);})o.bind(pid,birth,now);else o.bind(pid,birth);}\nint main(int argc,char**argv){assert(argc==2);const unsigned long long t=1700000000000ULL,epoch=116444736000000000ULL;const auto born=[&](unsigned long long at){return epoch+at*10000ULL;};json cases=json::array();auto check=[&](const char*name,bool ok){cases.push_back({{"name",name},{"ok",ok}});};
  {Output o;bindAt(o,11,born(t-10000),t-1000);o.hardware(t/1000,120,80,10,25,"A",t,8.3,1000);check("Initial current observation belongs to A",!o.packet(t).is_null());bindAt(o,22,born(t-20000),t+1500);o.hardware(t/1000,120,80,10,25,"B",t+1500,8.3,1000);check("Switch A to an already running B cannot relabel the pre-switch HWiNFO poll",o.packet(t+1500).is_null());o.hardware(t/1000+2,90,60,20,30,"B",t+2100,11.1,1000);auto p=o.packet(t+2100);check("Post-switch genuine producer poll admits B with its own LOW/history",!p.is_null()&&p["pid"]==22&&p["fps"]==90&&p["fps1"]==60&&p["frameTimes"].size()==1);}
+ // Simulate the reported first-use-only symptom with an explicit target gap.
+ for(bool restart : {false,true}){
+  Output o;
+  const auto initial=born(t-10000);
+  bindAt(o,11,initial,t-1000);
+  o.hardware(t/1000,120,80,10,25,"A",t,8.3,1000);
+  bool cleared=!o.packet(t).is_null();
+  for(unsigned i=1;i<=12;i++){
+   bindAt(o,0,0,t+i*1000);
+   cleared=cleared&&o.packet(t+i*1000).is_null();
+  }
+  check(restart?"PID reuse: twelve no-target samples retire previous frames":"Same game: twelve no-target samples retire previous frames",cleared);
+  const auto birth=restart?born(t+12000):initial;
+  bindAt(o,11,birth,t+12500);
+  o.hardware(t/1000+12,120,80,10,25,"A",t+12600,8.3,1000);
+  const bool staleRejected=o.packet(t+12600).is_null();
+  bindAt(o,11,birth,t+13100);
+  o.hardware(t/1000+13,72,50,10,25,"A",t+13100,13.9,1000);
+  const auto fresh=o.packet(t+13100);
+  check(restart?"Reused PID recovers on first eligible new frame":"Same game reacquires on first eligible new frame",
+   staleRejected&&!fresh.is_null()&&fresh["pid"]==11&&fresh["processCreated"]==std::to_string(birth)&&
+   fresh["fps"]==72&&fresh["fps1"]==50&&fresh["frameTimes"].size()==1);
+ }
  {Output o;bindAt(o,11,born(t-10000),t-1000);o.hardware(t/1000,120,80,10,25,"A",t,8.3,1000);bindAt(o,0,0,t+500);bindAt(o,22,born(t-20000),t+1500);o.hardware(t/1000,120,80,10,25,"B",t+1500,8.3,1000);check("A to no target to B cannot resurrect the old poll",o.packet(t+1500).is_null());}
  {Output o;bindAt(o,11,born(t-10000),t-1000);o.hardware(t/1000,120,80,10,25,"A",t,8.3,1000);bindAt(o,11,born(t+500),t+1500);o.hardware(t/1000,120,80,10,25,"reused PID",t+1500,8.3,1000);check("Reused PID cannot inherit a reading preceding its new process lifetime",o.packet(t+1500).is_null());}
  {Output o;bindAt(o,22,born(t-10000),t+1500);o.hardware(t/1000+1,120,80,10,25,"cold start",t+1600,8.3,1000);check("Cold binding rejects a poll from before this target was selected",o.packet(t+1600).is_null());o.hardware(t/1000+2,120,80,10,25,"cold start",t+2100,8.3,1000);check("Cold binding recovers on the next genuine poll",!o.packet(t+2100).is_null());}
@@ -43,7 +67,7 @@ withHwinfoFixtureOutput(requestedOutput,'game-lifetime',(out,env)=>{
  bool ok=true;for(const auto&c:cases)if(c["ok"]!=true)ok=false;std::ofstream(argv[1])<<json({{"ok",ok},{"cases",cases},{"scope","Actual native Output with explicit process lifetimes, selection times and cached measurements; no sensor/process APIs called."}}).dump(2);std::cout<<"Game lifetime contracts "<<(ok?"PASS":"FAIL")<<": "<<cases.size()<<" cases\\n";return ok?0:2;}
 `;
   fs.writeFileSync(out+'/game-lifetime.cpp',code,{flag:'wx'});
-  fs.writeFileSync(out+'/build-game-lifetime.cmd',`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /I"${root}/native" "${out}/game-lifetime.cpp" /Fo"${out}/game-lifetime.obj" /Fe"${out}/game-lifetime.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/game-lifetime.exe" "${out}/GAME-LIFETIME-RESULT.json"\r\nexit /b %errorlevel%\r\n`,{flag:'wx'});
+  fs.writeFileSync(out+'/build-game-lifetime.cmd',calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+`cl /nologo /std:c++20 /utf-8 /EHsc /W4 /I"${root}/native" "${out}/game-lifetime.cpp" /Fo"${out}/game-lifetime.obj" /Fe"${out}/game-lifetime.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/game-lifetime.exe" "${out}/GAME-LIFETIME-RESULT.json"\r\nexit /b %errorlevel%\r\n`,{flag:'wx'});
   const run=cp.spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c','build-game-lifetime.cmd'],{
     cwd:out,env,encoding:'utf8',windowsHide:true,timeout:60000,
   });

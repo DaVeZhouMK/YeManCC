@@ -21,6 +21,9 @@ if($start -lt 0 -or $end -lt $start){throw 'Production SteamDeck mouse runtime b
 $storm=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\receipt_storm.inc'))
 if($ReceiptStormOnly -and $ReadObservationOnly){throw 'Select only one native mouse scope'}
 if($PrepareOnly -and -not $ReadObservationOnly){throw 'PrepareOnly requires ReadObservationOnly'}
+$sdmGate=[regex]::Match($main,'(?ms)^static bool sdmMouseTargetEnabled\(.*?^}').Value
+if(!$sdmGate){throw 'Missing mouse target gate'}
+$sdmGate='static bool fixturePhysicalSteam=false; static bool physicalDeckSteamMouse(){return fixturePhysicalSteam;}'+[Environment]::NewLine+$sdmGate+[Environment]::NewLine
 if($ReadObservationOnly){
  $presenceStart=$main.IndexOf('static bool sofSteamRunning() {')
  $presenceEnd=$main.IndexOf('// localconfig.vdf',$presenceStart)
@@ -33,9 +36,9 @@ if($ReadObservationOnly){
  if($CaseFilter -eq 'apply-offline-guards'){$cases=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\apply_offline_cases.inc'))}
  if($CaseFilter -eq 'power-boundaries'){$cases=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\power_boundaries_cases.inc'))}
  if($CaseFilter -in @('enqueue-identity','enqueue-stale-control')){$cases=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\enqueue_identity_cases.inc'));if($CaseFilter -eq 'enqueue-stale-control'){$cases='#define YMCC_SDM_ENQUEUE_STALE_ONLY 1'+"`n"+$cases}}
- $fixture='#define YMCC_SDM_READ_OBSERVATION_ONLY 1'+"`n"+[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\receipt_harness.cpp')).Replace('//__PRODUCTION_RUNTIME__',$main.Substring($start,$end-$start)).Replace('//__READ_OBSERVATION_PORTS__',$ports).Replace('//__READ_OBSERVATION_CASES__',$cases)
+ $fixture='#define YMCC_SDM_READ_OBSERVATION_ONLY 1'+"`n"+[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\receipt_harness.cpp')).Replace('//__PRODUCTION_RUNTIME__',$sdmGate+$main.Substring($start,$end-$start)).Replace('//__READ_OBSERVATION_PORTS__',$ports).Replace('//__READ_OBSERVATION_CASES__',$cases)
 }elseif($ReceiptStormOnly){
- $fixture=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\receipt_harness.cpp')).Replace('//__PRODUCTION_RUNTIME__',$main.Substring($start,$end-$start)).Replace('//__RECEIPT_STORM__',$storm)
+ $fixture=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\receipt_harness.cpp')).Replace('//__PRODUCTION_RUNTIME__',$sdmGate+$main.Substring($start,$end-$start)).Replace('//__RECEIPT_STORM__',$storm)
 }else{
 $fixture=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'steamdeck_mouse_native_fixture.cpp')).Replace('//__PRODUCTION_RUNTIME__',$main.Substring($start,$end-$start).Replace('static json steamDeckMouseSet(', 'static json fixtureMouseEnqueue('))
 $overlayStart=$main.IndexOf('static std::atomic<bool> g_sofQueued{false};')

@@ -9,6 +9,8 @@
 namespace ymcc::update_download {
 enum class Route : int { github, cdn, v6 };
 inline constexpr std::string_view manifestUrl = "https://raw.githubusercontent.com/DaVeZhouMK/YeManCC/main/version.json";
+inline constexpr std::string_view manifestApiUrl = "https://api.github.com/repos/DaVeZhouMK/YeManCC/contents/version.json?ref=main";
+inline constexpr uint64_t manifestPrimaryMs = 7000;
 inline constexpr uint64_t probeBytes = 128 * 1024, probeMs = 5000, idleMs = 30000;
 inline constexpr uint64_t mirrorProgressBytes = 16 * 1024, mirrorProgressMs = 30000;
 inline std::string packageUrl(const std::string& version) {

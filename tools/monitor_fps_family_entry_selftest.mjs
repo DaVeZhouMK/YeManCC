@@ -7,7 +7,10 @@ import {createRequire} from 'node:module';
 import {createServer} from 'node:http';
 import {monitorHudVuePlugin} from './monitor_hud_vue_build.mjs';
 const root=process.cwd(), req=createRequire(path.join(root,'package.json')), {build}=req('esbuild');
-const out=path.resolve(process.env.YMCC_MONITOR_FPS_ENTRY_OUT || path.join(root,'../../../Build/Tasks/YMCC-Steam-HUD-Probe/fps-family-entry-20261014/validation'));
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+import {workspaceChromium,launchBootBrowser} from './boot_modes_fixture/harness.mjs';
+const requested=process.env.YMCC_MONITOR_FPS_ENTRY_OUT;
+await withBrowserFixtureOutput(requested,async out=>{
 const unitOnly=process.argv.includes('--unit-only');
 const unitBundle=await build({stdin:{contents:"export * from './src/bridge/monitorHudFpsVisibility.ts';export * from './src/bridge/monitorHudModel.ts';",resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'node',format:'esm',alias:{'@':path.join(root,'src')}});
 const model=await import('data:text/javascript;base64,'+Buffer.from(unitBundle.outputFiles[0].text).toString('base64'));
@@ -170,7 +173,7 @@ run('Win5 export-shaped RTSS frames cannot stand in for current HWiNFO FPS or re
 if(unitOnly){
  console.log(JSON.stringify({ok:true,unitChecks:checks.length,checks,browserRun:false}));
 }else{
-fs.mkdirSync(out,{recursive:true});
+
 const browserEntry=String.raw`
 import {mountMonitorHud} from './src/bridge/monitorHudRenderer.ts';
 import {createHudAgeLease} from './src/bridge/monitorHudFreshness.ts';
@@ -216,11 +219,12 @@ const pinBrowserSources={name:'pin-production-hud-sources',setup(b){b.onLoad({fi
 const browserInputsUnchanged=()=>Object.entries(browserSourceHashes).every(([p,sha])=>createHash('sha256').update(fs.readFileSync(path.join(root,p))).digest('hex')===sha);
 const bundle=await build({stdin:{contents:browserEntry,resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'browser',format:'iife',alias:{'@':path.join(root,'src')},plugins:[pinBrowserSources,{name:'native-preview-fixture-boundary',setup(b){b.onResolve({filter:/.*/},a=>{if(!a.importer.endsWith('MonitorHudPreviewView.vue'))return;const p=a.path.replaceAll('\\','/');if(p==='vue-router')return{path:'route',namespace:'preview-host'};if(/(?:^|\/)(api|ipc)(?:\.ts)?$/.test(p))return{path:p.includes('ipc')?'ipc':'api',namespace:'preview-host'};});b.onLoad({filter:/.*/,namespace:'preview-host'},a=>({loader:'ts',contents:a.path==='route'?'export const useRoute=()=>({query:{channel:"preview-robustness-channel",__ymccChild:"42"}});':a.path==='ipc'?'export const isNativeRuntime=true;':'export const windowApi={closeChild:async()=>{window.__previewCloseCalls=(window.__previewCloseCalls??0)+1;return true;}};'}));}},monitorHudVuePlugin(root)]});
 const html='<!doctype html><meta charset="utf-8"><style>body{margin:0;background:#253041}#output,#inline{width:1920px}</style><div id="output"></div><div id="inline"></div><div id="nativePreview"></div><script>'+bundle.outputFiles[0].text.replaceAll('</script','<\\/script')+'</script>';
-fs.writeFileSync(path.join(out,'replay.html'),html);
+if(requested)fs.writeFileSync(path.join(out,'replay.html'),html);
 const server=createServer((_,res)=>{res.setHeader('Content-Type','text/html;charset=utf-8');res.end(html)});await new Promise(r=>server.listen(0,'127.0.0.1',r));
-const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_monitor-entry.cjs')('playwright');
+
 let browser,ok=false;const scenarios=[],errors=[],hardwareGeometry=[];
-try{browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});const page=await browser.newPage({viewport:{width:1920,height:1080}});page.on('pageerror',e=>errors.push(String(e)));await page.clock.install({time:new Date(start)});await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForFunction(()=>window.__reset);
+let session;
+try{session=await launchBootBrowser(workspaceChromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});browser=session.browser;const page=await browser.newPage({viewport:{width:1920,height:1080}});page.on('pageerror',e=>errors.push(String(e)));await page.clock.install({time:new Date(start)});await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForFunction(()=>window.__reset);
  const layouts=await page.evaluate(()=>window.__layouts);
  const shape=async()=>{await page.clock.runFor(60);return page.evaluate(()=>window.__shape())};
  const empty=shapes=>{for(const s of shapes){assert.deepEqual(s.family,s.fpsSelected?['fps']:[],JSON.stringify(s));if(s.fpsSelected)assert.equal(s.fpsText,'FPS');assert(s.cpu)}};
@@ -230,7 +234,14 @@ try{browser=await chromium.launch({headless:true,executablePath:'C:/Program File
    await page.evaluate(()=>window.__feed(4000));let admitted=await shape();for(const s of admitted){assert(s.family.includes('fps1'));assert(s.family.includes('frametimeGraph'));assert.equal(s.family.includes('fps'),showFPS);assert.equal(s.images,layout==='transparent'?0:1);if(showFPS){if(layout==='singleRow')assert(s.curveRect.left>=s.readoutRect.right-.5,JSON.stringify({layout,...s}));else{assert(s.curveRect.top>=s.readoutRect.bottom-.5,JSON.stringify({layout,...s}));assert(Math.abs(s.curveRect.left-s.readoutRect.left)<1,JSON.stringify({layout,...s}));assert(Math.abs(s.curveRect.width-s.readoutRect.width)<1,JSON.stringify({layout,...s}))}}}
    await page.evaluate(()=>window.__feed(7000,4000));const held=await shape();for(let i=0;i<held.length;i++){assert.deepEqual(held[i].family,admitted[i].family);assert(Math.abs(held[i].width-admitted[i].width)<.1)}
    await page.evaluate(()=>window.__feed(9000,4000));empty(await shape());
-   for(const dt of [10000,11000,12000]){await page.evaluate(dt=>window.__feed(dt),dt);empty(await shape())}
+   // The fresh hardware packet at 9000 preserves admission for this same process.
+   for(const dt of [10000,11000,12000]){
+     await page.evaluate(dt=>window.__feed(dt),dt);
+     for(const s of await shape()){
+       assert(s.family.includes('fps1')&&s.family.includes('frametimeGraph'),JSON.stringify({dt,s}));
+       if(showFPS)assert.equal(s.fpsText,'120');
+     }
+   }
    await page.evaluate(()=>window.__feed(13000));for(const s of await shape())assert(s.family.includes('fps1'));
    await page.evaluate(()=>window.__feed(14000,14000,2077,0));empty(await shape());
    await page.evaluate(()=>window.__feed(15000,15000,2077,.9));empty(await shape());
@@ -261,21 +272,22 @@ try{browser=await chromium.launch({headless:true,executablePath:'C:/Program File
  for(const s of await shape()){assert(s.family.includes('fps1'),JSON.stringify(s));assert.equal(s.fpsText,'120')}
  checks.push('constant-positive HW stream resumes immediately after a delayed renderer delivery; expired pixels still withdraw');
  await page.evaluate(()=>window.__resetHardware());for(const dt of [0,1000,2000,3000,4000,5000])await page.evaluate(dt=>window.__hardwareFeed(dt,true),dt);
- const beforeHardware=await shape();hardwareGeometry.push({dt:5000,shapes:beforeHardware});await page.locator('#output [data-monitor-hud]').screenshot({path:path.join(out,'hardware-normal.png')});
+ const beforeHardware=await shape();hardwareGeometry.push({dt:5000,shapes:beforeHardware});if(requested)await page.locator('#output [data-monitor-hud]').screenshot({path:path.join(out,'hardware-normal.png')});
  for(const dt of [6000,7000,8000]){await page.evaluate(dt=>window.__hardwareFeed(dt,false),dt);const actual=await shape();hardwareGeometry.push({dt,shapes:actual});for(let i=0;i<actual.length;i++){assert(actual[i].text.includes('100.8'),JSON.stringify(actual[i]));assert(actual[i].text.includes('86'));assert(actual[i].text.includes('50.5'));assert(Math.abs(actual[i].width-beforeHardware[i].width)<.5);assert(Math.abs(actual[i].height-beforeHardware[i].height)<.5,JSON.stringify({dt,before:beforeHardware[i],actual:actual[i]}))}}
- await page.locator('#output [data-monitor-hud]').screenshot({path:path.join(out,'hardware-brief-gap.png')});
+ if(requested)await page.locator('#output [data-monitor-hud]').screenshot({path:path.join(out,'hardware-brief-gap.png')});
  await page.evaluate(()=>window.__hardwareFeed(9000,true));for(const s of await shape())assert(s.text.includes('100.8'));
  for(const dt of [10000,11000,12000,13000,14000,15000])await page.evaluate(dt=>window.__hardwareFeed(dt,false),dt);
  for(const s of await shape()){assert(!s.text.includes('100.8'));assert(!s.text.includes('50.5'));assert(s.text.includes('120'))}
  await page.evaluate(()=>window.__hardwareFeed(16000,true));await shape();await page.evaluate(()=>window.__hardwareFeed(17000,false,2));for(const s of await shape())assert(!s.text.includes('100.8'));
  checks.push('real output and inline preview retain a brief whole-HW gap at fixed geometry, expire sustained loss and reject a new native session');
- fs.writeFileSync(path.join(out,'preview.html'),html+'<script>window.__resetHardware().then(async()=>{for(const dt of [0,1000,2000,3000])await window.__hardwareFeed(dt,true)});<\/script>');
+ if(requested)fs.writeFileSync(path.join(out,'preview.html'),html+'<script>window.__resetHardware().then(async()=>{for(const dt of [0,1000,2000,3000])await window.__hardwareFeed(dt,true)});<\/script>');
  await page.evaluate(()=>window.__openNativePreview());await page.evaluate(()=>window.__previewFeed(0,true));await page.clock.runFor(60);assert((await page.evaluate(()=>window.__previewText())).includes('100.8'));
  await page.evaluate(()=>window.__previewFeed(1000,false));await page.clock.runFor(60);assert((await page.evaluate(()=>window.__previewText())).includes('100.8'),'native preview must honor the still-valid hardware receipt instead of a second whole-packet expiry');
  await page.evaluate(()=>{window.__time=1700000006000});await page.clock.runFor(6000);assert(!(await page.evaluate(()=>window.__previewText())).includes('100.8'),'native preview must expire a sustained producer loss');
  await page.evaluate(()=>window.__closeNativePreview());await page.clock.runFor(300001);assert.equal(await page.evaluate(()=>window.__previewCloseCalls),0,'unmounted preview must not run its later auto-close callback');
  checks.push('actual native preview uses per-family expiry during a short HW gap and clears owned deadlines on unmount');
  await page.evaluate(()=>window.__cleanup());assert.deepEqual(errors,[]);assert(browserInputsUnchanged(),'Production browser input sources changed during replay');ok=true;
-}finally{await browser?.close();await new Promise(r=>server.close(r));fs.writeFileSync(path.join(out,'FPS-FAMILY-ENTRY.json'),JSON.stringify({ok,checks,scenarios,errors,hardwareGeometry,sourceHashes:browserSourceHashes,inputsUnchanged:browserInputsUnchanged(),scope:'Production shared model, pure gate, actual Vue output renderer and inline template. Synthetic YMCC packets and deterministic clock; no hardware IO, live-game acceptance or CPU benchmark.'},null,2));}
+}finally{try{await session?.close()}finally{await new Promise(r=>server.close(r))}fs.writeFileSync(path.join(out,'FPS-FAMILY-ENTRY.json'),JSON.stringify({ok,checks,scenarios,errors,hardwareGeometry,sourceHashes:browserSourceHashes,inputsUnchanged:browserInputsUnchanged(),scope:'Production shared model, pure gate, actual Vue output renderer and inline template. Synthetic YMCC packets and deterministic clock; no hardware IO, live-game acceptance or CPU benchmark.'},null,2));}
 console.log(JSON.stringify({ok,checks:checks.length,browserScenarios:scenarios.length,out}));
 }
+});

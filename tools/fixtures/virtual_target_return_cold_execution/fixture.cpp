@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -2270,7 +2271,8 @@ void win5PsColdOffCase(){runCase(win5PsColdOffName,[]{
 #ifdef YMCC_FIXTURE_SESSION_END
 constexpr char win5PsSessionName[]="win5/ps-edge-session-end-stale";
 std::vector<std::string> sessionCalls;
-bool g_sgCleanupDone=false, g_sgInSuspend=false;
+std::atomic<bool> g_sgCleanupDone{false}, g_sgInSuspend{false};
+bool fixturePendingLease=false, fixtureMarkerWritable=true;
 std::mutex g_sgOpMtx;
 namespace sessionPower=ymcc::sleeppower;
 namespace inputPower=ymcc::inputHost::sharedPower;
@@ -2290,10 +2292,16 @@ enum class SgDirectoryResumePurpose { ExitCleanup };
 constexpr auto SG_SLEEP_LEASE_DIR="sleep",SG_MANUAL_DIR="manual";
 void sgCancelWakeGameRecoveryUnlocked(const char*){sessionCalls.emplace_back("cancel-game-recovery");}
 void sgRecordFact(const char* name,const J& detail=J::object()){
+    if(std::string_view(name)=="sleep-exit-cleanup-deferred"){
+        need(detail.at("reason")=="sleep-worker-busy","deferred reason");
+        sessionCalls.emplace_back("sg-deferred");
+    }
     if(std::string_view(name)=="sleep-exit-cleanup-complete"){
         const auto final=detail.at("finalizeSession").get<bool>();
-        need(final==detail.at("sessionClean").get<bool>(),"only final cleanup may mark session clean");
-        sessionCalls.emplace_back(final?"sg-final":"sg-query");
+        const bool clean=detail.at("sessionClean").get<bool>();
+        need(detail.at("pendingMarkers").get<bool>()==fixturePendingLease,"pending recovery evidence");
+        need(clean==(final&&!fixturePendingLease&&fixtureMarkerWritable),"clean requires successful final marker");
+        sessionCalls.emplace_back(!final?"sg-query":clean?"sg-final":"sg-unfinished");
     }
 }
 bool sgReadSleepTarget(SgSleepTarget&){return false;}
@@ -2301,8 +2309,8 @@ bool sgResumeSleepTargetUnlocked(unsigned long long,bool,int,std::function<bool(
     throw std::runtime_error("unexpected sleep target resume");
 }
 SgResumeResult sgResumeTrackedAllUnlocked(SgDirectoryResumePurpose){sessionCalls.emplace_back("resume-owned");return {};}
-bool sgHasMarkerFiles(const char*){return false;}
-bool sessionMarkerMarkClean(){sessionCalls.emplace_back("persist-session-clean");return true;}
+bool sgHasMarkerFiles(const char*){return fixturePendingLease;}
+bool sessionMarkerMarkClean(){sessionCalls.emplace_back("persist-session-clean");return fixtureMarkerWritable;}
 static bool sgCleanupBeforeExit(bool nonBlocking,bool finalizeSession=true);
 #include "nonfinal-cleanup.inc"
 void inputCaptureBeginExitOwner(WPARAM code,const char* reason){

@@ -487,11 +487,19 @@ private:
 
         // A failed fresh request must never fall back to an older success.
         // Existing readers keep their own immutable, owning shared_ptr.
+        // Use only the previous count to avoid moving the same rows through
+        // repeated vector growth. All process facts still come from this read.
+        const auto previousRows = cached_ ? cached_->rows.size() : 0;
         cached_.reset();
         auto snapshot = std::make_shared<Snapshot>();
         snapshot->observedAt = now;
         snapshot->generation = ++generation_;
         snapshot->basicStatus = query ? Status::Failed : Status::Unavailable;
+        if (query && previousRows) {
+            // Leave room for small changes. Allocation is optional.
+            try { snapshot->rows.reserve((std::min)(previousRows + 8, std::size_t{4096})); }
+            catch (const std::bad_alloc&) {}
+        }
         try { produce(*snapshot, query, allowToolhelp); }
         catch (const std::bad_alloc&) { detail::fail(*snapshot, ERROR_NOT_ENOUGH_MEMORY); }
         catch (...) { detail::fail(*snapshot, ERROR_GEN_FAILURE); }

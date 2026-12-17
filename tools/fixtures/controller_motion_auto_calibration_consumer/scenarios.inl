@@ -1,3 +1,5 @@
+static std::shared_ptr<const PowerPolicyWriteScope> currentCalibrationPowerScope(){
+    const auto p=fixtureReadSharedPower();return std::make_shared<const PowerPolicyWriteScope>(json{{"powerScope",json::array({p.generation,p.suspendSerial,p.observedNotificationSequence})},{"powerPublicationRevision",p.publicationRevision}});}
 // Independent scheduled inputs and explicit expected effects; all behavior is production code.
 static unsigned acCount(const char* event){unsigned n=0;for(const auto& e:effects)if(e.value("case",std::string{})==activeCase&&e.value("event",std::string{})==event)++n;return n;}
 static unsigned acModeEvents(){unsigned n=0;for(const auto& row:trace)if(row.value("kind",std::string{})=="controller-motion-calibration-mode"){++n;CHECK(row.at("modeCallbackCompleted")==true);CHECK(row.at("nativeModeReadback")==false);}return n;}
@@ -16,7 +18,9 @@ static void acModeIs(int expected){const auto* h=currentHandle();CHECK(h!=nullpt
 static void acCacheIs(std::optional<int> expected){CHECK(g_legionMotionSession&&g_legionMotionSessionKey);if(g_legionMotionSession&&g_legionMotionSessionKey)CHECK(g_legionMotionSession->calibrationModeFor(*g_legionMotionSessionKey)==expected);}
 static json acRead(){std::ifstream input(calibrationPath,std::ios::binary);json v;input>>v;return v;}
 static json acBegin(bool automatic=true){g_realStickTest.autoCalibrate=automatic;CHECK(acTick(acNext()));
- const auto t=acNext();acReady(t);const auto ack=inputCaptureControllerCalibrationRequest();CHECK(ack.value("ok",false));
+ const auto t=acNext();acReady(t);const auto ack=inputCaptureControllerCalibrationRequest(currentCalibrationPowerScope());CHECK(ack.value("ok",false));
+ const auto selected=inputCaptureControllerCalibrationSelectedKey();
+ CHECK(selected&&inputCaptureControllerCalibrationIntentCurrent(*selected,t));
  controllerConfidence=0.5f;CHECK(!acTick(t));CHECK(g_controllerCalibrationTransaction&&g_controllerCalibrationActiveRequest);
  acModeIs(3);acCacheIs(std::nullopt);return ack;}
 static void acIdleRestores(bool automatic){g_realStickTest.autoCalibrate=automatic;const auto reads=calibrationPathCalls,writes=acCount("file-create"),resets=acCount("calibration-reset"),offsets=acCount("offset"),modes=acCount("mode");
@@ -81,11 +85,11 @@ static void acCancel(){
  acBegin(true);g_realStickTest.autoCalibrate=true;inputCaptureControllerCalibrationAbort();CHECK(!g_controllerCalibrationTransaction);acModeIs(0);acCacheIs(std::nullopt);
  acIdleRestores(true);CHECK(acCount("file-create")==0);
  // Pending-only abort must invalidate the known steady cache too.
- const auto next=acNext();acReady(next);CHECK(inputCaptureControllerCalibrationRequest().value("ok",false));acCacheIs(3);
+ const auto next=acNext();acReady(next);CHECK(inputCaptureControllerCalibrationRequest(currentCalibrationPowerScope()).value("ok",false));acCacheIs(3);
  inputCaptureControllerCalibrationAbort();acCacheIs(std::nullopt);acModeIs(3);acIdleRestores(true);
 }
 static void acReplacement(){const auto first=acBegin(true);const auto t=clockMs+6500;g_realStickTest.autoCalibrate=false;acReady(t);
- const auto second=inputCaptureControllerCalibrationRequest();CHECK(second.value("ok",false));CHECK(first.value("requestId",uint64_t{})!=second.value("requestId",uint64_t{}));
+ const auto second=inputCaptureControllerCalibrationRequest(currentCalibrationPowerScope());CHECK(second.value("ok",false));CHECK(first.value("requestId",uint64_t{})!=second.value("requestId",uint64_t{}));
  const auto modes=acCount("mode");CHECK(!acTick(t));CHECK(g_controllerCalibrationActiveRequest&&g_controllerCalibrationActiveRequest->id==second.value("requestId",uint64_t{}));
  // Old rollback Manual followed by new transaction Fusion, with no idle reconcile between them.
  CHECK(acCount("mode")==modes+2);acModeIs(3);acCacheIs(std::nullopt);
@@ -112,7 +116,7 @@ static void acMissingCallbacks(){
   CHECK(!acTick(acNext()));CHECK(processCalls==processes&&!handles.at(old).alive);acRestoreCallbacks();
   CHECK(!acTick(acNext()));clockMs=acNext();legionMotionRevoke();g_realStickTest.autoCalibrate=true;CHECK(acTick(acNext()));acModeIs(3);
  }
- for(unsigned cause=0;cause<2;++cause){acRestoreCallbacks();CHECK(acTick(acNext()));const auto t=acNext();acReady(t);CHECK(inputCaptureControllerCalibrationRequest().value("ok",false));
+ for(unsigned cause=0;cause<2;++cause){acRestoreCallbacks();CHECK(acTick(acNext()));const auto t=acNext();acReady(t);CHECK(inputCaptureControllerCalibrationRequest(currentCalibrationPowerScope()).value("ok",false));
   const auto processes=processCalls;if(cause==0)g_gmResetCal=nullptr;else g_gmGetConf=nullptr;
   CHECK(!acTick(t));CHECK(!g_controllerCalibrationTransaction&&processCalls==processes);CHECK(!acLastResult().value("saved",true));CHECK(acCount("file-create")==0);
   acRestoreCallbacks();acIdleRestores(true);
@@ -133,7 +137,7 @@ static void acLiveBaseline(){for(unsigned terminal=0;terminal<4;++terminal){
  CHECK(acTick(acNext()));CHECK(g_legionMotionCalibration&&g_legionMotionCalibration->weight==0);auto* h=currentHandle();
  h->offset={8.5f,-4.25f,2.125f,99}; // Simulate native Auto learning; this must not create a saved record.
  const auto live=h->offset;const auto managedWeight=g_legionMotionCalibration->weight;const auto writes=acCount("file-create"),reads=acCount("calibration-offset");
- const auto requested=acNext();acReady(requested);CHECK(inputCaptureControllerCalibrationRequest().value("ok",false));controllerConfidence=0.5f;
+ const auto requested=acNext();acReady(requested);CHECK(inputCaptureControllerCalibrationRequest(currentCalibrationPowerScope()).value("ok",false));controllerConfidence=0.5f;
  CHECK(!acTick(requested));CHECK(acCount("calibration-offset")==reads+1&&acCount("file-create")==writes);
  CHECK(!near(h->offset.x,live.x)); // Polling mock trained native offsets after begin captured its baseline.
  if(terminal==0){controllerConfidence=1;CHECK(!acTick(acNext()));CHECK(acLastResult().value("saved",false));CHECK(near(h->offset.x,controllerCandidate.x)&&h->offset.weight==10);}
@@ -149,7 +153,7 @@ static void acLiveBaseline(){for(unsigned terminal=0;terminal<4;++terminal){
 static void acBaselineRetiringRead(void* h,float* x,float* y,float* z){controllerGetOffset(h,x,y,z);g_powerGeneration.fetch_add(1);}
 static void acBaselineAdmission(){for(unsigned cause=0;cause<3;++cause){
  acRestoreCallbacks();inputCaptureLegionMotionSessionRevoke();clockMs=acNext();legionMotionRevoke();g_realStickTest.autoCalibrate=true;CHECK(acTick(acNext()));
- const auto t=acNext();acReady(t);CHECK(inputCaptureControllerCalibrationRequest().value("ok",false));
+ const auto t=acNext();acReady(t);CHECK(inputCaptureControllerCalibrationRequest(currentCalibrationPowerScope()).value("ok",false));
  const auto processed=processCalls,resets=acCount("calibration-reset"),writes=acCount("file-create");
  if(cause==0)currentHandle()->offset.x=std::numeric_limits<float>::quiet_NaN();else if(cause==1)g_gmGetOffset=nullptr;else g_gmGetOffset=&acBaselineRetiringRead;
  CHECK(!acTick(t));CHECK(!g_controllerCalibrationTransaction);CHECK(processCalls==processed&&acCount("calibration-reset")==resets&&acCount("file-create")==writes);CHECK(!acLastResult().value("saved",true));

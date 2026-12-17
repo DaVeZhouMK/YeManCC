@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 #include "json.hpp"
+#include "controller_hid_source_lane.h"
+#include "neptune_gamepad.h"
 #include "input_frame_submission.h"
 #include "touch_haptic_dispatch.h"
 #include "game_feedback_receipt.h"
@@ -69,6 +71,12 @@ static MsiSampleGate g_msiSampleGate;
 @@RELEASE@@
 @@COMMIT@@
 @@ELIGIBLE@@
+enum class YmccFamily { MsiClaw,ValveSteamDeck };
+static struct {YmccFamily family=YmccFamily::MsiClaw;} g_machineIdentity;
+namespace ymcc::neptune_source {
+@@DECK_SAMPLE@@
+template<class... Args> static Sample read(Args&&...){throw std::logic_error("unexpected Deck read in MSI fixture");}
+}
 @@CAPTURE_TYPE@@
 // Feedback routing is outside this source-publication proof; no output backend runs.
 static void inputCaptureStampFeedbackSourceLocked(InputCaptureGamepadSnapshot& sample,ymcc::capabilities::controller::InputBinding){sample.feedbackSource={};}

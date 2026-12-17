@@ -218,12 +218,13 @@ async function main(){
  if(ephemeral){
   const {withHwinfoFixtureOutput}=await import('../../../fixtures/hwinfo_fixture_output.mjs');
   let retain=false;
-  withHwinfoFixtureOutput(null,'committed-delivery',dir=>{
+  withHwinfoFixtureOutput(null,'committed-delivery',(dir,_env,measure)=>{
    checkFailureBudget(dir);
    const target=path.join(dir,'run');
    try{
     const result=execute(target);
     retain=result.passed!==true;
+    measure(target);
     if(retain){
      try{packFailedRun(target);}
      catch(error){console.error('YMCC_FAILURE_ARCHIVE_INCOMPLETE:',error.message);}
@@ -231,7 +232,7 @@ async function main(){
    }catch(error){
     retain=fs.existsSync(target);
     if(retain&&error.code==='ERR_ASSERTION'&&/^(COMMITTED_DELIVERY|RECOVERY_POWER)_COMPILE_FAILED\b/.test(error.message)){
-     try{packFailedRun(target,error);}
+     try{measure(target);packFailedRun(target,error);}
      catch(packError){console.error('YMCC_FAILURE_ARCHIVE_INCOMPLETE:',packError.message);}
     }
     throw error;

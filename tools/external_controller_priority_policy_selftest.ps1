@@ -11,7 +11,16 @@ $test = Join-Path $PSScriptRoot 'external_controller_priority_policy_selftest.cp
 $header = Join-Path $repo 'native\external_controller_priority_policy.h'
 $sourceHash = (Get-FileHash -LiteralPath $header -Algorithm SHA256).Hash
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
-    $OutputRoot = Join-Path ([IO.Path]::GetTempPath()) ('ymcc-externalpad-policy-' + [guid]::NewGuid().ToString('N'))
+    # Standalone launches own one temporary build. Parent runners supply their own evidence root.
+    . (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+    Invoke-YmccControllerFixture -Kind 'policy' -ToolsDirectory $PSScriptRoot -Options $PSBoundParameters
+    return
+}
+# The parent runner may use a source mirror and a separate private temp directory.
+foreach ($ownedPath in @($OutputRoot,$env:TEMP,$env:TMP)) {
+    if (!$ownedPath -or ![IO.Path]::GetFullPath($ownedPath).StartsWith('G:\YeManCC-Work\',[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'FIXTURE_STORAGE_OUTPUT_ESCAPE'
+    }
 }
 $output = Join-Path ([IO.Path]::GetFullPath($OutputRoot)) ('standalone-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $output -Force | Out-Null

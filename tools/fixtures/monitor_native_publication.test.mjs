@@ -233,6 +233,7 @@ test('parser rejects unbounded or malformed archive rows before compilation',t=>
   preserve(t,'YMCC_MONITOR_MACHINE_ROWS');
   const owned=createFixtureCaseScratch();
   t.after(()=>owned.remove());
+  t.mock.method(childProcess,'spawnSync',()=>assert.fail('Invalid input requested storage or compilation'));
   const valid={name:'CPU',unit:'W',value:12,sensorIndex:1};
   const input=[
     ['oversized',' '.repeat(1024*1024+1),/exceeds 1 MiB/],
@@ -541,6 +542,105 @@ if(!process.env.YMCC_SIM_MANAGED_RUN)test('boot CLI writers refuse a competing w
   assert(!fs.existsSync(path.join(storage,'.monitor-writer.lock')));
 });
 
+test('Steam-only scratch is temporary and explicit evidence stays separate',async t=>{
+  preserve(t,'YMCC_SIM_MANAGED_RUN');
+  const {syncBuiltinESMExports}=await import('node:module');
+  const previous=process.argv, exitCode=process.exitCode, cwd=process.cwd();
+  const owned=createFixtureCaseScratch();
+  t.after(owned.remove);
+  const explicit=path.join(owned.root,'explicit');
+  const invoked=[];
+  let profile;
+  const stub=t.mock.method(childProcess,'spawnSync',(cmd,args,options)=>{
+    if(cmd.endsWith('pwsh.exe')){
+      profile=args.at(-1).match(/-ScratchProfile ([a-z-]+)/)[1];
+      return {status:0,stdout:JSON.stringify({writerMutex:'absent',standaloneWriter:'present',
+        policy:{root:storage,runBytes:1024,runEntries:10,minimumFreeBytes:1},canReserveRun:true})};
+    }
+    assert.equal(cmd,'fixture-python');
+    assert.equal(args[0],'-B');
+    assert.equal(path.basename(args[1]),'sleep_steam_only_selftest.py');
+    const target=args.at(-1);
+    assert.equal(args.at(-2),'--output');
+    assert.equal(options.env.YMCC_RESIDENCY_RESERVED_OUTPUT,target);
+    assert.equal(options.env.YMCC_STEAM_ONLY_SCRATCH,profile==='native-scratch'?target:'');
+    assert(Number.isInteger(options.stdio[0]));
+    fs.writeFileSync(path.join(target,'marker'),'control',{flag:'wx'});
+    invoked.push({profile,target});
+    return {status:0};
+  });
+  const invoke=(mode,out,...args)=>{
+    process.argv=[process.execPath,'standalone.mjs','sleep_steam_only_selftest.py',mode,out,'fixture-python',...args];
+    return import('./sleep_residency/standalone.mjs?control='+mode+args.length);
+  };
+  try{
+    syncBuiltinESMExports();
+    await assert.rejects(invoke('scratch','-','--prepare-only'),/INVALID_SLEEP_ENTRY/);
+    await invoke('scratch','-');
+    assert.equal(invoked[0].profile,'native-scratch');
+    assert(!fs.existsSync(invoked[0].target));
+    await invoke('fresh',explicit,'--output',explicit);
+    assert.deepEqual(invoked[1],{profile:'standalone-output',target:explicit});
+    assert.equal(fs.readFileSync(path.join(explicit,'marker'),'utf8'),'control');
+    assert.equal(invoked.length,2);
+  }finally{
+    stub.mock.restore();syncBuiltinESMExports();
+    process.argv=previous;process.exitCode=exitCode;process.chdir(cwd);
+  }
+});
+test('calibration scratch bounds startup failure, changed owner and output overflow',async t=>{
+  preserve(t,'YMCC_SIM_MANAGED_RUN');
+  const {withCalibrationRun,reclaimOwnedFixtureScratch}=await import('./hc_reviewed_calibration/toolchain.mjs');
+  const workspace=path.resolve('../../..');
+  const status={policy:{root:storage,runBytes:4,runEntries:3,minimumFreeBytes:1},
+    canReserveRun:false,blockedBy:'TOTAL_ENTRIES',writerMutex:'absent',standaloneWriter:'present'};
+  t.mock.method(childProcess,'spawnSync',(_exe,args)=>{
+    assert.match(args.at(-1),/-ScratchProfile native-scratch /);
+    return {status:0,stdout:JSON.stringify(status)};
+  });
+  const run=fn=>withCalibrationRun(workspace,true,fn);
+  const vars=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR','DOTNET_CLI_HOME','NUGET_PACKAGES','NUGET_HTTP_CACHE_PATH'];
+  const previous=vars.map(key=>process.env[key]);
+  await assert.rejects(run(()=>assert.fail()),/RESERVATION_DENIED/);
+  status.canReserveRun=true;
+  let dir;
+  await assert.rejects(run(out=>{
+    dir=out;
+    assert.equal(path.dirname(out),path.join(storage,'Temp'));
+    for(const key of vars)assert.equal(process.env[key],key.startsWith('NUGET_')?path.join(dir,key):dir);
+    throw Error('injected setup failure');
+  }),/injected setup failure/);
+  assert.deepEqual(vars.map(key=>process.env[key]),previous);
+  await run(async out=>{
+    await Promise.resolve();
+    assert.equal(process.env.TEMP,out);
+  });
+  assert.deepEqual(vars.map(key=>process.env[key]),previous);
+  assert(!fs.existsSync(dir));
+  await assert.rejects(run(out=>{
+    dir=out;
+    fs.writeFileSync(path.join(out,'size'),'12345');
+  }),/FIXTURE_STORAGE_RUN_BYTES/);
+  assert(!fs.existsSync(dir));
+  await run((out,retire)=>{
+    const original=fs.lstatSync(out,{bigint:true});
+    const moved=out+'-moved';
+    assert(!fs.existsSync(moved));
+    fs.renameSync(out,moved);
+    try{
+      fs.mkdirSync(out);
+      const replacement=fs.lstatSync(out,{bigint:true});
+      try{
+        const marker=path.join(out,'marker');
+        fs.writeFileSync(marker,'test');
+        assert.throws(retire,/replaced calibration scratch/);
+        assert.equal(fs.readFileSync(marker,'utf8'),'test');
+      }finally{reclaimOwnedFixtureScratch(workspace,out,replacement);}
+    }finally{reclaimOwnedFixtureScratch(workspace,moved,original);}
+  });
+  assert(!fs.existsSync(path.join(storage,'.monitor-writer.lock')));
+});
+
 test('standalone scratch checks capacity and shares only a live writer reservation',async t=>{
   preserve(t,'YMCC_SIM_MANAGED_RUN');
   const {withStandaloneWriter}=await import('./hwinfo_fixture_output.mjs');
@@ -556,6 +656,13 @@ test('standalone scratch checks capacity and shares only a live writer reservati
     throw Error('scratch creation reached');
   });
   const scratch=()=>withHwinfoFixtureOutput(null,'capacity-check',()=>assert.fail());
+  const query=childProcess.spawnSync;
+  for(const prefix of ['sleep-api','session-cleanup','snapshot-envelope']){
+    assert.throws(()=>withHwinfoFixtureOutput(null,prefix,()=>assert.fail()),/RESERVATION_DENIED: TOTAL_ENTRIES/);
+    assert.match(query.mock.calls.at(-1).arguments[1].at(-1),/-ScratchProfile monitor-native /);
+  }
+  assert.equal(queries,3);
+  queries=0;
   assert.throws(scratch,/RESERVATION_DENIED: TOTAL_ENTRIES/);
   assert.equal(attempts,0);
   status.canReserveRun=true;
@@ -669,7 +776,8 @@ if(!process.env.YMCC_SIM_MANAGED_RUN)test('managed writer blocks standalone outp
     $ErrorActionPreference='Stop'
     . ./tools/ymcc_sim/optimization/fixture-storage.ps1
     $out=Join-Path (Get-FixtureStoragePolicy).root ('Runs/lock-probe-'+[guid]::NewGuid().ToString('N'))
-    Invoke-FixtureStorageRun $out {
+    # Exercise the real managed mutex in a plan-sized empty run.
+    Invoke-FixtureStorageRun $out -PlanOnly -Action {
       & $env:YMCC_TEST_NODE --input-type=module -e $env:YMCC_TEST_MONITOR_SCRIPT
       if($LASTEXITCODE -ne 0){throw 'missing standalone denial'}
     }

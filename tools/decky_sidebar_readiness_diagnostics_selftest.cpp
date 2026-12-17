@@ -622,6 +622,19 @@ int main(int argc,char** argv){try{
    auto future=raw;future["socketOpenMs"]=4525;check(deckydiag::clientStartupRecord(future).is_null(),"Impossible socket duration is not a timing fact");
    auto excessive=raw;excessive["retryCount"]=1000001;check(deckydiag::clientStartupRecord(excessive).is_null(),"Timing counters are bounded");
    check(!deckydiag::record("runtime",{{"clientStartup",raw}}).contains("clientStartup"),"Client timing does not widen unrelated event schemas");
+   for(const auto* source:{"demand-stop","connection-probe","hidden-snapshot"}){
+     for(const auto& subscribe:std::vector<Json>{false,true,0,Json()})
+       for(const auto& flag:std::vector<Json>{true,false,1,"PRIVATE",Json()}){
+         const bool accept=std::string_view(source)=="demand-stop"&&subscribe==false&&flag==true;
+         Json fields={{"subscribe",subscribe}};
+         deckydiag::attachSnapshotRequestSource(fields,{{"requestSource",source},{"subscribe",subscribe},{"qamHadReadyCommit",flag}});
+         const auto result=deckydiag::record("mirror-snapshot-request",fields);
+         check(fields.contains("qamHadReadyCommit")==accept&&result.contains("qamHadReadyCommit")==accept&&
+               (!accept||result.at("qamHadReadyCommit")==true)&&!result.contains("ready")&&
+               !deckydiag::record("snapshot-demand",fields).contains("qamHadReadyCommit"),
+               "Only explicit stop history survives both diagnostic projections");
+       }
+   }
    for(const auto* source:{"socket-open","socket-open-probe","demand-start","demand-stop","connection-probe","hud-peer-ready","hidden-snapshot","operation-timeout"}){
      const Json packet={{"command","snapshot"},{"requestSource",source},{"probeId","probe:PRIVATE:1"},{"token","PRIVATE"}};
      Json fields=Json::object();deckydiag::attachSnapshotRequestSource(fields,packet);

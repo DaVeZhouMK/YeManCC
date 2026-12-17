@@ -1,5 +1,5 @@
 #pragma once
-// Read-only cached battery IOCTLs, called only by the existing native monitor collector.
+// Read-only cached battery IOCTLs, plus an isolated one-shot health reader.
 #include <windows.h>
 #include <winioctl.h>
 #include <setupapi.h>
@@ -10,6 +10,10 @@
 #pragma comment(lib,"setupapi.lib")
 
 namespace ymcc::monitorbattery {
+struct HealthReading {
+    int percent = -1;
+    double fullMwh = 0, designMwh = 0;
+};
 class WindowsBattery {
     struct Device { HANDLE handle; ULONG tag; bool absolute; double fullMwh; };
     std::vector<Device> devices_;
@@ -29,7 +33,8 @@ class WindowsBattery {
         devices_.clear(); energy_.reset(); lastReading_ = {};
         sourceAc_ = -1; charging_ = discharging_ = false;
     }
-    bool discover(std::uint64_t tick) {
+    bool discover(std::uint64_t tick, HealthReading* health = nullptr) {
+        double full = 0, design = 0;
         if (probed_ && tick >= lastProbe_ && tick - lastProbe_ < 30000) return false;
         probed_ = true; lastProbe_ = tick;
         auto set = SetupDiGetClassDevsW(&interfaceId_, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
@@ -61,14 +66,37 @@ class WindowsBattery {
             if (!(info.Capabilities & BATTERY_SYSTEM_BATTERY) || (info.Capabilities & BATTERY_IS_SHORT_TERM)) {
                 CloseHandle(h); continue;
             }
+            if (health) {
+                if (!info.DesignedCapacity || info.DesignedCapacity == BATTERY_UNKNOWN_CAPACITY ||
+                    !info.FullChargedCapacity || info.FullChargedCapacity == BATTERY_UNKNOWN_CAPACITY) {
+                    CloseHandle(h); complete = false; break;
+                }
+                full += info.FullChargedCapacity;
+                design += info.DesignedCapacity;
+            }
             devices_.push_back({h, tag, !(info.Capabilities & BATTERY_CAPACITY_RELATIVE),
                 info.FullChargedCapacity == BATTERY_UNKNOWN_CAPACITY ? -1 : static_cast<double>(info.FullChargedCapacity)});
         }
         SetupDiDestroyDeviceInfoList(set);
         if (!complete || devices_.empty()) { closeHandles(); return false; }
+        if (health) {
+            // Relative units can only be compared within the same pack.
+            if (devices_.size() > 1)
+                for (const auto& device : devices_) if (!device.absolute) return false;
+            if (devices_.front().absolute) {
+                health->fullMwh = full;
+                health->designMwh = design;
+            }
+            health->percent = full >= design ? 100 : static_cast<int>(100.0 * full / design + 0.5);
+        }
         ++identity_; energy_.reset(); return true;
     }
 public:
+    static HealthReading readHealth() {
+        WindowsBattery reader;
+        HealthReading result;
+        return reader.discover(0, &result) ? result : HealthReading{};
+    }
     WindowsBattery() = default;
     WindowsBattery(const WindowsBattery&) = delete;
     WindowsBattery& operator=(const WindowsBattery&) = delete;

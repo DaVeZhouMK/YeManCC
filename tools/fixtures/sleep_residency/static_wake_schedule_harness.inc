@@ -42,6 +42,24 @@ static unsigned staticWakeSchedulePolicyTests() {
     expect(!pace.before(clock,permit,wait)&&pace.admitted==admitted,"OFF or stale generation cancels before a query");
     allowed=true;
     expect(!pace.before(clock,permit,[&](std::uint64_t ms){now+=ms;allowed=false;})&&pace.admitted==admitted,"cancel during wait cannot admit a query");
+    {
+        CollectionReadPace heavy;
+        heavy.admit(100);
+        heavy.afterDescription(200,100);
+        heavy.afterDescription(0,CollectionReadPace::costlyCycles);
+        expect(heavy.next==116 && !heavy.recoveries,"short reads and reversed counters keep the normal gap");
+        for(unsigned i=0;i<4;++i)heavy.afterDescription(0,CollectionReadPace::costlyCycles+1);
+        expect(heavy.next==1140 && heavy.recoveries==2,"two recoveries cap added spacing at 1024 ms");
+        unsigned slices=0;
+        expect(!heavy.before([]{return 116ULL;},[&]{return slices<2;},[&](auto ms){if(ms==16)++slices;else throw std::runtime_error("long wait");}) &&
+            heavy.admitted==1 && slices==2,"cancellation interrupts extended spacing before the next device");
+        heavy.reset();
+        expect(heavy.recoveries==0 && !heavy.next,"a new collection inherits no delay");
+        heavy.admit(std::numeric_limits<std::uint64_t>::max()-32);
+        const auto prior=heavy.next;
+        heavy.afterDescription(0,CollectionReadPace::costlyCycles+1);
+        expect(heavy.next==prior && !heavy.recoveries,"pacing cannot wrap near the clock limit");
+    }
     CollectionReadPace revokedAtAdmission;
     unsigned permitChecks=0;
     expect(!revokedAtAdmission.before(clock,[&](){return ++permitChecks==1;},wait)&&

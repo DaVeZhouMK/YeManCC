@@ -125,7 +125,21 @@ async function verifyGamepadTdpSteps(schedule){
   clockMs+=3100;await apply(20);assert.equal(settings.performanceSchedule.controls.ac.tdp,30);
   clockMs+=3100;await apply(-20);assert.equal(settings.performanceSchedule.controls.ac.tdp,10);assert.equal(JSON.stringify(settings.performanceSchedule.controls.dc),dcBefore);
  }
- assert.equal(refresh.value,8);assert.equal(events.length,8);for(const delta of [0,NaN,Infinity,-Infinity,.5,21,-21])await assert.rejects(schedule.adjustContinuousPerformanceTdp(delta));
+ assert.equal(refresh.value,8);assert.equal(events.length,8);
+ const oldMode=tdpWriteMode,oldLimit=acceptedLimit;
+ try{
+  for(const [mode,limit,expected] of [['none',150,11],['throw',150,12],['ack',8,13]]){
+   tdpWriteMode=mode;acceptedLimit=limit;clockMs+=3100;
+   await apply(1,'saved-'+mode);
+   const outcome=feedback.at(-1).args.outcome;
+   assert.equal(settings.performanceSchedule.controls.ac.tdp,expected);
+   assert.equal(outcome.state,'saved');assert.ok(outcome.message.includes(expected+' W'));
+   assert.ok(outcome.message.includes('硬件生效未确认'));assert.equal(outcome.sliderDirection,undefined);
+   assert.equal(outcome.value,undefined);
+  }
+  assert.equal(refresh.value,11);assert.equal(events.length,11);
+ }finally{tdpWriteMode=oldMode;acceptedLimit=oldLimit;}
+ for(const delta of [0,NaN,Infinity,-Infinity,.5,21,-21])await assert.rejects(schedule.adjustContinuousPerformanceTdp(delta));
  }finally{stop()}
 }
 async function verifyGamepadTdpRepeat(schedule){
@@ -147,7 +161,7 @@ async function verifyGamepadTdpRepeat(schedule){
   const persisted=game?JSON.parse(files.get(sourcePath)).entries['repeat.exe'].controls[powerSide]:settings.performanceSchedule.controls[powerSide];assert.equal(persisted.tdp,23);assert.equal(persisted.mode,mode);
   if(game){const entry=(await schedule.loadGameCustomConfig()).entries['repeat.exe'];assert.equal(entry.padPersona,'elite');assert.equal(entry.gyroOverride,'racing');assert.equal(entry.future.keep,true);assert.equal(JSON.stringify((await schedule.getContinuousPerformanceSnapshot('global')).controls),globalBefore);}
  }
- assert.equal(refresh.value,96);assert.equal(events.length,96);assert.equal(pending(),0);game=null;side='ac';source.value='ac';
+ assert.equal(refresh.value,72);assert.equal(events.length,72);assert.equal(pending(),0);game=null;side='ac';source.value='ac';
  }finally{stop()}
 }
 if(process.argv.includes('--gamepad-tdp-power-scope-only')) {
@@ -157,7 +171,7 @@ if(process.argv.includes('--gamepad-tdp-power-scope-only')) {
  const results=[];
  const defer=()=>{let release;const pending=new Promise(resolve=>{release=resolve});return {pending,release}};
  const within=async promise=>{let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('serial task did not settle')),600)})])}finally{clearTimeout(timer)}};
- for(const scenario of ['claim-reply','held-snapshot','held-validation-snapshot','same-scope-claim','same-scope-snapshot','native-ingress-before-save','save-settled','silent-native-after-save','held-write','unmount-held-claim','unmount-held-write','completion-refused','metadata','cache-behind','publication-cache-behind','compat-relative','compat-absolute','ticket-before-ready','ticket-before-ready-superseded','ticket-before-ready-unmount','unbound-event','steps-and-bounds','burst-banks']) {
+ for(const scenario of ['claim-reply','held-snapshot','held-validation-snapshot','same-scope-claim','same-scope-snapshot','native-ingress-before-save','save-settled','silent-native-after-save','held-write','unmount-held-claim','unmount-held-write','completion-refused','metadata','cache-behind','publication-cache-behind','compat-relative','compat-absolute','ticket-before-ready','ticket-before-ready-superseded','ticket-before-ready-unmount','unbound-event','steps-and-bounds','burst-banks','released-slow-tdp','released-reverse-tdp','released-limit-tdp','released-limit-reverse']) {
   const schedule=freshSchedule();game=null;side='ac';source.value='ac';residentOwner=null;
   settings.performanceSchedule={controls:models.normalizeContinuousControls({ac:{mode:'manual',tdp:20}}),configured:true,enabled:true};
   writes.length=0;
@@ -249,6 +263,34 @@ if(process.argv.includes('--gamepad-tdp-power-scope-only')) {
     assert.equal(app.feedback.filter(f=>f.name==='input.shortcutAction.complete').length,1);assert.equal(app.events.length,0);assert.equal(app.refresh.value,0);
    } else if(scenario==='unbound-event'){
     app.press(2,'unbound',null);await within(app.idle());assert.equal(JSON.stringify(settings),before);assert.equal(writes.length,0);assert.equal(app.feedback.length,0);
+   } else if(scenario==='released-limit-tdp'||scenario==='released-limit-reverse'){
+    const reverse=scenario==='released-limit-reverse';
+    settings.performanceSchedule.controls.ac.tdpCeiling=21;
+    afterTdpDispatch=async()=>{afterTdpDispatch=null;arrived.release();await reply.pending;};
+    app.press(1,'first');await within(arrived.pending);
+    app.press(1,'more');
+    if(reverse)app.press(-1,'back');
+    reply.release();await within(app.idle());
+    const visible=app.feedback.filter(f=>f.name==='input.shortcutAction.complete'&&!f.args.outcome.silent);
+    assert.equal(visible.length,1);
+    assert.equal(visible[0].args.id,reverse?'back':'first');
+    assert.equal(watts(),reverse?20:21);assert.equal(visible[0].args.outcome.value.number,watts());
+   } else if(scenario==='released-slow-tdp'||scenario==='released-reverse-tdp'){
+    const reverse=scenario==='released-reverse-tdp';
+    afterTdpDispatch=async()=>{afterTdpDispatch=null;arrived.release();await reply.pending;};
+    app.press(1,'first');await within(arrived.pending);
+    for(let i=0;i<12;i++)app.press(1,'repeat-'+i);
+    if(reverse)for(let i=0;i<3;i++)app.press(-1,'reverse-'+i);
+    // No more input after this point. Unblock the slow writer and drain the actual lane.
+    assert.equal(app.pending(),reverse?3:2);
+    reply.release();await within(app.idle());
+    const completed=app.feedback.filter(f=>f.name==='input.shortcutAction.complete');
+    assert.equal(completed.length,reverse?16:13);
+    const visible=completed.filter(f=>!f.args.outcome.silent);
+    assert.equal(visible.length,1);
+    assert.equal(visible[0].args.id,reverse?'reverse-2':'repeat-11');
+    assert.equal(watts(),reverse?30:33);assert.equal(visible[0].args.outcome.value.number,watts());
+    assert.equal(writes.filter(w=>w.kind==='tdp').length,reverse?3:2);
    } else if(scenario==='burst-banks'){
     await verifyGamepadTdpRepeat(schedule);
    } else if(scenario==='steps-and-bounds'){

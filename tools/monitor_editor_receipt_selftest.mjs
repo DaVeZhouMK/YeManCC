@@ -760,6 +760,18 @@ for (const retire of ['power', 'close', 'visibility']) {
   await h.owner.dispose();
   results.push('one placed receipt preserves unrelated edits, without a cue; later double tap still confirms and uses its own bank');
 }
+for(const [dragX,dragY] of [[0,0],[0,1],[1,0],[1,1]]){
+  const h=await desktop();
+  h.drag({placement:{dragLocked:false,dragRevision:11000,dragX,dragY}});
+  await flush();
+  assert.equal(h.writes(),1);
+  for(const prefs of [(await h.pulse()).preferences.ymcc,h.current().ymccTemplates.B]){
+    assert.equal(prefs.dragX,dragX);
+    assert.equal(prefs.dragY,dragY);
+  }
+  await h.owner.dispose();
+  results.push(`native drag corner ${dragX},${dragY} survives settings receipt and next display frame`);
+}
 for(const field of ['dragX', 'dragLocked', 'position', 'output', 'reset', 'bank']) {
   const h = await desktop();
   if(field==='dragX') Object.assign(h.current().ymcc, {dragX:.6,dragY:.2});

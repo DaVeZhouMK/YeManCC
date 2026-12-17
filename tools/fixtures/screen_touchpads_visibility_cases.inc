@@ -55,8 +55,24 @@ static BOOL WINAPI place(HWND h,HWND after,int,int,int,int,UINT flags){
  node(h).ex|=WS_EX_TOPMOST;stack.erase(std::remove(stack.begin(),stack.end(),h),stack.end());stack.insert(stack.begin(),h);
  if(const auto reenter=placeReentry){placeReentry=nullptr;reenter();}return TRUE;
 }
+#ifdef YMCC_LOCATION_SHARE_TEST
+static ULONGLONG now=100;
+static unsigned fail=0,created=0,freed=0;
+static HWINEVENTHOOK current=nullptr;
+static WINEVENTPROC deliver=nullptr;
+static HWINEVENTHOOK WINAPI hook(DWORD a,DWORD b,HMODULE,WINEVENTPROC cb,DWORD p,DWORD t,DWORD f){
+ if(++hookCalls==fail)return nullptr;
+ auto h=reinterpret_cast<HWINEVENTHOOK>(static_cast<uintptr_t>(hookCalls+100));
+ if(a==EVENT_OBJECT_LOCATIONCHANGE){
+  if(b!=a||p||t||f!=(WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS)||current)throw 1;
+  ++created;current=h;deliver=cb;
+ }return h;
+}
+static BOOL WINAPI unhook(HWINEVENTHOOK h){if(h==current){current=nullptr;++freed;}++unhooks;return TRUE;}
+#else
 static HWINEVENTHOOK WINAPI hook(DWORD,DWORD,HMODULE,WINEVENTPROC,DWORD,DWORD,DWORD){return reinterpret_cast<HWINEVENTHOOK>(static_cast<uintptr_t>(++hookCalls));}
 static BOOL WINAPI unhook(HWINEVENTHOOK){++unhooks;return TRUE;}
+#endif
 static BOOL WINAPI post(HWND,UINT,WPARAM,LPARAM){++posts;return !postFailure;}
 static BOOL WINAPI show(HWND h,int how){node(h).visible=how!=SW_HIDE;++changes;if(const auto reenter=showReentry){showReentry=nullptr;reenter();}return TRUE;}
 static UINT_PTR WINAPI setTimer(HWND h,UINT_PTR id,UINT delay,TIMERPROC p){if(timerFailure)return 0;timer={h,id,delay,p,true};++armed;return id;}
@@ -143,6 +159,11 @@ inline bool renderButton(int,int,bool force){if(force){++artworkCalls;pictureLos
 #define ShowWindow visibilityfixture::show
 #define SetTimer visibilityfixture::setTimer
 #define KillTimer visibilityfixture::killTimer
+#ifdef YMCC_LOCATION_SHARE_TEST
+#define GetTickCount64() visibilityfixture::now
+#include "monitor_hud_display_stack.h"
+#undef GetTickCount64
+#endif
 #include "screen_touchpad_visibility.h"
 #undef IsWindowVisible
 #undef IsIconic
@@ -187,6 +208,7 @@ static void resetVisibilityFixture(){
  visibilityfixture::slotReads=visibilityfixture::surfaceChecks=0;
 }
 static void consumeVisibility(){if(ownerVisibilityQueued)consumeOwnerVisibility(ownerVisibilityEpoch);}
+#ifndef YMCC_LOCATION_SHARE_TEST
 static void beginVisibility(){resetVisibilityFixture();syncOwnerVisibility();consumeVisibility();}
 #ifndef YMCC_SCREEN_VISIBILITY_OLD_CONTROL
 static int checkReorderAdmission(const wchar_t* reportPath){
@@ -687,3 +709,5 @@ if(artworkOnly){
  stopOwnerVisibility();const Json report={{"ok",ok},{"selector",stormOnly?"--display-storm":artworkOnly?"--display-artwork":suffix?"--display-suspend-resize":"--display-transitions"},{"cases",cases},{"queryCounts",queryCounts},{"realWindowsCreated",0},{"systemInputInjected",false},{"actualGame",false},{"ownedHooksRemaining",ownerVisibilityActive()},{"realTimersCreated",0}};
  std::ofstream f(std::filesystem::path(argv[1]),std::ios::binary);f<<report.dump(2);std::cout<<"VISIBILITY_TRANSITIONS checks="<<cases.size()<<" ok="<<ok<<"\n";return ok&&f.good()?0:3;
 }
+
+#endif

@@ -786,6 +786,8 @@ static void resetVirtualPorts(){
 namespace ymcc::deckymirror {static std::string randomHex(unsigned){return std::string(32,'a');}}
 struct FixtureSteamSession {DWORD pid=123,account=456;ULONGLONG created=101;std::wstring root=L"C:\\Steam";bool operator==(const FixtureSteamSession&)const=default;};
 static struct FixtureSteamObserver {FixtureSteamSession sessionSnapshot()const{return fake::steamInstanceAvailable?FixtureSteamSession{}:FixtureSteamSession{0,0,0,L""};}} g_steamSettingsObserver;
+static bool deckLightFixture=false;
+static bool deckLightSteamSessionReady(){return deckLightFixture && fake::steamInstanceAvailable;}
 static bool sleepSteamLiveProcessMatches(const json&,const std::wstring&){return fake::steamInstanceAvailable;}
 static json steamLiveRequest(DWORD,const json& request,const std::function<bool()>& current){fake::steamLeaseRequests.push_back(request);if(fake::onSteamLeaseRequest){auto action=std::exchange(fake::onSteamLeaseRequest,{});action();}if(!current())return {{"ok",false},{"reason","request-cancelled"}};if(!fake::steamLeaseOverride.is_null())return fake::steamLeaseOverride;return {{"ok",true},{"enabled",request.at("enabled")},{"serial",request.at("serial")},{"remainingMs",2500},{"scope","steam-gamepad-navigation"}};}
 static std::wstring focusWindowClass(HWND){return fake::identityClass;}
@@ -1772,6 +1774,21 @@ static void runSteamLeaseJob(){
  auto job=std::move(fake::steamLeaseJobs.front());fake::steamLeaseJobs.erase(fake::steamLeaseJobs.begin());job();
 }
 static void lightLeaseFallbackLifecycle(){
+ reset();deckLightFixture=true;fake::exerciseSteamLease=true;fake::steamInstanceAvailable=false;
+ publishProof();fake::foreground=g_hwnd;actualMainWindowOwnerEvent(WM_SHOWWINDOW,TRUE);
+ runSteamLeaseJob();fake::now+=3000;focusLightRecheckOnUi();
+ const auto off=g_steamLightGamepadIntent.load();
+ fake::check(off&&!off->enabled&&steamLightGamepadFallbackRequired(),"Deck skipped initial fallback");
+ fake::steamInstanceAvailable=true;focusLightRecheckOnUi();
+ fake::check(g_steamLightGamepadIntent.load()==off,"Deck reacquired before OFF settled");
+ runSteamLeaseJob();fake::steamInstanceAvailable=false;focusLightRecheckOnUi();
+ fake::check(g_steamLightGamepadIntent.load()==off,"Deck retried without Steam");
+ fake::steamInstanceAvailable=true;fake::now+=750;focusLightRecheckOnUi();
+ const auto retry=g_steamLightGamepadIntent.load();
+ fake::check(retry&&retry->enabled&&retry->lease->sessionRetry&&retry->proof==off->proof,"Deck late session did not recover");
+ runSteamLeaseJob();
+ fake::check(retry->lease->acknowledgedDeadline.load()>fake::now,"Deck retry missing navigation ACK");
+ deckLightFixture=false;
  for(unsigned entry=0;entry<4;++entry){
   reset();fake::exerciseSteamLease=true;fake::steamInstanceAvailable=false;fake::recordNativeEligibility=true;publishProof();fake::foreground=g_hwnd;
   if(entry==0){fake::integrated=true;nativeYmccShortcutSummon(focusCaptureTarget(fake::window(44)),true);focusLightRecheckOnUi();}

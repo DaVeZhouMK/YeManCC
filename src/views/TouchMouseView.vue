@@ -38,7 +38,7 @@ onBeforeUnmount(()=>window.removeEventListener('ipc:gamepad-back',back));
         <button v-for="item in [{id:'mouse',icon:'mouse-solid',label:'鼠标'}, {id:'touch',icon:'touch-steam',label:'触控'}, {id:'custom',icon:'custom-touch',label:'自定义触控'}] as const" :key="item.id" type="button" :data-touch-mouse-section="item.id" :aria-pressed="section===item.id" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', item.id, () => section, () => select(item.id))"><AppIcon :name="item.icon"/>{{item.label}}</button>
       </nav>
       <ControllerShortcutsCard v-if="section==='mouse'" mouse-settings-only :persona="persona" :steam-deck-active="steamDeckActive" :disabled="!runtime" />
-      <CustomTouchSettings v-else-if="section==='custom'"/>
+      <CustomTouchSettings :virtual-enabled="runtime?.virtualEnabled" v-else-if="section==='custom'"/>
       <section v-else class="card touch-mouse-touch-card" aria-label="屏幕触控板设置"><ScreenTouchpadsSettings :key="persona" :persona="persona" :steam-deck-enabled="steamDeckActive" :ps5-enabled="ps5Active" :disabled="!runtime" /></section>
     </div>
   </IntegratedPage>

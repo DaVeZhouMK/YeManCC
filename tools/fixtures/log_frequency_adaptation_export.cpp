@@ -51,7 +51,13 @@ static int modelExportCases(const fs::path& root){
     {std::ofstream out(history,std::ios::binary);out<<historyBefore;}
     Journal full(64,1,64);
     const auto omitted=full.recordResult(history,{{"model","fixture"}},"first",{{"type",0}},json::object(),"fixture");
-    check("model-export-actual-full-journal-omits-without-changing-history",omitted==RecordResult::omitted&&full.status()["budgetFull"]==true&&bytes(history)==historyBefore);
+    check("model-export-single-record-and-append-limits-preserve-history",omitted==RecordResult::omitted&&full.status()["budgetFull"]==false&&
+        full.status()["budgetEvidence"]["observations"]["recordBytesLimit"]==1&&
+        full.status()["budgetEvidence"]["observations"]["appendBytesLimit"]==1&&bytes(history)==historyBefore);
+    Journal over(63,1,64);
+    check("model-export-actual-full-journal-omits-without-changing-history",
+        over.recordResult(history,{{"model","fixture"}},"first",{{"type",0}},json::object(),"fixture")==RecordResult::omitted&&
+        over.status()["budgetFull"]==true&&over.status()["budgetEvidence"]["observations"]["observedFileOverMaxBytes"]==1&&bytes(history)==historyBefore);
     for(unsigned i=0;i<3;++i)modelAdaptationFacts().offer({{{"model","fixture-A"}},{{"type",i}},{{"first",i},{"consumerActionProven",false}},"fixture-model-fact"});
     for(unsigned i=0;i<50000;++i){Signal value;const unsigned type=i%3;
         value.type={type==0?2u:type==1?3u:32u,type,0xB2u,0x21u+type,512u,1ull<<type};value.type.reportId=7;
@@ -73,6 +79,7 @@ static int modelExportCases(const fs::path& root){
     auto invoke=[&](const fs::path& directory){
         const std::wstring dataDir=directory.wstring();json availability={{"modelAdaptation",json::object()},{"files",json::array()}};
         std::vector<fs::path> included;const auto addFile=[&](const std::wstring& path){included.emplace_back(path);};
+        const json exportOperation={{"id","fixture-model"}};
         // ACTUAL_MODEL_EXPORT_BLOCK
         availability["fixtureReadableRowsBeforeScopeEnd"]=json::array();
         for(const auto& path:included)availability["fixtureReadableRowsBeforeScopeEnd"].push_back(rows(path).size());
@@ -147,6 +154,49 @@ static json rejectedDescriptor(const json& value,size_t reason){
 }
 static int factsRejectedCases(const fs::path& root,bool control){
     using namespace ymcc::adaptlog;
+    if(!control){
+        static VirtualFacts sd;
+        const Json model={{"family","valve-steam-deck"}};
+        auto key=[](int n,const char* path="first"){return Json{{"sourceGeneration",n},{"sourcePath",path},{"event","physical-controller-identity"}};};
+        int built=0;
+        const Json internal={{"sourceGenerationInvalidationV1","host-clear"}};
+        auto add=[&](int n){sd.offerLazy(model,key(n),"virtual-step-witness",[&]{++built;return Json::object();},&internal);};
+        for(int i=1;i<=600;++i)add(i);
+        add(1);
+        sd.offer({model,key(601),Json::object(),"virtual-step-witness"});
+        const auto snapshot=sd.snapshotForExport();
+        check("sd-first-path-pressure-reserves-64-and-skips-build",built==448 && snapshot.known==448 &&
+            snapshot.sdReservedDrops==153 && snapshot.capacityDrops==153);
+        sd.offer({model,key(602,"second"),Json::object(),"virtual-step-witness"});
+        sd.offer({Json{{"family","other"}},key(603),Json::object(),"virtual-step-witness"});
+        for(int i=0;i<63;++i)sd.offer({model,Json{{"event","input-host-release-receipt"},{"requestId",i}},Json::object(),"virtual-step-witness"});
+        auto exported=exportRetainedFacts(root,sd);
+        const auto retained=rows(exported.file);
+        check("sd-new-path-other-model-and-late-receipts-survive",retained.size()==514 &&
+            retained[449]["uniqueKey"]["identity"]["sourcePath"]=="second" &&
+            retained[450]["uniqueKey"]["model"]["family"]=="other" &&
+            retained[512]["uniqueKey"]["identity"]["requestId"]==61);
+        check("sd-reserved-rejections-subset-of-capacity-at-snapshot",retained.size()==514 &&
+            retained[0]["sdReservedCapacityDropsV1"]==153 && retained[0]["capacityDropsAtSnapshot"]==154 &&
+            sd.status()["sdReservedCapacityDropsV1"]==153);
+        check("sd-reserved-origins-are-only-rejected-offers",retained.size()==514 &&
+            retained[0]["sdReservedOriginsV1"]==Json{{"host-clear",152},{"not-reported",1}});
+        add(1); // Already retained. The duplicate must stay out of the full-table counts.
+        add(604);add(604);
+        sd.offer({model,key(605),Json{{"producer",{{"sourceGenerationNotification","device-tree-change"}}}},"virtual-step-witness"});
+        sd.offer({Json{{"family","other"}},key(606),Json::object(),"virtual-step-witness"});
+        sd.offer({model,Json{{"event","input-host-cleanup-evidence"}},Json::object(),"virtual-step-witness"});
+        sd.offer({model,Json::object(),Json::object(),"virtual-submit-first-witness"});
+        sd.offer({model,Json::object(),Json::object(),"virtual-sdk-first-witness"});
+        sd.offer({model,Json::object(),Json::object(),"unknown"});
+        auto afterFull=exportRetainedFacts(root,sd);
+        const auto afterRows=rows(afterFull.file);
+        check("sd-full-refusals-disjoint-from-reservation-and-duplicates",built==448 && afterRows.size()==514 &&
+            afterRows[0]["capacityDropsAtSnapshot"]==162 && afterRows[0]["sdReservedCapacityDropsV1"]==153 &&
+            afterRows[0]["virtualFullDropsV1"]==Json{{"otherPhysical",1},{"releaseReceipt",1},
+                {"otherStep",1},{"submit",1},{"sdk",1},{"other",1},
+                {"sdPhysical",{{"host-clear",2},{"device-tree-change",1}}}});
+    }
     BasicFacts<1> full;full.offer(fact(1,{{"originalSample",true}}));
     unsigned builds=0;full.offerLazy({{"model","fixture"}},{{"type",2}},"rejected-capacity",[&]{++builds;return json{{"mustNotBuild",true}};});
     const auto first=full.status();
@@ -166,6 +216,12 @@ static int factsRejectedCases(const fs::path& root,bool control){
     check("facts-offers-never-write-files",fs::is_empty(root));
     BasicFacts<1> busy;busy.offer(fact(1,{{"original",true}}));
     std::vector<Fact> attempts;attempts.reserve(1001);for(unsigned i=0;i<1001;++i)attempts.push_back(fact(77+i,json{{"notRetained",true}}));
+    // This case has a populated sample. Measure its destructor separately
+    // from the original 2000 model/identity teardowns (first pair retained).
+    std::vector<json> samples;
+    for(const auto& attempt:attempts)samples.push_back(attempt.sample);
+    allocations=0;trackAllocations=true;samples.clear();trackAllocations=false;
+    const auto sampleTeardowns=allocations;
     allocationEntered.store(false);allocationRelease.store(false);
     std::thread holding([&]{blockAllocation=true;(void)busy.status();blockAllocation=false;});
     struct Joined {std::thread& thread;~Joined(){allocationRelease.store(true);if(thread.joinable())thread.join();}} joined{holding};
@@ -175,7 +231,9 @@ static int factsRejectedCases(const fs::path& root,bool control){
     allocations=0;trackAllocations=true;for(auto& value:attempts)busy.offer(std::move(value));trackAllocations=false;
     allocationRelease.store(true);holding.join();
     const auto busyStatus=busy.status();
-    check("facts-real-other-thread-lock-refusal-retains-original-teardown-allocation-budget",allocations==2000&&busyStatus["busyDrops"]==1001&&busyStatus["knownFacts"]==1&&busyStatus["pendingFacts"]==1);
+    const auto busyTotal=allocations;
+    check("facts-populated-sample-teardown-measured-separately",sampleTeardowns==1001);
+    check("facts-real-other-thread-lock-refusal-retains-original-teardown-allocation-budget",busyTotal==2000+sampleTeardowns&&busyStatus["busyDrops"]==1001&&busyStatus["knownFacts"]==1&&busyStatus["pendingFacts"]==1);
     check("facts-busy-first-descriptor-is-original-attempt-and-never-overwritten",rejectedDescriptor(busyStatus,0)["identity"]["type"]==77&&busyStatus["rejectedOfferEvidence"]["witnesses"][1]["state"]=="not-observed");
     size_t index=0;Fact taken;const bool got=busy.take(index,taken);if(got)busy.finish(index,true);
     check("facts-rejected-descriptor-does-not-queue-or-replace-accepted-fact",got&&taken.identity["type"]==1&&taken.sample["original"]==true&&busy.status()["pendingFacts"]==0&&busy.snapshotForExport().known==1);
@@ -198,7 +256,7 @@ static int factsRejectedCases(const fs::path& root,bool control){
     {std::ofstream out(root/L"actual-status.json",std::ios::binary);out<<availability.dump()<<'\n';}
     {std::ofstream out(root/L"actual-large-status.json",std::ios::binary);out<<json{{"virtualAdaptation",{{"file","virtual-adaptation.log"},{"facts",largeStatus}}}}.dump()<<'\n';}
     unsigned failures=0;for(const auto& c:checks)failures+=!c["pass"].get<bool>();
-    std::cout<<json{{"checks",checks},{"failures",failures},{"scope","actual BasicFacts with private allocation-held mutex and real other thread;no product or devices"},{"factsSize",sizeof(BasicFacts<1>)}}.dump(2)<<'\n';return failures?3:0;
+    std::cout<<json{{"checks",checks},{"failures",failures},{"busyTotal",busyTotal},{"sampleTeardowns",sampleTeardowns},{"scope","actual BasicFacts with private allocation-held mutex and real other thread;no product or devices"},{"factsSize",sizeof(BasicFacts<1>)}}.dump(2)<<'\n';return failures?3:0;
 }
 
 static int factsRejectedResumeCases([[maybe_unused]] const fs::path& root){
@@ -321,7 +379,9 @@ int wmain(int argc,wchar_t**argv){try{
     const auto history=root/L"virtual-adaptation.log";
     const std::string historyBefore(950,'H');{std::ofstream out(history,std::ios::binary);out<<historyBefore;}
     const auto omitted=journal.recordResult(history,{{"model","fixture"}},"virtual-step-witness",{{"type",0}},{{"payload",std::string(2000,'X')}},"2000-01-01T00:00:00");
-    check("fallback-before-full-journal-still-omits-new-witness",omitted==RecordResult::omitted&&journal.status()["budgetFull"]==true&&journal.status()["committedThisProcess"]==0&&bytes(history)==historyBefore);
+    check("fallback-before-full-journal-still-omits-new-witness",omitted==RecordResult::omitted&&journal.status()["budgetFull"]==false&&
+        journal.status()["budgetEvidence"]["observations"]["appendBytesLimit"]==1&&
+        journal.status()["committedThisProcess"]==0&&bytes(history)==historyBefore);
     const json original={{"observedFrom","input-host-cleanup-evidence"},{"producer",{{"closingRequestId",17},{"localCleanupResult","failure"}}},{"count",1}};
     auto& facts=virtualAdaptationFacts();for(unsigned i=0;i<50000;++i)facts.offerLazy({{"model","fixture"}},{{"type",i%3}},"virtual-step-witness",[&]{return original;});
     size_t index=0;Fact value;bool drains=true;
@@ -331,6 +391,7 @@ int wmain(int argc,wchar_t**argv){try{
     json availability={{"virtualAdaptation",json::object()},{"files",json::array()}};std::vector<fs::path> included;
     const std::wstring dataDir=root.wstring();
     const auto addFile=[&](const std::wstring& path){included.emplace_back(path);};
+    const json exportOperation={{"id","fixture-virtual"}};
     // ACTUAL_EXPORT_BLOCK
     const auto actual=rows(virtualProcessExport.file);
     check("fallback-actual-export-handler-adds-current-file-and-explicit-receipt",included.size()==1&&included[0]==virtualProcessExport.file&&availability["virtualAdaptation"]["currentProcessExport"]["saved"]==true);

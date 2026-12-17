@@ -11,6 +11,7 @@ using System.Threading;
 
 namespace YeMan.Setup {
  public static class Resources {
+  internal const string CssFile="CssLoader-Standalone-Headless.exe";
   internal static long PackedLength {get{using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("core.payload")){if(stream==null)throw new IOException("安装器缺少核心资源");return stream.Length;}}}
 
   public static string UnpackOne(string output,string name) {
@@ -38,10 +39,10 @@ namespace YeMan.Setup {
      string text;using(var input=entry.Open())using(var data=new MemoryStream()) {
       input.CopyTo(data);data.Position=0;if(SafeFiles.Hash(data)!=BuildInfo.ManifestSha256)throw new InvalidDataException("资源清单校验失败");text=Encoding.UTF8.GetString(data.ToArray()).TrimStart('\ufeff');
      }
-     var b=Json.Read<Bundle>(text);if(b.Schema!=1||b.Files==null||b.Files.Length!=8)throw new InvalidDataException("不支持的本地核心资源清单");Config.StrictVersion(b.Version);
+     var b=Json.Read<Bundle>(text);if(b.Schema!=1||b.Files==null||b.Files.Length!=9)throw new InvalidDataException("不支持的本地核心资源清单");Config.StrictVersion(b.Version);
      var expected=new Dictionary<string,Blob>(StringComparer.OrdinalIgnoreCase);
      foreach(var f in b.Files){SafeFiles.EntryName(f.Path);if(f.Path.Contains("/")||f.Path.Contains("\\")||expected.ContainsKey(f.Path))throw new InvalidDataException("资源清单路径冲突");expected.Add(f.Path,f);}
-     foreach(string required in new[]{"program.zip","hw.zip","rtss.zip","desktop.exe","vc-x64.exe","vc-x86.exe",Runtimes.WebViewBootstrapper,"launcher.exe"})if(!expected.ContainsKey(required))throw new InvalidDataException("缺少核心资源："+required);
+     foreach(string required in new[]{"program.zip","hw.zip","rtss.zip","desktop.exe","vc-x64.exe","vc-x86.exe",Runtimes.WebViewBootstrapper,"launcher.exe",CssFile})if(!expected.ContainsKey(required))throw new InvalidDataException("缺少核心资源："+required);
      if(expected[Runtimes.WebViewBootstrapper].Length>5L*1024*1024)throw new InvalidDataException("WebView2 只能随包携带小型引导程序");
      if(zip.Entries.Count!=expected.Count+1)throw new InvalidDataException("资源数量不匹配");
      var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -111,6 +112,24 @@ namespace YeMan.Setup {
   }
   const string RtssBridgeFile=@"Plugins\Client\YMCCOverlayBridge.dll";
   const string RtssBridgeAnchor=@"Plugins\Client\YMCCOverlayBridge.native";
+  void InstallCssBackend(FileTransaction tx,string resources) {
+   string target=platform.CssBackend;
+   try {
+    SafeFiles.NoLinks(target);
+    if(File.Exists(target)){Log("已保留现有 CSSLoader 主题后端");return;}
+    if(Directory.Exists(target))throw new IOException("后端文件位置已被目录占用");
+    tx.Put(Path.Combine(resources,Resources.CssFile),target,true);
+   }catch(IOException e){
+    SkipCssBackend(tx,target,e);
+   }catch(UnauthorizedAccessException e){
+    SkipCssBackend(tx,target,e);
+   }
+  }
+  void SkipCssBackend(FileTransaction tx,string target,Exception error){
+   tx.RestorePaths(path=>string.Equals(path,target,StringComparison.OrdinalIgnoreCase));
+   Result.Warnings.Add("CSSLoader 主题后端未能安装，Steam 主题可能无法生效。");
+   Log("CSSLoader 后端已跳过："+error.Message);
+  }
   void InstallComponent(FileTransaction tx,string label,string source,string target,Predicate<string> preserve,Predicate<string> exclude=null) {
    try {
     SafeFiles.NoLinks(target);
@@ -192,6 +211,7 @@ namespace YeMan.Setup {
     platform.BackupDirectory(Result.Backup);tx=new FileTransaction(Result.Backup,work);Result.Phase="applying";platform.Save(receipt,Result);
     Directory.CreateDirectory(root);SafeFiles.NoLinks(root);Directory.CreateDirectory(Path.Combine(root,".ymcc-setup"));
     Log((existing?"正在覆盖安装 YMCC ":"正在安装 YMCC ")+version);tx.Tree(app,root,true,p=>mutableSettings.Contains(p),excludePath:p=>Config.IsUserSettingsPath(p,true)||Config.IsMemReductIni(p));
+    InstallCssBackend(tx,resources);
     InstallComponent(tx,"HWiNFO",hwStage,hw,null);
     // The core release owns the YMCC bridge. The separately bundled RTSS
     // tree may carry an older bridge and a machine-specific native anchor.
@@ -222,6 +242,9 @@ namespace YeMan.Setup {
     // Driver removal is outside the committed program transaction and cannot roll it back.
     tx=null;
     int committedWarnings=Result.Warnings.Count;
+    TryLog("检查 EarlyStart Service");
+    try { Result.EarlyStart=platform.PrepareEarlyStart();TryLog("EarlyStart Service："+Result.EarlyStart); }
+    catch(Exception e){Result.EarlyStart="FAILED";Result.Warnings.Add("EarlyStart Service 未确认就绪。"+e.Message);TryLog("EarlyStart："+e.Message);}
     SeedMemReductSettings(app,root);
     if(retireLegacyInput)RetireLegacyInputArchive(root);
     bool legacyQueued=Result.HidHide.Status=="LEGACY_UNINSTALL_QUEUED";
@@ -338,7 +361,7 @@ namespace YeMan.Setup {
     if(!string.Equals(receipt.Root,platform.Root,StringComparison.OrdinalIgnoreCase))throw new IOException("安装恢复目标与固定位置不一致："+op);
     try{progress("发现上次中断的安装，先恢复本次改动："+op);}catch{}
     var errors=new List<string>();string backup=Path.Combine(op,"backup");
-    try{string journal=Path.Combine(backup,"file-journal.json");if(Directory.Exists(backup)){platform.AssertDirectory(backup);if(File.Exists(journal))platform.AssertFile(journal);}if(!File.Exists(journal)&&(receipt.Phase=="applying"||(Directory.Exists(backup)&&Directory.GetFileSystemEntries(backup).Length>0)))throw new IOException("本次恢复缺少文件事务日志，已保留原文件和备份："+op);FileTransaction.Recover(backup,target=>SafeFiles.Under(target,platform.Root)||SafeFiles.Under(target,platform.Hw)||SafeFiles.Under(target,platform.Rtss)||IsShortcutTarget(target,()=>platform.ShortcutFile)||IsShortcutTarget(target,()=>platform.StartMenuFile)||(receipt.RemovedHidHideDesktopShortcuts!=null&&receipt.RemovedHidHideDesktopShortcuts.Contains(target)&&DesktopShortcuts.IsHidHideDesktopPath(target,platform.Desktops)),targets=>{
+    try{string journal=Path.Combine(backup,"file-journal.json");if(Directory.Exists(backup)){platform.AssertDirectory(backup);if(File.Exists(journal))platform.AssertFile(journal);}if(!File.Exists(journal)&&(receipt.Phase=="applying"||(Directory.Exists(backup)&&Directory.GetFileSystemEntries(backup).Length>0)))throw new IOException("本次恢复缺少文件事务日志，已保留原文件和备份："+op);FileTransaction.Recover(backup,target=>SafeFiles.Under(target,platform.Root)||SafeFiles.Under(target,platform.Hw)||SafeFiles.Under(target,platform.Rtss)||string.Equals(Path.GetFullPath(target),platform.CssBackend,StringComparison.OrdinalIgnoreCase)||IsShortcutTarget(target,()=>platform.ShortcutFile)||IsShortcutTarget(target,()=>platform.StartMenuFile)||(receipt.RemovedHidHideDesktopShortcuts!=null&&receipt.RemovedHidHideDesktopShortcuts.Contains(target)&&DesktopShortcuts.IsHidHideDesktopPath(target,platform.Desktops)),targets=>{
      foreach(string root in new[]{platform.Root,platform.Hw,platform.Rtss})if(Array.Exists(targets,t=>SafeFiles.Under(t,root)))platform.ClosePrograms(root,s=>{try{progress(s);}catch{}});
     }, target=>Config.IsUserSettingsTarget(platform.Root,target), target=>Config.IsMemReductIniTarget(platform.Root,target));}catch(Exception error){errors.Add(error.Message);}
     try{if(receipt.Defender!=null)new DefenderExclusions(platform.Defender,receipt.Defender,op,()=>platform.Save(path,receipt),s=>{try{progress(s);}catch{}}).Rollback();}catch(Exception error){errors.Add(error.Message);}

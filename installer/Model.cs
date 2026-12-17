@@ -35,6 +35,7 @@ namespace YeMan.Setup {
   public List<string> Warnings = new List<string>();
   public DefenderRecord Defender = new DefenderRecord();
   public HidHideRecord HidHide = new HidHideRecord();
+  public string EarlyStart="NOT_RUN";
   public bool DesktopShortcutRequested,DesktopShortcutVerified;
   public string DesktopShortcutPath;
   public bool StartMenuShortcutVerified;

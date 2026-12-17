@@ -1,9 +1,36 @@
 // Included by main.cpp after the existing XInput and read-only USB helpers.
 
-static bool win5MenuBoard() noexcept {
+static bool win5HomeBoard() noexcept {
     return g_machineIdentity.resolved && g_machineIdentity.family == YmccFamily::Gpd &&
         g_machineIdentity.deviceClass == "HandheldCompanion.Devices.GPDWin5" &&
         _stricmp(g_machineIdentity.product.c_str(), "G1618-05") == 0;
+}
+
+// One selected built-in controller. Never infer a Guide from a mouse, Win+G,
+// a virtual persona, or a vendor key with a similar display name.
+static ymcc::win5Menu::Route embeddedGuideRoute() noexcept {
+    using Route = ymcc::win5Menu::Route;
+    const auto& id = g_machineIdentity;
+    if (!id.resolved) return Route::None;
+    if (id.family == YmccFamily::Gpd && ymcc::win5Menu::menuBoard(id.manufacturer,id.product,id.deviceClass))
+        return Route::Gpd;
+    if (id.manufacturer == "ASUSTEK COMPUTER INC." &&
+        ((id.family == YmccFamily::AsusRogAllyX && id.product == "RC73XA" &&
+          id.deviceClass == "HandheldCompanion.Devices.XboxROGAllyX") ||
+         (id.family == YmccFamily::AsusRogAlly && id.product == "RC73YA" &&
+          id.deviceClass == "HandheldCompanion.Devices.XboxROGAlly"))) return Route::XboxAlly;
+    if (id.family == YmccFamily::OneXPlayer &&
+        (id.deviceClass == "HandheldCompanion.Devices.OneXPlayer2" ||
+         id.deviceClass == "HandheldCompanion.Devices.OneXPlayer2Pro") &&
+        ymcc::capabilities::oem::resolveOneXDeviceClass(id.manufacturer,id.product,id.systemVersion) == id.deviceClass)
+        return Route::OneX2;
+    return Route::None;
+}
+static const char* embeddedGuideCode() noexcept {
+    return ymcc::win5Menu::codeFor(embeddedGuideRoute());
+}
+static bool win5MenuBoard() noexcept {
+    return embeddedGuideRoute() != ymcc::win5Menu::Route::None;
 }
 
 static bool win5MenuSourceCurrent(const ymcc::win5Menu::Source& source) noexcept {
@@ -20,6 +47,7 @@ struct Win5MenuUsbProof {
     ymcc::win5Menu::Source source;
     std::wstring path;
     int portKind = -1;
+    ymcc::win5Menu::UsbId usb{};
 };
 static std::mutex g_win5MenuProofMx;
 static Win5MenuUsbProof g_win5MenuUsbProof;
@@ -52,16 +80,18 @@ static void win5MenuConfirmUsbAsync(const ymcc::win5Menu::Source& source, std::w
             const auto root = rootKnown ? hidHideUpper(W2U(instance)) : std::string{};
             // The observed XUSB device class is necessary, not sufficient. An
             // external port anywhere in the parent chain defeats admission.
-            const int kind = root.rfind("USB\\VID_045E&PID_028E\\", 0) == 0
+            const auto usb = ymcc::win5Menu::usbId(embeddedGuideRoute(), root);
+            const int kind = usb.vid
                 ? externalPriorityUsbPortKindWithEvidence(root, nullptr, 0) : -1;
             {
                 std::lock_guard<std::mutex> lock(g_win5MenuProofMx);
                 if (!win5MenuSourceCurrent(source)) return;
-                g_win5MenuUsbProof = {source, path, kind};
+                g_win5MenuUsbProof = {source, path, kind, usb};
             }
             appendNativeLifecycleLog("win5-menu-source", {{"sourceLaneV1", 1}, {"slot", source.slot}, {"episode", source.episode},
                 {"power", source.power}, {"topology", source.topology}, {"identity", source.identity}, {"intent", source.intent},
-                {"portKind", kind}, {"root", root}, {"admitted", kind == 0}, {"readOnly", true}});
+                {"portKind", kind}, {"root", root}, {"admitted", kind == 0}, {"readOnly", true},
+                {"keyId",embeddedGuideCode()}});
         })) return;
     } catch (...) { /* No probe means no new source admission. */ }
     g_win5MenuProofQueued.store(false, std::memory_order_release);
@@ -83,7 +113,8 @@ static void win5MenuPublishSample(bool requested, const std::array<Win5GuideRead
             samplePower.suspendSerial, samplePower.observedNotificationSequence};
         const auto status = reads[slot].status;
         if (!path.empty() && win5MenuSourceCurrent(source) &&
-            (status == Win5GuideProbe::Up || status == Win5GuideProbe::Down)) {
+            (status == Win5GuideProbe::Up || status == Win5GuideProbe::Down ||
+             status == Win5GuideProbe::OrdinalUnavailable || status == Win5GuideProbe::OrdinalFailed)) {
             bool known = false;
             int portKind = -1;
             {
@@ -95,7 +126,8 @@ static void win5MenuPublishSample(bool requested, const std::array<Win5GuideRead
             }
             if (!known) win5MenuConfirmUsbAsync(source, path);
             if (ymcc::win5Menu::qualifies(true, known, win5MenuSourceCurrent(source), true, false, false, portKind))
-                next = {source, status == Win5GuideProbe::Down ? ymcc::win5Menu::Reading::Down : ymcc::win5Menu::Reading::Up};
+                next = {source, status == Win5GuideProbe::Down ? ymcc::win5Menu::Reading::Down :
+                    status == Win5GuideProbe::Up ? ymcc::win5Menu::Reading::Up : ymcc::win5Menu::Reading::Unavailable};
         }
     }
     if (g_win5MenuSample.source != next.source) g_win5MenuSourceRevision.fetch_add(1, std::memory_order_release);

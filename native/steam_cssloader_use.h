@@ -15,14 +15,27 @@
 // Jobs own helpers only; the one verified backend explicitly breaks away.
 // Releasing a use, changing Steam or closing YMCC never terminates CSS.
 namespace ymcc::steamcssuse {
+// Keep the failed component and Win32 result without exposing a user path.
+struct FileCheckError final : std::runtime_error {
+    const char* stage;
+    DWORD error;
+    FileCheckError(const wchar_t* leaf, DWORD code, const char* message)
+        : std::runtime_error(message),
+          stage(!_wcsicmp(leaf,L"CssLoader-Standalone-Headless.exe")?"backend-file":
+                !_wcsicmp(leaf,L"steam-appearance.ps1")?"appearance-entry":
+                !_wcsicmp(leaf,L"resident.ps1")?"appearance-resident":"appearance-idle"),
+          error(code) {}
+};
 inline void verifyFileLeaf(const std::filesystem::path& path, const wchar_t* leaf) {
     if (path.empty() || _wcsicmp(path.filename().c_str(), leaf))
-        throw std::runtime_error("CSS use path invalid");
+        throw FileCheckError(leaf, ERROR_INVALID_NAME, "CSS use path invalid");
     const auto fileAttributes = GetFileAttributesW(path.c_str());
-    if (fileAttributes == INVALID_FILE_ATTRIBUTES || (fileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-        throw std::runtime_error("CSS use file missing");
+    if (fileAttributes == INVALID_FILE_ATTRIBUTES)
+        throw FileCheckError(leaf, GetLastError(), "CSS use file missing");
+    if (fileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        throw FileCheckError(leaf, ERROR_DIRECTORY, "CSS use file missing");
     if (fileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-        throw std::runtime_error("CSS use path unverified");
+        throw FileCheckError(leaf, ERROR_REPARSE_POINT_ENCOUNTERED, "CSS use path unverified");
 }
 inline void verifyFileAncestors(std::filesystem::path cursor) {
     for (; !cursor.empty();) {
@@ -486,6 +499,9 @@ class Runtime {
     void emitHelperFailure(const char* stage) {
         try { throw; }
         catch (const HelperLaunchError& error) { emit(stage, error.detail); }
+        catch (const FileCheckError& error) {
+            Cleanup failure; failure.error = error.error; failure.launchStage = error.stage; emit(stage, failure);
+        }
         catch (...) { Cleanup failure; failure.error = ERROR_NOT_READY; failure.launchStage = "use-precondition-or-exception"; emit(stage, failure); }
     }
     bool lifecycleAllowed() const {

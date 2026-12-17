@@ -27,6 +27,47 @@ inline bool raise(HWND display,bool show=true) noexcept {
     return SetWindowPos(display,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|(show?SWP_SHOWWINDOW:0))!=FALSE;
 }
 
+// Out-of-context location callbacks run on their registering UI thread.
+// Share only the identical global subscription. The two consumers still
+// decide relevance, foreground and current display state independently.
+class LocationWatch {
+    struct Entry { WINEVENTPROC proc; ULONGLONG since; bool joined; };
+    inline static thread_local std::array<Entry,2> clients_{};
+    inline static thread_local HWINEVENTHOOK handle_=nullptr;
+    static void CALLBACK deliver(HWINEVENTHOOK source,DWORD event,HWND w,LONG object,LONG child,DWORD thread,DWORD time) {
+        if(!source||source!=handle_||event!=EVENT_OBJECT_LOCATIONCHANGE||
+           !w||object!=OBJID_WINDOW||child!=CHILDID_SELF)return;
+        for(auto& client:clients_){
+            if(!client.proc)continue;
+            // A new subscriber must not see older queued location changes.
+            if(client.joined&&GetTickCount64()-client.since<0x80000000ULL&&
+               static_cast<LONG>(time-static_cast<DWORD>(client.since))<0)continue;
+            client.joined=false;
+            client.proc(source,event,w,object,child,thread,time);
+        }
+    }
+public:
+    static HWINEVENTHOOK attach(WINEVENTPROC proc) noexcept {
+        if(!proc)return nullptr;
+        for(const auto& client:clients_)if(client.proc==proc)return handle_;
+        for(auto& client:clients_)if(!client.proc){
+            const bool joined=handle_!=nullptr;
+            if(!handle_)handle_=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,
+                nullptr,deliver,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
+            if(!handle_)return nullptr;
+            client={proc,GetTickCount64(),joined};
+            return handle_;
+        }
+        return nullptr;
+    }
+    static void detach(HWINEVENTHOOK source,WINEVENTPROC proc) noexcept {
+        if(!source||source!=handle_)return;
+        for(auto& client:clients_)if(client.proc==proc)client={};
+        for(const auto& client:clients_)if(client.proc)return;
+        UnhookWinEvent(std::exchange(handle_,nullptr));
+    }
+};
+
 // UI-thread only. Callbacks may enqueue work on their current HWND, not enter
 // window code synchronously or mutate the subscription list during delivery.
 class Watch {
@@ -48,6 +89,7 @@ private:
         for(auto p=first_;p;p=p->next_)p->notify_(p->owner_,event,window,focused,root);
     }
     static void unhook() noexcept {
+        if(hooks_.back())LocationWatch::detach(std::exchange(hooks_.back(),nullptr),observed);
         for(auto& hook:hooks_)if(hook){const auto old=std::exchange(hook,nullptr);UnhookWinEvent(old);}
     }
 public:
@@ -63,7 +105,8 @@ public:
                 {EVENT_OBJECT_SHOW,EVENT_OBJECT_SHOW},{EVENT_OBJECT_REORDER,EVENT_OBJECT_REORDER},
                 {EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE}};
             for(size_t i=0;i<hooks_.size();++i){
-                hooks_[i]=SetWinEventHook(ranges[i].first,ranges[i].second,nullptr,observed,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
+                hooks_[i]=ranges[i].first==EVENT_OBJECT_LOCATIONCHANGE ? LocationWatch::attach(observed) :
+                    SetWinEventHook(ranges[i].first,ranges[i].second,nullptr,observed,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
                 if(!hooks_[i]){unhook();return false;}
             }
         }

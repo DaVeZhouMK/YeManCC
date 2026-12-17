@@ -2583,7 +2583,7 @@ static void oneXConsumptionCases() {
                     const auto generation=oemProducerBegin(OemProducerId::OneXX2Home);
                     ymcc::sleeppower::SharedPowerV1 observed{};
                     check(captureSharedPowerLifecycle(observed),"OneX X2 Home captures current power before publication");
-                    check(oemProducerPublishOnexX2Home(generation,++fixtureTick,0x24,observed),"OneX X2 Home uses actual click publication");
+                    check(oemProducerPublishOnexX2Home(generation,++fixtureTick,0x24,observed,kOemBitHome),"OneX X2 Home uses actual click publication");
                 }else{
                     const auto generation=oemProducerBegin(OemProducerId::OneXX2Rear);
                     const auto publish=[&](uint64_t mask){
@@ -2625,6 +2625,36 @@ static void oneXConsumptionCases() {
 
 // Shared click sources must execute configured own actions without any virtual Host.
 #if defined(YMCC_WMI_CLICK_SOURCE) && defined(YMCC_ROG_CLICK_SOURCE)
+// Synthetic 65-byte reports through the production decoder, retained edges,
+// evaluator and action worker. The hardware and clock boundaries stay local.
+#include "virtual_output_status.h"
+namespace ymcc::neptune_source {
+struct Sample {
+    neptune_input::Gamepad pad{};
+    uint64_t tick{},rawGeneration{1},power{},revision{1};
+    unsigned topology{},identity{};
+    sleeppower::SharedPowerV1 publication{};
+};
+}
+static std::atomic<unsigned> g_hidResolveCacheGeneration{1},g_inputHostVirtualIntentWriters{0},g_inputHostVirtualIntentRevision{1};
+static std::atomic<bool> g_externalPriorityVirtualSuspended{false};
+#include "neptune_shortcut_source.h"
+static void fixtureDeckSend(uint64_t mask,bool tap=false){
+    BYTE bytes[130]{};
+    for(int i:{0,65}){bytes[i+1]=1;bytes[i+3]=9;bytes[i+4]=64;}
+    if(mask&kOemBitSpecial)bytes[10]=0x20;
+    if(mask&kOemBitSpecial2)bytes[15]=0x04;
+    fixtureTick+=15;
+    const auto tail=ymcc::neptune_input::decodeWindowsInput(bytes+(tap?65:0),65,65);
+    ymcc::neptune_source::Sample sample;
+    sample.tick=fixtureTick;sample.power=currentPowerGeneration();
+    sample.pad=ymcc::neptune_input::standardGamepad(tail.input);
+    sample.identity=g_xinputSlotIdentityEpoch;sample.topology=g_xinputTopologyEpoch;
+    captureSharedPowerLifecycle(sample.publication);
+    ymcc::neptune_source::publishedRevision=sample.revision;
+    neptuneShortcut::observe(sample,bytes,tap?2:1,g_inputHostVirtualIntentRevision);
+    check(neptuneOemCurrent(),"actual Deck scoped publication");
+}
 static void nativeOemClickActionsCases() {
     auto noHost=[] {
         g_realStickTest.enabled=false;g_realStickTest.virtualTargetEnabled=false;
@@ -2634,6 +2664,51 @@ static void nativeOemClickActionsCases() {
         auto item=rule("os.openTouchKeyboard","unused",trigger,"oem",key);
         item["params"]=json::object();return item;
     };
+    for(const char* code:{"gpd-menu","onex-xbox-guide","rog-xbox-guide"}){
+        fixtureGuide=code;
+        for(const char* candidate:{"gpd-menu","onex-xbox-guide","rog-xbox-guide"}){
+            resetRoute(json::array({bound(candidate)}));noHost();tick(0,10000);
+            const bool same=std::string_view(code)==candidate;
+            check(g_win5MenuRuleDemand.load()==same,"Guide rule accepts only current model");
+        }
+        auto mixed=bound(code);mixed["inputs"].push_back({{"source","controller"},{"code","a"}});
+        resetRoute(json::array({mixed,bound(code,"hold"),bound(code,"double"),bound(code,"repeat"),bound(code,"release")}));noHost();tick(0,10000);
+        check(!g_win5MenuRuleDemand.load(),"no mixed or non-press Guide rules");
+    }
+    fixtureGuide="";
+    for(bool virt:{false,true})for(bool qam:{false,true}){
+        const auto mask=qam?kOemBitSpecial2:kOemBitSpecial;
+        const auto key=qam?"special2":"special";
+        for(const char* trigger:{"press","release","double","hold","repeat"}){
+            resetRoute(json::array({bound(key,trigger)}));noHost();g_realStickTest.virtualTargetEnabled=virt;
+            tick(0,10000);
+            auto send=[](uint64_t keys){fixtureDeckSend(keys);};
+            auto drain=[](){nativeOemProducerDrain();flushJobs();};
+            send(0);send(qam?kOemBitSpecial:kOemBitSpecial2);send(0);drain();
+            check(fixtureOwnActions.empty(),"Deck sibling key cannot fire the wrong action");
+            send(mask);send(mask);
+            if(std::string_view(trigger)=="double"){send(0);send(mask);}
+            if(std::string_view(trigger)=="hold"||std::string_view(trigger)=="repeat"){
+                drain();for(int n=0;n<34;++n)send(mask);tick(0,fixtureTick);
+            }
+            send(0);drain();
+            check(fixtureOwnActions.size()==1,std::string("Deck ")+key+" "+trigger+" action once");
+            const auto before=fixtureOwnActions.size();send(mask);nativeOemProducerDrain();
+            ymcc::neptune_source::publishedRevision=0;tick(0,fixtureTick+20);flushJobs();
+            check(fixtureOwnActions.size()==before,"withdrawn Deck cannot fire deferred press or release");
+            neptuneShortcut::retire();
+        }
+        resetRoute(json::array({bound(key)}));noHost();tick(0,10000);
+        g_shortcutRecordingActive=true;
+        fixtureDeckSend(0);fixtureDeckSend(mask,true);
+        nativeOemProducerDrain();flushJobs();
+        check(fixtureOwnActions.empty()&&fixtureRecordedShortcutChords.size()==3&&fixtureRecordedShortcutChords[1]==mask&&fixtureRecordedShortcutChords.back()==0,"Deck recording captures tap exclusively");
+        g_shortcutRecordingActive=false;neptuneShortcut::retire();
+        resetRoute(json::array({bound(key)}));noHost();tick(0,10000);
+        fixtureDeckSend(0);fixtureDeckSend(mask,true);nativeOemProducerDrain();flushJobs();
+        check(fixtureOwnActions.size()==1,"one complete tap inside one report batch dispatches once");
+        neptuneShortcut::retire();
+    }
     resetRoute(json::array({bound("claw"),bound("qs")}));noHost();tick(0,10000);
     auto generation=activateWmi();auto* sink=new MsiWmiSink(generation);
     FixtureWmiObject claw;claw.code=41;FixtureWmiObject qs;qs.code=88;
@@ -3311,7 +3386,9 @@ static void nativeOemVirtualUiFirstMixedCases(int part=0) {
         drain();check(fixtureOwnActions.size()==1&&fixtureVirtualRear()==0,"late keyboard DOWN2 is qualified as itself and both actual contributions stay consumed");
         setup();g_onexX2PublishedReady=true;g_onexX2PublishedPower=currentPowerGeneration();g_onexX2PublishedTopology=g_onexX2DeviceEpoch.load();
         const auto home=activateProducer(OemProducerId::OneXX2Home);const auto originalAt=fixtureTick-50,copyAt=fixtureTick;
-        check(oemProducerPublishOnexX2Home(home,originalAt,0x24),"original OneX Home terminal publisher admits its existing event");
+        ymcc::sleeppower::SharedPowerV1 homePower{};
+        check(captureSharedPowerLifecycle(homePower),"Home origin captures current power");
+        check(oemProducerPublishOnexX2Home(home,originalAt,0x24,homePower,kOemBitHome),"original OneX Home terminal publisher admits its existing event");
         OemProducerEdgeReceipt homeReceipt;bool found=false;
         while(oemProducerTryPop(homeReceipt))if(homeReceipt.source==OemProducerId::OneXX2Home){found=true;break;}
         check(found&&homeReceipt.capturedAt==originalAt&&homeReceipt.tokens.virtualObservation.capturedAt>=copyAt,
@@ -3495,7 +3572,9 @@ static void nativeOemVirtualUiFirstClickCases(bool extraOnly=false) {
     g_oemRearMapToL5=g_oemRearMapToR5=kOemBitL4;
     oemProducerPublish(OemProducerId::OneXX2Rear,rear,kOemBitL4,kOemBitL4);nativeOemProducerDrain();
     // Vendor-ID validation is upstream; this test begins at the actual admitted Home-click producer.
-    oemProducerPublishOnexX2Home(front,fixtureTick,0);nativeOemProducerDrain();flushJobs();
+    ymcc::sleeppower::SharedPowerV1 frontPower{};
+    check(captureSharedPowerLifecycle(frontPower),"Home edge captures current power");
+    oemProducerPublishOnexX2Home(front,fixtureTick,0,frontPower,kOemBitHome);nativeOemProducerDrain();flushJobs();
     check(fixtureOwnActions.size()==1&&fixtureVirtualRear()==0,"OneX admitted Home click consumes its captured same-family rear contribution before BUS");
     check(g_oemProducerStates[static_cast<size_t>(OemProducerId::OneXX2Home)].physicalMask==0,
         "OneX Home click remains terminal without a synthetic DOWN/UP pair");

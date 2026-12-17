@@ -823,6 +823,15 @@
       "kind": "exact-board-firmware",
       "pairs": [
         {
+          "boardId": 6,
+          "firmware": 45104,
+          "boardProduct": "Jupiter",
+          "biosVersions": [
+            "F7A0119",
+            "F7A0120"
+          ]
+        },
+        {
           "boardId": 10,
           "firmware": 45104
         },

@@ -30,6 +30,8 @@ struct Record {
     }
     std::string timestampUtc;
     bool sensorPresent = false;
+    bool neptuneBuiltIn = false;
+    bool neptuneRawCurrent = false;
     std::array<double, 3> gyro{}, accel{}, rawAccel{}, gravity{}, processedAcceleration{};
     std::array<double, 2> playerSpace{}, worldSpace{};
     std::array<double, 4> orientation{}; // w,x,y,z, including the captured w value.
@@ -104,6 +106,8 @@ public:
             {"outputKind", "native-canonical-pipe-frame"}, {"hostFrame", hostFrameValue()}
         };
         if(sleeppower::powerAdmitted(sourcePower))data["inputReceiptPowerScope"]=wirePowerScope();
+        if(neptuneBuiltIn)data["neptuneBuiltIn"]=true;
+        if(neptuneBuiltIn)data["neptuneRawCurrent"]=neptuneRawCurrent;
         return data;
     }
 
@@ -156,6 +160,8 @@ public:
         key("\"motionContribution\""); value(motionContributionValue());
         key("\"motionManager\""); value(motionManagerValue());
         key("\"motionTriggerResolved\""); value(json(motionTriggerResolved));
+        if(neptuneBuiltIn){key("\"neptuneBuiltIn\""); value(json(true));}
+        if(neptuneBuiltIn){key("\"neptuneRawCurrent\""); value(json(neptuneRawCurrent));}
         key("\"orientation\""); axes(orientation, true);
         key("\"output\""); value(outputValue());
         key("\"outputKind\""); text.append("\"native-canonical-pipe-frame\"");

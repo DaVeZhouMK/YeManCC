@@ -9,7 +9,7 @@ $null = New-Item -ItemType Directory -Path $root
 $source = Join-Path $project 'native/main.cpp'
 $receipt = [ordered]@{
     status='RUNNING'; mainSha256=(Get-FileHash -LiteralPath $source).Hash
-    policy='NOT_RUN'; cache='NOT_RUN'; pump='NOT_RUN'; rollback='NOT_RUN'
+    policy='NOT_RUN'; cache='NOT_RUN'; manifest='NOT_RUN'; manifestUI='NOT_RUN'; pump='NOT_RUN'; rollback='NOT_RUN'
     productInstall='NOT_RUN'; hardware='NOT_RUN'
 }
 try {
@@ -21,11 +21,21 @@ try {
         if ($LASTEXITCODE) { throw "Updater policy bundle failed: $LASTEXITCODE" }
         & node $bundle | Out-Host
         if ($LASTEXITCODE) { throw "Updater policy failed: $LASTEXITCODE" }
+        $receipt.manifestUI='RUNNING'
+        $ui = Join-Path $root 'manifest-ui.mjs'
+        & pnpm exec esbuild tools/updater_manager_resume_selftest.ts --bundle --platform=node --format=esm "--outfile=$ui" --alias:@=./src
+        if ($LASTEXITCODE) { throw 'Manifest UI bundle failed.' }
+        $result = & node $ui --manifest-failover | Tee-Object -FilePath (Join-Path $root 'manifest-ui.log')
+        if ($LASTEXITCODE -or !($result -match '^MANIFEST_UI_OK checks=[1-9][0-9]*')) { throw 'Manifest UI retry check failed.' }
+        $receipt.manifestUI='PASS'
     } finally { Pop-Location }
     $receipt.policy='PASS'
     $receipt.cache='RUNNING'
     & (Join-Path $PSScriptRoot 'updater_resume_native_selftest.ps1') -OutputRoot (Join-Path $root 'cache') | Out-Host
     $receipt.cache='PASS'
+    $receipt.manifest='RUNNING'
+    & (Join-Path $PSScriptRoot 'updater_resume_native_selftest.ps1') -OutputRoot (Join-Path $root 'manifest') -ManifestSerializationOnly | Out-Host
+    $receipt.manifest='PASS'
     $receipt.pump='RUNNING'
     & (Join-Path $PSScriptRoot 'updater_handshake_pump_selftest.ps1') -OutputRoot (Join-Path $root 'pump') | Out-Host
     $receipt.pump='PASS'

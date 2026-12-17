@@ -12,6 +12,38 @@ static int checks = 0;
 static void check(bool value, const char* label) { if (!value) throw std::runtime_error(label); ++checks; }
 int main() {
     using ymcc::deckysidebar::officialLoaderSearchPath;
+    {
+        using ymcc::deckysidebar::boundLoaderEnvironment;
+        std::map<std::wstring,std::wstring> vars{{L"INCLUDE",std::wstring(32758,L'x')}};
+        const auto exact=vars;
+        check(boundLoaderEnvironment(vars)==32768&&vars==exact,"environment exact capacity preserves inherited entries");
+        vars[L"SERVER_PORT"]=L"1337";
+        vars[L"USER_CUSTOM"]=L"keep";
+        check(boundLoaderEnvironment(vars)>32768&&!vars.contains(L"INCLUDE")&&vars.at(L"USER_CUSTOM")==L"keep","oversized build environment trimmed first");
+        vars[L"USER_CUSTOM"]=std::wstring(32768,L'y');
+        vars[L"PATH"]=L"C:\\Windows";
+        check(boundLoaderEnvironment(vars)>32768&&vars.size()==2&&vars.at(L"SERVER_PORT")==L"1337"&&vars.at(L"PATH")==L"C:\\Windows","oversized unknown variable retains child paths and server");
+        vars[L"PATH"]=std::wstring(32768,L'p');
+        bool refused=false;
+        try{boundLoaderEnvironment(vars);}catch(const std::runtime_error&){refused=true;}
+        check(refused&&vars.at(L"PATH").size()==32768,"never truncate a protected value");
+        vars[L"PATH"]=L"C:\\One;C:\\Two";
+        bool compact=true;
+        auto normal=vars;
+        boundLoaderEnvironment(vars,&compact);
+        check(!compact&&vars==normal,"ordinary search list unchanged");
+        vars[L"PATH"]=L"C:\\One;"+std::wstring(32760,L'p');
+        const auto original=boundLoaderEnvironment(vars,&compact);
+        wchar_t system[MAX_PATH]{},windows[MAX_PATH]{};
+        check(GetSystemDirectoryW(system,MAX_PATH)&&GetWindowsDirectoryW(windows,MAX_PATH)&&
+            original>32768&&compact&&vars.at(L"PATH")==std::wstring(system)+L";"+windows&&vars.at(L"SERVER_PORT")==L"1337",
+            "oversize inherited list uses whole system directories only");
+        vars[L"PATH"]=L"C:\\One;"+std::wstring(32760,L'p');
+        vars[L"DECKY_REPO"]=std::wstring(32760,L'd');
+        refused=false;
+        try{boundLoaderEnvironment(vars,&compact);}catch(const std::runtime_error&){refused=true;}
+        check(refused&&!compact,"unrepresentable essential variables still refused");
+    }
     check(officialLoaderSearchPath(L"C:\\Windows;C:\\Users\\X\\AppData\\Local\\Microsoft\\WindowsApps;C:\\Python") == L"C:\\Windows;C:\\Python", "Store aliases removed only from child search path");
     check(officialLoaderSearchPath(L"C:/Users/X/Microsoft/WindowsApps/").empty(), "normalized slash aliases removed");
     check(officialLoaderSearchPath(L"\"C:\\Users\\X\\Microsoft\\WINDOWSAPPS\"").empty(), "quoted mixed-case alias removed");

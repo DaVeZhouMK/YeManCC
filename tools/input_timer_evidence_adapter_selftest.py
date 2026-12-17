@@ -160,7 +160,7 @@ using DWORD_PTR = std::uintptr_t;
 using HANDLE = void*;
 #define CALLBACK
 struct Calls {
-    unsigned role=0, refresh=0, bus=0, event=0, scopeEnter=0, scopeExit=0;
+    unsigned cycleReads=0, supplied=0, role=0, refresh=0, bus=0, event=0, scopeEnter=0, scopeExit=0;
     unsigned accumulate=0, elapsed=0, gates=0, clock=0, tid=0, power=0, costClock=0;
     int endGate=-1;
     bool costEnabled=false, enqueueSampleOnBus=false;
@@ -169,11 +169,15 @@ struct Calls {
     DWORD threadId=0x6251;
 };
 static thread_local Calls calls;
+static thread_local unsigned long long dispatchUs=100;
+static auto fakeDispatchNow() noexcept {
+    return std::chrono::steady_clock::time_point(std::chrono::microseconds(dispatchUs));
+}
 static unsigned long long fakeGetTickCount64() noexcept { ++calls.clock; return ++calls.now; }
 static DWORD fakeGetCurrentThreadId() noexcept { ++calls.tid; return calls.threadId; }
 static bool fakeSetEvent(HANDLE event) noexcept { ++calls.event; calls.lastEvent=reinterpret_cast<DWORD_PTR>(event); return true; }
 static std::chrono::steady_clock::time_point fakeCostClockNow() noexcept {
-    ++calls.costClock; return std::chrono::steady_clock::time_point(std::chrono::microseconds(100));
+    ++calls.costClock; return std::chrono::steady_clock::time_point(std::chrono::microseconds(dispatchUs));
 }
 #define GetTickCount64 fakeGetTickCount64
 #define GetCurrentThreadId fakeGetCurrentThreadId
@@ -191,8 +195,8 @@ static bool tickCostEnabled() noexcept {
     return g_domainLogEnabled[1].load(std::memory_order_acquire);
 }
 static void ymccLogBusTickThreadRole() noexcept { ++calls.role; }
-static unsigned long long tickCostEpochUs(std::chrono::steady_clock::time_point) noexcept { return 11; }
-static unsigned long long tickCostThreadCycleSample() noexcept { return 12; }
+static unsigned long long tickCostEpochUs(std::chrono::steady_clock::time_point) noexcept { return dispatchUs; }
+static unsigned long long tickCostThreadCycleSample() noexcept { ++calls.cycleReads; return 12; }
 static unsigned long long tickCostElapsedUs(std::chrono::steady_clock::time_point) noexcept { ++calls.elapsed; return 13; }
 static constexpr int kTickCostTickTotal=4;
 static void tickCostAccumulate(int stage, unsigned long long value) {
@@ -204,7 +208,11 @@ enum class Source { multimedia };
 class Scope {
 public:
     template<class Clock, class Cycle, class Tid>
-    Scope(bool enabled, Source, Clock, Cycle, Tid) noexcept { ++calls.scopeEnter; calls.costEnabled=enabled; }
+    Scope(bool enabled, Source, Clock clock, Cycle cycles, Tid) noexcept {
+        ++calls.scopeEnter; calls.costEnabled=enabled;
+        if(enabled){(void)clock();(void)cycles();}
+    }
+    void supplyCycles(unsigned long long value) noexcept { if(value==12)++calls.supplied; }
     ~Scope() noexcept { ++calls.scopeExit; }
 };
 }
@@ -533,6 +541,47 @@ static json wakeCases() {
     invoke(false);
     return {{"cases",rows},{"sameTickEnqueueNotified",true}};
 }
+static void resumeBurstCases() {
+    g_inputCaptureStop.store(false);
+    g_domainLogEnabled[1].store(false);
+    calls=Calls{};
+    const auto invoke=[](unsigned long long us, UINT id=77, DWORD_PTR event=123) {
+        dispatchUs=us;
+        inputCaptureTimerEventProc(id,0,event,0,0);
+    };
+    invoke(100);
+    for(unsigned i=0;i<1000;++i)invoke(100+16000*(i/2));
+    check(calls.bus==1001,"paired normal callbacks");
+    const auto prior=calls.bus;
+    const auto start=dispatchUs+1452000000ULL;
+    invoke(start);
+    check(calls.bus==prior+1,"first resume callback");
+    for(unsigned i=1;i<181500;++i)invoke(start+3*i+(i>=30?100000:0));
+    check(calls.bus-prior==76,"backlog with a second interruption");
+    const auto after=calls.bus;
+    invoke(start+650000,78);invoke(start+650001,78,124);invoke(0,78,124);
+    check(calls.bus==after+3,"new timer, handle and clock rollback");
+    for(unsigned i=0;i<100;++i)invoke(1000000+16000*(i/2),78,124);
+    check(calls.bus==after+103,"no replay after pause");
+    g_domainLogEnabled[1].store(true);
+    const auto base=snapshot();
+    const auto reads=calls.cycleReads;
+    for(unsigned i=0;i<10;++i)invoke(4000000+i,78,124);
+    check(calls.cycleReads==reads+5,"only first merge samples cycles");
+    const auto end=snapshot();
+    check(count(end,"coalesced")-count(base,"coalesced")==6,"coalesced callbacks counted separately");
+    check(count(end,"busCalled")-count(base,"busCalled")==4,"retained callbacks counted");
+    check(count(end,"exceptionOrUnknown")==count(base,"exceptionOrUnknown"),"no false exceptions");
+    const auto bus=calls.bus;
+    { OtherThreadLock held(g_inputCaptureBusTickMx); invoke(4000010,78,124); }
+    check(calls.bus==bus && calls.cycleReads==reads+5,"busy while deferred");
+    g_inputCaptureStop.store(true);invoke(4000011,78,124);g_inputCaptureStop.store(false);
+    check(calls.bus==bus && calls.cycleReads==reads+5,"stop while deferred");
+    invoke(4000012,79,124);
+    check(calls.bus==bus+1 && calls.supplied==1 && calls.cycleReads==reads+6,"timer change resamples before BUS");
+    invoke(4008012,79,124);
+    check(calls.bus==bus+2 && calls.cycleReads==reads+7,"ordinary tick resumes sampling");
+}
 int main() {
     try {
         json result;
@@ -542,6 +591,7 @@ int main() {
         result["conservation"]={conservation(true),conservation(false)};
         result["diagnosticPeriod"]=diagnosticPeriodCases();
         result["ownerWake"]=wakeCases();
+        resumeBurstCases();
         result["unknown"]={"late token across owners","actual WinMM kill/drain","waitable/sleep callback coverage","physical input/Steam consumption"};
         result["pass"]=true; result["checks"]=checks;
         std::cout<<result.dump()<<'\n'; return 0;
@@ -575,6 +625,7 @@ def render(parts):
     callback = body('callback')
     need(callback.count('std::chrono::steady_clock::now()') == 1, 'One actual callback cost clock required')
     callback = callback.replace('std::chrono::steady_clock::now()', 'fakeCostClockNow()')
+    callback = callback.replace('DispatchClock::now()', 'fakeDispatchNow()')
     fixture = (PRELUDE+declarations+persona_context+body('personaGetter')+body('periodRefresh')
                +FAKES+body('scope')+body('anomalyBank')+body('wake')+callback+period_window+helpers+TESTS)
     probes = re.sub(r'^#line[^\n]*\n', '', probes, flags=re.M)

@@ -67,6 +67,7 @@ function Measure-FixtureTree([string]$Path,[int]$MaxEntries,[switch]$Details) {
   $directories=@{Runs=@{};Temp=@{}}
   $profileOwners=@{}
   $shaderCache=[ordered]@{roots=0;entries=0;files=0;bytes=0L}
+  $browserRetention=[ordered]@{legacyRoots=0;archives=0;entries=0;bytes=0L;limit=64;entryLimit=2048;byteLimit=112MB;blockedBy=$null}
   $profiles=[ordered]@{roots=0;entries=0;bytes=0L}
   $tempNames=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
   $largest=[Collections.Generic.List[object]]::new(6)
@@ -89,6 +90,23 @@ function Measure-FixtureTree([string]$Path,[int]$MaxEntries,[switch]$Details) {
     if($Details){
      $relative=[IO.Path]::GetRelativePath($Path,$item.FullName)
      $parts=$relative -split '[\\/]',3
+     # Mirror checkScratchBudget in the detailed scan without opening archive contents.
+     if($parts[0] -eq 'Temp' -and $parts.Count -ge 2 -and
+        ($parts[1] -eq 'browser-failures' -or $parts[1] -match '^boot-file-ui-[a-z0-9]{6}$')){
+      $shared=$parts[1] -eq 'browser-failures'
+      if($link){$browserRetention.blockedBy='BROWSER_FAILURE_LINK'}
+      if($parts.Count -eq 2){
+       if(!$shared){$browserRetention.legacyRoots++}
+       elseif($regular){$browserRetention.blockedBy='BROWSER_FAILURE_INVALID_FILE'}
+      }else{
+       $browserRetention.entries++
+       if($regular){$browserRetention.bytes+=$item.Length}
+       if($shared){
+        if($regular -and $parts[2] -cmatch '^[A-F0-9]{64}\.zip$'){$browserRetention.archives++}
+        elseif(!$link){$browserRetention.blockedBy='BROWSER_FAILURE_INVALID_FILE'}
+       }
+      }
+     }
      if(!$link -and $parts.Count -eq 3 -and $parts[0] -eq 'Temp' -and
         $parts[1] -match '^boot-browser-[a-z0-9]{6}$' -and
         $parts[2] -match '^playwright_chromiumdev_profile-[a-z0-9]{6}[\\/](?:Gr)?ShaderCache(?:[\\/](index|data_[0-3]))?$'){
@@ -172,6 +190,16 @@ function Measure-FixtureTree([string]$Path,[int]$MaxEntries,[switch]$Details) {
   $profiles.topOwners=@($profileOwners.Values | Sort-Object -Property @{Expression='entries';Descending=$true},path -Top 5)
   $usage.webViewProfiles=$profiles
   $usage.browserShaderCache=$shaderCache
+  if(!$usage.truncated){
+   $used=$browserRetention.legacyRoots+$browserRetention.archives
+   $browserRetention.remaining=[Math]::Max(0,$browserRetention.limit-$used)
+   if(!$browserRetention.blockedBy){
+    if(!$browserRetention.remaining){$browserRetention.blockedBy='BROWSER_FAILURE_RUN_LIMIT'}
+    elseif($browserRetention.entries -gt $browserRetention.entryLimit){$browserRetention.blockedBy='BROWSER_FAILURE_ENTRY_LIMIT'}
+    elseif($browserRetention.bytes -gt $browserRetention.byteLimit){$browserRetention.blockedBy='BROWSER_FAILURE_BYTE_LIMIT'}
+   }
+   $usage.browserRetention=$browserRetention
+  }
   $usage.byType=$types
   $usage.largestFiles=$largest.ToArray()
   $usage.runCount=$directories.Runs.Count
@@ -245,8 +273,34 @@ function Get-FixtureScratchParent {
  return $temp
 }
 
-function Get-FixtureStorageStatus([switch]$Details,[switch]$CheckWriters) {
+function Get-FixtureScratchProfiles {
+ [ordered]@{
+  'committed-delivery'=@{entries=256}
+  boot=@{entries=512}
+  browser=@{entries=2048}
+  'monitor-native'=@{entries=128;bytes=128MB}
+  'hud-module'=@{entries=8;bytes=24MB}
+  'native-scratch'=@{entries=2048;bytes=512MB}
+  'standalone-output'=@{entries=4096}
+  snapshot=@{entries=2;bytes=16MB}
+  plan=@{entries=128;bytes=64MB}
+ }
+}
+
+function Get-FixtureScratchPolicy($Policy,$Profile) {
+ $result=$Policy.PSObject.Copy()
+ $result.runEntries=[Math]::Min([int]$Policy.runEntries,[int]$Profile.entries)
+ if($Profile.ContainsKey('bytes')){$result.runBytes=[Math]::Min([long]$Policy.runBytes,[long]$Profile.bytes)}
+ $result
+}
+
+function Get-FixtureStorageStatus([switch]$Details,[switch]$CheckWriters,
+ [ValidateSet('default','committed-delivery','boot','browser','monitor-native','hud-module','standalone-output','native-scratch','snapshot','plan')][string]$ScratchProfile='default') {
  $policy=Get-FixtureStoragePolicy
+ $basePolicy=$policy
+ $defaultEntries=$policy.runEntries
+ $profiles=Get-FixtureScratchProfiles
+ if($ScratchProfile -ne 'default'){$policy=Get-FixtureScratchPolicy $policy $profiles[$ScratchProfile]}
  foreach($part in 'Runs','Temp','Cache'){Assert-FixtureDirectory (Join-Path $policy.root $part)}
  $usage=Measure-FixtureTree $policy.root $policy.maxEntries -Details:$Details
  $free=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($policy.root)).AvailableFreeSpace
@@ -270,12 +324,36 @@ function Get-FixtureStorageStatus([switch]$Details,[switch]$CheckWriters) {
    driveFreeGiB=[math]::Round($free/1GB,2)
    reserveGiB=$policy.minimumFreeBytes/1GB
    # Truncated usage is only a lower bound. Do not report fictitious headroom.
-   remainingMiB=if(!$usage.truncated){[math]::Floor([math]::Max(0L,$policy.maxBytes-$usage.bytes)/1MB)}
+   remainingMiB=$(if(!$usage.truncated){[math]::Floor([math]::Max(0L,$policy.maxBytes-$usage.bytes)/1MB)})
    remainingEntries=[math]::Max(0,$policy.maxEntries-$usage.entries)
    requiredEntriesForRun=$requiredEntries
    requiredEntriesForStandalone=$requiredEntries+1
-   standaloneEntryMargin=if(!$usage.truncated){$policy.maxEntries-$usage.entries-$requiredEntries-1}
-   entryMargin=if(!$usage.truncated){$policy.maxEntries-$usage.entries-$requiredEntries}
+   smallRuns=$(if(!$usage.truncated){
+    $summary=[ordered]@{}
+    foreach($key in $profiles.Keys){
+     $small=Get-FixtureScratchPolicy $basePolicy $profiles[$key]
+     $overhead=if($key -in 'snapshot','plan'){3}else{4}
+     $needed=$small.runEntries+$overhead
+     $reasonSmall=if($usage.entries+$needed -gt $small.maxEntries){'TOTAL_ENTRIES'}
+       elseif($usage.bytes+$small.runBytes -gt $small.maxBytes){'TOTAL_BYTES'}
+       elseif($free -lt $small.minimumFreeBytes+$small.runBytes){'FREE_SPACE'}
+       elseif($status.writerMutex -ne 'absent' -or $status.standaloneWriter -ne 'absent'){'BUSY'}
+     if($key -eq 'browser' -and !$reasonSmall){$reasonSmall=$usage.browserRetention.blockedBy}
+     $summary[$key]=[ordered]@{entryLimit=$small.runEntries;limitMiB=$small.runBytes/1MB;entryMargin=$small.maxEntries-$usage.entries-$needed;blockedBy=$reasonSmall}
+    }
+    $summary.browser.remainingFailureSlots=$usage.browserRetention.remaining
+    $summary
+   })
+   standaloneScratchMargins=$(if(!$usage.truncated){
+    $margins=[ordered]@{}
+    foreach($key in $profiles.Keys){
+     if($key -in 'snapshot','plan'){continue}
+     $margins[$key]=$policy.maxEntries-$usage.entries-[Math]::Min([int]$profiles[$key].entries,[int]$defaultEntries)-4
+    }
+    $margins
+   })
+   standaloneEntryMargin=$(if(!$usage.truncated){$policy.maxEntries-$usage.entries-$requiredEntries-1})
+   entryMargin=$(if(!$usage.truncated){$policy.maxEntries-$usage.entries-$requiredEntries})
   }
   # Informational only: a native dependency must not block pure JS fixtures.
   try{$status.nativeToolchain=Get-FixtureNativeToolchain}
@@ -284,8 +362,11 @@ function Get-FixtureStorageStatus([switch]$Details,[switch]$CheckWriters) {
  [pscustomobject]$status
 }
 
-function Assert-FixtureRunBudget([string]$Run) {
+function Assert-FixtureRunBudget([string]$Run,[switch]$SourceSnapshot,[switch]$PlanOnly) {
  $policy=Get-FixtureStoragePolicy
+ if($SourceSnapshot -and $PlanOnly){throw 'FIXTURE_STORAGE_PROFILE_CONFLICT'}
+ if($PlanOnly){$policy=Get-FixtureScratchPolicy $policy (Get-FixtureScratchProfiles).plan}
+ if($SourceSnapshot){$policy=Get-FixtureScratchPolicy $policy (Get-FixtureScratchProfiles).snapshot}
  if([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Run)) -ine (Join-Path $policy.root 'Runs') -or ![IO.Directory]::Exists($Run)){
   throw 'FIXTURE_STORAGE_INVALID_RUN'
  }
@@ -295,7 +376,7 @@ function Assert-FixtureRunBudget([string]$Run) {
  if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($Run)).AvailableFreeSpace -lt $policy.minimumFreeBytes){throw 'FIXTURE_STORAGE_FREE_SPACE'}
 }
 
-function Invoke-FixtureStorageRun([string]$Run,[scriptblock]$Action) {
+function Invoke-FixtureStorageRun([string]$Run,[scriptblock]$Action,[switch]$SourceSnapshot,[switch]$PlanOnly) {
  $policy=Get-FixtureStoragePolicy
  $runs=Join-Path $policy.root 'Runs'
  if([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Run)) -ine $runs){throw 'FIXTURE_STORAGE_INVALID_RUN'}
@@ -307,7 +388,11 @@ function Invoke-FixtureStorageRun([string]$Run,[scriptblock]$Action) {
   if(!$held){throw 'FIXTURE_STORAGE_BUSY'}
   # Both paths claim their own writer slot before checking the other one.
   if((Get-FixtureStandalonePresence) -ne 'absent'){throw 'FIXTURE_STORAGE_BUSY: standalone monitor writer'}
-  $before=Get-FixtureStorageStatus
+  if($SourceSnapshot -and [IO.Path]::GetFileName($Run) -notmatch '^Snapshot-[a-z0-9_-]{1,64}\z'){throw 'SNAPSHOT_RUN_NAME'}
+  if($SourceSnapshot -and $PlanOnly){throw 'FIXTURE_STORAGE_PROFILE_CONFLICT'}
+  $before=if($SourceSnapshot){Get-FixtureStorageStatus -ScratchProfile snapshot}
+    elseif($PlanOnly){Get-FixtureStorageStatus -ScratchProfile plan}
+    else{Get-FixtureStorageStatus}
   if(!$before.canReserveRun){throw ('FIXTURE_STORAGE_RESERVATION_DENIED: '+$before.blockedBy)}
   foreach($part in 'Runs','Temp','Cache'){
    $path=Join-Path $policy.root $part
@@ -316,10 +401,10 @@ function Invoke-FixtureStorageRun([string]$Run,[scriptblock]$Action) {
   }
   Assert-FixtureDirectory $Run
   $null=New-Item -ItemType Directory -Path $Run -ErrorAction Stop
-  Assert-FixtureRunBudget $Run
+  Assert-FixtureRunBudget $Run -SourceSnapshot:$SourceSnapshot -PlanOnly:$PlanOnly
   try{& $Action}
   finally{
-   Assert-FixtureRunBudget $Run
+   Assert-FixtureRunBudget $Run -SourceSnapshot:$SourceSnapshot -PlanOnly:$PlanOnly
    $after=Get-FixtureStorageStatus
    if($after.usage.entries -gt $policy.maxEntries -or $after.usage.bytes -gt $policy.maxBytes){throw 'FIXTURE_STORAGE_TOTAL_EXCEEDED'}
    if(![IO.Directory]::GetFileSystemEntries($Run).Length){[IO.Directory]::Delete($Run,$false)}

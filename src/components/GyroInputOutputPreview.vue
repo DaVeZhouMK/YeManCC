@@ -7,7 +7,7 @@ const props=defineProps<{
  persona:string;trigger:string;mode:'off'|'suppress'|'on'|'toggle';aimingTrigger:string;
  inputLabel:string;outputStick:string;outputAxis:string;steam:boolean;
  motion:{x:number;y:number};receiving:boolean;outputShape?:string;sampleReceivedAt?:number;
- axes:{x:number;y:number;z:number};connected:boolean;power:'on'|'off'|'unknown';
+ axes:{x:number;y:number;z:number};connected:boolean;rawZero?:boolean;power:'on'|'off'|'unknown';
  calibration:'uncalibrated'|'waiting-still'|'calibrating'|'already-calibrated';calibrationText:string;calibrationError:string;
 }>();
 const gradient=useId().replace(/[^a-zA-Z0-9_-]/g,'');
@@ -53,7 +53,7 @@ const coordinate=(v:number)=>available.value?`${v>=0?'+':''}${(v*100).toFixed(0)
      <text x="199" y="92" class="axis-letter">X</text><text x="106" y="9" class="axis-letter">Y</text>
     </svg>
      </template>
-     <template #rates><span v-for="axis in (['x','y','z'] as const)" :key="axis" class="gyro-xyz-axis">{{axis.toUpperCase()}} <b>{{connected?formatGyroAxis(axes[axis]).trim():'—'}}</b></span></template>
+     <template #rates><span v-for="axis in (['x','y','z'] as const)" :key="axis" class="gyro-xyz-axis">{{axis.toUpperCase()}} <b>{{rawZero?formatGyroAxis(0).trim():connected?formatGyroAxis(axes[axis]).trim():'—'}}</b></span></template>
     </GyroStatusPreview>
    </div>
    <div class="gyro-flow-summary" aria-label="当前陀螺仪输入输出关系">

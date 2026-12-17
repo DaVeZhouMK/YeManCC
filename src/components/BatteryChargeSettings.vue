@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
+import { health, checkingHealth, refreshHealth } from '@/bridge/batteryHealth';
 import Dropdown from './Dropdown.vue';
 import { getUiVisibilityState, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { confirmSharedPowerPublication, getSharedPowerLifecycle, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
@@ -272,6 +273,16 @@ onBeforeUnmount(() => {
       <span class="charge-status" role="status" aria-live="polite">{{ error || (state ? batteryChargeStatus(state) : '当前读取中…') }}</span>
       <button v-if="options.length" type="button" :disabled="!canApply" data-key-feedback-own-cue @click="apply">{{ busy ? '正在应用…' : '应用' }}</button>
     </div>
+    <div class="health-row">
+      <strong>电池健康</strong>
+      <template v-if="health && !checkingHealth">
+        <b>{{ health.percent }}%</b>
+        <span v-if="health.fullMwh && health.designMwh" title="满充容量 / 设计容量">{{ Math.round(health.fullMwh / 100) / 10 }}/{{ Math.round(health.designMwh / 100) / 10 }}Wh</span>
+        <span title="上次检测">{{ new Date(health.at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) }}</span>
+      </template>
+      <span v-else-if="!checkingHealth">尚未检测</span>
+      <button type="button" :disabled="checkingHealth" @click="refreshHealth">{{ checkingHealth ? '检测中…' : health ? '刷新' : '开始检测' }}</button>
+    </div>
   </section>
 </template>
 <style scoped>
@@ -282,4 +293,8 @@ onBeforeUnmount(() => {
 .charge-controls > :first-child { flex: 1; min-width: 0; }
 button { flex-shrink: 0; padding: 8px 15px; min-height: 36px; border: 1px solid color-mix(in srgb, var(--text-dim) 28%, transparent); border-radius: 6px; background: var(--bg-input); color: var(--text); cursor: pointer; }
 button:disabled { opacity: .45; cursor: default; }
+.health-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.health-row b { color: var(--accent); }
+.health-row span { color: var(--text-dim); font-size: 12px; }
+.health-row button { margin-left: auto; }
 </style>

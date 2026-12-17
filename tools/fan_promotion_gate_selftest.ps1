@@ -290,8 +290,8 @@ if ($Mode -eq 'PackageSource') {
         $compiledPins[$key.Value] = $value.Value.ToLowerInvariant()
       }
       if ($compiledPins.Count -lt 29) { throw "PackageSource readiness: compiled source pins are incomplete ($($compiledPins.Count), expected at least 29)." }
-      $componentBundleRelative = 'deps/fan-host-source/candidate-gpd-mini-20261215'
-      $componentBundleManifestSha256 = '342eec161c736df361ac7ee1b8320690a775c79222b9415fcb572c3976efb34f'
+      $componentBundleRelative = 'deps/fan-host-source/candidate-deck-rpm-20261217'
+      $componentBundleManifestSha256 = '9edcaa7b9fa0735d234dcf3f0fa21f73a6b55bd874d910ca7895627caa1c56c2'
       Copy-PackageSourceTree (Join-Path $ProjectRoot $componentBundleRelative) (Join-Path $baseline $componentBundleRelative)
       if ((Get-Sha256 (Join-Path $baseline ($componentBundleRelative + '/manifest.json'))).ToLowerInvariant() -cne $componentBundleManifestSha256) { throw 'PackageSource readiness: approved source bundle manifest differs.' }
       # Live-source controls are separate copies; the selected archive remains exact.

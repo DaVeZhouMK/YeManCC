@@ -9,15 +9,17 @@ import {createHash,randomInt} from 'node:crypto';
 import {startBatteryControllerBridge} from './ymcc_sim/global/battery-signals/controller-proxy.mjs';
 import {runLiveBatteryCases} from './ymcc_sim/global/battery-signals/live-browser-cases.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+import {launchBootBrowser,workspaceChromium,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+import {resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+const receiptOnly = process.argv.includes('--receipt-only');
+const explicit=receiptOnly?null:process.env.YMCC_BATTERY_TEST_OUT;
+const executablePath=process.env.YMCC_UI_BROWSER_EXE?resolveHwinfoInput(process.env.YMCC_UI_BROWSER_EXE):null;
+assert(!receiptOnly || !process.env.YMCC_BATTERY_BRIDGE_DLL, '--receipt-only requires offline browser IPC');
+await withBrowserFixtureOutput(explicit?path.resolve(explicit):null,async out=>{
 const req = createRequire(path.join(root,'package.json'));
 const { build } = req('esbuild');
 const { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
-const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const { chromium } = createRequire(path.join(runtime,'_battery-charge-tests.cjs'))('playwright');
-const out = path.resolve(process.env.YMCC_BATTERY_TEST_OUT || path.join(root,'../../../Build/Validation/BatteryCharge-20261013/browser'));
-const receiptOnly = process.argv.includes('--receipt-only');
-assert(!receiptOnly || !process.env.YMCC_BATTERY_BRIDGE_DLL, '--receipt-only requires offline browser IPC');
-if (!receiptOnly) fs.mkdirSync(out,{recursive:true});
 const usedSourceHashes={};
 const recordSource=(file,bytes)=>{const relative=path.relative(root,file).replaceAll('\\','/');if(relative.startsWith('src/'))usedSourceHashes[relative]=createHash('sha256').update(bytes).digest('hex');};
 const tokenBytes=fs.readFileSync(path.join(root,'src/styles/tokens.css'));recordSource(path.join(root,'src/styles/tokens.css'),tokenBytes);
@@ -96,17 +98,17 @@ for(let attempt=0;attempt<32&&!server.listening;attempt++){
  catch(error){if(!['EADDRINUSE','EACCES'].includes(error.code))throw error;}
 }
 if(!server.listening)throw Error('BATTERY_BROWSER_PORT_UNAVAILABLE');
-const sourceFiles=new Set(['tools/battery_charge_browser_selftest.mjs','src/styles/tokens.css']);
+const sourceFiles=new Set(['tools/battery_charge_browser_selftest.mjs','tools/boot_modes_fixture/harness.mjs','tools/fixtures/browser_fixture_output.mjs','tools/fixtures/hwinfo_fixture_output.mjs','tools/fixtures/fixture_failure_budget.mjs','src/styles/tokens.css']);
 for(const input of Object.keys(output.metafile.inputs)){const absolute=path.resolve(root,input),relative=path.relative(root,absolute).replaceAll('\\','/');if(relative.startsWith('src/')&&fs.existsSync(absolute))sourceFiles.add(relative);}
 const hash=file=>createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex');
 const sourceHashes=Object.fromEntries([...sourceFiles].sort().map(file=>[file,usedSourceHashes[file]??hash(file)]));
 let receipt;
 const state={schema:1,ok:true,supported:true,batteryPresent:true,model:'Fixture',family:'Lenovo',kind:'firmware-fixed',choices:[80,100],currentLimit:100,requestedLimit:null,managed:false,verification:'readback',fence:'a'.repeat(64),reason:''};
-let browser;const cases=[],errors=[];
+let session;const cases=[],errors=[];
 try{
  if(process.env.YMCC_BATTERY_BRIDGE_DLL)liveBridge=await startBatteryControllerBridge({dll:process.env.YMCC_BATTERY_BRIDGE_DLL,evidenceDir:path.join(out,'live-controller'),dotnet:process.env.YMCC_BATTERY_TEST_DOTNET});
- browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
- const page=await browser.newPage({viewport:{width:900,height:650}});await page.clock.install();page.on('pageerror',e=>errors.push(e.message));await page.goto(`http://127.0.0.1:${server.address().port}`);
+ session=await launchBootBrowser(workspaceChromium,{executablePath});
+ const page=await session.browser.newPage({viewport:{width:900,height:650}});await page.clock.install();page.on('pageerror',e=>errors.push(e.message));await page.goto(`http://127.0.0.1:${server.address().port}`);
  const panel=page.getByTestId('battery-charge-settings');
  const refresh=async value=>{await page.evaluate(v=>{window.__fixture.state=v;window.dispatchEvent(new Event('focus'));},value);await page.waitForTimeout(80)};
  const choose=async text=>{await page.getByRole('button',{name:'充电上限档位',exact:true}).click();await page.getByRole('option',{name:text,exact:true}).click()};
@@ -136,7 +138,25 @@ try{
  assert.deepEqual(originCalls.map(c=>c.args),[{fence:'a'.repeat(64),target:80,origin:'boot-mode'},{origin:'boot-mode'}]);
  assert.deepEqual(await page.evaluate(()=>window.__fixture.calls.find(c=>c.cmd.endsWith('.set')).args),{fence:'a'.repeat(64),target:80,powerScope:[1,0,1],powerPublicationRevision:1});
  cases.push('ordinary bridge arguments remain compatible and explicit boot origin reaches both write commands');
- assert.equal(await panel.locator('.description').textContent(),'部分厂家理解的[旁路供电]');assert.equal(await page.getByRole('button',{name:'重新读取',exact:true}).count(),0);assert.equal(await panel.getByRole('button').count(),2);cases.push('compact card has requested caption, dropdown and Apply only');
+ assert.equal(await panel.locator('.description').textContent(),'部分厂家理解的[旁路供电]');assert.equal(await page.getByRole('button',{name:'重新读取',exact:true}).count(),0);assert.equal(await panel.locator('.charge-controls').getByRole('button').count(),2);
+ assert.equal(await panel.locator('.health-row').getByRole('button',{name:'开始检测',exact:true}).count(),1);
+ assert.equal(await panel.getByRole('button').count(),3);
+ cases.push('charge controls contain dropdown and Apply only, with separate manual health check');
+ const jupiter={...state,model:'Jupiter',family:'Valve Steam Deck',kind:'firmware-percent',choices:[50,80,90,100],currentLimit:null,verification:'unknown'};
+ await refresh(jupiter);
+ assert.match(await panel.textContent(),/当前上限未知，可手动选择后应用/);
+ const deckWrites=await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd?.endsWith('.set')).length);
+ await choose('80%');
+ assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd?.endsWith('.set')).length),deckWrites);
+ await page.getByRole('button',{name:'应用',exact:true}).click();
+ await page.waitForTimeout(80);
+ assert.match(await panel.textContent(),/当前：80%/);
+ assert.equal(await page.evaluate(()=>window.__fixture.calls.filter(c=>c.cmd?.endsWith('.set')).length),deckWrites+1);
+ await refresh({...jupiter,ok:false,supported:false,reason:'Steam Deck 充电上限读数异常 (0xFF)'});
+ assert.match(await panel.textContent(),/0xFF/);
+ assert.equal(await page.getByRole('button',{name:'充电上限档位',exact:true}).isEnabled(),false);
+ await refresh(state);
+ cases.push('Jupiter unknown limit allows explicit 80% once, invalid byte disables selection');
  const staleChoices=await page.evaluate(s=>window.__model.batteryChargeOptions({...s,kind:'firmware-percent',choices:[20,40,50,80,100],currentLimit:40}),state);
  assert.deepEqual(staleChoices.filter(x=>!x.disabled).map(x=>x.value),[50,80,100]);assert.equal(staleChoices[0].disabled,true);cases.push('product floor filters old choices while retaining actual low current value as read-only');
  const gpdChoices=await page.evaluate(s=>window.__model.batteryChargeOptions(window.__model.parseBatteryChargeState({...s,model:'G1618-05',family:'GPD WIN 5',kind:'firmware-percent',choices:[70,80,90,100],currentLimit:80})),state);
@@ -601,16 +621,18 @@ try{
  await page.evaluate(()=>{window.__fixture.defer=true;window.dispatchEvent(new Event('focus'))});await page.waitForTimeout(30);const destroyedReads=await reads();await page.evaluate(()=>window.__destroy());
  await page.evaluate(v=>{const f=window.__fixture;f.defer=false;for(const done of f.pending.splice(0))done(v);for(const name of ['focus','ipc:window.focus','ipc:window.restored','ipc:power.resumed'])window.dispatchEvent(new CustomEvent(name,{detail:{generation:10}}));},state);
  await page.clock.runFor(120000);await page.waitForTimeout(40);assert.equal(await reads(),destroyedReads);assert.equal(await panel.count(),0);const powerAfterUnmount=await page.evaluate(()=>window.__powerDiagnostics());assert.equal(powerAfterUnmount.subscriberCount,0);assert.equal(powerAfterUnmount.active,false);assert.equal(powerAfterUnmount.read.retryTimerActive,false);cases.push('unmount removes owned event listeners and timer; late read and wake cannot recreate the card or refresh');
- const liveController=liveBridge?await runLiveBatteryCases({browser,url:'http://127.0.0.1:'+server.address().port+'/',bridge:liveBridge}):null;
+ const liveController=liveBridge?await runLiveBatteryCases({browser:session.browser,url:'http://127.0.0.1:'+server.address().port+'/',bridge:liveBridge}):null;
  assert.deepEqual(errors,[]);receipt={liveController,ok:true,status:'PASS',cases,errors,hardwareWrites:false,sourceHashes,browserPort:server.address().port,executedOperations,inputConsumerStateFeedback:transfer,transportScope:'memory IPC only; native pipe and physical provider IO not executed'};
 }catch(error){receipt={ok:false,status:'FAIL',cases,errors,failure:'BATTERY_BROWSER_ASSERTION_FAILED',sourceHashes,browserPort:server.address()?.port};process.exitCode=2;console.error(error);}
 finally{
- await browser?.close();await new Promise(resolve=>server.close(resolve));
+ try{await session?.close();}finally{await new Promise(resolve=>server.close(resolve));}
  if(liveBridge){const liveResult=await liveBridge.close();receipt??={ok:false,status:'FAIL',cases,errors};receipt.liveControllerProcess=liveResult;if(liveResult.status!=='PASS'){receipt.ok=false;receipt.status='FAIL';process.exitCode=2;}}
  receipt??={ok:false,status:'FAIL',cases,errors,failure:'BROWSER_RECEIPT_MISSING'};
  receipt.ownServerClosed=!server.listening;
  receipt.sourceChanges=Object.entries(sourceHashes).filter(([file,before])=>hash(file)!==before).map(([file])=>file);
  if(!receipt.ownServerClosed||receipt.sourceChanges.length){receipt.ok=false;receipt.status='FAIL';process.exitCode=2;}
- if (!receiptOnly) fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(receipt,null,2));
+ if (!receiptOnly) writeBootFixtureFile(out,'result.json',JSON.stringify(receipt,null,2));
 }
-console.log(JSON.stringify(receiptOnly ? receipt : {ok:receipt.ok,groups:cases.length,cases,out},null,2));
+console.log(JSON.stringify(receiptOnly ? receipt : {ok:receipt.ok,groups:cases.length,cases,out:explicit?out:null},null,2));
+assert(receipt.ok,'Battery browser failure after '+cases.length+' checks');
+});

@@ -1,5 +1,5 @@
 // One event-driven geometry transaction at a time. No polling or retry timer.
-export interface HudLayout { width: number; height: number; position: number }
+export interface HudLayout { width: number; height: number; position: number; fitScale?: number }
 export function createHudLayoutLane(deps: {
   sequence(): number;
   send(layout: HudLayout & { seq: number }): Promise<boolean>;

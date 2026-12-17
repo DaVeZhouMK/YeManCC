@@ -148,13 +148,14 @@ for(const op of ['menu.inspect','menu.toggle'])for(const menu of ['main','quick-
 for(const operation of ['settings.get','settings.set','overlay.get','desktopMouse.set','sleep.inspect','menu.button.extra','menu.qam.unknown'])await test(operation+' retains original account mismatch rejection',async()=>{
  const f=fixture(),r=await f.fn({operation,account:43});assert(!r.ok&&!r.mutated);assert.equal(r.reason,'steam-account-changed');assert.equal(f.keyCalls.length,0);
 });
-await test('retired gamepad lease rejects before account lookup or dispatch',async()=>{
- const f=fixture(),r=await f.fn({operation:'input.gamepadLease',account:43});assert(!r.ok&&!r.mutated);assert.equal(r.reason,'light-isolation-retired');assert.equal(r.requestDispatched,false);assert.equal(f.keyCalls.length,0);
+for(const [account,reason] of [[43,'steam-account-changed'],[42,'invalid-gamepad-lease']])await test('gamepad lease cannot dispatch a menu on '+reason,async()=>{
+ const f=fixture(),r=await f.fn({operation:'input.gamepadLease',account});assert(!r.ok&&!r.mutated);assert.equal(r.reason,reason);assert.equal(f.keyCalls.length,0);
 });
 await test('invalid dedicated menu never invokes a receiver',async()=>{const f=fixture(),r=await f.fn({operation:'menu.button',menu:'url',account:42});assert.equal(r.reason,'invalid-steam-menu');assert.equal(f.keyCalls.length,0)});
 await test('legacy menu.toggle maps to the same native key receiver',async()=>{const f=fixture(),r=await f.fn({operation:'menu.toggle',menu:'main',account:42});assert(r.ok&&r.keyDelivered);assert.equal(f.keyCalls.length,1)});
 await test('production native path has no Windows focus, PID gate, virtual output or keyboard fallback',async()=>{
- const main=fs.readFileSync('native/main.cpp','utf8'),start=main.indexOf('static bool nativeScreenStandaloneSubmit('),end=main.indexOf('// Shared only by shortcut summon routes',start),body=main.slice(start,end);
+ const main=fs.readFileSync('native/main.cpp','utf8'),start=main.indexOf('static bool nativeScreenStandaloneSubmit('),end=main.indexOf('\n}',start),body=main.slice(start,end+2);
+ assert(start>=0&&end>start&&body.includes('StandaloneStatus::SteamUncertain'));
  for(const forbidden of ['GetForegroundWindow','GetWindowThreadProcessId','foregroundPid','SetForegroundWindow','SetFocus(','AttachThreadInput','sendMenuChord','SendInput','inputHostSubmit','outputTarget','g_frontendButtonPulse.request'])assert(!body.includes(forbidden),forbidden);
  const sharedStart=main.indexOf('static json nativeSteamMenuButton('),shared=main.slice(sharedStart,start);
  assert(sharedStart>=0);assert(main.includes('"operation","menu.button"'));assert(shared.includes('"menu.button"'));assert(body.includes('nativeSteamMenuButton(quick,allowed,followup,coldDeadline,requestId,quick?&origin:nullptr)'));assert(body.includes('keyDelivered'));assert(body.includes('menuStateVerified'));assert(body.includes('focusChangedByYmcc'));assert(body.includes('standaloneCurrent(generation)'));
@@ -165,7 +166,12 @@ await test('production native path has no Windows focus, PID gate, virtual outpu
  assert(shortcut.includes('nativeSteamMenuButton(quick,allowed,json(),coldDeadline,actionEpoch,quick?&origin:nullptr)'));
  for(const forbidden of ['SendCtrl1','g_frontendButtonPulse.request','focusBeginReturnToPreviousWindow','nativeFrontendButtonTargetEpoch'])assert(!shortcut.includes(forbidden),forbidden);
  const menuStart=source.indexOf("    if (['menu.button', 'menu.toggle', 'menu.inspect'].includes(request.operation)) {");assert(menuStart>=0);
- const branch=source.slice(menuStart,source.indexOf("if (request.operation === 'settings.get'",menuStart));
+ const rawBranch=source.slice(menuStart,source.indexOf("if (request.operation === 'settings.get'",menuStart));
+ const diagnostic="const focused=probe(()=>typeof s.GetFocusedWindowInstance==='function'?s.GetFocusedWindowInstance():undefined);";
+ const observation=rawBranch.indexOf('const observeMenuInputContext = phase =>');
+ assert(observation>=0&&rawBranch.indexOf(diagnostic)>observation&&rawBranch.indexOf(diagnostic)<rawBranch.indexOf("observeMenuInputContext('before')"));
+ // Only the diagnostic read and a literal signature of Valve's receiver may match.
+ const branch=rawBranch.replace(diagnostic,'').replace(/Function\.prototype\.toString\.call\(button\)===\'OnQuickAccessButtonPressed\(\)\{[^']+\}\'/,'signatureMatches');
  for(const forbidden of ['foregroundPid','GetFocusedWindowInstance','GetWindowInstanceForPID','.ToggleSideMenu(','.OpenSideMenu(','SetUIMode','EnsureMainWindowCreated','SetOverlayState(','SetFocus'])assert(!branch.includes(forbidden),forbidden);
  assert(branch.includes('OnHomeButtonPressed'));assert(branch.includes('OnQuickAccessButtonPressed'));
 });
@@ -380,10 +386,10 @@ await test('follow-up: ambiguous same-millisecond tickets preserve both normal k
  const f=fixture({ignore:true}),old=ticket(f);await original(f,old);const next={id:'same-clock-new-key',startedAt:f.now},r=await original(f,next);
  assert(r.ok&&r.keyDelivered);assert.equal(r.qamRecovery.status,'superseded');f.advance(750);assert(!(await qam(f,'retry',old)).mutated);assert.equal(f.keyCalls.length,2);
 });
-await test('follow-up: upgrading a passive v1 recorder restores it before installing v2',async()=>{
+for(const version of [1,2])await test(`follow-up: upgrading a passive v${version} recorder restores it before installing v3`,async()=>{
  const f=fixture(),w=f.window.SteamUIStore.ActiveWindowInstance,normal=w.OnQuickAccessButtonPressed;let disposed=0;
- const legacy=function(...args){return normal.apply(this,args)};w.OnQuickAccessButtonPressed=legacy;f.window.__ymccQamFollowup={version:1,account:42,store:f.window.SteamUIStore,dispose(){++disposed;if(w.OnQuickAccessButtonPressed===legacy)w.OnQuickAccessButtonPressed=normal;}};
- const r=await original(f,ticket(f));assert(r.ok&&r.keyDelivered);assert.equal(disposed,1);assert.equal(f.window.__ymccQamFollowup.version,2);assert.equal(f.keyCalls.length,1);
+ const legacy=function(...args){return normal.apply(this,args)};w.OnQuickAccessButtonPressed=legacy;f.window.__ymccQamFollowup={version,account:42,store:f.window.SteamUIStore,dispose(){++disposed;if(w.OnQuickAccessButtonPressed===legacy)w.OnQuickAccessButtonPressed=normal;}};
+ const r=await original(f,ticket(f));assert(r.ok&&r.keyDelivered);assert.equal(disposed,1);assert.equal(f.window.__ymccQamFollowup.version,3);assert.equal(f.keyCalls.length,1);
 });
 // The same receiver fixture now covers the optional native host witness. Real
 // Valve method/GPU evidence is separate; these endpoints perform no app control.

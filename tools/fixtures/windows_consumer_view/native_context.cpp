@@ -1,8 +1,11 @@
 // The context publisher is the exact BUS function extracted from main.cpp.
 static bool g_inputCaptureReady=true;
-struct FixtureMachine{std::string deviceClass=model().deviceClass;};static FixtureMachine g_machineIdentity;
+// Model a resolved, non-generic device for the native context tests.
+namespace ymcc::capabilities::oem::onex { static bool isApexAir(const std::string&){return false;} }
+static bool inputCaptureGenericHcMotionSelectorBound(){return false;}
+struct FixtureMachine{bool resolved=true;std::string deviceClass=model().deviceClass;};static FixtureMachine g_machineIdentity;
 static std::string inputCaptureMotionDeviceClass(){return g_machineIdentity.deviceClass;}
-struct FixtureSelector{std::string selectorId="controlled-selector",gyroMatrixId=model().gyroMatrixId,
+struct FixtureSelector{std::string deviceClass=model().deviceClass;std::string selectorId="controlled-selector",gyroMatrixId=model().gyroMatrixId,
  accelMatrixId=model().accelMatrixId,matrixSourceSha256=std::string(64,'c');};static FixtureSelector g_hcMotionSelector;
 static bool inputCaptureMotionSelectorBound(){return fixtureModelBound;}
 static std::string inputCaptureCalibrationStorageKey(const std::string& id){

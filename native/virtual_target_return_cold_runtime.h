@@ -25,7 +25,7 @@ static void inputHostTargetReturnHistoryDiagnosticLocked(bool& targetPending,boo
     visibilityPending=inputHostNativeVisibilityHistoryPending();
 }
 static ymcc::targetReturn::pnpAbsence::Result inputHostTargetReturnColdAbsence(
-        const std::vector<std::string>& knownIds) {
+        const std::vector<std::string>& knownIds, std::string_view recordedRoot={}) {
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
     if(g_msiNativeForegroundTestIo.coldCensus){
         using namespace ymcc::targetReturn::pnpAbsence;
@@ -34,7 +34,21 @@ static ymcc::targetReturn::pnpAbsence::Result inputHostTargetReturnColdAbsence(
             result==0?Reason::CompleteAbsence:result==1?Reason::ExactIdPresent:Reason::ReaderException};
     }
 #endif
-    return ymcc::targetReturn::pnpAbsence::verify(knownIds);
+    using namespace ymcc::targetReturn::pnpAbsence;
+    if(recordedRoot.starts_with("USB\\VID_28DE&PID_1205\\") && ymcc::neptune_source::chassis()){
+        ProductionReader reader;
+        return verifyWithPolicy(knownIds,reader,FamilyPolicy::AllSupported,recordedRoot,[](DEVINST root){
+            DEVINST hub{},bus{};
+            wchar_t name[MAX_DEVICE_ID_LEN]{};
+            return CM_Get_Parent(&hub,root,0)==CR_SUCCESS &&
+                CM_Get_Device_IDW(hub,name,MAX_DEVICE_ID_LEN,0)==CR_SUCCESS &&
+                hidHideUpper(W2U(name)).starts_with("USB\\ROOT_HUB") &&
+                CM_Get_Parent(&bus,hub,0)==CR_SUCCESS &&
+                CM_Get_Device_IDW(bus,name,MAX_DEVICE_ID_LEN,0)==CR_SUCCESS &&
+                hidHideUpper(W2U(name)).starts_with("PCI\\");
+        });
+    }
+    return verify(knownIds);
 }
 static bool inputHostTargetReturnColdHidden(std::vector<std::string>& hidden) {
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
@@ -87,6 +101,7 @@ struct ColdEnvironment {
     bool absenceObserved=false;
     ymcc::targetReturn::pnpAbsence::Result absenceResult;
     std::vector<std::string> initialHistoricalTargetIds;
+    std::string initialNeptuneRoot;
     bool physicalAbsenceObserved=false;
     ymcc::targetReturn::pnpAbsence::Result physicalAbsenceResult;
     bool current() const {
@@ -134,9 +149,35 @@ struct ColdEnvironment {
 #endif
         return physicalWritersQuiescent();
     }
+    std::string recordedNeptuneRoot() const {
+        // After a restart there is no in-memory hide journal. Only an exact
+        // issued local physical path can identify the onboard composite.
+        std::string localRoot;
+        if(const auto* stored=record(); stored && stored->machineBinding.starts_with("windows-machine-guid:")){
+            for(const auto& group:stored->obligations){
+                if(group.targetMayExist || group.origin.cliWriterProtocol!=1)continue;
+                const auto root=duty::detail::fold(group.origin.physicalRoot);
+                if(!root.starts_with("USB\\VID_28DE&PID_1205\\"))continue;
+                if(!std::any_of(group.paths.begin(),group.paths.end(),[&](const auto& path){
+                    return duty::hasPathDispatchEvidence(path.stage) && duty::detail::fold(path.instanceId)==root;
+                }))continue;
+                if(!localRoot.empty() && localRoot!=root){localRoot.clear();break;}
+                localRoot=root;
+            }
+        }
+        return localRoot;
+    }
     bool targetAbsent(const std::vector<std::string>& ids){
-        if(!absenceObserved)initialHistoricalTargetIds=ids;
-        absenceObserved=true;absenceResult=inputHostTargetReturnColdAbsence(ids);return absenceResult.absent();
+        if(!absenceObserved){
+            initialHistoricalTargetIds=ids;
+            // The first successful path commit may remove the root entry.
+            // Retain its identity for this transaction only. Repeat the live
+            // enumeration and PCI ancestry check before each subsequent write.
+            initialNeptuneRoot=recordedNeptuneRoot();
+        }
+        absenceObserved=true;
+        absenceResult=inputHostTargetReturnColdAbsence(ids,initialNeptuneRoot);
+        return absenceResult.absent();
     }
     bool exactPinnedTargetSeen(const duty::AcceptedPsPin& pin) const {
         namespace pnp=duty::pnpAbsence;

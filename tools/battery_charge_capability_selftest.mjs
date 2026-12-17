@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadCatalog, validateCatalog, inspectIdentity, assessFirmware, supportsResearchValue } from './battery-charge-audit.mjs';
@@ -88,9 +89,16 @@ test('AOKZOE A1X has Linux-only charge evidence via oxp_fly', () => {
   assert.equal(result.writeEnabled,false);
 });
 test('Steam Deck requires exact firmware AND board; unsupported pairs stay rejected', () => {
-  const item=route('valve-deck-firmware');
-  for (const pair of item.firmwareGate.pairs) assert.equal(assessFirmware(item,pair),'source-predicate-matched');
-  for (const pair of [{boardId:6,firmware:0xB030},{boardId:5,firmware:0x1030},{boardId:5,firmware:0x9999},{boardId:10,firmware:0x1010}])
+  const frozen=route('valve-deck-firmware');
+  assert.equal(assessFirmware(frozen,{boardId:6,firmware:0xB030}),'source-predicate-rejected');
+  const item=JSON.parse(readFileSync(new URL('../native/BatteryHost/battery-routes.json',import.meta.url),'utf8')).find(r=>r.route==='valve-deck-firmware');
+  for (const pair of item.firmwareGate.pairs.filter(p=>p.boardId!==6)) assert.equal(assessFirmware(item,pair),'source-predicate-matched');
+  const lcd={boardId:6,firmware:0xB030,boardProduct:'Jupiter'};
+  assert.equal(assessFirmware(item,lcd),'unknown');
+  for (const bios of ['F7A0119','F7A0120']) assert.equal(assessFirmware(item,{...lcd,bios}),'source-predicate-matched');
+  for (const override of [{bios:'F7A0105'},{boardProduct:'Galileo'},{firmware:0x1050}])
+    assert.equal(assessFirmware(item,{...lcd,bios:'F7A0120',...override}),'source-predicate-rejected');
+  for (const pair of [{boardId:6,firmware:0xB031},{boardId:5,firmware:0x1030},{boardId:5,firmware:0x9999},{boardId:10,firmware:0x1010}])
     assert.equal(assessFirmware(item,pair),'source-predicate-rejected');
   assert.equal(assessFirmware(item,{}),'unknown');
 });

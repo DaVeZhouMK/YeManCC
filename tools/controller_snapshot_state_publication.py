@@ -60,10 +60,14 @@ static std::chrono::system_clock::time_point fixtureWallNow(){return std::chrono
 #define UI_SYSTEM_WALL_NOW fixtureWallNow
 #endif
 '''
-    if canonical.count(anchor)!=1 or canonical.count('std::chrono::system_clock::now()')!=1:
+    # Keep the expiry formatter and both bounds of the exact deadline assertion on one clock.
+    clock='std::chrono::system_clock::now()'
+    if canonical.count(anchor)!=1 or canonical.count(clock)!=3 or any(
+        canonical.count('const auto '+bound+'=std::chrono::duration_cast<std::chrono::milliseconds>('+clock)!=1
+        for bound in ('start','end')):
         raise ValueError('Original clock port drift')
-    observed=canonical.replace(anchor,anchor+wall,1).replace('std::chrono::system_clock::now()','UI_SYSTEM_WALL_NOW()',1)
-    if observed.replace(wall,'',1).replace('UI_SYSTEM_WALL_NOW()','std::chrono::system_clock::now()',1)!=canonical:
+    observed=canonical.replace(anchor,anchor+wall,1).replace(clock,'UI_SYSTEM_WALL_NOW()')
+    if observed.replace(wall,'',1).replace('UI_SYSTEM_WALL_NOW()',clock)!=canonical:
         raise ValueError('Whole original status consumer port inverse failed')
     put('Canonical.observed.cpp',observed)
     view_path=repo/'native/monitor_gamepad_state.h'
@@ -83,7 +87,7 @@ static std::chrono::system_clock::time_point fixtureWallNow(){return std::chrono
     reference=extract(baseline,patterns['read'])
     if not args.baseline:
         for current,original in [
-            ('const auto outputVersion = g_virtualOutputSnapshotVersion.value();', ''),
+            ('const auto outputVersion = g_virtualOutputSnapshotVersion.value();', 'constexpr std::uint64_t outputVersion = 0;'),
             ('if (outputVersion) state["virtualOutput"] = nullptr;', ''),
             ('else state["virtualOutput"] = virtualOutput;', 'state["virtualOutput"] = virtualOutput;'),
             ('if (outputVersion) ipc_emit_versioned_gamepad_state(std::move(state), virtualOutput, outputVersion);', ''),

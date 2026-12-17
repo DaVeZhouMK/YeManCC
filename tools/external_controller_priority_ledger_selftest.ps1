@@ -17,8 +17,17 @@ if (-not $jsonHeader) { throw 'Bundled json.hpp not found' }
 $jsonInclude = Split-Path -Parent $jsonHeader
 $inputs = @($header, $test, $PSCommandPath, $jsonHeader)
 $before = @($inputs | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash })
-if ([string]::IsNullOrEmpty($OutputRoot)) {
-    $OutputRoot = Join-Path ([IO.Path]::GetTempPath()) ('ymcc-externalpad-ledger-build-' + [guid]::NewGuid().ToString('N'))
+if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
+    # Standalone launches own one temporary build. Parent runners supply their own evidence root.
+    . (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+    Invoke-YmccControllerFixture -Kind 'ledger' -ToolsDirectory $PSScriptRoot -Options $PSBoundParameters
+    return
+}
+# The parent runner may use a source mirror and a separate private temp directory.
+foreach ($ownedPath in @($OutputRoot,$env:TEMP,$env:TMP)) {
+    if (!$ownedPath -or ![IO.Path]::GetFullPath($ownedPath).StartsWith('G:\YeManCC-Work\',[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'FIXTURE_STORAGE_OUTPUT_ESCAPE'
+    }
 }
 # Even a caller-supplied output parent gets a new isolated child directory.
 $outputParent = [IO.Path]::GetFullPath($OutputRoot)

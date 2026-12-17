@@ -254,10 +254,10 @@ Assert-Stop 'normal' 2 1 1
 
 # Keep a real reader open during replacement. No delete sharing means
 # replacement must fail even though the handle allows ordinary writes.
-function Assert-AtomicSnapshot {
+function Assert-AtomicSnapshot([string]$snapshotScratch) {
     $writer = $ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-Atomic'}, $false)
     . ([scriptblock]::Create($writer.Extent.Text))
-    $path = Join-Path ([IO.Path]::GetTempPath()) ('ymcc-top-' + [guid]::NewGuid().ToString('N') + '.json')
+    $path = Join-Path $snapshotScratch ('ymcc-top-' + [guid]::NewGuid().ToString('N') + '.json')
     $old = '{"ts":100,"tempC":50}'
     $new = '{"ts":200,"tempC":70}'
     try {
@@ -277,4 +277,8 @@ function Assert-AtomicSnapshot {
         [IO.File]::Delete($path)
     }
 }
-Assert-AtomicSnapshot
+. (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+Invoke-YmccWorkspaceFixture -Prefix 'monitor-top' -ToolsDirectory $PSScriptRoot -Action {
+    param($scratchPath)
+    Assert-AtomicSnapshot $scratchPath
+}

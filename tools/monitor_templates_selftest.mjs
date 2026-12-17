@@ -4,7 +4,16 @@ import fs from 'node:fs';import path from 'node:path';import assert from 'node:a
 const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_TEMPLATES_OUT||'../../../Build/Tasks/YMCC-Monitor-Templates-20261019');fs.mkdirSync(out,{recursive:true});
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const mocks={
- './settingsRepository':`export const loadSettings=async()=>structuredClone(globalThis.__templateSettings);export const readSettingsSection=async()=>structuredClone(globalThis.__templateSettings.rtss);export const saveSettingsSection=async()=>{};export const updateSettings=async fn=>fn(globalThis.__templateSettings);`,
+ './settingsRepository':`export const loadSettings=async()=>structuredClone(globalThis.__templateSettings);export const readSettingsSection=async()=>structuredClone(globalThis.__templateSettings.rtss);export const saveSettingsSection=async()=>{};export const updateSettings=async fn=>fn(globalThis.__templateSettings);
+ export class SettingsPowerSuperseded extends Error {}
+ export class MonitorUnderlayWriteConflict extends Error {}
+ export const loadScopedSettings=loadSettings,cachedBootStartupReceiptOwner=()=>undefined;
+ export const updateMonitorEditorWithReceipt=async(fn,select,verify)=>{
+   const next=await loadSettings();fn(next);const result=select(next);
+   if(!verify(result))throw Error('fixture rejected settings receipt');
+   globalThis.__templateSettings=next;return result;
+ };
+ export const updateSettingsWithReceipt=updateMonitorEditorWithReceipt,updateMonitorUnderlayWithReceipt=updateMonitorEditorWithReceipt;`,
  './deckySidebar':`export const deckySidebar={get:async()=>null};`,
  './steamSettings':`export const steamSettings={get:async()=>({}),applyMonitor:async()=>({})};`,
  './yeman':`export async function readRtssMonitorState(){return {layout:await readOverlayLayout(),visible:false}};export const rtssRunning=async()=>false,toggleRtss=async()=>{},readOverlayLayout=async()=>'',setOverlayLayout=async()=>({}),readRtssZoom=async()=>5;`,
@@ -37,7 +46,7 @@ for(const bank of ['A','B']){
  const reset=m.resetMonitorHudTemplate(original,100);
  check(bank+' reset restores factory appearance, bank-specific default scale, original data preset and clears custom image/placement',()=>{
   const defaults=m.normalizeMonitorOutput({ymccTemplate:bank}).ymcc;
-  assert.equal(reset.ymccTemplate,bank);assert.equal(reset.ymcc.scale,expectedScale);assert.equal(reset.ymcc.dataPreset,bank==='A'?'simple':'minimal');assert.equal(reset.ymcc.layout,'capsule');assert.equal(reset.ymcc.textScale,1.2);assert.equal(reset.ymcc.font,'system');assert.equal(reset.ymcc.fpsFont,'inherit');assert.equal(reset.ymcc.underlayPreset,'ac8-pink');assert.equal(reset.ymcc.underlayImage,'');assert.deepEqual(reset.ymcc.valueScales,{});assert.equal(reset.ymcc.dragX,undefined);assert.equal(reset.ymcc.dragY,undefined);assert.deepEqual(reset.ymcc.fields,defaults.fields);assert.deepEqual(reset.ymcc.dataPresetFields,defaults.dataPresetFields);assert.deepEqual(reset.ymccTemplates[other],untouched);assert.equal(m.hudWirePreferences(reset).ymccTemplateResets,undefined);assert.equal(m.normalizeMonitorOutput(reset,false).ymccTemplateResets,undefined);assert.equal(reset.enabled,false);assert.equal(reset.popupEnabled,false);assert.equal(reset.rtssScale,140);assert.equal(reset.ymcc.dragLocked,true);assert.equal(original.ymcc.scale,.5);
+  assert.equal(reset.ymccTemplate,bank);assert.equal(reset.ymcc.scale,expectedScale);assert.equal(reset.ymcc.dataPreset,bank==='A'?'simple':'minimal');assert.equal(reset.ymcc.layout,bank==='A'?'singleRow':'capsule');assert.equal(reset.ymcc.textScale,1.2);assert.equal(reset.ymcc.font,'system');assert.equal(reset.ymcc.fpsFont,'inherit');assert.equal(reset.ymcc.underlayPreset,'ac8-pink');assert.equal(reset.ymcc.underlayImage,'');assert.deepEqual(reset.ymcc.valueScales,{});assert.equal(reset.ymcc.dragX,undefined);assert.equal(reset.ymcc.dragY,undefined);assert.deepEqual(reset.ymcc.fields,defaults.fields);assert.deepEqual(reset.ymcc.dataPresetFields,defaults.dataPresetFields);assert.deepEqual(reset.ymccTemplates[other],untouched);assert.equal(m.hudWirePreferences(reset).ymccTemplateResets,undefined);assert.equal(m.normalizeMonitorOutput(reset,false).ymccTemplateResets,undefined);assert.equal(reset.enabled,false);assert.equal(reset.popupEnabled,false);assert.equal(reset.rtssScale,140);assert.equal(reset.ymcc.dragLocked,true);assert.equal(original.ymcc.scale,.5);
  });
  globalThis.__templateSettings={rtss:{monitorOutput:original,otherRtss:'kept'},otherModule:{kept:true}};
  await m.saveMonitorOutputPreferences(reset);const savedReset=await m.readMonitorOutputPreferences();
@@ -57,17 +66,36 @@ const staleB=structuredClone(current);const freshA=m.switchMonitorHudTemplate(cu
 check('a queued B edit is saved into B without overwriting the newer A selection or edits',()=>{assert.equal(current.ymccTemplate,'A');assert.equal(current.ymcc.opacity,.33);assert.equal(current.ymccTemplates.B.scale,.8);});
 current.ymcc.dragX=.2;current.ymcc.dragY=.4;current.ymcc.dragRevision=3000;await m.saveMonitorOutputPreferences(current);await m.saveMonitorHudTemplate('B',4000);current=await m.readMonitorOutputPreferences();
 check('switching to a template without a dragged placement restores its own anchor',()=>{assert.equal(current.ymcc.dragX,undefined);assert.equal(current.ymcc.dragY,undefined);});
-await m.saveMonitorHudPlacement({dragLocked:true,dragRevision:5000,dragX:.1,dragY:.2});const stale=structuredClone(current);stale.ymcc.opacity=.5;await m.saveMonitorOutputPreferences(stale);current=await m.readMonitorOutputPreferences();
-check('queued appearance saves cannot undo a native long-press lock or move',()=>{assert.equal(current.ymcc.dragLocked,true);assert.equal(current.ymcc.dragRevision,5000);assert.equal(current.ymcc.dragX,.1);assert.equal(current.ymcc.opacity,.5);assert.equal(globalThis.__templateSettings.rtss.otherRtss,'kept');assert.equal(globalThis.__templateSettings.otherModule.kept,true);});
+const stale=structuredClone(current);
+Object.assign(current.ymcc,{dragLocked:true,dragRevision:5000,dragX:.1,dragY:.2});
+await m.saveMonitorOutputPreferences(current);
+stale.ymcc.opacity=.5;await m.saveMonitorOutputPreferences(stale);current=await m.readMonitorOutputPreferences();
+check('queued appearance saves cannot undo a newer lock or move',()=>{assert.equal(current.ymcc.dragLocked,true);assert.equal(current.ymcc.dragRevision,5000);assert.equal(current.ymcc.dragX,.1);assert.equal(current.ymcc.opacity,.5);assert.equal(globalThis.__templateSettings.rtss.otherRtss,'kept');assert.equal(globalThis.__templateSettings.otherModule.kept,true);});
+for(const bank of ['A','B']){
+ const other=bank==='A'?'B':'A';
+ const queued=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccTemplate:bank,ymcc:{dragLocked:false,dragRevision:20,dragX:.2,dragY:.3}});
+ globalThis.__templateSettings={rtss:{monitorOutput:structuredClone(queued)}};
+ await m.saveMonitorHudPlacement({dragLocked:false,dragRevision:21,dragX:1,dragY:1},queued.ymcc,()=>true);
+ await m.saveMonitorHudTemplate(other,22);
+ queued.ymcc.opacity=.42;
+ await m.saveMonitorOutputPreferences(queued);
+ await m.saveMonitorHudTemplate(bank,23);
+ const restored=await m.readMonitorOutputPreferences();
+ check(bank+' delayed style edit preserves the last drag while inactive',()=>{
+   assert.equal(restored.ymcc.opacity,.42);
+   assert.equal(restored.ymcc.dragX,1);
+   assert.equal(restored.ymcc.dragY,1);
+ });
+}
 const now=Date.now(),notice={schemaVersion:1,id:'monitor-notice-1',origin:'monitor',actionId:'monitor.dragLock',state:'applied',title:'监控拖动已锁定',message:'请在 YMCC 监控中解锁',occurredAtUnixMs:now,expiresAtUnixMs:now+4000,powerGeneration:0,presentation:{fullscreen:true,leftMonitor:true}};
 check('monitor lock/template notices enter the real notification contract with bounded action ids',()=>{assert(m.normalizeShortcutActionFeedback(notice,now));assert(m.normalizeShortcutActionFeedback({...notice,actionId:'monitor.template'},now));assert.equal(m.normalizeShortcutActionFeedback({...notice,actionId:'os.shutdown'},now),null);});
 let listener;const frames=[],changes=[],nonce='monitor-template-owner-01';let users=0,clock=10000;
-const owner=m.createDesktopHudOwner({scope:'global',target:()=>null,nonce:()=>nonce,now:()=>clock,sample:()=>m.hudFromUniformSnapshot(null,clock),acquire:()=>{users++;return()=>users--;},externalClock:true,setTimer:()=>1,clearTimer:()=>{},observe:fn=>{listener=fn;return()=>{};},templateChanged:(template,revision)=>changes.push({template,revision}),invoke:async(cmd,args)=>{if(cmd==='desktopHud.status')return {available:true,id:0};if(cmd==='desktopHud.create'){queueMicrotask(()=>listener('desktopHud.ready',{id:1,nonce}));return {id:1,nonce};}if(cmd==='desktopHud.frame'){frames.push(args.frame);queueMicrotask(()=>listener('desktopHud.painted',{id:1,nonce,seq:args.frame.seq}));return true;}if(cmd==='desktopHud.close')return true;throw Error(cmd);}});
+const owner=m.createDesktopHudOwner({scope:'global',target:()=>null,nonce:()=>nonce,now:()=>clock,sample:()=>m.hudFromUniformSnapshot(null,clock),acquire:()=>{users++;return()=>users--;},externalClock:true,setTimer:()=>1,clearTimer:()=>{},observe:fn=>{listener=fn;return()=>{};},templateChanged:async(template,revision)=>{changes.push({template,revision});return m.switchMonitorHudTemplate(m.normalizeMonitorOutput({ymccTemplate:'A'}),template,revision)},invoke:async(cmd,args)=>{if(cmd==='desktopHud.status')return {available:true,id:0};if(cmd==='desktopHud.create'){queueMicrotask(()=>listener('desktopHud.ready',{id:1,nonce}));return {id:1,nonce};}if(cmd==='desktopHud.frame'){frames.push(args.frame);queueMicrotask(()=>listener('desktopHud.painted',{id:1,nonce,seq:args.frame.seq}));return true;}if(cmd==='desktopHud.close')return true;throw Error(cmd);}});
 assert(await owner.available());assert((await owner.setVisible(true,m.normalizeMonitorOutput({ymccTemplate:'A'}))).confirmed);
-const event={id:1,nonce,seq:frames.at(-1).seq,template:'B',revision:12000};
+const event={id:1,nonce,sourceTemplate:'A',sourceRevision:0,seq:frames.at(-1).seq,template:'B',revision:12000};
 for(const invalid of [{...event,nonce:'wrong-token'},{...event,id:9},{...event,seq:event.seq+1},{...event,template:'C'},{...event,revision:-1}])listener('desktopHud.template',invalid);
 check('wrong owner, future frame, invalid template and invalid revision cannot switch the HUD',()=>assert.equal(changes.length,0));
-listener('desktopHud.template',event);for(let i=0;i<20;i++)await Promise.resolve();
+listener('desktopHud.template',event);await new Promise(resolve=>setImmediate(resolve));clock+=1000;owner.advance();for(let i=0;i<20;i++)await Promise.resolve();
 check('authenticated native double tap changes the next actual HUD frame to B and requests durable save',()=>{assert.deepEqual(changes,[{template:'B',revision:12000}]);assert.equal(frames.at(-1).preferences.ymccTemplate,'B');assert.equal(frames.at(-1).preferences.ymcc.dataPreset,'minimal');assert.equal(frames.at(-1).preferences.ymccTemplates,undefined);assert.equal(users,1);});
 listener('desktopHud.template',event);owner.updateAppearance(m.normalizeMonitorOutput({ymccTemplate:'A'}));clock+=1000;owner.advance();for(let i=0;i<20;i++)await Promise.resolve();
 check('duplicate native event and old page snapshot cannot undo B',()=>{assert.equal(changes.length,1);assert.equal(frames.at(-1).preferences.ymccTemplate,'B');});

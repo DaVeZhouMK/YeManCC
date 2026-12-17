@@ -43,6 +43,7 @@ import {
 // 2026-10-05：快捷开关与规则编辑共用同一张卡，页面负责原有编辑器生命周期。
 const emit = defineEmits<{ (e: 'open-editor', event: MouseEvent): void }>();
 const props = withDefaults(defineProps<{ steamDeckActive?: boolean; persona?: string; previewTarget?: HTMLElement | null; previewActive?: boolean; mouseSettingsOnly?: boolean; disabled?: boolean }>(), { steamDeckActive: false, persona: 'xbox', previewActive: true });
+const steamMouseActive = computed(() => props.steamDeckActive || (props.persona === 'disabled' && mouseModeState.value?.provider === 'steam'));
 const PAGE_SIZE = 8;
 const SYNC_EVENT = 'ipc:controller-shortcuts.updated';
 // 与虚拟手柄卡共用同一份输入配置快照（input 段）。
@@ -401,12 +402,12 @@ onBeforeUnmount(() => {
         <div class="mouse-backend-buttons">
           <button type="button" :class="{ active: desktopReady && backendReady && selectedMouseBackend === 'ymcc' }" :aria-pressed="desktopReady && backendReady && selectedMouseBackend === 'ymcc'" :disabled="!desktopReady || !backendReady || disabled || mouseBackendBusy || settingsBusy || mouseModeState?.ymccAvailable === false" data-key-feedback-own-cue @click="onMouseBackend('ymcc',$event)">YMCC 鼠标</button>
           <button type="button" :class="{ active: desktopReady && backendReady && selectedMouseBackend === 'joyxoff' }" :aria-pressed="desktopReady && backendReady && selectedMouseBackend === 'joyxoff'" :disabled="!desktopReady || !backendReady || disabled || mouseBackendBusy || settingsBusy" data-key-feedback-own-cue @click="onMouseBackend('joyxoff',$event)">JoyXoff</button>
-          <button type="button" class="steamdeck-backend" :class="{active:steamDeckActive}" disabled :aria-pressed="steamDeckActive" :title="steamDeckActive ? '由 Steam 管理' : '仅 SD 虚拟手柄可用'">SteamDeck</button>
+          <button type="button" class="steamdeck-backend" :class="{active:steamMouseActive}" disabled :aria-pressed="steamMouseActive" :title="steamMouseActive ? '由 Steam 管理' : '适用于 SD 真机原生模式或 SD 虚拟手柄'">SteamDeck</button>
         </div>
         <Transition name="mouse-pop" @before-leave="retireMouseBackendNotice"><div v-if="mouseBackendNotice" ref="mouseBackendNoticeElement" class="mouse-backend-popover" role="alert"><InlineIcon name="warning" size="15px" /><span>{{ mouseBackendNotice }}</span><button type="button" aria-label="关闭提示" data-key-feedback-own-cue @click="closeMouseBackendNotice">×</button></div></Transition>
       </div></div>
-      <small v-if="!steamDeckActive" class="sd-backend-hint">SteamDeck：仅 SD 虚拟手柄可用</small>
-      <SteamDeckMouseSensitivity v-if="steamDeckActive" class="mouse-mode-sensitivity" :disabled="busy || mouseBackendBusy || settingsBusy" />
+      <small v-if="!steamMouseActive" class="sd-backend-hint">SteamDeck：适用于 SD 真机原生模式或 SD 虚拟手柄</small>
+      <SteamDeckMouseSensitivity v-if="steamMouseActive" class="mouse-mode-sensitivity" :disabled="busy || mouseBackendBusy || settingsBusy" />
       <DesktopMouseProfile v-else-if="desktopReady && backendReady && selectedMouseBackend === 'ymcc' && mouseModeState?.ymccAvailable !== false && mouseModeState?.mode && mouseModeState.mode !== 'off'" :key="persona" :disabled="disabled || mouseBackendBusy || settingsBusy || mouseModeState?.controlAllowed !== true" />
     </div>
     </template></MouseModeSettings>

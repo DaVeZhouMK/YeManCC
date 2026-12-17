@@ -5,6 +5,8 @@ interface Opt {
   value: string | number;
   label: string;
   detail?: string;
+  /** Language names are autonyms. Keep their script across UI language changes. */
+  lang?: string;
 }
 const props = withDefaults(
   defineProps<{
@@ -47,7 +49,8 @@ const accentVar = props.color === 'dc' ? 'var(--dc-accent)' : 'var(--accent)';
       data-key-feedback-own-cue
       @click="pick(o.value, $event)"
     >
-      <span class="seg-main">{{ o.label }}</span>
+      <span v-if="o.lang" class="seg-main" :lang="o.lang" translate="no" v-text="o.label"></span>
+      <span v-else class="seg-main">{{ o.label }}</span>
       <span v-if="o.detail" class="seg-detail">{{ o.detail }}</span>
     </button>
   </div>

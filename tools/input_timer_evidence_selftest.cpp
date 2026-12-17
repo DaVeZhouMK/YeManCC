@@ -50,7 +50,7 @@ void verifySnapshot(const Snapshot& s) {
     CHECK(v.exited == v.matchedLeaves+v.unmatchedLeaves, "leave-match-conservation");
     CHECK(v.entered == v.matchedLeaves+v.inFlight, "unresolved-conservation");
     CHECK(v.inFlight == v.activeCount+v.activeCapacityDrop, "active-capacity-conservation");
-    CHECK(v.exited == v.busCalled+v.busySkip+v.stopReturn+v.exceptionOrUnknown, "outcome-conservation");
+    CHECK(v.exited == v.busCalled+v.busySkip+v.stopReturn+v.coalesced+v.exceptionOrUnknown, "outcome-conservation");
     CHECK(v.maxInFlight >= v.inFlight, "max-unresolved-bound");
     CHECK(v.ownerCount<=ownerCapacity && v.groupCount<=groupCapacity && v.activeCount<=activeCapacity, "fixed-table-bounds");
     CHECK(s.firstCount<=firstCapacity && s.recentCount<=recentCapacity, "fixed-trace-bounds");
@@ -95,7 +95,7 @@ void identitiesAndOutcomes() {
     r.createResult(101,11,event,0xFFFFFFFFu,71);
     const auto t=r.enter(true,0xFFFFFFFFu,event,12,0xFEDCBA98u,power,true);
     r.leave(t,18,1,9876543210ull);
-    for (unsigned outcome=2; outcome<=4; ++outcome) r.leave(r.enter(true,22,event+1,20+outcome,23,2,false),30+outcome,outcome);
+    for (unsigned outcome=2; outcome<=5; ++outcome) r.leave(r.enter(true,22,event+1,20+outcome,23,2,false),30+outcome,outcome);
     r.leave(r.enter(true,22,event+1,40,23,2,false),41,99);
     const auto s=r.snapshot();
     verifySnapshot(s);
@@ -106,13 +106,14 @@ void identitiesAndOutcomes() {
         exit.powerGeneration==power && exit.entryOrdinal==t.ordinal && exit.stopObserved, "exact-exit-identity");
     CHECK(exit.ordinal>entry.ordinal && exit.durationKnown && exit.durationMs==6, "exact-entry-exit-order-duration");
     CHECK(exit.busOrdinal==9876543210ull && !s.summary.busCountProven, "bus-call-does-not-prove-count");
-    CHECK(s.summary.busCalled==1 && s.summary.busySkip==1 && s.summary.stopReturn==1 && s.summary.exceptionOrUnknown==2,
+    CHECK(s.summary.busCalled==1 && s.summary.busySkip==1 && s.summary.stopReturn==1 && s.summary.coalesced==1 && s.summary.exceptionOrUnknown==2,
         "all-outcome-buckets");
     CHECK(s.summary.inFlight==0 && s.summary.inFlightKnown && !s.summary.callbacksDrainedProven, "zero-accounting-not-drain-proof");
     CHECK(entry.ownerCandidate==101 && entry.ownerCandidateCount==1 && !entry.ownerBindingKnown, "single-receipt-is-only-candidate");
     const auto j=snapshotJson(s);
     CHECK(j["trace"]["first"][0]["eventHandle"].get<U64>()==event &&
         j["trace"]["first"][0]["powerGeneration"].get<U64>()==power, "json-exact-u64-identities");
+    CHECK(j["counts"]["coalesced"]==1 && j["groups"][1]["coalesced"]==1, "json-coalesced-counts");
     CHECK(j["counts"]["busCalled"]==1 && !j["busCountProven"].get<bool>() &&
         !j["steamConsumptionProven"].get<bool>() && !j["callbacksDrainedProven"].get<bool>(), "json-observation-scope");
     CHECK(j["owners"][0]["createErrorOrResult"]==71 && j["owners"][0]["intervalMs"]==2, "json-owner-receipt-fields");
@@ -313,7 +314,7 @@ void multiThread() {
             const auto& v=s.summary;
             bool good=v.ordinal==v.entered+v.exited && v.entered==v.inFlight+v.matchedLeaves &&
                 v.exited==v.matchedLeaves+v.unmatchedLeaves &&
-                v.exited==v.busCalled+v.busySkip+v.stopReturn+v.exceptionOrUnknown &&
+                v.exited==v.busCalled+v.busySkip+v.stopReturn+v.coalesced+v.exceptionOrUnknown &&
                 s.recentCount<=recentCapacity && v.inFlight==v.activeCount+v.activeCapacityDrop;
             for (unsigned k=1; k<s.recentCount; ++k) good=good && recent(s,k-1).ordinal<recent(s,k).ordinal;
             const auto small=r.summary();

@@ -145,18 +145,32 @@ inline bool importSpan(const GraphResolution& result,std::uint64_t rva,std::uint
     }
     return bytes!=0;
 }
-inline bool referenceValue(const GraphSpec& spec,std::uint64_t rva,const void* expected,std::size_t bytes,bool required=false){
+using RangeRuns=std::span<const std::span<const GraphRange>>;
+inline bool referenceValue(const GraphSpec& spec,std::uint64_t rva,const void* expected,std::size_t bytes,bool required=false,RangeRuns runs={}){
     bool any=false;
     std::size_t covered=0;
     const auto* wanted=static_cast<const unsigned char*>(expected);
-    for(const auto& range:spec.ranges){
-        if(!overlaps(rva,bytes,range.refRva,range.size))continue;
+    const auto check=[&](const GraphRange& range){
         any=true;
         const auto offset=range.refRva>rva?static_cast<std::size_t>(range.refRva-rva):0;
         const auto start=rva>range.refRva?static_cast<std::size_t>(rva-range.refRva):0;
         const auto length=(std::min)(bytes-offset,range.size-start);
         if(!range.bytes||std::memcmp(range.bytes+start,wanted+offset,length)!=0)return false;
         if(offset<=covered)covered=(std::max)(covered,offset+length);
+        return true;
+    };
+    if(runs.empty()){
+        for(const auto& range:spec.ranges)
+            if(overlaps(rva,bytes,range.refRva,range.size)&&!check(range))return false;
+    }else if(bytes){
+        // In a disjoint run, only the first range ending after rva and
+        // its successors inside the requested span can intersect it.
+        for(auto run:runs){
+            auto it=std::lower_bound(run.begin(),run.end(),rva,
+                [](const GraphRange& range,std::uint64_t key){return range.refRva+range.size<=key;});
+            for(;it!=run.end()&&overlaps(rva,bytes,it->refRva,it->size);++it)
+                if(!check(*it))return false;
+        }
     }
     if(!any)return !required;
     // All overlaps were checked, even after full coverage. Revisit only when
@@ -175,16 +189,16 @@ inline bool referenceValue(const GraphSpec& spec,std::uint64_t rva,const void* e
     }
     return true;
 }
-inline bool referenceImport(const GraphSpec& spec,const GraphImport& item){
+inline bool referenceImport(const GraphSpec& spec,const GraphImport& item,RangeRuns runs={}){
     const std::array<std::uint32_t,3> fields{{static_cast<std::uint32_t>(item.lookupTableRva),
         static_cast<std::uint32_t>(item.libraryNameRva),static_cast<std::uint32_t>(item.firstThunkRva)}};
     const std::array<std::uint64_t,3> at{{item.descriptorRva,item.descriptorRva+12,item.descriptorRva+16}};
-    if(!importShape(item)||!referenceValue(spec,item.slotRva,&item.nameRva,8,true)||
-        !referenceValue(spec,item.lookupRva,&item.nameRva,8))return false;
-    for(std::size_t i=0;i<fields.size();++i)if(!referenceValue(spec,at[i],&fields[i],4))return false;
+    if(!importShape(item)||!referenceValue(spec,item.slotRva,&item.nameRva,8,true,runs)||
+        !referenceValue(spec,item.lookupRva,&item.nameRva,8,false,runs))return false;
+    for(std::size_t i=0;i<fields.size();++i)if(!referenceValue(spec,at[i],&fields[i],4,false,runs))return false;
     const std::string symbol(item.symbol),library(item.library);
-    return referenceValue(spec,item.nameRva+2,symbol.c_str(),symbol.size()+1)&&
-        referenceValue(spec,item.libraryNameRva,library.c_str(),library.size()+1);
+    return referenceValue(spec,item.nameRva+2,symbol.c_str(),symbol.size()+1,false,runs)&&
+        referenceValue(spec,item.libraryNameRva,library.c_str(),library.size()+1,false,runs);
 }
 // A hint has no symbol identity. Only an already modeled complete hint/name
 // block may expose its two advisory bytes; unmodeled hints remain unmapped.
@@ -388,6 +402,38 @@ struct Resolver {
         result.actualSections.assign(image.sections.begin(),image.sections.end());bindings.resize(specification.ranges.size());
         importBindings.resize(specification.imports.size());
     }
+    std::vector<ImportPart> importCoverage;
+    void prepareImportCoverage(){
+        // Called only after importShape validated every entry. The descriptor,
+        // hint/name and two table prefixes include all their component fields.
+        const auto imports=result.specification.imports;
+        importCoverage.clear();
+        importCoverage.reserve(imports.size()*5);
+        for(const auto& item:imports){
+            const auto base=item.lookupTableRva?item.lookupTableRva:item.firstThunkRva;
+            importCoverage.push_back({item.descriptorRva,20});
+            importCoverage.push_back({item.nameRva,item.symbol.size()+3});
+            importCoverage.push_back({item.libraryNameRva,item.library.size()+1});
+            importCoverage.push_back({item.firstThunkRva,static_cast<std::size_t>(item.slotRva-item.firstThunkRva+8)});
+            importCoverage.push_back({base,static_cast<std::size_t>(item.lookupRva-base+8)});
+        }
+        std::sort(importCoverage.begin(),importCoverage.end(),
+            [](const ImportPart& a,const ImportPart& b){return a.rva<b.rva;});
+        std::size_t count=0;
+        for(const auto part:importCoverage){
+            if(count&&part.rva<=importCoverage[count-1].rva+importCoverage[count-1].size){
+                auto& prev=importCoverage[count-1];
+                prev.size=(std::max)(prev.size,static_cast<std::size_t>(part.rva-prev.rva+part.size));
+            }else importCoverage[count++]=part;
+        }
+        importCoverage.resize(count);
+    }
+    bool protectedRange(std::uint64_t rva,std::size_t bytes)const{
+        if(importCoverage.empty())return importProtected(result.specification,rva,bytes);
+        const auto it=std::lower_bound(importCoverage.begin(),importCoverage.end(),rva,
+            [](const ImportPart& part,std::uint64_t key){return part.rva+part.size<=key;});
+        return it!=importCoverage.end()&&overlaps(rva,bytes,it->rva,it->size);
+    }
     bool importStorage(std::uint64_t reference,std::uint64_t actual,std::size_t size){
         const auto* old=containingSection(result.specification.sections,reference,size);
         const auto* next=containingSection(result.actualSections,actual,size);
@@ -396,14 +442,15 @@ struct Resolver {
     }
     bool registerImportSpan(std::uint64_t reference,std::uint64_t actual,std::size_t size){
         if(!importStorage(reference,actual,size))return false;
+        // Every later range and point must agree with all earlier ranges.
+        // An exact repeat already passed the overlap checks on insertion.
+        for(const auto& range:result.importRanges)if(range.reference==reference&&range.actual==actual&&range.size==size)return true;
         for(const auto& range:result.ranges){
             const auto low=(std::max)(reference,range.reference);
             if(overlaps(reference,size,range.reference,range.size)&&actual+(low-reference)!=range.actual+(low-range.reference))return false;
         }
         for(const auto& point:result.points)if(point.reference>=reference&&point.reference-reference<size&&
             point.actual!=actual+(point.reference-reference))return false;
-        // Shared descriptor/name blocks are recorded once when their mapping agrees.
-        for(const auto& range:result.importRanges)if(range.reference==reference&&range.actual==actual&&range.size==size)return true;
         result.importRanges.push_back({reference,actual,size,RangeKind::Data});
         result.ranges.push_back({reference,actual,size,RangeKind::Data});changed=true;return true;
     }
@@ -415,7 +462,7 @@ struct Resolver {
     bool proveImport(std::size_t index,std::uint64_t entry,std::uint64_t actual){
         if(image.loadedImage||index>=result.specification.imports.size()||!image.read)return false;
         const auto& item=result.specification.imports[index];
-        if(!referenceImport(result.specification,item)||(entry!=item.slotRva&&entry!=item.lookupRva)||!importPartsCompatible(item,item))return false;
+        if(!referenceImport(result.specification,item,rangeRuns())||(entry!=item.slotRva&&entry!=item.lookupRva)||!importPartsCompatible(item,item))return false;
         // Index parsed row addresses for this resolution only; every proof still reads the file bytes.
         if(!importAddresses)importAddresses.emplace(image.imports);
         const bool slot=entry==item.slotRva;
@@ -457,7 +504,7 @@ struct Resolver {
     }
     bool bind(std::size_t index,std::uint64_t actual){
         const auto& range=result.specification.ranges[index];
-        if(importProtected(result.specification,range.refRva,range.size)&&!importSpan(result,range.refRva,actual,range.size))return false;
+        if(protectedRange(range.refRva,range.size)&&!importSpan(result,range.refRva,actual,range.size))return false;
         if(range.kind==RangeKind::Literal){
             const auto* section=containingSection(result.specification.sections,range.refRva,range.size);
             if(!range.bytes||!range.size||range.bytes[range.size-1]!=0||!section||
@@ -484,30 +531,60 @@ struct Resolver {
             return range.actual+(reference-range.reference)==actual;
         result.points.push_back({reference,actual});changed=true;return true;
     }
-    bool target(std::uint64_t reference,std::uint64_t actual,bool importEntry=false){
-        for(std::size_t i=0;i<result.specification.imports.size();++i){const auto& item=result.specification.imports[i];
-            if(importEntry&&(reference==item.slotRva||reference==item.lookupRva)&&!proveImport(i,reference,actual))return false;
+    // Each run is disjoint and increasing. Split at every overlap to retain
+    // all matches in specification order, including repeated input graphs.
+    std::array<std::span<const GraphRange>,8> targetRuns{};
+    std::size_t targetRunCount=0;
+    RangeRuns rangeRuns()const{return {targetRuns.data(),targetRunCount};}
+    void prepareTargetRuns(){
+        const auto ranges=result.specification.ranges;
+        targetRunCount=0;
+        if(ranges.empty())return;
+        std::size_t begin=0;
+        for(std::size_t i=1;i<ranges.size();++i){
+            if(ranges[i].refRva>=ranges[i-1].refRva+ranges[i-1].size)continue;
+            targetRuns[targetRunCount++]=ranges.subspan(begin,i-begin);
+            if(targetRunCount==targetRuns.size()){targetRunCount=0;return;}
+            begin=i;
         }
-        if(importProtected(result.specification,reference,1)){
+        targetRuns[targetRunCount++]=ranges.subspan(begin);
+    }
+    bool bindContaining(std::uint64_t reference,std::uint64_t actual,bool checkSource,bool& contained){
+        const auto ranges=result.specification.ranges;
+        const auto visit=[&](const GraphRange& range){
+            if(reference<range.refRva||reference-range.refRva>=range.size)return true;
+            contained=true;
+            const auto offset=reference-range.refRva;
+            if(checkSource&&range.kind==RangeKind::SourceFile&&offset!=0)return false;
+            return actual>=offset&&bind(static_cast<std::size_t>(&range-ranges.data()),actual-offset);
+        };
+        if(!targetRunCount){
+            for(const auto& range:ranges)if(!visit(range))return false;
+            return true;
+        }
+        for(std::size_t i=0;i<targetRunCount;++i){
+            const auto run=targetRuns[i];
+            auto next=std::upper_bound(run.begin(),run.end(),reference,
+                [](std::uint64_t key,const GraphRange& range){return key<range.refRva;});
+            if(next!=run.begin()&&!visit(*--next))return false;
+        }
+        return true;
+    }
+    bool target(std::uint64_t reference,std::uint64_t actual,bool importEntry=false){
+        if(protectedRange(reference,1)){
+            if(importEntry)for(std::size_t i=0;i<result.specification.imports.size();++i){const auto& item=result.specification.imports[i];
+                if((reference==item.slotRva||reference==item.lookupRva)&&!proveImport(i,reference,actual))return false;
+            }
             const auto expected=importAddress(result,reference);
             // A descriptor/name reference may be encountered before its caller.
             // Defer it; it creates no mapping and final propagation rechecks it.
             if(!expected)return !std::all_of(importBindings.begin(),importBindings.end(),[](bool bound){return bound;});
             if(*expected!=actual)return false;
-            for(std::size_t i=0;i<result.specification.ranges.size();++i){const auto& range=result.specification.ranges[i];
-                if(reference>=range.refRva&&reference-range.refRva<range.size){const auto offset=reference-range.refRva;
-                    if(actual<offset||!bind(i,actual-offset))return false;}
-            }
-            return true;
+            bool contained=false;
+            return bindContaining(reference,actual,false,contained);
         }
         bool contained=false;
-        for(std::size_t i=0;i<result.specification.ranges.size();++i){const auto& range=result.specification.ranges[i];
-            if(reference>=range.refRva&&reference-range.refRva<range.size){
-                contained=true;const auto offset=reference-range.refRva;
-                if(range.kind==RangeKind::SourceFile&&offset!=0)return false;
-                if(actual<offset||!bind(i,actual-offset))return false;
-            }
-        }
+        if(!bindContaining(reference,actual,true,contained))return false;
         if(contained)return true;
         // A vtable's COL pointer is the eight bytes immediately before its
         // address. A verified constructor reference can locate that complete
@@ -573,7 +650,7 @@ struct Resolver {
             for(const auto& function:image.functions)if(function.begin==*begin){if(found){result.evidence.failedRva=spec.ranges[i].refRva;return false;}found=&function;}
             if(found&&!bind(i,found->tableRva)){result.evidence.failedRva=spec.ranges[i].refRva;return false;}
         }
-        for(std::size_t i=0;i<spec.ranges.size();++i)if(!bindings[i]&&importProtected(spec,spec.ranges[i].refRva,spec.ranges[i].size)){
+        for(std::size_t i=0;i<spec.ranges.size();++i)if(!bindings[i]&&protectedRange(spec.ranges[i].refRva,spec.ranges[i].size)){
             const auto at=importAddress(result,spec.ranges[i].refRva);
             if(at&&importSpan(result,spec.ranges[i].refRva,*at,spec.ranges[i].size)&&!bind(i,*at))return false;
         }
@@ -625,8 +702,9 @@ struct Resolver {
         }
         if(!validFixups(spec.fixups)){result.evidence.reason="graph-field-contract-conflict";return std::move(result);}
         prepareFixupRuns();
+        prepareTargetRuns();
         for(std::size_t i=0;i<spec.imports.size();++i){const auto& item=spec.imports[i];
-            if(image.loadedImage||!referenceImport(spec,item)||!importPartsCompatible(item,item)){result.evidence.reason="graph-import-contract-invalid";return std::move(result);}
+            if(image.loadedImage||!referenceImport(spec,item,rangeRuns())||!importPartsCompatible(item,item)){result.evidence.reason="graph-import-contract-invalid";return std::move(result);}
             for(std::size_t j=0;j<i;++j){const auto& old=spec.imports[j];
                 if(!importPartsCompatible(old,item)||(old.slotRva==item.slotRva&&!sameImport(old,item))||
                     (old.nameRva==item.nameRva&&old.symbol!=item.symbol)||
@@ -636,6 +714,7 @@ struct Resolver {
                     result.evidence.reason="graph-import-contract-conflict";return std::move(result);}
             }
         }
+        prepareImportCoverage();
         if(!calibrated&&!loadCode()){result.evidence.reason="graph-code-sections-unavailable";return std::move(result);}
         std::vector<std::size_t> order;for(std::size_t i=0;i<spec.ranges.size();++i)if(spec.ranges[i].kind==RangeKind::Code)order.push_back(i);
         std::sort(order.begin(),order.end(),[&](auto a,auto b){return spec.ranges[a].size>spec.ranges[b].size;});
@@ -647,7 +726,7 @@ struct Resolver {
             if(changed)continue;
             bool fallback=false;
             for(std::size_t i=0;i<spec.ranges.size();++i)if(!bindings[i]&&spec.ranges[i].kind!=RangeKind::Code&&spec.ranges[i].kind!=RangeKind::SourceFile&&
-                !importProtected(spec,spec.ranges[i].refRva,spec.ranges[i].size)){
+                !protectedRange(spec.ranges[i].refRva,spec.ranges[i].size)){
                 const auto actual=sectionTranslate(result,spec.ranges[i].refRva);
                 if(actual&&bind(i,*actual)){fallback=true;break;}
             }

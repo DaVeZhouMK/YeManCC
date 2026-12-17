@@ -1,7 +1,6 @@
 // Actual pure native gestures and production TypeScript contract/model checks.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -10,19 +9,20 @@ import {
   calibrationFixtureChildEnvironment,
   calibrationToolchainPreamble,
   makeFreshCalibrationFixtureOutput,
-  reclaimCalibrationFixtureScratch,
+  withCalibrationRun,
 } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const args = process.argv.slice(2);
-const receiptOnly = args.length === 1 && args[0] === '--receipt-only';
+const receiptOnly = args.length === 0 ? !process.env.YMCC_HUD_DRAG_OUT : args.length === 1 && args[0] === '--receipt-only';
 assert(args.length === 0 || receiptOnly, 'Usage: node tools/monitor_hud_drag_selftest.mjs [--receipt-only]');
 assert(!receiptOnly || !process.env.YMCC_HUD_DRAG_OUT, '--receipt-only does not use YMCC_HUD_DRAG_OUT');
 const root = path.resolve(import.meta.dirname, '..');
 const workspace = path.resolve(root, '../../..');
+await withCalibrationRun(workspace,receiptOnly,async (ownedScratch,retireScratch)=>{
 const out = receiptOnly
-  ? makeFreshCalibrationFixtureOutput(workspace, path.join(workspace, 'Temp', 'lc-' + randomBytes(6).toString('hex')))
-  : path.resolve(root, process.env.YMCC_HUD_DRAG_OUT || '../../../Build/Tasks/YMCC-Monitor-Drag-20261019/unit');
-if (!receiptOnly) fs.mkdirSync(out, { recursive: true });
+  ? ownedScratch
+  : path.resolve(root, process.env.YMCC_HUD_DRAG_OUT);
+if (!receiptOnly) makeFreshCalibrationFixtureOutput(workspace,out);
 
 let result;
 let reclaimed;
@@ -76,8 +76,9 @@ try {
   }
 } finally {
   if (receiptOnly) {
-    reclaimed = reclaimCalibrationFixtureScratch(workspace, out);
+    reclaimed = retireScratch();
     console.error(`YMCC_FIXTURE_CLEANUP_OK: ${reclaimed.files} files, ${reclaimed.bytes} bytes`);
   }
 }
 console.log(JSON.stringify(receiptOnly ? { ...result, receiptOnly, reclaimed } : { ...result, out: out.replaceAll('\\', '/') }));
+});

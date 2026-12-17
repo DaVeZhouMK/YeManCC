@@ -1,6 +1,6 @@
 // Windows x64, pure CPU/header validation. No GamepadMotion.dll, device, Host,
 // WinRT, power operation, runtime process, or network input is used.
-// node tools/controller_motion_processor_selftest.mjs [--out <fresh ControllerProcessor child>] [--vcvars <batch>]
+// node tools/controller_motion_processor_selftest.mjs [--out <new Sim/Temp or Sim/Runs child>] [--vcvars <batch>]
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,20 +21,8 @@ for (let i = 0; i < args.length; ++i) {
   if (['--out', '--vcvars'].includes(args[i]) && args[i + 1]) options[args[i].slice(2)] = args[++i];
   else throw Error(`Unknown/incomplete option: ${args[i]}`);
 }
-const validation = path.join(workspace, 'Build/Validation/HC-ModelCapabilities-20261017/ControllerProcessor');
-const out = path.resolve(options.out || path.join(validation, new Date().toISOString().replace(/[:.]/g, '-')));
-const inside = (base, target) => {
-  const relative = path.relative(base, target);
-  return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
-};
-if (!inside(validation, out) || path.relative(validation, out) === '') throw Error('Evidence requires a fresh ControllerProcessor child');
-fs.mkdirSync(validation, { recursive: true });
-const realRoot = fs.realpathSync(validation);
-if (!inside(validation, realRoot) || !inside(realRoot, validation)) throw Error('Validation root is redirected');
-let parent = out;
-while (!fs.existsSync(parent)) parent = path.dirname(parent);
-if (!inside(realRoot, fs.realpathSync(parent))) throw Error('Evidence parent is redirected');
-fs.mkdirSync(out, { recursive: true });
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+await withMotionOutput(workspace,options.out,async (out,retained)=>{
 if (fs.existsSync(path.join(out, 'source-bindings.json'))) throw Error('Choose a fresh directory; previous evidence is preserved');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const receipt = { schemaVersion: 1, status: 'running', startedAt: new Date().toISOString(),
@@ -53,7 +41,7 @@ function run(exe, argv, log, cwd = out, env = process.env) {
   return logged(log, spawnSync(exe, argv, { cwd, env, windowsHide: true, encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 }));
 }
 function success(result, label) {
-  if (result.status !== 0) throw Error(`${label}: exit ${result.status}`);
+  if (result.status !== 0) throw Error(`${label}: exit ${result.status} ${((result.stdout||"")+(result.stderr||"")).slice(-1200)}`);
   return result.stdout;
 }
 async function compile(argv, log, cwd, env) {
@@ -93,7 +81,7 @@ try {
   if (!fs.existsSync(vcvars) || /[\r\n"%]/.test(vcvars)) throw Error('Local MSVC environment batch is unavailable or has unsupported path characters');
   const environmentCmd = path.join(out, 'compiler-environment.cmd');
   if (/[&|<>^%\r\n"]/.test(environmentCmd)) throw Error('Unsupported batch output path characters');
-  fs.writeFileSync(environmentCmd, `@echo off\r\ncall "${vcvars}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\nset\r\n`);
+  fs.writeFileSync(environmentCmd, calibrationToolchainPreamble(vcvars)+'set\r\n');
   // Do not persist the full inherited environment, which may contain credentials.
   const environmentResult = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', environmentCmd], { cwd: out, windowsHide: true, encoding: 'utf8', timeout: 30000 });
   if (environmentResult.error) throw environmentResult.error;
@@ -187,8 +175,9 @@ try {
   }
   for (const input of receipt.inputs) if (sha(fs.readFileSync(input.path)) !== input.sha256) throw Error(`Owned input changed during validation: ${input.path}`);
   receipt.status = 'pass'; receipt.finishedAt = new Date().toISOString(); save();
-  console.log(`PASS: ${controls.length} semantic mutants, both configurations. Evidence: ${out}`);
+  console.log(`PASS: ${controls.length} semantic mutants, both configurations. ${retained?'Evidence: '+out:'Temporary run'}`);
 } catch (error) {
   receipt.status = 'fail'; receipt.error = error.message; receipt.finishedAt = new Date().toISOString(); save();
   console.error(error.stack || error.message); process.exitCode = 1;
 }
+});

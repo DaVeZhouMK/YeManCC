@@ -1,6 +1,7 @@
 #pragma once
 // Frame body is already serialized/bounded by the native carrier. Reuse it
 // instead of copying its JSON tree and serializing that body a second time.
+#include "json.hpp"
 #include <string>
 #include <string_view>
 #include <algorithm>
@@ -8,6 +9,18 @@
 #include <optional>
 #include <utility>
 namespace ymcc::hudserialization {
+// Same strict, compact encoding as payload.dump(). Reserve once for a typical
+// desktop frame. Keep storage local because delivery can reenter the carrier.
+inline std::string desktopFrameBody(const nlohmann::json& payload) {
+    using Json = nlohmann::json;
+    std::string body;
+    body.reserve(4096);
+    nlohmann::detail::serializer<Json> serializer(
+        nlohmann::detail::output_adapter<char, Json::string_t>(body), ' ', Json::error_handler_t::strict);
+    serializer.dump(payload, false, false, 0);
+    return body;
+}
+
 inline std::string desktopFrameEvent(std::string_view body) {
     constexpr std::string_view prefix = "{\"data\":";
     constexpr std::string_view suffix = ",\"event\":\"desktopHud.frame\"}";

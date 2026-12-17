@@ -277,7 +277,8 @@ class Overlay {
             (msg==WM_POINTERCAPTURECHANGED&&!mouse_&&pointer_==GET_POINTERID_WPARAM(wp))){cancelContact();return true;}
         if(msg==WM_MOUSELEAVE){
             // Like the monitor: motion can queue an old LEAVE while the panel moves.
-            POINT point{};if(mouse_&&(!GetCursorPos(&point)||!hitsInput(h,point)))cancelContact();
+            TRACKMOUSEEVENT tracking{sizeof(tracking),TME_LEAVE,h,0};
+            POINT point{};if(mouse_&&(!GetCursorPos(&point)||!hitsInput(h,point)||WindowFromPoint(point)!=h||!TrackMouseEvent(&tracking)))cancelContact();
             return true;
         }
         const bool mouseDown=msg==WM_LBUTTONDOWN||msg==WM_LBUTTONDBLCLK;
@@ -332,8 +333,12 @@ class Overlay {
                 if(result.moved&&!moveWindows())closeInput();
             }else{
                 const auto prior=drag_.source().revision;
-                const auto result=drag_.end(id,point.x,point.y,GetTickCount64(),false);
+                const auto result=drag_.release(id,point.x,point.y,GetTickCount64(),false,GetDoubleClickTime(),
+                    area_.left,area_.top,area_.right-area_.left,area_.bottom-area_.top,frame_.width,frame_.height);
                 if(result.commit){
+                    // Apply the final UP delta to both windows before publishing it.
+                    if(!moveWindows()){closeInput();return true;}
+                    if(h!=inputWindow_||!drag_.unsettled())return true;
                     if(dragPermit_.cancelled()){cancelContact();return true;}
                     auto position=drag_.position;
                     const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();

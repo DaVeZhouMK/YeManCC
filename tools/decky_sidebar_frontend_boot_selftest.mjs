@@ -445,6 +445,15 @@ export async function frontendBootTests(root,out,onlyCase=null,excludeCase=null)
    await flush();
    const update=f.host.__YMCC_DECKY_FRONTEND_UPDATE__;
    const earlyPhase=update.phase;
+   // Steam may restore the cached panel after Decky has published the replacement.
+   if(edge==='queued-ready-before-row'){
+    active=original;f.inject();await flush();
+    assert.equal(active,published,'same-grant bootstrap must repair a restored stale YMCC panel');
+    assert.equal(reselected.pop(),'new');
+    active=original;f.loader.plugins=[row()];f.inject();await flush();
+    assert.equal(active,original,'a later unconfirmed row cannot inherit the earlier receipt');
+    f.loader.plugins=[published];active=published;
+   }
    // A same-grant bootstrap while registration is pending cannot reselect a stale row.
    if(!queued)f.inject();
    if(edge==='off-before-row')f.cancel();

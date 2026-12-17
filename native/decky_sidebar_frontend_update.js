@@ -150,13 +150,13 @@
   // Upstream #976 retains an old activePlugin object after setPlugins(). Once
   // this exact YMCC build is ready, follow the new object through the public
   // setter only if the user is already viewing YMCC; never navigate another tab.
-  const refreshActivePanel = () => {
+  const refreshActivePanel = (confirmed = null) => {
     if(!fresh()||host.__YMCC_DECKY_MIRROR__?.revoked===true||host.__YMCC_DECKY_MIRROR__?.runId!==value.runId)return;
     try {
       const loader=host.DeckyPluginLoader,state=loader?.deckyState,active=state?.publicState?.()?.activePlugin;
       if(active?.name!=='ymcc-sidebar'||typeof state.setActivePlugin!=='function'||!Array.isArray(loader.plugins))return;
       const own=loader.plugins.filter(p=>p?.name==='ymcc-sidebar');
-      if(own.length===1&&active!==own[0])state.setActivePlugin('ymcc-sidebar');
+      if(own.length===1&&(!confirmed||own[0]===confirmed)&&active!==own[0])state.setActivePlugin('ymcc-sidebar');
     } catch {} // Optional presentation repair never changes load/retry authority.
   };
 
@@ -164,7 +164,13 @@
   const stamp = value.runId + ':' + expected;
   // Once dispatched, only the owning wait can reconcile this grant's ready
   // event with the official row. Re-injections cannot finish a retired wait.
-  if(previous?.stamp===stamp||(boot?.stamp===stamp&&(boot.phase==='canceled'||(boot.dispatched&&boot.phase!=='current'))))return;
+  // Steam can restore the previous panel after a successful reload. Repair
+  // presentation only while the exact confirmed Loader and row still own it.
+  if(previous?.stamp===stamp){
+    if(previous.phase==='current')previous.refreshConfirmedPanel?.();
+    return;
+  }
+  if(boot?.stamp===stamp&&(boot.phase==='canceled'||(boot.dispatched&&boot.phase!=='current')))return;
   if (fresh()) { refreshActivePanel();previous?.cancel?.(); return; }
   if (boot?.stamp === stamp && boot.dispatched) return;
   const loader = host.DeckyPluginLoader;
@@ -187,6 +193,10 @@
   };
   const reconcile = () => {
     if(!replacementReady())return false;
+    const confirmed=loader.plugins.find(row=>row.name===plugin.name);
+    state.refreshConfirmedPanel=()=>{
+      if(current()&&sameLoader())refreshActivePanel(confirmed);
+    };
     refreshActivePanel();state.phase='current';return true;
   };
   const clearWait = () => {

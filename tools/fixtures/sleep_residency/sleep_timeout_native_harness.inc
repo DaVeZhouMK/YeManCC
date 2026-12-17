@@ -343,6 +343,10 @@ static bool s0WakePublicationNative(ULONGLONG callbackGeneration,ULONGLONG event
     return publishWakeFact;
 }
 static LRESULT s0WakeMessageNative(WPARAM w,LPARAM l){
+    // This S0 replay has no admitted 107 or hardware grant. The Fan S4
+    // replay drives the positive post-hibernate projection separately.
+    const ULONGLONG g_sgAcceptedS4WakeFileTime=0;
+    const auto hardwareWriteAllowed=[](){return false;};
 #include "production_late_wake_message.inc"
 }
 static LRESULT s0WakeMessage(WPARAM,LPARAM reason){

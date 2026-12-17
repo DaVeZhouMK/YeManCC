@@ -1429,9 +1429,15 @@ defineExpose({ flushEdits });
 .monitor-overview-heading .inline-icon{color:var(--accent)}
 .monitor-overview-controls{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:8px 0;container-type:inline-size}
 .monitor-overview-controls :deep(.toggle-row){border:0!important;padding:6px 0!important}
-@container (max-width: 380px){
- .monitor-overview-controls :deep(.toggle-row){flex-direction:column;gap:6px}
- .monitor-overview-controls :deep(.toggle-text){flex:none;text-align:center}
+/* Keep all three gamepad columns. Move labels above switches when a row is tight. */
+.monitor-output-toggles { container-type:inline-size }
+@container (max-width: 500px) {
+ :is(.monitor-overview-controls,.monitor-output-toggles) :deep(.toggle-row) {
+   flex-direction:column; justify-content:center; gap:4px; padding-block:2px!important;
+ }
+ :is(.monitor-overview-controls,.monitor-output-toggles) :deep(.toggle-text) {
+   flex:none; text-align:center;
+ }
 }
 .monitor-hw-settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:end;margin:8px 0 12px}
 .monitor-hw-settings:has(.monitor-hw-saving-status){grid-template-columns:minmax(min(154px,56%),1fr) minmax(0,1fr)}

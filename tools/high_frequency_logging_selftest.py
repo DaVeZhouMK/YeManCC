@@ -50,6 +50,8 @@ PRELUDE = r"""
 #include "oem_key_catalog_log.h"
 #include "screen_touchpad_log_scope.h"
 #include "buffered_domain_log.h"
+#include "tick_log_encoding.h"
+#include "model_adaptation_summary.h"
 #include "log_export_evidence.h"
 #include "sleep_fact_log_record.h"
 #include "input_host_diagnostic_dispatch.h"
@@ -284,11 +286,18 @@ int wmain(int argc, wchar_t** argv) {
     check("single-domain-export-flushes-partial-batch",exported["ok"]==true && readRows(fspath::path(exported["path"].get<std::string>())).size()==1);
     g_exportRoot=(root/L"missing-export-parent"/L"nested").wstring();auto failedExport=domainExport({{"domain","virtual"}});
     check("single-domain-export-copy-failure-not-false-success",failedExport["ok"]==false && failedExport["reason"]=="copy-failed");
+    const auto priorDeletes=g_domainLogStreams[1].evidenceSnapshot().activeDeletes;
     reset(root,L"clear");domainSet({{"domain","virtual"},{"enabled",true}});appendDomainLog("virtual","fixture-sample",{{"beforeClear",true}});auto cleared=domainClear({{"domain","virtual"}});
+    const auto deleted=g_domainLogStreams[1].evidenceSnapshot();
+    check("successful-clear-marks-accepted-boundary",deleted.activeDeletes==priorDeletes+1&&deleted.acceptedAtDelete==deleted.acceptedLines);
+    domainClear({{"domain","virtual"}});
+    check("missing-is-not-a-deletion",g_domainLogStreams[1].evidenceSnapshot().activeDeletes==deleted.activeDeletes);
     check("clear-closes-handle-before-removing-active-file",cleared["ok"]==true && !g_domainLogStreams[1].isOpen() && !fspath::exists(fspath::path(g_fixtureRoot)/L"virtual-gamepad.log"));
     appendDomainLog("virtual","fixture-sample",{{"afterClear",true}});flushDomainLogs();const auto afterClear=readRows(fspath::path(g_fixtureRoot)/L"virtual-gamepad.log");check("clear-does-not-resurrect-old-buffer",afterClear.size()==1 && afterClear[0]["afterClear"]==true);
     flushDomainLogs(true);const auto clearPath=fspath::path(g_fixtureRoot)/L"virtual-gamepad.log";HANDLE clearHeld=CreateFileW(clearPath.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);auto blockedClear=domainClear({{"domain","virtual"}});
     check("blocked-clear-reports-failure-and-retains-data",clearHeld!=INVALID_HANDLE_VALUE && blockedClear["ok"]==false && fspath::exists(clearPath));if(clearHeld!=INVALID_HANDLE_VALUE)CloseHandle(clearHeld);
+    check("blocked-clear-does-not-move-boundary",g_domainLogStreams[1].evidenceSnapshot().activeDeletes==deleted.activeDeletes &&
+          g_domainLogStreams[1].evidenceSnapshot().acceptedAtDelete==deleted.acceptedAtDelete);
     reset(root,L"threshold");kLogMaxBytes=300;domainSet({{"domain","virtual"},{"enabled",true}});for(int i=0;i<5;++i)appendDomainLog("virtual","fixture-sample",{{"index",i},{"padding",std::string(70,'x')}});flushDomainLogs();
     const auto activePath=fspath::path(g_fixtureRoot)/L"virtual-gamepad.log";check("domain-rotation-retains-backup-and-current",fspath::exists(activePath.wstring()+L".1") && !readRows(activePath).empty());
     reset(root,L"writer-batches");ymcc::logging::BufferedDomainLog writer;const auto batchPath=(fspath::path(g_fixtureRoot)/L"direct.log").wstring();unsigned rotations=0;auto rotate=[&](const std::wstring&,unsigned long long){++rotations;};
@@ -372,6 +381,7 @@ def main() -> int:
     # Normal text-file newline normalization, not textual backslash replacement.
     source = source_bytes.decode('utf-8-sig').replace(chr(13)+chr(10),chr(10))
     bound = {rel:(ROOT/rel).read_bytes() for rel in ['native/log_frequency_policy.h','native/buffered_domain_log.h','native/log_jsonl_boundary.h',
+        'native/model_adaptation_summary.h','native/tick_log_encoding.h',
         'native/sleep_fact_log_record.h','native/input_host_diagnostic_dispatch.h','native/diagnostic_log_maintenance.h','native/oem_shortcut_trace.h',
         'native/gamepad_driver_setup.h','native/hidhide_snapshot_target_log.h','native/oem_key_catalog_log.h','native/screen_touchpad_log_scope.h',
         'native/log_export_evidence.h','native/log_snapshot_state.h','native/virtual_controller_ui_output_runtime.h','tools/fixtures/focus_submit_log.cpp.in',

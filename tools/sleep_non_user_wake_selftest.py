@@ -506,6 +506,13 @@ steam_open=power_prefix.index('{',power_prefix.index('const auto prepareSteamSus
 steam_end=braced(steam_open,mask_cpp(power_prefix))
 assert power_prefix[steam_end]==';','complete original Steam capture binding'
 steam_binding=power_prefix[steam_at:steam_end+1]+'\n'
+# The sliced retry harness has no game snapshot or battery history writer.
+# Preserve the consumer boundary and all of the Steam preparation that follows.
+history_open=steam_binding.index('{',steam_binding.index('powerConsumer("sleep-history",'))
+history_end=braced(history_open,mask_cpp(steam_binding))
+assert 'sleepBatteryHistory::bindGame(' in steam_binding[history_open:history_end]
+assert 'sleepRecoveryAutoPrepareSuspend(' in steam_binding[history_end:]
+steam_binding=steam_binding[:history_open]+'{}'+steam_binding[history_end:]
 receipt_preamble+=consumer_binding
 # The selective suspend harness excludes broadcast diagnostics. The complete
 # broadcast harness still binds and executes the original local observer.
@@ -910,7 +917,7 @@ void sleepIntent(){
  g_sgInSuspend=frozen;g_sgGameActuallySuspended=frozen;g_sgPauseWorkCompletedGeneration=generation;
 }
 void dispatch(){assert(timerDue);at((std::max)(nowTick,timerDue));sgDispatchSameModeRetry();}
-void powerButton(){g_sgOriginalPowerButtonWakeFileTime=nowFile;g_sgLastPowerButtonWakeEventFileTime=nowFile;handle507(1,1);}
+void powerButton(){sgRecordOriginalButtonWake(nowFile,currentPowerGeneration());g_sgLastPowerButtonWakeEventFileTime=nowFile;handle507(1,1);}
 int passed=0;
 void pass(const char* label){++passed;std::cout<<"PASS "<<label<<"\n";}
 void advance(ULONGLONG tick){
@@ -1983,14 +1990,25 @@ int main(int argc,char** argv){
  pass("disabled button leaves normal interactive wake unchanged");
  reset(true);sleepIntent();genuineButtonIntent();at(140000);resumeAutomatic();assert(!timerDue&&!requestCount);
  deliverOriginalExit();assert(timerDue&&sgSleepRetryActive()&&frozen);
- g_sgResleepEnabled=false;dispatch();assert(!requestCount&&!timerDue&&resumeCount==1);
- pass("disabling after classified non-user exit cancels scheduled retry without sleeping");
+ g_sgResleepEnabled=false;dispatch();
+ assert(!requestCount&&!timerDue&&!sgSleepRetryActive()&&frozen&&!resumeCount);
+ at(nowTick+1);powerButton();
+ assert(!requestCount&&!timerDue&&!frozen&&resumeCount==1);
+ pass("disabling cancels the scheduled retry and the subsequent original button wake releases the lease once");
  reset();g_sgTask.mode=SgSleepMode::S4;sgArmNonUserWakeGuard("s4");resumeAutomatic();assert(!timerDue&&!requestCount);
  pass("hibernate is excluded");
  reset(true);sleepIntent();genuineButtonIntent();at(140000);resumeAutomatic();deliverOriginalExit();requestAccepted=false;dispatch();dispatch();dispatch();
  assert(requestCount==3&&!timerDue&&!sgSleepRetryActive()&&resumeCount==1&&!g_sgLastPowerButtonSleepIntentFileTime.load());
  sgNoteExternalDeviceNodeChange();assert(!timerDue);pass("three rejected API requests stop and recover, no endless retry");
  reset();sleepIntent();nowFile=epoch;ULONGLONG age=1;assert(!sgExternalDeviceWakeIntentAge(age)&&age==0);
+ reset();sleepIntent();genuineButtonIntent();at(nowTick+130000);
+ const auto timedExit=nowFile;g_sgLastKernel507EventFileTime=timedExit;
+ ULONGLONG checkedExit=0;
+ assert(sgExternalDeviceWakeIntentAgeAt(age,timedExit,nullptr,&checkedExit)&&age==130000&&checkedExit==timedExit);
+ nowFile=timedExit-1;
+ assert(!sgExternalDeviceWakeIntentAgeAt(age,timedExit,nullptr,&checkedExit)&&age==0);
+ g_sgResleepEnabledAfter=timedExit;
+ assert(!sgExternalDeviceWakeIntentAgeAt(age,timedExit,nullptr,&checkedExit)&&!age&&!checkedExit);
  pass("wall-clock rollback cannot bypass the 120-second gate");
  reset();g_guardEnabled=false;resumeAutomatic();handle507(2,5);sgNoteExternalDeviceNodeChange();assert(!timerDue&&!requestCount);
  pass("master sleep optimization disabled has no non-user retry");
@@ -2181,8 +2199,10 @@ int main(int argc,char** argv){
  for(const bool nonUserEnabled:{false,true}){
   reset(true);g_sgResleepEnabled=nonUserEnabled;sleepIntent();
   at(nowTick+130000);sgStartSleepRetry(SgRetryKind::EntryFailure,"accepted-before-late-button-callback");dispatch();
-  const auto acceptedEntry=nowFile+10000;const auto actualButton=nowFile-10000;
-  at(nowTick+2);g_sgLastPowerButtonWakeEventFileTime=actualButton;handle507(1,1);
+  const auto acceptedEntry=nowFile+10000;const auto staleButton=nowFile-10000;
+  at(nowTick+2);g_sgLastPowerButtonWakeEventFileTime=staleButton;handle507Native(1,staleButton);
+  assert(sgSleepRetryActive()&&frozen&&!resumeCount&&requestCount==1);
+  const auto actualButton=nowFile;powerButton();
   const auto afterWakeGeneration=generation;
   handle506(3,acceptedEntry);
   assert(generation==afterWakeGeneration&&!g_sgLastPowerButtonSleepIntentFileTime.load()&&!sgSleepRetryActive()&&!frozen);
@@ -2213,7 +2233,7 @@ int main(int argc,char** argv){
   reset(true);g_sgResleepEnabled=nonUserEnabled;const auto originalEntry=nowFile;
   sgRememberKernelSleepEntry(1,originalEntry);at(nowTick+130000);
   g_sgLastPowerButtonWakeEventFileTime=nowFile;g_sgLastKernel507EventFileTime=nowFile;
-  sgPublishSleepEventTime(g_sgOriginalPowerButtonWakeFileTime,nowFile);
+  sgRecordOriginalButtonWake(nowFile,currentPowerGeneration());
   // An older later-delivered non-user507 cannot erase the original button witness.
   g_sgLastKernel507EventFileTime=originalEntry+10000;
   at(nowTick+2000);sleepIntent();resumeAutomatic();handle507(1,1);
@@ -2260,6 +2280,8 @@ if args.broadcast_consumer_only:
 
 if 'powerConsumer(' in handlers and 'void appendNativeLifecycleLog(' not in preamble:
     preamble+='\nvoid appendNativeLifecycleLog(const char* event,const json& details){facts.emplace_back(event,details);}\n'
+if 'namespace sleepBatteryHistory' not in preamble:
+    preamble+='\nnamespace sleepBatteryHistory { static void outcome(const char*,ULONGLONG) noexcept {} }\n'
 
 # Bind exact actual function/handler text before compiling; no neighboring fan case.
 assert 'WM_FAN_KERNEL_POWER_FACT' not in handlers and 'fanHostQueueSuspend' not in handlers

@@ -129,7 +129,7 @@ const EMPTY_OPTIONAL_TOP_NUMBERS: OptionalTopNumbers = {};
 function optionalTopNumbers(raw: Partial<TopMonData>): OptionalTopNumbers {
   let result: OptionalTopNumbers | undefined;
   const source=raw.gpuMemorySource, d3d=source==='hwinfo-d3d-dedicated'||source==='hwinfo-d3d-shared';
-  const unavailable=source!==undefined&&(raw.gpuSelectionPresent!==true||(source!=='hwinfo'&&!d3d));
+  const unavailable=source!==undefined&&(raw.gpuSelectionPresent!==true||(source!=='hwinfo'&&source!=='hwinfo-d3d-deck'&&source!=='hwinfo-deck-usage'&&!d3d));
   for (const key of optionalTopNumberKeys) {
     // raw is produced by JSON.parse: no inherited optional field can be
     // admitted, and JSON cannot carry an own property whose value is undefined.
@@ -243,7 +243,7 @@ function parseTopPayload(raw: string): TopMonData | null {
       gpuPowerW: selectedGpuPacket ? (r.gpuSelectionPresent !== false && typeof r.gpuPowerW === 'number' && Number.isFinite(r.gpuPowerW) && r.gpuPowerW >= 0 && r.gpuPowerW < 2000 ? r.gpuPowerW : null) : legacyTopNumber(r.gpuPowerW, 0, 2000, true),
       gpuClockMhz: selectedGpuPacket ? (r.gpuSelectionPresent !== false && typeof r.gpuClockMhz === 'number' && Number.isFinite(r.gpuClockMhz) && r.gpuClockMhz >= 0 && r.gpuClockMhz <= 10000 ? r.gpuClockMhz : null) : legacyTopNumber(r.gpuClockMhz, 0, 10000),
       ...optionalTopNumbers(r),
-      ...(r.gpuMemorySource===undefined?{}:{gpuMemorySource:r.gpuSelectionPresent===true&&(r.gpuMemorySource==='hwinfo'||r.gpuMemorySource==='hwinfo-d3d-dedicated'||r.gpuMemorySource==='hwinfo-d3d-shared')?r.gpuMemorySource:'unavailable'}),
+      ...(r.gpuMemorySource===undefined?{}:{gpuMemorySource:r.gpuSelectionPresent===true&&(r.gpuMemorySource==='hwinfo'||r.gpuMemorySource==='hwinfo-d3d-dedicated'||r.gpuMemorySource==='hwinfo-d3d-deck'||r.gpuMemorySource==='hwinfo-deck-usage'||r.gpuMemorySource==='hwinfo-d3d-shared')?r.gpuMemorySource:'unavailable'}),
       ...(selectedGpuPacket ? { gpuUsagePct: r.gpuSelectionPresent !== false && typeof r.gpuUsagePct === 'number' && Number.isFinite(r.gpuUsagePct) && r.gpuUsagePct >= 0 && r.gpuUsagePct <= 100 ? r.gpuUsagePct : null, gpuName: typeof r.gpuName === 'string' ? r.gpuName.slice(0, 128) : null, gpuSelectionPinned: r.gpuSelectionPinned === true, gpuSelectionPresent: r.gpuSelectionPresent === true } : {}),
       thermalThrottleFound: r.thermalThrottleFound === true,
       thermalThrottleMax: Number(r.thermalThrottleMax) || 0,

@@ -37,19 +37,25 @@ assert(preHostOnly||process.env.YMCC_GPD_PREHOST_WRITER_CASE===undefined,
 const preHostToolchain=preHostOnly?resolvePreHostToolchain(repo):null;
 if(preHostToolchain)assert.equal(path.resolve(process.execPath).toLowerCase(),path.resolve(preHostToolchain.node).toLowerCase(),'Explicit pre-Host scope requires its declared Node engine');
 const diskWorkspace=path.resolve(repo,'../../..');
-// Same location contract as the evidence-producing run, with one exclusive
-// slot so an interrupted run cannot leave an unbounded trail of build trees.
-const scratchWorkspace=path.join(diskWorkspace,'Testing/YMCC/Evidence/Build/S30-win5rv');
+import {checkContents,resolveHwinfoOutput,withStandaloneOutputWriter} from './fixtures/hwinfo_fixture_output.mjs';
+import {fixtureScratchParent} from './boot_modes_fixture/harness.mjs';
+const temporary=scratchWin5||outputIndex<0;
+const simTemp=path.join(diskWorkspace,'Testing/YMCC/Evidence/Build/Sim/Temp');
+const parentSlot=process.env.YMCC_SIM_MANAGED_RUN?fixtureScratchParent():simTemp;
+const scratchWorkspace=path.join(parentSlot,scratchWin5?'S30-win5rv':'S30-auto00');
+const output=temporary?path.join(scratchWorkspace,'runner-output'):path.resolve(args[outputIndex+1]);
 if(win5Only)assert.equal(path.relative('G:/YeManCC-Work',diskWorkspace),'','Directed Win5 requires the G: workspace');
-const output=scratchWin5?path.join(scratchWorkspace,'runner-output'):
-    path.resolve(outputIndex>=0?args[outputIndex+1]:path.join(repo,'work/shield-foreground-field'));
-if(win5Only&&!scratchWin5){
+if(!temporary){
     const contains=(parent,target)=>{
         const rel=path.relative(parent,target);
         return !path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep);
     };
-    assert(output!==diskWorkspace&&contains(diskWorkspace,output),'Win5 evidence output must stay under G:/YeManCC-Work');
-    assert(!contains(scratchWorkspace,output)&&!contains(output,scratchWorkspace),'Win5 evidence cannot overlap the reserved scratch slot');
+    if(win5Only)assert(output!==diskWorkspace&&contains(diskWorkspace,output),'Win5 evidence output must stay under G:/YeManCC-Work');
+    for(const slot of ['S30-win5rv','S30-auto00'].map(name=>path.join(parentSlot,name))){
+        assert(!contains(slot,output)&&!contains(output,slot),'Win5 evidence cannot overlap the reserved scratch slot');
+    }
+    assert(!fs.existsSync(output),'Fresh fixture output required');
+    resolveHwinfoOutput(output);
 }
 const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
 // BEGIN_PREHOST_COMPILED_SOURCE_BINDING
@@ -98,10 +104,11 @@ function bindPreHostCompiledSources(repoRoot,snapshotRoot,compilerInputs,snapsho
 // END_PREHOST_COMPILED_SOURCE_BINDING
 
 if(coldOnly){
-    const coldOutput=displayOwnerDirectory(args[outputIndex+1]);
-    const parent=displayOwnerDirectory(path.join(diskWorkspace,'Testing/YMCC/Workspace'));
-    const env=bootFixtureChildEnvironment(path.join(diskWorkspace,'Testing/YMCC/Temp'));
-    env.VSCMD_SKIP_SENDTELEMETRY='1';
+    withStandaloneOutputWriter(limits=>{
+    const coldOutput=resolveHwinfoOutput(output);
+    const parent=coldOutput;
+    let env;
+
     makeFreshCalibrationFixtureOutput(diskWorkspace,coldOutput);
     const outputIdentity=fs.lstatSync(coldOutput,{bigint:true});
     let work,workIdentity,childAttempted=false;
@@ -114,7 +121,8 @@ if(coldOnly){
         return run;
     };
     try{
-        fs.mkdirSync(parent,{recursive:true});
+        env=bootFixtureChildEnvironment(coldOutput);
+        env.VSCMD_SKIP_SENDTELEMETRY='1';
         work=fs.mkdtempSync(path.join(parent,'W5Empty-'));
         workIdentity=fs.lstatSync(work,{bigint:true});
         const cold=runNativeVisibilityCold({repo,workspace:work,output:coldOutput,execute:executeCold,selection:coldSelection});
@@ -136,6 +144,8 @@ if(coldOnly){
         }
         throw error;
     }
+    checkContents(coldOutput,limits);
+    });
     console.log('cold visibility '+coldSelection+': selected software cases only');process.exit(0);
 }
 
@@ -156,23 +166,20 @@ const rawAuditSources=scratchSwitch?['tools/win5_switch_raw_fixture_audit.py','t
 const scratchPython=path.join(diskWorkspace,'Environment/Toolchains/python-embed/3.13.17/python.exe');
 if(scratchSwitch)assert.equal(path.relative(scratchPython,fs.realpathSync.native(scratchPython)),'','Redirected Win5 fixture Python');
 const identities=[...productFiles,...preHostToolchainSources,...rawAuditSources].map(file=>({file,sha256:hash(fs.readFileSync(path.join(repo,file)))}));
-let scratchIdentity, buildTerminal=true;
-try {
-const workspaceParent=path.resolve(repo,'../../../Testing/YMCC/Evidence/Build');
+withStandaloneOutputWriter(limits=>{
+let scratchIdentity, buildTerminal=true, completed=false;
+const workspaceParent=temporary?parentSlot:output;
 let workspace;
-if(scratchWin5){
+try {
+if(temporary){
     workspace=makeFreshCalibrationFixtureOutput(diskWorkspace,scratchWorkspace);
     scratchIdentity=fs.lstatSync(workspace,{bigint:true});
     fs.mkdirSync(output);
-}else if(win5Only){
-    // Explicit retained evidence must never reuse an old leaf or cross a junction.
-    makeFreshCalibrationFixtureOutput(diskWorkspace,output);
-    workspace=makeFreshCalibrationFixtureOutput(diskWorkspace,path.join(workspaceParent,'S30-'+crypto.randomBytes(5).toString('hex')));
 }else{
-    fs.mkdirSync(output,{recursive:true});
-    fs.mkdirSync(workspaceParent,{recursive:true});
+    makeFreshCalibrationFixtureOutput(diskWorkspace,resolveHwinfoOutput(output));
     workspace=fs.mkdtempSync(path.join(workspaceParent,'S30-'));
 }
+const childEnvironment=bootFixtureChildEnvironment(workspace);
 const preHostEnvironment=preHostOnly?preHostChildEnvironment(preHostToolchain,path.join(workspace,'prehost-environment'),repo):null;
 if(preHostEnvironment)for(const name of ['TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','YEMAN_POWER_CONTROL_DIR'])fs.mkdirSync(preHostEnvironment[name],{recursive:true});
 const result={schema:1,passed:false,status:'started',identities,configurations:[],hardwareAccess:false,
@@ -183,12 +190,12 @@ const result={schema:1,passed:false,status:'started',identities,configurations:[
     sourceHashes:Object.fromEntries(identities.map(row=>[row.file,row.sha256]))};
 const save=()=>fs.writeFileSync(path.join(output,'result.json'),JSON.stringify(result,null,2)+'\n');
 save();
-if(!scratchWin5)process.on('uncaughtExceptionMonitor',error=>{result.status='failed';result.error=String(error.message);save();});
+if(!temporary)process.on('uncaughtExceptionMonitor',error=>{result.status='failed';result.error=String(error.message);save();});
 function execute(label,command,argumentsList,cwd,timeout,environment){
     const started=Date.now();
-    if(scratchWin5)buildTerminal=false;
-    const run=spawnSync(command,argumentsList,{cwd,encoding:'utf8',windowsHide:true,timeout,...(environment?{env:environment}:{})});
-    if(scratchWin5){
+    if(temporary)buildTerminal=false;
+    const run=spawnSync(command,argumentsList,{cwd,encoding:'utf8',windowsHide:true,timeout,env:environment??childEnvironment});
+    if(temporary){
         buildTerminal=Number.isInteger(run.status)&&!run.signal&&!run.error;
         if(run.status!==0||run.error)console.error((run.stderr||run.stdout||run.error?.message||'').slice(-4096));
     }
@@ -395,11 +402,16 @@ result.passed=true;result.status='PASS';save();
 console.log('foreground shield: '+summary.cases+' native checks, helper Release/Checked and original failure variants PASS');
 }
 }
+completed=result.passed===true;
 }finally{
+    if(workspace)checkContents(temporary?workspace:output,limits);
     if(scratchIdentity){
-        if(buildTerminal){
-            const reclaimed=reclaimWin5ForegroundFixtureScratch(diskWorkspace,scratchWorkspace,scratchIdentity);
-            console.log('Win5 scratch reclaimed '+JSON.stringify(reclaimed));
-        }else console.error('Win5 scratch retained (subprocess termination unproven): '+scratchWorkspace);
+        if(buildTerminal&&completed){
+            const reclaimed=scratchWin5&&!process.env.YMCC_SIM_MANAGED_RUN?
+                reclaimWin5ForegroundFixtureScratch(diskWorkspace,scratchWorkspace,scratchIdentity):
+                reclaimOwnedFixtureScratch(diskWorkspace,scratchWorkspace,scratchIdentity,'foreground scratch slot');
+            console.log((scratchWin5?'Win5':'Foreground')+' scratch reclaimed '+JSON.stringify(reclaimed));
+        }else console.error('Foreground scratch retained (failure or unconfirmed exit): '+scratchWorkspace);
     }
 }
+});

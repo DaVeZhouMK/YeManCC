@@ -1,3 +1,4 @@
+import { localizedTemplate, textSizes } from './src/locale/compiler';
 import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
 import { RADIAL_USER_AVAILABLE } from './src/radial/availability';
@@ -11,7 +12,8 @@ const configuredPublicDir = process.env.YEMAN_BUILD_PUBLIC_DIR?.trim();
 export default defineConfig({
   base: './',
   publicDir: configuredPublicDir || 'public',
-  plugins: [vue()],
+  plugins: [{name:'ymcc-labels',enforce:'pre',transform:localizedTemplate},vue()],
+  css: {postcss:{plugins:[textSizes]}},
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),

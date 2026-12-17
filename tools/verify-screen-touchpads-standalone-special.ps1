@@ -117,7 +117,7 @@ cl /nologo /std:c++20 /utf-8 /EHsc /MT /DYMCC_STEAM_MENU_POPUP_CONTINUATION_ONLY
 }
 New-Item -ItemType Directory -Force -Path $ValidationRoot | Out-Null
 $receiptPath=Join-Path $ValidationRoot 'standalone-special-verification.json'
-$files=@('native\main.cpp','native\steam_live_cdp.h','native\steam_live.js','native\steam_live_script.h','src\bridge\screenTouchpads.ts','src\components\ScreenTouchpadsSettings.vue','tools\screen_standalone_special_actions_selftest.mjs','native\screen_touchpads.h','native\screen_standalone_special.h','native\screen_special_actions.h','native\screen_button_overlay.h','native\screen_touchpad_cursor.h','native\screen_control_glyphs.h','tools\screen_touchpads_standalone_special_selftest.cpp','tools\verify-screen-touchpads-standalone-special.ps1')
+$files=@('native\main.cpp','native\steam_live_cdp.h','native\steam_live.js','native\steam_live_script.h','src\bridge\screenTouchpads.ts','src\components\ScreenTouchpadsSettings.vue','tools\screen_standalone_special_actions_selftest.mjs','native\screen_touchpads.h','native\screen_standalone_special.h','native\screen_special_actions.h','native\steam_qam_followup.h','native\steam_qam_origin.h','native\sleep_power_state.h','native\screen_button_overlay.h','native\screen_touchpad_cursor.h','native\screen_control_glyphs.h','tools\screen_touchpads_standalone_special_selftest.cpp','tools\verify-screen-touchpads-standalone-special.ps1')
 function Get-Sources {
     @($files | ForEach-Object {$path=Join-Path $project $_;[ordered]@{path=$path;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash}})
 }

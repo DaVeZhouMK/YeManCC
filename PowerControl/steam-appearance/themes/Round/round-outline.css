@@ -20,17 +20,17 @@
 /* Stable focus border: native focus changes never animate border width/margins. */
 /* exceptions */
 .appactivityday_NoCommentSupport_2CB_R
-  > .appactivityday_EventBody_NEMXh
+  > :is(.appactivityday_EventBody_NEMXh,.jxUdB556VLE-)
   > .Panel
   > .focusring_FocusRingRoot_3PH_X
   > .focusring_FocusRing_1IZrQ,
-.controllerconfiguratorchoosebinding_ChooseBindingContainer_1Kj9l
-  > .gamepadtabbedpage_GamepadTabbedPage_3IBLc
-  > .gamepadtabbedpage_TabContents_WDa0_
+:is(.controllerconfiguratorchoosebinding_ChooseBindingContainer_1Kj9l,.ei2pCNQjET8-)
+  > :is(.gamepadtabbedpage_GamepadTabbedPage_3IBLc,.zlF-Nsad4p4-)
+  > :is(.gamepadtabbedpage_TabContents_WDa0_,.w1mFrfsGzvk-)
   > .overlappingtransition_TransitionGroup_11Twu
   > .overlappingtransition_ContentWrapper_1knAs
   > .Panel
-  > .gamepadtabbedpage_TabContentsScroll_1X4dt
+  > :is(.gamepadtabbedpage_TabContentsScroll_1X4dt,.IhXWgd3Tz5k-)
   > .focusring_FocusRingRoot_3PH_X
   > .focusring_FocusRing_1IZrQ {
   border: none;
@@ -44,15 +44,15 @@
 
 /* Keep the selected cover outline steady too. Steam's native focus outline
    otherwise grows from 12px and pulses 20 times even when dimming is disabled. */
-.BasicUI .appportrait_LibraryItemBox_WYgDg.Focusable:focus {
+.BasicUI :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-).Focusable:focus {
   animation: none !important;
   transition: none !important;
   box-shadow: none !important;
 }
 
 /* Keep the gamepad outline inside the scroll clip across DOM focus handoff. */
-.BasicUI .appportrait_LibraryItemBox_WYgDg.gpfocus:not(:focus),
-.BasicUI .appportrait_LibraryItemBox_WYgDg.Focusable.gpfocus:focus {
+.BasicUI :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-).gpfocus:not(:focus),
+.BasicUI :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-).Focusable.gpfocus:focus {
   outline: 2px solid rgba(255, 255, 255, 0.6);
   outline-offset: -2px;
 }
@@ -67,23 +67,23 @@
   outline-offset: -2px;
 }
 
-.BasicUI .appactionbutton_ButtonChild_2AzIX.Focusable.gpfocus:not(:focus):not(:disabled):not([aria-disabled="true"]) {
+.BasicUI :is(.appactionbutton_ButtonChild_2AzIX,.ucMtLnTJ6s4-).Focusable.gpfocus:not(:focus):not(:disabled):not([aria-disabled="true"]) {
   background: #1a9fff;
   color: #0e141b;
 }
-.BasicUI .appactionbutton_Green_3cI5T .appactionbutton_ButtonChild_2AzIX.Focusable.gpfocus:not(:focus):not(:disabled):not([aria-disabled="true"]) {
+.BasicUI :is(.appactionbutton_Green_3cI5T,.ylRSLFomuFU-) :is(.appactionbutton_ButtonChild_2AzIX,.ucMtLnTJ6s4-).Focusable.gpfocus:not(:focus):not(:disabled):not([aria-disabled="true"]) {
   background: #59bf40;
   color: #fff;
 }
-.BasicUI .appactionbutton_ButtonChild_2AzIX.Focusable.gpfocus.appactionbutton_StreamingSelector_2q-gZ:not(:focus):not(:disabled):not([aria-disabled="true"]) {
+.BasicUI :is(.appactionbutton_ButtonChild_2AzIX,.ucMtLnTJ6s4-).Focusable.gpfocus:is(.appactionbutton_StreamingSelector_2q-gZ,.HAmKIz4fv-I-):not(:focus):not(:disabled):not([aria-disabled="true"]) {
   background: #fff;
   color: #0e141b;
 }
-.BasicUI .appactionbutton_ButtonChild_2AzIX.Focusable.gpfocus:not(:focus):not(:disabled):not([aria-disabled="true"]) .appactionbutton_ButtonText_33cnX {
+.BasicUI :is(.appactionbutton_ButtonChild_2AzIX,.ucMtLnTJ6s4-).Focusable.gpfocus:not(:focus):not(:disabled):not([aria-disabled="true"]) :is(.appactionbutton_ButtonText_33cnX,.YlC8r-Sh-6g-) {
   color: inherit;
 }
 
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-07e34e96ff7b3743: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-9b7cf28bbbc5e67d: 1; }
+:root { --ymcc-content-42823c45bea5e002: 1; }

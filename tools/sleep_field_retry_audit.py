@@ -1212,6 +1212,54 @@ def s3_completion_review(history, journal, conflicts, birth, other_writer, unseq
             "recent": recent[::-1]}
 
 
+def post_s4_no_sleep_pairs(rows, conflicts):
+    """Same-writer evidence only. No inference of Fan delivery or hardware state."""
+    groups = defaultdict(list)
+    for seq, (event, generation, detail) in sorted(rows.items()):
+        if seq not in conflicts:
+            groups[generation].append((seq, event, detail))
+    pairs = []
+    for generation, records in groups.items():
+        # Later display-only sessions may reuse this generation. Stop at the
+        # next entry and reject duplicate residency rows inside the first pair.
+        if len(records) > 6:
+            if records[6][1] != "kernel-power-506":
+                continue
+            records = records[:6]
+        if [e for _, e, _ in records] != [
+                "s4-wake-message", "shared-ready-gate-committed", "kernel-power-506",
+                "kernel-power", "kernel-power", "s0-low-power-residency"]:
+            continue
+        wake, ready, control, entry, leave, evidence = [d for _, _, d in records]
+        original = u64(wake.get("eventFileTime100ns"))
+        start = u64(control.get("originalFileTime100ns"), string=True)
+        end = u64(leave.get("originalFileTime100ns"), string=True)
+        boot, session = u64(control.get("bootId")), u64(control.get("scenarioInstanceIdV2"))
+        raw = evidence.get("raw")
+        if not (isinstance(raw, dict) and boot and session and original and start and end and
+                original < start < end and wake.get("sleepRetryActive") is False and
+                all(u64(d.get("callbackGeneration")) == generation for d in (wake, entry, leave)) and
+                all(u64(d.get("generation")) == generation for d in (ready, evidence)) and
+                ready.get("readyReceiptOrigin") == "kernel-s4-107" and ready.get("fanOnly") is False and
+                ready.get("source") == "native.resume-ready" and ready.get("mandatoryEvidence") is True and
+                u64(ready.get("originalWakeFileTime100ns")) == original and
+                control.get("entryAdmission") == "control-suspend" and
+                u64(control.get("reason")) == u64(entry.get("reason")) == 20 and
+                u64(entry.get("eventId")) == 506 and u64(entry.get("originalFileTime100ns"), string=True) == start and
+                u64(leave.get("eventId")) == 507 and u64(leave.get("reason")) == 1 and
+                leave.get("continuingTransition") is False and leave.get("residencyParsed") is True and
+                isinstance(leave.get("fileTime"), str) and leave["fileTime"] and
+                leave["fileTime"] == evidence.get("fileTime") and
+                u64(raw.get("BootId"), string=True) == boot and u64(raw.get("ScenarioInstanceIdV2"), string=True) == session and
+                raw.get("IsCsSessionInProgressOnExit") == "false" and u64(raw.get("SleepDurationInUs"), string=True) == 0 and
+                u64(raw.get("DurationInUs"), string=True)):
+            continue
+        pairs.append(dict(generation=generation, bootId=str(boot), scenarioInstanceIdV2=str(session),
+                          original107=str(original), entry506=str(start), exit507=str(end),
+                          writerSequences=[seq for seq, _, _ in records], fanRecoveryProven=False))
+    return pairs
+
+
 def s4_ready_review(history, journal, conflicts, birth):
     """Join original Windows 107 timestamps to S4 delivery, rejection and native Ready."""
     wakes, ready = defaultdict(list), defaultdict(list)
@@ -1858,6 +1906,54 @@ def static_wake_work_timing(evidence):
     return {"scope": timing["scope"], **stages}
 
 
+OVERRIDE_NAME_FAILURE = "override-name-evidence-ambiguous-or-mismatched"
+OVERRIDE_SCAN_ERROR = "global-software-snapshot: " + OVERRIDE_NAME_FAILURE
+
+
+def override_mismatch_detail(row):
+    if (isinstance(row, dict) and row.get("section") in ("PROCESS", "SERVICE", "DRIVER") and
+            row.get("reason") in ("no-registry-match", "multiple-prefixes", "duplicate-caller",
+                                  "no-recognized-flag") and type(row.get("nonAscii")) is bool and
+            u64(row.get("line")) and u64(row.get("registryNames")) is not None and
+            u64(row.get("matchedRows")) is not None and row["matchedRows"] <= row["registryNames"] and
+            row["matchedRows"] < row["line"]):
+        return {"nameMismatchV1": {k: row[k] for k in (
+            "section", "reason", "nonAscii", "line", "registryNames", "matchedRows")}}
+    return {}
+
+
+def override_journal_coverage(raw):
+    # A journal can survive several Native launches. Do not join it to the exporter.
+    if not raw:
+        return None
+    try:
+        journal = load_json(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        return None
+    if (not isinstance(journal, dict) or journal.get("owner") != "ymcc.static-wake.v1" or
+            u64(journal.get("schema")) != 1 or journal.get("enabled") is not True or
+            journal.get("scanInProgress") is not False or not u64(journal.get("lastScanEpoch")) or
+            not isinstance(journal.get("scanErrors"), list)):
+        return None
+    failures = [e for e in journal["scanErrors"] if isinstance(e, dict) and
+                e.get("scope") == "global-software-snapshot"]
+    if len(failures) != 1:
+        return None
+    failure = failures[0]
+    if (failure.get("kind") != "software" or failure.get("phase") != "scan-observe" or
+            failure.get("coverage") != "UNKNOWN" or failure.get("error") != OVERRIDE_SCAN_ERROR or
+            failure.get("writeFailuresClaimed") is not False):
+        return None
+    counts = {k: u64(failure.get(k)) for k in ("planned", "visited", "unvisited", "affected", "queryAttempts")}
+    if (None in counts.values() or not counts["visited"] or not counts["queryAttempts"] or
+            counts["visited"] + counts["unvisited"] != counts["planned"] or
+            counts["affected"] != counts["unvisited"] + 1):
+        return None
+    return dict(scope="archived-journal-only", lastScanEpoch=journal["lastScanEpoch"],
+                coverage="UNKNOWN", writeFailuresClaimed=False, **counts,
+                **override_mismatch_detail(failure.get("nameMismatchV1")))
+
+
 def static_wake_outcome(chain):
     events, details, refs, scopes = zip(*chain)
     scope = scopes[0]
@@ -1888,6 +1984,18 @@ def static_wake_outcome(chain):
             pacing = collection_read_pacing(reads)
             if pacing is not None:
                 extra["reportedCollectionReadPacing"] = pacing
+        elif (result.get("ok") is False and status.get("phase") == "partial" and
+              status.get("enabled") is True and u64(status.get("failed")) and
+              error == OVERRIDE_SCAN_ERROR and
+              isinstance(loads, dict) and loads.get("stoppedOnGlobalFailure") is True and
+              loads.get("firstFailure") == OVERRIDE_NAME_FAILURE and
+              u64(loads.get("loadAttempts"))):
+            outcome = "scan-partial-override-name-mismatch"
+            extra["reportedElapsedMs"] = u64(evidence.get("elapsedMs"))
+            timing = evidence.get("workTimingV1")
+            snapshot = timing.get("softwareSnapshot") if isinstance(timing, dict) else None
+            row = snapshot.get("nameMismatchV1") if isinstance(snapshot, dict) else None
+            extra.update(override_mismatch_detail(row))
         elif (result.get("ok") is False and pending and status.get("enabled") is False and
               status.get("phase") == "restore-pending" and error == LEGACY_SCAN_BLOCKER and
               isinstance(loads, dict) and u64(loads.get("loadAttempts")) == 0 and
@@ -1943,7 +2051,7 @@ def static_wake_diagnostic(records, conflicts, other_writer, unsequenced, *, his
             continue
         status = detail.get("status")
         if event == "static-wake-scan-result" and (detail.get("ok") is True or
-                (isinstance(status, dict) and status.get("lastError") == LEGACY_SCAN_BLOCKER)):
+                (isinstance(status, dict) and status.get("lastError") in (LEGACY_SCAN_BLOCKER, OVERRIDE_SCAN_ERROR))):
             length = 2
         elif event == "static-wake-auto-skipped" and detail.get("reason") == "restore-prerequisite-failed":
             length = 3
@@ -2027,6 +2135,40 @@ def overlay_observations(raw, pid, birth, generation, game):
     return edges
 
 
+def controller_episode_counts(detail, generation):
+    if not generation or not isinstance(detail, dict) or u64(detail.get("generation")) != generation:
+        return None
+    data = detail.get("controllerObservationsV1")
+    if not isinstance(data, dict):
+        return None
+    keys = ("empty", "nonempty", "unknown", "emptyWhileYmccForeground", "emptyWhileGameForeground")
+    counts = {k: u64(data.get(k)) for k in keys}
+    if (None in counts.values() or sum(counts[k] for k in keys[:3]) > 48 or
+            counts[keys[3]] + counts[keys[4]] > counts["empty"]):
+        return None
+    return counts
+
+
+def neptune_ui_samples(lifecycle, pid, birth, generation):
+    """One UI event stream only. Neither a slot count nor proof of delivery."""
+    counts = Counter()
+    for line in lifecycle.splitlines():
+        if b'neptune-hid' not in line or b'virtual-ui-output' not in line:
+            continue
+        try:
+            row = load_json(line.decode("utf-8-sig"))
+        except (ValueError, RecursionError):
+            continue
+        if (not isinstance(row, dict) or row.get("event") != "virtual-ui-output" or
+                row.get("inputSource") != "neptune-hid" or row.get("powerLifecycle") != "ready" or
+                u64(row.get("pid")) != pid or u64(row.get("powerGeneration")) != generation or
+                u64(row.get("writerProcessCreation100ns"), string=True) != birth):
+            continue
+        live = row.get("sourceLive")
+        counts["live" if live is True else "notLive" if live is False else "unknown"] += 1
+    return dict(counts)
+
+
 def controller_visibility(raw, snapshots, pid, birth, lifecycle=b"", *, current=False):
     """Compare independent observations in one process generation without inferring delivery."""
     result = {"scope": "same-writer-generation-independent-samples", "gameInputProven": False,
@@ -2042,6 +2184,12 @@ def controller_visibility(raw, snapshots, pid, birth, lifecycle=b"", *, current=
             return dict(result, state="other-or-unknown-writer")
         generation = u64(report.get("generation"))
         observations = report.get("observations")
+        if current and generation == 0 and report.get("phase") == "idle":
+            power = u64(report.get("currentPowerGeneration"))
+            if power:
+                result["idlePowerGeneration"] = power
+                result["idleNeptuneUiSamples"] = neptune_ui_samples(lifecycle, pid, birth, power)
+            return result
         if not generation or not isinstance(observations, list):
             return result
         if current:
@@ -2089,6 +2237,7 @@ def controller_visibility(raw, snapshots, pid, birth, lifecycle=b"", *, current=
             result["lastOriginalGameOverlayEdges"] = overlay_observations(lifecycle, pid, birth, generation, after.get("game"))
         result["currentSteamList" if current else "finalSteamList"] = final
         return dict(result, generation=generation, steamSamples=dict(counts),
+                    neptuneUiSamples=neptune_ui_samples(lifecycle, pid, birth, generation),
                     xinputSnapshots=dict(samples),
                     state="observed" if counts["empty"] + counts["nonempty"] and
                     samples["connected"] + samples["empty"] else "incomplete")
@@ -2120,6 +2269,7 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
                     return b""
             recovery_raw = optional_observation("wake-recovery-last.json")
             current_raw = optional_observation("wake-recovery-current.json")
+            journal_coverage = override_journal_coverage(optional_observation("journal-v1.json"))
             snapshots = lifecycle = b""
             if recovery_raw or current_raw:
                 snapshots = optional_observation("virtual-gamepad.log")
@@ -2199,6 +2349,8 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
     resume_stops, resume_stop_unsequenced, resume_stop_other_writer = {}, 0, 0
     s3_completion_rows, s3_completion_unsequenced, s3_completion_other_writer = {}, 0, 0
     s4_ready_rows = {}
+    controller_episodes = {}
+    post_s4_rows = {}
     s0_control_entries = defaultdict(dict)
     events = {"s0-user-wake-accepted", "sleep-request-dispatch", "sleep-request-route-result", LONG_SCREEN_OFF}
     for name, data in logs:
@@ -2223,6 +2375,13 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
             writer = u64(row.get("writerPid")), u64(row.get("writerProcessCreation100ns"), string=True)
             seq = u64(row.get("writerSequence"))
             ref = {"member": name, "line": number, "writerSequence": seq}
+            if event == "sleep-recovery-automatic-result" and all(writer) and seq and seq != MAX_U64:
+                gen = u64(row.get("writerPowerGeneration"))
+                observed = controller_episode_counts(detail, gen)
+                if observed is not None:
+                    controller_episodes.setdefault((writer, seq), dict(
+                        writerPid=writer[0], writerProcessCreation100ns=str(writer[1]), generation=gen,
+                        receipt=ref, observations=observed, gameInputProven=False))
             if event in STEAM_HANDOFF_EVENTS:
                 if writer != (pid, birth):
                     steam_other_writer += 1
@@ -2425,6 +2584,11 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
                     handoff_unsequenced += 1
             if seq and seq != MAX_U64 and isinstance(detail, dict):
                 writer_generation = u64(row.get("writerPowerGeneration"))
+                if writer_generation and (event in ("s4-wake-message", "shared-ready-gate-committed") or
+                        event == "kernel-power-506" or
+                        (event == "kernel-power" and detail.get("eventId") in (506, 507)) or
+                        event == "s0-low-power-residency"):
+                    post_s4_rows.setdefault(seq, (event, writer_generation, detail))
                 if event == "power-broadcast" and (receipt_seq := u64(detail.get("receiptSequence"))):
                     broadcasts.setdefault(receipt_seq, {}).setdefault(seq, (detail, ref, writer_generation))
                 elif event == "kernel-power-506" and writer_generation and detail.get("entryAdmission") == "control-suspend":
@@ -2495,7 +2659,7 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
                     elif staged is not False or not intent:
                         counts["callsWithoutIntentAnchor"] += 1
                     calls[serial] = (generation, intent if staged is False else None, pre, returned, ref,
-                                     call["accepted"], staged)
+                                     call["accepted"], staged, u64(call.get("beforeCallFileTime")))
     # Rotation may repeat identical rows, but neither side of a disputed
     # writer sequence (or a multiply claimed call serial) can anchor a finding.
     counts["retryJournalSequenceConflicts"] = len(sequence_conflicts.intersection(seen))
@@ -2510,7 +2674,7 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
                 wakes_by_time[generation, when].append(wake_ref)
         wake_times_by_generation[generation] = sorted({when for when, ref in rows
             if ref["writerSequence"] != MAX_U64 and ref["writerSequence"] not in sequence_conflicts})
-    for serial, (generation, intent, pre, returned, ref, _, _) in sorted(calls.items()):
+    for serial, (generation, intent, pre, returned, ref, _, _, before_call) in sorted(calls.items()):
         if serial in ambiguous_serials or ref["writerSequence"] in sequence_conflicts or not intent or not intent < pre <= returned:
             continue
         # A matching FILETIME does not order a callback against API preflight.
@@ -2526,10 +2690,17 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
             when = wake_times[index]
             matching_wakes = wakes_by_time[generation, when]
             if len(matching_wakes) == 1:
-                call_window_wakes.append({"kind": "manual-wake-in-retry-preflight-return-window",
+                match = {"kind": "manual-wake-in-retry-preflight-return-window",
                     "generation": generation, "callSerial": serial, "retryIntent100ns": str(intent),
                     "wake100ns": str(when), "preflight100ns": str(pre), "returned100ns": str(returned),
-                    "wake": matching_wakes[0], "route": ref})
+                    "wake": matching_wakes[0], "route": ref}
+                # Order the two original timestamps only. Even a later button
+                # does not establish whether the Windows call entered sleep.
+                if before_call is not None and pre <= before_call <= returned:
+                    match["beforeCall100ns"] = str(before_call)
+                    match["wakeRelativeToBeforeCallSample"] = (
+                        "before" if when < before_call else "after" if when > before_call else "equal")
+                call_window_wakes.append(match)
         late_match = None
         for when, wake_ref in wakes.get(generation, []):
             if wake_ref["writerSequence"] in sequence_conflicts or not intent < when < pre:
@@ -2583,7 +2754,7 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
             if call is None:
                 retry_unverified["no-usable-route-receipt"] += 1
                 continue
-            generation, intent, pre, returned, route_ref, accepted, staged = call
+            generation, intent, pre, returned, route_ref, accepted, staged, _ = call
             route_seq = route_ref["writerSequence"]
             if (route_seq in sequence_conflicts or route_seq >= seq or pre > returned or staged is not False or
                     accepted != (outcome == "accepted-pending-confirmation")):
@@ -2859,6 +3030,7 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
                 "wakeSupersessions": game_wake_supersession_diagnostic(
                     game_superseded_rows, sequence_conflicts, game_superseded_other_writer,
                     game_superseded_unsequenced, birth)},
+            "staticWakeOverrideJournal": journal_coverage,
             "staticWakeScanDiagnostics": static_wake_diagnostic(
                 static_wake_rows, sequence_conflicts, static_wake_other_writer, static_wake_unsequenced),
             "staticWakeDelayAtExport": static_wake_delay_at_export(
@@ -2920,6 +3092,10 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
                                         "vetoRows": len(receipt_vetoes), "recent": receipt_matches},
             "suspendDispatchTiming": dispatch_timing,
             "controllerVisibilityDiagnostics": visibility,
+            "controllerEpisodeDiagnostics": [
+                episode for (writer, seq), episode in controller_episodes.items()
+                if not (seq in sequence_conflicts if writer == (pid, birth) else
+                        (writer, seq) in historical_conflicts)],
             "currentControllerVisibilityDiagnostics": current_visibility,
             "suspendS0TimingReview": suspend_s0_timing_review(
                 dispatch_timing, broadcasts, s0_control_entries, sequence_conflicts, kernel_history, birth),
@@ -2951,6 +3127,7 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
                 kernel_history, s3_completion_rows, sequence_conflicts, birth,
                 s3_completion_other_writer, s3_completion_unsequenced),
             "sameWriterS4ReadyReview": s4_ready_review(kernel_history, s4_ready_rows, sequence_conflicts, birth),
+            "postS4NoSleepPairs": post_s4_no_sleep_pairs(post_s4_rows, sequence_conflicts),
             "longScreenOffWindowsCorrelation": screen_off_windows_correlation(kernel_history, long_session_rows, birth),
             "status": ("CANDIDATE_CONFLICT" if findings else
                        "LATE_JOURNAL_CORRELATION" if late_journal else "NO_CONFLICT_ESTABLISHED"),

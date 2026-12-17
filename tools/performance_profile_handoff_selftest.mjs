@@ -57,6 +57,7 @@ const tree = ts.createSourceFile('panel.ts', script, ts.ScriptTarget.Latest, tru
   const view = load(`${methods.map(node => node.getText(tree)).join('\n')}
 module.exports={reload, reconcile:typeof reconcileProfilePower === 'function' ? reconcileProfilePower : undefined};`, {}, {
     config, removal, props, AbortController, alive: true, loadRevision: 0, profileRead: undefined, observedProfilePublication: undefined,
+    loadedGeneration:{value:undefined},getSettingsGeneration:()=>settingsGeneration,entryPress:undefined,spacePress:undefined,
     isNativeRuntime: true, captureSharedPowerPublicationPermit: currentPermit, announce: () => {},
     loadGameCustomConfig: (access, options) => new Promise(resolve => calls.push({ access, options, resolve })),
   });
@@ -96,7 +97,10 @@ const button = { isConnected: true, closest: () => null, getClientRects: () => [
 const panelCalls = [], loaded = { entries: { [key]: entry }, rtss: { [key]: frames } };
 let ready = true, nativeReady = true, retireAfterSave = false, sleepDuringRead = false, sleepDuringRestore = false, createAdmission;
 const permit = { current: () => ready };
-const { addProfile } = load(`${actions[0].getText(tree)}\nmodule.exports={addProfile};`, {}, {
+const profileReads=tree.statements.filter(node=>ts.isFunctionDeclaration(node)&&['retireProfileRead','readProfileAfterWrite'].includes(node.name?.text)).map(node=>node.getText(tree)).join('\n');
+const { addProfile } = load(`${profileReads}\n${actions[0].getText(tree)}\nmodule.exports={addProfile};`, {}, {
+  loadRevision:0,profileRead:undefined,loadedGeneration:{value:settingsGeneration},removalRevision:{value:undefined},
+  dedicated:{get value(){return !!existing.value||!!config.value?.entries?.[key]}},
   props, busy, entry: existing, key: { value: key }, config, gameName: { value: 'Game' }, alive: true, presentationRevision: 1,
   isNativeRuntime: true, captureSharedPowerPublicationPermit: () => ready ? permit : null,
   topGamepadModal: () => null, document: { activeElement: null }, getComputedStyle: () => ({visibility:'visible'}),
@@ -111,7 +115,8 @@ const { addProfile } = load(`${actions[0].getText(tree)}\nmodule.exports={addPro
   confirmSharedPowerPublication: async original => { assert.equal(original, permit); return nativeReady && original.current(); },
   loadGameCustomConfig: async access => { assert.equal(access, 'read-only'); if (sleepDuringRead) nativeReady = false; return loaded; },
   restorePerformanceScheduleIfConfigured: async (_reason, options) => {
-    assert.equal(options.ownsPowerRequest, permit.current); assert.equal(options.ownsPowerRequest(), true);
+    assert.equal(options.ownsPowerRequest(), true);
+    ready=false;assert.equal(options.ownsPowerRequest(),false);ready=true;
     panelCalls.push('restore'); if (sleepDuringRestore) nativeReady = false; return 'game';
   },
   reload: async access => { assert.equal(access, 'read-only'); panelCalls.push('reload'); },
@@ -126,7 +131,7 @@ assert.equal(panelCalls.length, 6, 'existing profile must not be rebuilt by the 
 props.open = false;
 assert.equal(createAdmission(), false, 'closed panel revokes the creation admission');
 props.open = true;
-existing.value = undefined; panelCalls.length = 0; ready = false;
+existing.value = undefined; config.value=undefined; panelCalls.length = 0; ready = false;
 await addProfile({ currentTarget: button });
 assert.deepEqual(panelCalls, [], 'missing permit must not acquire the mutex or call the writer');
 ready = true; retireAfterSave = true; config.value = undefined;
@@ -158,7 +163,8 @@ async function runAutoMemory({sleepDuringRead = false, retireDuringConfirmation}
   let activeRevision = 1, activeSettingsGeneration = settingsGeneration;
   const autoPermit = { wire: { powerScope: [3, 2, 8], powerPublicationRevision: 12 }, current: () => true };
   const confirmations = [];
-  const { setAutoMemory } = load(autoMethod.getText(tree) + '\nmodule.exports={setAutoMemory};', {}, {
+  const { setAutoMemory } = load(profileReads+'\n'+autoMethod.getText(tree) + '\nmodule.exports={setAutoMemory};', {}, {
+    panel:{value:null},loadRevision:0,profileRead:undefined,loadedGeneration:{value:settingsGeneration},
     config, busy, presentationRevision: 1, activePresentation: revision => revision === activeRevision,
     getSettingsGeneration: () => activeSettingsGeneration,
     setGameCustomAutoMemory: async (enabled, generation, originalPermit) => {

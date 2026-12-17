@@ -324,6 +324,26 @@ static bool terminalInteractiveReadCurrentLocked(unsigned long long gen,unsigned
         text(state.wakeAdmission,"eventFileTime")==std::to_string(observed.interactiveFileTime)&&
         text(state.wakeAdmission,"completedEventFileTime")==std::to_string(observed.exitFileTime);
 }
+// Persist only counts from this episode. The detailed report is replaced on the next wake.
+static json controllerObservationCounts(const json& evidence) {
+    unsigned empty=0,present=0,unknown=0,emptyOnUi=0,emptyOnGame=0;
+    auto rows=evidence.find("observations");
+    if(rows!=evidence.end()&&rows->is_array())for(const auto& row:*rows){
+        auto controllers=row.find("inputControllers");
+        if(!row.is_object()||!flag(row,"controllerListValid")||
+           controllers==row.end()||!controllers->is_array()){++unknown;continue;}
+        if(!controllers->empty()){++present;continue;}
+        ++empty;
+        auto fg=row.find("foreground");
+        if(fg!=row.end()&&fg->is_object()){
+            const auto role=text(*fg,"role");
+            if(role=="yeman-ui")++emptyOnUi;
+            if(role=="original-game")++emptyOnGame;
+        }
+    }
+    return {{"empty",empty},{"nonempty",present},{"unknown",unknown},
+            {"emptyWhileYmccForeground",emptyOnUi},{"emptyWhileGameForeground",emptyOnGame}};
+}
 static void finish(unsigned long long gen,unsigned long long epoch,const std::string& phase,const std::string& reason,json evidence,bool terminalRead=false,std::uint64_t entrySequence=0) {
     {
         std::lock_guard<std::mutex> lock(mx);
@@ -375,6 +395,7 @@ static void finish(unsigned long long gen,unsigned long long epoch,const std::st
     // Journal failure must not suppress the status or change the report result.
     try{sgRecordFact("sleep-recovery-automatic-result",{{"generation",gen},{"configEpoch",epoch},{"phase",phase},{"reason",reason},
         {"feedbackSaved",saved},{"healthVerified",false},{"uploaded",false},{"wakeReadiness",evidence["wakeReadiness"]},
+        {"controllerObservationsV1",controllerObservationCounts(evidence)},
         {"attempts",{{"list",evidence["attempts"]["list"]},{"input",evidence["attempts"]["input"]},{"inputDispatches",evidence["attempts"]["inputDispatches"]}}}});}catch(...){}
     {
         std::lock_guard<std::mutex> lock(mx);

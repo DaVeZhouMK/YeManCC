@@ -181,6 +181,14 @@ internal sealed partial class RealHcBackend
             throw new InvalidOperationException("Source monitor is not armed");
         var field=typeof(HWiNFOTemperatureMonitor).GetField("sampleReadTick",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)
             ??throw new InvalidOperationException("Original monitor freshness field changed");
+        // Fresh fixture samples capture the same boundary as Poll. Captured
+        // callbacks and explicitly dated samples retain their original boundary.
+        if(!sampledTick.HasValue)
+        {
+            const System.Reflection.BindingFlags flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+            var type=typeof(HWiNFOTemperatureMonitor);
+            type.GetField("sampleBoundary",flags)!.SetValue(monitor,type.GetField("deliveryBoundary",flags)!.GetValue(monitor));
+        }
         field.SetValue(monitor,sampledTick??Environment.TickCount64);
         OnHcCpuTemperatureChanged(monitor,value);
         if(foreignMonitor)monitor.Dispose();

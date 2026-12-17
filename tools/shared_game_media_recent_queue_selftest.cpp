@@ -84,6 +84,13 @@ int wmain(int argc,wchar_t** argv){try{
   check(next.value("appId",0)==11&&q.snapshot()["activeCount"]==1,"automatic retry backoff leaves the one lane available for the next game");
   q.end(token,"paused");q.requestSupplement(true);q.inventoryReady(q.document().value("inventoryRequestId",std::string{}));token=q.start();Json claims=Json::array();
   for(int n=0;n<10;++n){auto row=q.claim(token);check(row.value("appId",0)==12-n,"recent order ignores native/confirmed source");claims.push_back(row);}
+  const auto progressKey=stringField(claims[3],"key");
+  check(!q.progress(token,"missing","downloading",1,100),"missing lane is rejected");
+  q.resumed(token,progressKey,12);
+  check(q.progress(token,progressKey,"downloading",42,100),"publish progress on non-current lane");
+  const auto progressState=q.snapshot();
+  check(progressState["bytes"]==42&&progressState["resumedBytes"]==12&&progressState["activeCount"]==10,
+        "ten-lane progress preserves resume totals and peers");
   check(q.snapshot()["activeCount"]==10,"ten independent items admitted");check(q.claim(token).is_null(),"eleventh claim cannot exceed cap");q.result(token,claims[0]["key"],true);q.enqueue(Json::array({target(99,9999,2,"ymcc-confirmed")}));check(q.claim(token).value("appId",0)==99,"new recent game takes freed slot without stopping other work");check(q.snapshot()["activeCount"]==10,"other active transfers preserved");q.end(token,"completed");
  }
  {
@@ -93,12 +100,28 @@ int wmain(int argc,wchar_t** argv){try{
  {
   Queue q(root/L"retries");q.enqueue(Json::array({target(101,100)}));auto token=q.start();auto key=claimKey(q,token);q.result(token,key,false,"media-http-503");auto d=q.document();check(d["jobs"][key]["retryAt"].get<int64_t>()>=now()+19000&&d["jobs"][key]["retryAt"].get<int64_t>()<=now()+21000,"first transient failure retries near 20sec");
   for(int n=1;n<3;++n){q.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=0;});claimKey(q,token);q.result(token,key,false,"media-http-503");}
+  d=q.document();
+  check(d["jobs"][key].value("networkRecoveryUsed",false)&&d["jobs"][key]["state"]=="pending"&&
+        !d["jobs"][key].value("autoStopped",false)&&d["jobs"][key]["attempts"]==0,"one network recovery after three attempts");
+  for(int n=0;n<3;++n){
+    q.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=0;});
+    check(claimKey(q,token)==key,"same recovered game");q.result(token,key,false,"media-http-503");
+  }
   d=q.document();check(d["jobs"][key].value("autoStopped",false),"third failed attempt stops only that game");check(d["jobs"][key]["state"]=="unavailable","exhausted game is a skipped outcome");check(q.snapshot()["remaining"]==0&&q.snapshot()["autoStopped"]==1,"skipped game is not retained work");check(q.delay()<0,"no wake timer for exhausted tail");q.end(token,"completed");q.enqueue(Json::array({target(101,200)}));check(q.document()["jobs"][key].value("autoStopped",false),"automatic rescan does not reset budget");check(Queue(q.root()).document()["jobs"][key].value("autoStopped",false),"restart preserves exhausted state");q.enqueue(Json::array({target(202,300)}));token=q.start();check(!token.empty()&&q.claim(token).value("appId",0)==202,"later game starts despite failed tail");q.result(token,"steam-202",true);q.end(token,"completed");
   q.requestSupplement(true,key);token=q.start();check(!token.empty(),"explicit retry rearms skipped target");auto row=q.claim(token);check(row.value("appId",0)==101&&row.value("attempts",-1)==0&&!row.value("autoStopped",true),"manual target gets a fresh finite budget");q.end(token,"completed");
  }
  {
   Queue q(root/L"budget");q.enqueue(Json::array({target(301,100)}));auto token=q.start();std::string key;
   for(int n=0;n<2;++n){if(n)q.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=0;});key=claimKey(q,token);q.update(token,[&](Json& j){j["active"][key]["taskStartedAt"]=now()-automaticAttemptMs;});q.result(token,key,false,"media-task-time-budget");}
+  const auto recovered=q.document()["jobs"][key];
+  check(recovered.value("networkRecoveryUsed",false)&&recovered["automaticElapsedMs"]==0&&
+        recovered["state"]=="pending","one recovery after cumulative transfer timeout");
+  for(int n=0;n<2;++n){
+    q.update(token,[&](Json& j){j["jobs"][key]["retryAt"]=0;});
+    check(claimKey(q,token)==key,"same recovered timeout target");
+    q.update(token,[&](Json& j){j["active"][key]["taskStartedAt"]=now()-automaticAttemptMs;});
+    q.result(token,key,false,"media-task-time-budget");
+  }
   auto job=q.document()["jobs"][key];check(job.value("autoStopped",false)&&job["attempts"]==2,"cumulative time budget stops before third attempt");check(job["automaticElapsedMs"]==automaticGameMs,"six minutes is the cumulative active budget");check(q.delay()<0,"time budget exhaustion leaves no retry timer");q.end(token,"completed");
  }
  {

@@ -75,6 +75,10 @@ function controllerTargetSelectionError(persona: unknown, enabled = true): strin
 const faultHoldActive = ref(false);
 const virtualOutputRuntime = ref<VirtualOutputRuntimeState | null>(null);
 const physicalGyroSupported = ref<boolean | null>(null);
+const deckMotionCurrent = ref<boolean | null>(null);
+function clearDeckMotion() {
+  if (deckMotionCurrent.value === true) deckMotionCurrent.value = false;
+}
 const physicalBackButtons = ref<number | null>(null);
 const physicalBackButtonsCaptured = ref<number | null>(null);
 let stopPhysicalGyro: (() => void) | null = null;
@@ -671,6 +675,7 @@ onMounted(() => {
       channelReadFailed = channelRepairSpent = false;
       oemUsage.value = null;
       observedOemKeys.value = [];
+      clearDeckMotion();
       physicalGyroSupported.value = physicalBackButtons.value = physicalBackButtonsCaptured.value = null;
     }
     // Use a newer public observation to repair a lost reply once per Ready period.
@@ -693,10 +698,16 @@ onMounted(() => {
     if (!visible) retireChannelRead();
     else if (source !== 'initial' && !channelRead) void readPhysicalChannelCapabilities();
   });
-  stopPhysicalGyro = on<{ sensorPresent?: boolean; gamepadMotionPlane?: unknown }>('gyro.telemetry', state => {
-    if (!controllerActive || !channelPowerReady || !displayTargetEnabled.value) return;
+  stopPhysicalGyro = on<{ neptuneBuiltIn?: boolean; sensorPresent?: boolean; gamepadMotionPlane?: unknown }>('gyro.telemetry', state => {
+    if (!controllerActive || !channelPowerReady) return;
     if (isNativeRuntime && !gyroTelemetryReceiptCurrent(state, getSharedPowerLifecycle())) return;
-    // Existing virtual telemetry only; native mode never starts a gyro query.
+    // This is the existing passive feed. A virtual Deck persona alone cannot identify the chassis.
+    if (state?.neptuneBuiltIn === true) {
+      deckMotionCurrent.value = state.sensorPresent === true;
+      return;
+    }
+    clearDeckMotion();
+    if (!displayTargetEnabled.value) return;
     if (state?.sensorPresent === true || normalizeGyroTelemetry(state)?.gamepadMotionPlane)
       physicalGyroSupported.value = true;
   });
@@ -766,7 +777,7 @@ onBeforeUnmount(() => {
 onActivated(() => { controllerActive=true; observeShortcutRuntime(); setGyroTelemetryInterest(physicalGyroSupported, true); refreshTargetWait(); void loadTarget().catch(() => undefined); if (channelWasInactive) { channelWasInactive=false; void readPhysicalChannelCapabilities(); } });
 // The controller page is cached by KeepAlive. Do not leave a Teleport-ed
 // modal visible after navigating to another page.
-onDeactivated(() => { controllerActive=false; ++personaPresentation; ++loadGeneration; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
+onDeactivated(() => { controllerActive=false; ++personaPresentation; ++loadGeneration; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; clearDeckMotion(); ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
 let shortcutEditorOrigin: KeyFeedbackScope | null = null;
 let shortcutEditorEntry: { button: HTMLButtonElement; presentation: number } | null = null;
 function openShortcutEditor(event: MouseEvent): void {
@@ -847,7 +858,7 @@ function closeShortcutEditor(restoreFocus: boolean): void {
           >{{ o.label }}</button>
         </div>
 <p v-if="startProtectionLocked || targetProtectionNotice" class="field-hint" role="status" aria-live="polite">{{ targetProtectionNotice || '手柄切换处理中，请稍候。' }}</p>
-<div class="controller-preview-row"><div ref="controllerPreviewHost" class="controller-preview-host" aria-label="现有手柄实时预览"/><ControllerChannelStatus :status="virtualOutputStatus" :gyro-supported="personaCapability.gyro" :gyro-enabled="shortcutRuntime?.gyroEnabled ?? gyroEnabled" :back-buttons="personaCapability.backButtons" :physical-gyro-supported="physicalGyroSupported" :physical-back-buttons="physicalBackButtons" :physical-back-buttons-captured="physicalBackButtonsCaptured" :usage="oemUsage" :virtual-enabled="displayTargetEnabled" :persona="displayPersona" :observed-keys="observedOemKeys" @inspect-keys="readPhysicalChannelCapabilities"/></div>
+<div class="controller-preview-row"><div ref="controllerPreviewHost" class="controller-preview-host" aria-label="现有手柄实时预览"/><ControllerChannelStatus :status="virtualOutputStatus" :gyro-supported="personaCapability.gyro" :gyro-enabled="shortcutRuntime?.gyroEnabled ?? gyroEnabled" :back-buttons="personaCapability.backButtons" :deck-motion-current="deckMotionCurrent" :physical-gyro-supported="physicalGyroSupported" :physical-back-buttons="physicalBackButtons" :physical-back-buttons-captured="physicalBackButtonsCaptured" :usage="oemUsage" :virtual-enabled="displayTargetEnabled" :persona="displayPersona" :observed-keys="observedOemKeys" @inspect-keys="readPhysicalChannelCapabilities"/></div>
       </div>
       <p v-if="virtualTargetPolicy?.steamDeckSelfOutputBlocked" role="status" class="field-hint">{{ STEAM_DECK_SELF_OUTPUT_MESSAGE }}</p>
       <!-- 背键映射（2026-09-24 operator 裁决：去掉开关、改为**常开**。

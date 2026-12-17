@@ -9,6 +9,56 @@ async function chooseWithReady(a,...args){
  try{return await a.boot.chooseBootMode(...args);}finally{stop();}
 }
 export async function runPreparationCases({test,out,runtimeBundle}) {
+ await test('EarlyStart loss after preflight cannot confirm a new Steam request',async ready=>{
+  const a=await runtimeBundle(out,{actualDisplayPlatform:true});await ready(a);
+  for(const [mode,off] of [['steam','global'],['xbox-steam','xbox']]){
+   a.ports.reset();
+   const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+   a.ports.settings.extensions.bootModes=structuredClone(doc);
+   const service={known:true,installed:true,automatic:true,running:true,filesPresent:true};
+   a.ports.state.earlyService=service;
+   a.ports.hooks.steamStartupWrite=()=>{service.filesPresent=false};
+   const saved=await a.boot.chooseBootMode(mode,doc);
+   assert.equal(saved.preparation.steps.steam.state,'waiting');
+   assert.equal(saved.preparation.status,'partial');
+   delete a.ports.hooks.steamStartupWrite;
+   const cleared=await a.boot.chooseBootMode(off,saved);
+   assert.equal(cleared.preparation.steps.steam.state,'confirmed');
+   assert.equal(a.ports.state.steam,false);
+  }
+  return {transitions:2};
+ });
+ await test('EarlyStart absent at logon leaves Steam untouched and recovers on a later boot',async ready=>{
+  for(const id of ['steam','xbox-steam'])for(const available of [false,true]){
+   const a=await runtimeBundle(out);await ready(a);
+   const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+   doc.boot=id;doc.bootEnabled=true;a.ports.settings.extensions.bootModes=doc;
+   a.ports.state.earlyService={known:true,installed:true,automatic:true,running:true,filesPresent:available};
+   await a.boot.restoreSelectedBootMode();
+   const result=a.ports.settings.extensions.bootModesStartupResult;
+   assert.equal(result.skipped.some(s=>s.includes('EarlyStart')),!available);
+   assert(!result.pending.some(s=>s.includes('Steam 开机路径')));
+   assert.deepEqual(a.ports.calls.filter(c=>c.op==='startup.steam').map(c=>c.value),available?[true]:[]);
+  }
+  return {cases:4};
+ });
+ await test('platform preparation EarlyStart missing skips only Steam activation',async ready=>{
+  const a=await runtimeBundle(out,{actualDisplayPlatform:true});
+  for(const id of ['global','xbox','steam','xbox-steam'])for(const installed of [true,false]){
+   a.ports.reset();await ready(a);
+   const document=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+   a.ports.settings.extensions.bootModes=structuredClone(document);
+   a.ports.state.earlyService={known:true,installed,filesPresent:false,automatic:true,running:true};
+   const steam=id.includes('steam');
+   assert.equal((await a.boot.bootModeConnections(id)).length,steam?1:0);
+   const saved=await a.boot.chooseBootMode(id,document);
+   assert.equal(saved.preparation.steps.steam.state,steam?'skipped':'confirmed');
+   assert.equal(saved.preparation.status,'prepared');
+   assert(!a.ports.calls.some(row=>row.op==='startup.steam'&&row.value===true));
+   assert.deepEqual((await a.boot.loadBootModes({overviewOnly:true})).document.preparation,saved.preparation);
+  }
+  return {cases:8};
+ });
  await test('platform preparation does not borrow a successor Ready for legacy cleanup',async()=>{
   const a=await runtimeBundle(out);a.ports.reset();
   const document=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
@@ -92,8 +142,8 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
    if(fault==='windows-write'){a.ports.faults['startup.home']=1;step='windows';state='failed';}
    if(fault==='windows-readback'){a.ports.hooks.gamingHomeRead=()=>{a.ports.state.homeApp='concurrent-home';};step='windows';state='waiting';}
    if(fault==='steam-write'){a.ports.faults['startup.steam']=1;step='steam';state='failed';}
-   if(fault==='steam-read'){a.ports.faults['preparation.steam.read']=1;step='steam';state='waiting';}
-   if(fault==='steam-service'){a.ports.state.earlyService={known:true,installed:false,automatic:false,running:false};step='steam';state='waiting';}
+   if(fault==='steam-read'){a.ports.faults['preparation.steam.read']=1;step='steam';state='failed';}
+   if(fault==='steam-service'){a.ports.hooks.steamStartupWrite=()=>{a.ports.state.earlyService={known:true,installed:false,automatic:false,running:false};};step='steam';state='waiting';}
    if(fault==='steam-noncanonical'){a.ports.state.earlyFile={known:true,exists:true,bytes:51,canonical:false,encoding:'utf-8'};step='steam';state='waiting';}
    if(fault==='steam-missing'){a.ports.state.earlyFile={known:true,exists:false,bytes:0,canonical:false,encoding:'unknown'};step='steam';state='waiting';}
    const mode=fault==='global-steam-off-leftover'?'global':fault==='xbox-steam-off-leftover'?'xbox':'xbox-steam';
@@ -104,7 +154,7 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
    const failed=await chooseWithReady(a,mode,document),original=structuredClone(failed.preparation);
    assert.equal(original.status,'partial');assert.equal(original.steps[step].state,state);assert(failed.bootNotice);
    const reopened=await a.boot.loadBootModes({overviewOnly:true});assert.deepEqual(reopened.document.preparation,original);
-   for(const hook of ['gamingHomeRead','audioStartupRead','frameStartupRead'])delete a.ports.hooks[hook];delete a.ports.state.earlyService;delete a.ports.state.earlyFile;
+   for(const hook of ['gamingHomeRead','audioStartupRead','frameStartupRead','steamStartupWrite'])delete a.ports.hooks[hook];delete a.ports.state.earlyService;delete a.ports.state.earlyFile;
    const retry=await chooseWithReady(a,mode,failed);assert.equal(retry.preparation.status,'prepared');assert.equal(retry.bootNotice,undefined);
    assert.equal(retry.preparation.revision,original.revision+1);assert.equal(original.status,'partial');
    rows.push({fault,step,state,partialPreserved:true,explicitRetry:true});
@@ -151,7 +201,10 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
    r=>r.steps.unexpected={state:'confirmed',observed:{anything:true}},r=>r.steps.windows.state='skipped',r=>r.steps.windows.observed.startupValue=1,
    r=>r.steps.windows.observed.deviceForm=3,r=>r.steps.steam.observed.enabled=false,r=>r.steps.steam.observed.service.running=false,
    r=>r.steps.steam.observed={},r=>r.steps.frameStartup.observed.enabled=true,r=>r.steps.audioStartup.observed.verification='not-read',r=>r.steps.steam.state='waiting',
-   r=>r.steps.steam.observed.file.canonical=false,r=>r.steps.steam.observed.file.bytes=-1,r=>delete r.steps.steam.observed.file];
+   r=>r.steps.steam.observed.file.canonical=false,r=>r.steps.steam.observed.file.bytes=-1,r=>delete r.steps.steam.observed.file,
+   r=>r.steps.steam.observed.service.filesPresent=false,r=>r.steps.steam.observed.service.filesPresent='true'];
+  const older=structuredClone(selected.preparation);delete older.steps.steam.observed.service.filesPresent;
+  assert(a.model.normalizeBootPreparation(older,selected.revision));
   for(const mutate of mutations){const broken=structuredClone(selected.preparation);mutate(broken);assert.equal(a.model.normalizeBootPreparation(broken,selected.revision),undefined);}
   const wrong=structuredClone(selected);wrong.preparation.mode='xbox';assert.throws(()=>a.model.normalizeBootModeDocument(wrong,selected.global),/准备回执无效/);
   const legacy=structuredClone(selected);delete legacy.revision;

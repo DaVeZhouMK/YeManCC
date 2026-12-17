@@ -16,6 +16,16 @@ struct MemoryPorts {
 static int passed=0;
 void check(bool value,const char* name){if(!value)throw std::runtime_error(name);++passed;std::cout<<"PASS "<<name<<"\n";}
 int main(){try{
+ {MemoryPorts p;p.state.binaryPath=L"\"C:\\EarlyStart\\EarlyStart.exe\"";
+  for(int missing=0;missing<=3;++missing){
+   int calls=0;
+   bool available=filesPresentWith(p.state,[&](const wchar_t*,bool directory){
+    ++calls;return directory==(calls==1)&&missing!=calls;
+   });
+   check(available==(missing==0)&&calls==(missing?missing:3),"requires directory, executable and library");
+  }
+  p.state.binaryPath=L"C:\\Other\\EarlyStart.exe";
+  check(!filesPresentWith(p.state,[](const wchar_t*,bool){return true;}),"reject unrelated service path");}
  {MemoryPorts p;const auto r=ensure(p);check(r.ok&&!r.changed&&!p.enables&&!p.starts,"running automatic service has no writes");}
  {MemoryPorts p;p.state.startType=SERVICE_DISABLED;p.state.status=SERVICE_STOPPED;const auto r=ensure(p);check(r.ok&&r.changed&&p.enables==1&&p.starts==1,"disabled stopped service becomes automatic and running");const auto again=ensure(p);check(again.ok&&p.enables==1&&p.starts==1,"repair is idempotent");}
  {MemoryPorts p;p.state.startType=SERVICE_DEMAND_START;const auto r=ensure(p);check(r.ok&&p.enables==1&&p.starts==0,"manual running service only changes automatic intent");}

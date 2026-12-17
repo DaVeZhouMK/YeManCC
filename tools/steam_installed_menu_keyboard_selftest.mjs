@@ -10,17 +10,21 @@ const [steamRoot, output] = process.argv.slice(2);
 if (!steamRoot || !output || !path.isAbsolute(steamRoot) || !path.isAbsolute(output))
   throw Error('Usage: node tool.mjs <absolute Steam directory> <absolute report.json>');
 const hash = s => createHash('sha256').update(s).digest('hex');
-const libraryFile = path.join(steamRoot, 'steamui', 'library.js');
+const sp = path.join(steamRoot,'steamui','sp.js');
+const current = fs.existsSync(sp) && fs.readFileSync(sp,'utf8').includes('TranslateKey(m){const w=this.GetKeycodeFromEvent(m)');
+const libraryFile = current ? sp : path.join(steamRoot, 'steamui', 'library.js');
 const library = fs.readFileSync(libraryFile, 'utf8');
 const enums = {};
-for (const match of library.matchAll(/\w\[\w\.(\w+)=(-?\d+)\]="\1"/g)) {
+const enumSource=current?library.match(/l\[l\.INVALID=0\]="INVALID".{1,1400}?l\[l\.DUMMY_INPUT=29\]="DUMMY_INPUT"/g):[library];
+assert.equal(enumSource?.length,1,'expected one controller button enum');
+for (const match of enumSource[0].matchAll(/\w\[\w\.(\w+)=(-?\d+)\]="\1"/g)) {
   if (enums[match[1]] !== undefined && enums[match[1]] !== +match[2]) continue;
   enums[match[1]] = +match[2];
 }
 for (const name of ['INVALID', 'STEAM_GUIDE', 'STEAM_QUICK_MENU']) assert(Number.isInteger(enums[name]), name);
-const translateMarker = 'TranslateKey(e){const t=this.GetKeycodeFromEvent(e)';
-const routerMarker = 'function g(){const e=(0,n.$2)();return s.useCallback';
-const files = fs.readdirSync(path.join(steamRoot, 'steamui')).filter(n => /^chunk.*\.js$/.test(n));
+const translateMarker = current?'TranslateKey(m){const w=this.GetKeycodeFromEvent(m)':'TranslateKey(e){const t=this.GetKeycodeFromEvent(e)';
+const routerMarker = current?'function m(){const F=(0,a.$2)();return r.useCallback':'function g(){const e=(0,n.$2)();return s.useCallback';
+const files = current?['sp.js']:fs.readdirSync(path.join(steamRoot, 'steamui')).filter(n => /^chunk.*\.js$/.test(n));
 const candidates = files.map(n => {
   const file = path.join(steamRoot, 'steamui', n), source = fs.readFileSync(file, 'utf8');
   return { file, source };
@@ -43,13 +47,14 @@ function extract(marker, start = 0) {
   throw Error('unterminated extracted method');
 }
 const translateAt = source.indexOf(translateMarker);
-const keyboardStart = source.lastIndexOf('OnKeyDown(e){', translateAt);
+const keyboardStart = source.lastIndexOf(current?'OnKeyDown(m){':'OnKeyDown(e){', translateAt);
 assert(keyboardStart >= 0 && translateAt - keyboardStart < 6000, 'keyboard class schema changed');
 const methodNames = ['OnKeyDown', 'OnKeyUp', 'Reset', 'GetKeycodeFromEvent', 'BShouldSwallowEventForTextInputWorkaround', 'TranslateKey'];
-const extracted = methodNames.map(name => extract(name + (name === 'Reset' ? '(){' : '(e){'), keyboardStart));
+const extracted = methodNames.map(name => extract(name + (name === 'Reset' ? '(){' : current?'(m){':'(e){'), keyboardStart));
 assert.equal(extracted.at(-1).offset, translateAt);
 const router = extract(routerMarker);
-assert(router.text.includes('e.OnHomeButtonPressed()') && router.text.includes('e.OnQuickAccessButtonPressed()'));
+const instance=current?'F':'e';
+assert(router.text.includes(instance+'.OnHomeButtonPressed()') && router.text.includes(instance+'.OnQuickAccessButtonPressed()'));
 const calls = []; let stops = 0;
 const receiver = { BrowserWindow: { name: 'isolated-fixture' },
   OnHomeButtonPressed() { calls.push('OnHomeButtonPressed'); },
@@ -59,6 +64,13 @@ const context = vm.createContext({
   s: { kD: node => !!node, useCallback: fn => fn }, n: { $2: () => receiver },
   console: { log() {} },
 });
+if(current){
+ const table=source.match(/const c=(\[\{strKey:"Enter",button:r\.pR\.OK\}[^\]]+\]);function l\(g\)/g);
+ assert.equal(table?.length,1);
+ const keys=table[0].slice('const c='.length,table[0].indexOf('];')+1);
+ Object.assign(context,{a:{kD:node=>!!node,$2:()=>receiver},r:{pR:enums,useCallback:fn=>fn},i:{pR:enums},d:()=>false});
+ context.c=vm.runInContext(keys,context,{timeout:1000});
+}
 const globalDown = vm.runInContext(`(${router.text})()`, context, { timeout: 1000 });
 const keyboard = { m_lastButtonDown: enums.INVALID,
   OnButtonDown(button) { globalDown({ detail: { button }, stopPropagation() { stops++; } }); },
@@ -97,10 +109,11 @@ for (const [code, logical, handler] of [
 check('Steam routing stops global event propagation', () => assert.equal(stops, 2));
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const liveFile = path.join(project, 'native', 'steam_live.js'), live = fs.readFileSync(liveFile, 'utf8');
-const branch = live.slice(live.indexOf("if (['menu.button'"), live.indexOf("if (request.operation === 'settings.get'"));
+const branch = live.slice(live.indexOf("if (['menu.button', 'menu.toggle', 'menu.inspect'].includes(request.operation))"), live.indexOf("if (request.operation === 'settings.get'"));
 check('production uses both native handlers', () => {
   assert(branch.includes('OnHomeButtonPressed') && branch.includes('OnQuickAccessButtonPressed'));
-  assert(branch.includes('await bounded(w[handler]())'));
+  assert(branch.includes('const dispatched=strictGame?Reflect.apply(button,w,[]):w[handler]();'));
+  assert(branch.includes('await bounded(dispatched); keyDelivered = true;'));
 });
 check('production has no keyboard/focus fallback', () => {
   for (const term of ['SetFocus(', 'SetForegroundWindow', 'foregroundPid', 'dispatchEvent(', 'Input.dispatchKeyEvent', 'SendInput'])

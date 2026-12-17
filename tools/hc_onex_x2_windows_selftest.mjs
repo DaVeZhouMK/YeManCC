@@ -1,27 +1,35 @@
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 // Windows boundary test: actual production Session/WindowsTransport, only memory
 // Win32 mocks. Does not launch YMCC/Host, enumerate hardware or execute real IO.
-// node tools/hc_onex_x2_windows_selftest.mjs [--out <WindowsTests or Testing/YMCC/Evidence child>] [--vcvars <batch>] [--cases <case,case>] [--no-mutations]
+// node tools/hc_onex_x2_windows_selftest.mjs [--out <fresh Sim/Temp or Sim/Runs child>] [--vcvars <batch>] [--cases <case,case>] [--no-mutations]
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {spawn,spawnSync} from 'node:child_process';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const runner=fileURLToPath(import.meta.url), repo=path.resolve(path.dirname(runner),'..');
 const fixtures=path.join(repo,'tools/fixtures/hc_onex_x2_windows');
-let workspace=repo;
-while(!fs.existsSync(path.join(workspace,'Docs/Research/PcCapabilities-HC-CTW-20261014/upstream/source-manifest.json'))){const next=path.dirname(workspace);if(next===workspace)throw Error('Workspace marker missing');workspace=next;}
+const workspace=path.resolve(repo,'../../..');
 const options={},args=process.argv.slice(2);
 for(let i=0;i<args.length;++i){if(['--out','--vcvars','--cases'].includes(args[i])&&args[i+1]){const key=args[i].slice(2);if(Object.hasOwn(options,key))throw Error('Duplicate argument '+args[i]);options[key]=args[++i];}else if(args[i]==='--no-mutations')options.noMutations=true;else throw Error(`Unknown/incomplete argument: ${args[i]}`);}
-const legacyRoot=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/OneXRuntime/WindowsTests');
-const evidenceRoot=path.join(workspace,'Testing/YMCC/Evidence');
-const out=path.resolve(options.out||path.join(legacyRoot,new Date().toISOString().replace(/[:.]/g,'-')));
-const inside=(base,target)=>{const rel=path.relative(base,target);return rel===''||(!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith(`..${path.sep}`));};
-const root=[legacyRoot,evidenceRoot].find(base=>inside(base,out)&&base!==out);
-if(!root)throw Error('Use a fresh child of OneXRuntime/WindowsTests or Testing/YMCC/Evidence');
-fs.mkdirSync(root,{recursive:true});const realRoot=fs.realpathSync(root);if(path.resolve(root)!==realRoot)throw Error('Validation root redirected');
-let parent=out;while(!fs.existsSync(parent))parent=path.dirname(parent);if(!inside(realRoot,fs.realpathSync(parent)))throw Error('Output parent redirected');
-fs.mkdirSync(out,{recursive:true});if(fs.readdirSync(out).length)throw Error('Output directory must be empty');
+// The controller-signal parent owns its short build leaf. Keep that contract.
+async function perform(run){
+ if(options.out){
+  const target=path.resolve(options.out),parent=path.dirname(target);
+  const base=path.join(workspace,'Testing/YMCC/Evidence/VC-CaptureReceipt23/t');
+  if(/^r-[A-Za-z0-9]{6}\/j[0-9]{2}\/o$/.test(path.relative(base,target).split(path.sep).join('/'))){
+   for(let dir=parent;dir!==workspace;dir=path.dirname(dir)){
+    if(fs.lstatSync(dir).isSymbolicLink()||path.relative(dir,fs.realpathSync.native(dir)))throw Error('Redirected job directory');
+   }
+   const job=JSON.parse(fs.readFileSync(path.join(parent,'job.json'),'utf8'));
+   if(job.id!=='x2-owner'||job.buildOutput!==target||job.directory!==parent||job.temp!==path.join(parent,'t'))throw Error('Mismatched controller-signal owner');
+   fs.mkdirSync(target);
+   return run(target,true);
+  }
+ }
+ return withMotionOutput(workspace,options.out,run);
+}
+await perform(async (out,retained)=>{
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const receipt={schemaVersion:1,status:'running',startedAt:new Date().toISOString(),scope:'real production headers, SDK types and all device Win32 APIs memory mocked',realDeviceApiCalls:0,hardwareAccess:false,network:false,deployment:false,configurations:[],mutations:[]};
 const save=()=>fs.writeFileSync(path.join(out,'source-bindings.json'),JSON.stringify(receipt,null,2)+'\n');save();
@@ -130,5 +138,6 @@ try{
     }
   }
   receipt.drift=receipt.inputs.filter(i=>sha(fs.readFileSync(i.path))!==i.sha256);if(receipt.drift.length)throw Error('Inputs changed since snapshot; use a fresh output and rerun');
-  receipt.status='pass';receipt.finishedAt=new Date().toISOString();save();console.log(`Evidence: ${path.join(out,'source-bindings.json')}`);
+  receipt.status='pass';receipt.finishedAt=new Date().toISOString();save();if(retained)console.log(`Evidence: ${path.join(out,'source-bindings.json')}`);
 }catch(error){receipt.status='fail';receipt.error=error.message;receipt.finishedAt=new Date().toISOString();save();console.error(error.stack||error.message);process.exitCode=1;}
+});

@@ -1326,10 +1326,11 @@ interface ScopedPerformanceEdit {
   powerScope?: SharedPowerWriteScope;
 }
 
-export async function adjustContinuousPerformanceTdp(delta: number, edit?: ScopedPerformanceEdit, origin = getSharedPowerLifecycle()): Promise<{
-  applied: boolean; side: PowerSide; tdp?: number; bounds?: { min: number; max: number }; blocked?: 'disabled' | 'cooldown' | 'boundary'; noWriteReason?: string;
+export async function adjustContinuousPerformanceTdp(delta: number, edit?: ScopedPerformanceEdit, origin = getSharedPowerLifecycle(), repeats: readonly number[] = []): Promise<{
+  applied: boolean; saved?: boolean; side: PowerSide; tdp?: number; bounds?: { min: number; max: number }; blocked?: 'disabled' | 'cooldown' | 'boundary'; noWriteReason?: string;
 }> {
-  if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > 20) throw new Error('TDP 调节步长无效');
+  if (repeats.length > 15 || [delta,...repeats].some(step =>
+      !Number.isInteger(step) || step === 0 || Math.abs(step) > 20 || Math.sign(step) !== Math.sign(delta))) throw new Error('TDP 调节步长无效');
   const power = captureScheduleWriteOwner(origin);
   if (!power?.current()) throw new SkipApplyError();
   const admit = () => power.current() && (!edit || edit.admit());
@@ -1344,12 +1345,16 @@ export async function adjustContinuousPerformanceTdp(delta: number, edit?: Scope
   if (!side) throw new SkipApplyError();
   if (!snapshot.bank || snapshot.bank.tdpValid === false) return { applied: false, side, blocked: 'disabled' };
   const upper = Math.min(snapshot.hardwareMaximum, snapshot.bank.tdpCeiling);
-  const next = Math.max(snapshot.hardwareMinimum, Math.min(upper, snapshot.bank.tdp + delta));
+  const next = Math.max(snapshot.hardwareMinimum, Math.min(upper, snapshot.bank.tdp + repeats.reduce((sum,step)=>sum+step,delta)));
   if (next === snapshot.bank.tdp) return { applied: false, side, blocked: 'boundary' };
   const updated = await updateContinuousPerformanceControls(snapshot.identity, { tdp: next }, admit, edit, power);
   if (!admit()) throw new SkipApplyError();
   const proof = updated.tdpWriteReceipt;
-  return { applied: proof?.ok === true && proof.proof === 'write-ack' && proof.requested === next && proof.accepted === next,
+  const before = snapshot.identity, after = updated.identity;
+  const saved = updated.bank?.tdp === next && updated.bank.tdpValid !== false &&
+    updated.side === side && before.scope === after.scope && before.exe === after.exe &&
+    before.pid === after.pid && before.processCreated === after.processCreated && before.generation === after.generation;
+  return { saved, applied: saved && proof?.ok === true && proof.proof === 'write-ack' && proof.requested === next && proof.accepted === next,
     side, tdp: updated.bank?.tdp, bounds: updated.bank && {
       min: updated.hardwareMinimum, max: Math.min(updated.hardwareMaximum, updated.bank.tdpCeiling),
     }, noWriteReason: proof?.noWriteReason };
@@ -1372,6 +1377,7 @@ export async function setContinuousPerformanceTdp(watts: number, origin = getSha
 }
 
 export interface GameCustomProfile {
+  menuBrightness?: number;
   controls?: ContinuousControls;
   displayName: string;
   // Persisted separately from the profile definition: saved does not mean active.
@@ -1797,6 +1803,23 @@ async function writeStandaloneGameCustom(config:GameCustomConfig, operation:Game
   else next.inputRestore=mergeSettings(previous.inputRestore || {},submitted.inputRestore);
   const content=JSON.stringify(next,null,2);
   if(new TextEncoder().encode(content).byteLength>GAME_CUSTOM_MAX_BYTES)throw new Error('游戏专属配置超过大小限制');
+  // Preserve the source before changing the opt-in during migration. An
+  // automatic create only appends its new entry, so it keeps one file commit.
+  let migrationBackup:string|undefined;
+  if(main.raw===null && backup.raw===null && operation.legacySource &&
+      (operation.legacySource.autoMemory===true)!==submitted.autoMemory){
+    const legacy=operation.legacySource;
+    const nonempty=Object.entries(legacy).some(([key,value])=>{
+      if(key==='version' && value===1 || key==='autoMemory' && value===false)return false;
+      if((key==='entries'||key==='rtss') && customObject(value) && !Object.keys(value).length)return false;
+      return true;
+    });
+    if(nonempty){
+      migrationBackup=JSON.stringify({entries:{},...legacy},null,2);
+      if(new TextEncoder().encode(migrationBackup).byteLength>GAME_CUSTOM_MAX_BYTES || !parseStandaloneGameCustom(migrationBackup))
+        throw new Error('旧专属配置无法完整备份，已保留原设置');
+    }
+  }
   const stamp=`${Date.now()}-${++gameCustomArchiveSequence}`;
   for(const [path,document] of [[operation.path,main],[operation.path+'.bak',backup]] as const){
     if(document.raw!==null && !document.value)
@@ -1811,6 +1834,15 @@ async function writeStandaloneGameCustom(config:GameCustomConfig, operation:Game
   checkGameCustom(operation);
   beforeCommit?.();
   await writeGameCustomText(operation,operation.path,content);
+  // A first edit can migrate the embedded profile and change it in one write.
+  // Keep the original as the recovery baseline before retiring the embedded copy.
+  if(migrationBackup!==undefined){
+    if((await readStandaloneGameCustom(operation.path+'.bak',operation)).raw!==null)
+      throw new Error('游戏专属备份在迁移期间已变化，已保留原设置');
+    await writeGameCustomText(operation,operation.path+'.bak',migrationBackup);
+    if((await readStandaloneGameCustom(operation.path,operation)).raw!==content)
+      throw new Error('游戏专属配置在迁移期间已变化，已保留原设置');
+  }
   // An ensure migration and the subsequent edit can share one operation.
   operation.baseline=content;
   operation.backupBaseline=undefined;
@@ -1865,7 +1897,9 @@ async function loadGameCustomConfigUnlocked(operation:GameCustomOperation = {
         // Normalization stamps version 1, so validate the original before migration.
         if(customObject(legacy))assertGameCustomVersion(legacy);
         next=normalizeGameCustom(legacy);
-        operation.legacySource=legacy;
+        // A standalone ensure already preserves the unedited source in the main
+        // file. Only a combined migration/edit needs a separate original backup.
+        if(access==='read-only' && forMutation)operation.legacySource=legacy;
         // Read-only consumers can use legacy data without migrating it.
         if(access==='ensure'){
           reason='write-failed';await writeStandaloneGameCustom(next,operation);checkGameCustom(operation);
@@ -2026,7 +2060,7 @@ export async function setGameCustomAutoMemory(enabled: boolean, generation = get
     !permit, undefined, gameCustomPublicationWrite(permit, verify));
 }
 export type GameCustomProfileTarget = Pick<ContinuousPerformanceIdentity, 'exe' | 'pid' | 'processCreated' | 'generation' | 'path' | 'identityGeneration'>;
-export type GameCustomProfileFieldPatch = Partial<Pick<GameCustomProfile, 'padPersona' | 'gyroOverride' | 'gyroPreset' | 'enabled' | 'inputOverrides'>>;
+export type GameCustomProfileFieldPatch = Partial<Pick<GameCustomProfile, 'padPersona' | 'gyroOverride' | 'gyroPreset' | 'enabled' | 'inputOverrides' | 'menuBrightness'>>;
 function validInputOverrides(value: unknown, saved = false): value is NonNullable<GameCustomProfile['inputOverrides']> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
@@ -2039,10 +2073,12 @@ function validInputOverrides(value: unknown, saved = false): value is NonNullabl
 /** Field-scoped writes share the file queue with performance edits and controller TDP changes. */
 export async function patchGameCustomProfile(
   expected: GameCustomProfileTarget, patch: GameCustomProfileFieldPatch, seed?: GameCustomProfile,
-  options: { createOnly?: boolean; expectedAbsent?: boolean; expectedEnabled?: boolean; expectedInputRevision?: string; admit?: () => boolean } = {},
+  options: { createOnly?: boolean; expectedAbsent?: boolean; expectedEnabled?: boolean; expectedInputRevision?: string; expectedBrightness?: number | null; admit?: () => boolean } = {},
 ): Promise<void> {
   expected = { ...expected };
-  const allowed = new Set(['enabled']);
+  const allowed = new Set(['enabled', 'menuBrightness']);
+  if ('menuBrightness' in patch && (!Number.isInteger(patch.menuBrightness) || patch.menuBrightness! < 0 || patch.menuBrightness! > 100))
+    throw new Error('专属亮度无效');
   if (Object.keys(patch).some(key => !allowed.has(key))) throw new Error('游戏专属不再支持手柄和陀螺仪配置');
   if (patch.inputOverrides !== undefined && !validInputOverrides(patch.inputOverrides)) throw new Error('专属输入参数格式无效');
   if (patch.enabled !== undefined && typeof patch.enabled !== 'boolean') throw new Error('专属配置启用状态无效');
@@ -2060,6 +2096,12 @@ export async function patchGameCustomProfile(
   await mutateContinuousGameConfig(expected.generation, latest => {
     verify();
     const previous = latest.entries[expected.exe];
+    if ('menuBrightness' in patch && !previous?.enabled) throw new Error('当前游戏未启用专属亮度');
+    if ('menuBrightness' in patch && options.expectedBrightness !== undefined) {
+      const prior = previous.menuBrightness;
+      const saved = typeof prior === 'number' && Number.isInteger(prior) && prior >= 0 && prior <= 100 ? prior : null;
+      if (saved !== options.expectedBrightness) throw new Error('专属亮度已变化，请重新调整');
+    }
     if (options.expectedAbsent && previous) throw new Error('专属配置已变化，请重新启用');
     if (options.createOnly && previous) return;
     if (options.expectedEnabled !== undefined && (!previous || (previous.enabled !== false) !== options.expectedEnabled))

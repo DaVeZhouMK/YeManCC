@@ -2,7 +2,7 @@
     "schemaVersion":  2,
     "packageId":  "custom-steam-library",
     "packageType":  "green-child",
-    "packageVersion":  "0.0.49",
+    "packageVersion":  "0.0.50",
     "productName":  "Steam自定义游戏库",
     "productNameEnglish":  "Custom Steam Library",
     "entryPoint":  "CustomSteamLibrary.exe",
@@ -74,10 +74,10 @@
     "legacyPaths":  [
                         "D:\\YeMan\\Steam大屏"
                     ],
-    "generatedAt":  "2026-12-15T11:57:02.8709688+08:00",
+    "generatedAt":  "2026-12-17T10:36:51.7026022+08:00",
     "sourceBuild":  {
-                        "host":  "8ed5278f933c0d93fa77c89b32395597df5ea0448368478292543dcd5ffea58f",
-                        "worker":  "a200aea2c3676d3a2e8b7b36f50adb161f7c38c309851dd1da39e4cb4b83e3cd",
+                        "host":  "93f1096b1822a9bffa8ecf06d078e9bccfe8545d40f8e71efe802e79b526f188",
+                        "worker":  "f85cd8370942d37db41f0f5e9b43296fb1f30bb68479b6e3e41797b582df697b",
                         "hostSources":  [
                                             {
                                                 "path":  "CustomSteamLibrary/assets/custom-steam-library.ico",
@@ -109,7 +109,7 @@
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_console_video.h",
-                                                "sha256":  "79202982719567b1d9b83baf840185afb523117f0f14e862e45bb3d15fa544b0"
+                                                "sha256":  "ea0490c5c9af8379c6227e694ba4694023fe762ba4ab972087d567c9f35d1cfe"
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_exclusions.h",
@@ -145,7 +145,7 @@
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_paths.h",
-                                                "sha256":  "1f1470166801e958925ff09e38e15d346434f4f1e3641847a52525d731a6be6a"
+                                                "sha256":  "c1954e8da66d58f5027b8a002b4246f363ebe15c29bfef287f25521a41168d9b"
                                             },
                                             {
                                                 "path":  "native/custom-steam-library/custom_steam_library_plan_receipt.h",
@@ -189,7 +189,7 @@
                                             },
                                             {
                                                 "path":  "native/game_detection_blacklist_entries.h",
-                                                "sha256":  "67ab0eeda05ca5b04ae9fd09bfee6764b3c4a7ee2c466e2390b62032606cbcbf"
+                                                "sha256":  "66648e4348196760c0d5eef9efc3808ecfe8226c8624ec1471308b2d37fd1403"
                                             },
                                             {
                                                 "path":  "native/game_library_blacklist_entries.h",
@@ -225,11 +225,11 @@
                                             },
                                             {
                                                 "path":  "native/process_inventory.h",
-                                                "sha256":  "def8ed798bd63ba446bc7f36a47c9666e6d811ce57762084ef531fc205fc7f98"
+                                                "sha256":  "a988380f9d851f84a10d4203534cea6179623605974a79a30651b265fc818c98"
                                             },
                                             {
                                                 "path":  "native/shared_game_media.h",
-                                                "sha256":  "d936a071f9d230f0599f7e46b0c46d4725f73ff7d275111b7b4178892cf13b8d"
+                                                "sha256":  "cbdb6bd04bcf5b55625bfdca048e169b26762f96ebf04cf7ffe34df6d768f594"
                                             },
                                             {
                                                 "path":  "native/shared_game_media_capacity.h",
@@ -237,7 +237,7 @@
                                             },
                                             {
                                                 "path":  "native/shared_game_media_download_queue.h",
-                                                "sha256":  "f5a75108a370d498fb8af7ae8209afadc8bf713806e9dbc350cff88869cb802d"
+                                                "sha256":  "45d92bb6f429e9c894efaad0fdc42a3a0008964e6b734449ebbc9c1713d3b83c"
                                             },
                                             {
                                                 "path":  "native/shared_game_media_download_resources.h",
@@ -423,7 +423,7 @@
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_console_video.h",
-                                                  "sha256":  "79202982719567b1d9b83baf840185afb523117f0f14e862e45bb3d15fa544b0"
+                                                  "sha256":  "ea0490c5c9af8379c6227e694ba4694023fe762ba4ab972087d567c9f35d1cfe"
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_exclusions.h",
@@ -459,7 +459,7 @@
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_paths.h",
-                                                  "sha256":  "1f1470166801e958925ff09e38e15d346434f4f1e3641847a52525d731a6be6a"
+                                                  "sha256":  "c1954e8da66d58f5027b8a002b4246f363ebe15c29bfef287f25521a41168d9b"
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/custom_steam_library_plan_receipt.h",
@@ -483,7 +483,7 @@
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/steam_artwork_lab.cpp",
-                                                  "sha256":  "bb73d6db7a42fa7eca160569ea733277465bdbfaf4f50213770928b47064688b"
+                                                  "sha256":  "907a763380f8e2c00ff108e3546457986cf5afd4eaafdab0d87d9e4a7e1641ab"
                                               },
                                               {
                                                   "path":  "native/custom-steam-library/steam_artwork_lab.rc",
@@ -503,7 +503,7 @@
                                               },
                                               {
                                                   "path":  "native/game_detection_blacklist_entries.h",
-                                                  "sha256":  "67ab0eeda05ca5b04ae9fd09bfee6764b3c4a7ee2c466e2390b62032606cbcbf"
+                                                  "sha256":  "66648e4348196760c0d5eef9efc3808ecfe8226c8624ec1471308b2d37fd1403"
                                               },
                                               {
                                                   "path":  "native/game_library_blacklist_entries.h",
@@ -531,7 +531,7 @@
                                               },
                                               {
                                                   "path":  "native/shared_game_media.h",
-                                                  "sha256":  "d936a071f9d230f0599f7e46b0c46d4725f73ff7d275111b7b4178892cf13b8d"
+                                                  "sha256":  "cbdb6bd04bcf5b55625bfdca048e169b26762f96ebf04cf7ffe34df6d768f594"
                                               },
                                               {
                                                   "path":  "native/shared_game_media_capacity.h",
@@ -600,13 +600,13 @@
                       },
                       {
                           "path":  "CustomSteamLibrary.exe",
-                          "bytes":  3957248,
-                          "sha256":  "8ed5278f933c0d93fa77c89b32395597df5ea0448368478292543dcd5ffea58f"
+                          "bytes":  3960832,
+                          "sha256":  "93f1096b1822a9bffa8ecf06d078e9bccfe8545d40f8e71efe802e79b526f188"
                       },
                       {
                           "path":  "SteamArtworkLab.exe",
-                          "bytes":  4017664,
-                          "sha256":  "a200aea2c3676d3a2e8b7b36f50adb161f7c38c309851dd1da39e4cb4b83e3cd"
+                          "bytes":  4020736,
+                          "sha256":  "f85cd8370942d37db41f0f5e9b43296fb1f30bb68479b6e3e41797b582df697b"
                       },
                       {
                           "path":  "run-workspace.bat",

@@ -37,13 +37,14 @@ import {
   CONTROLLER_SHORTCUT_MIN_INPUTS,
   CONTROLLER_SHORTCUT_ACTIONS,
   CONTROLLER_TRIGGER_OPTIONS,
-  GPD_MENU_INPUT_CODE,
+  isEmbeddedGuide,
   NATIVE_DEFAULT_SHORTCUTS,
   OEM_EMPTY_SNAPSHOT,
   actionById,
   isControllerShortcutActionVisible,
   defaultParameters,
   newControllerShortcutRule,
+  normalizeControllerShortcutRule,
   nativeDefaultRule,
   reconcileControllerShortcutRules,
   readControllerShortcutRules,
@@ -259,11 +260,10 @@ const activeOemKey = computed(() => {
   return oemKeys.value.keys.find((key) => key.keyId === input.code);
 });
 /** WMI 一次性事件（MSI CLAW/QS）仅支持 press/double；hold/release/repeat 禁用 */
-const isGpdMenu = (input: ControllerShortcutInput) => input.source === 'oem' && input.code === GPD_MENU_INPUT_CODE;
-const activeGpdMenu = computed(() => activeRule.value?.inputs.some(isGpdMenu) || false);
-const activeOemClickOnly = computed(() => !activeGpdMenu.value && (activeRule.value?.inputs.some(input => input.source === 'oem' && oemKeys.value.keys.some(key => key.keyId === input.code && key.triggerCapability === 'click-only')) || false));
+const activeEmbeddedGuide = computed(() => activeRule.value?.inputs.some(isEmbeddedGuide) || false);
+const activeOemClickOnly = computed(() => !activeEmbeddedGuide.value && (activeRule.value?.inputs.some(input => input.source === 'oem' && oemKeys.value.keys.some(key => key.keyId === input.code && key.triggerCapability === 'click-only')) || false));
 const oemTriggerOptions = computed(() => {
-  if (activeGpdMenu.value) return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press');
+  if (activeEmbeddedGuide.value) return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press');
   if (activeRule.value?.actionId === 'input.gyroPower' && !activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value !== 'repeat');
   if (!activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS;
   return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press' || option.value === 'double');
@@ -281,7 +281,8 @@ function chooseTrigger(value: string | number, event: MouseEvent): void {
   runDraftCommand(event, () => {
     const rule = activeRule.value;
     const option = triggerOptions.value.find(candidate => candidate.value === value);
-    if (!showTriggerControls.value || !rule || !option || rule.trigger === option.value) return false;
+    if (!showTriggerControls.value || !rule || !option) return false;
+    if (rule.trigger === option.value && !needsExplicitRepair('trigger')) return false;
     updateRule({ trigger: option.value as ControllerShortcutRule['trigger'] });
     return true;
   });
@@ -346,7 +347,7 @@ function commitCombination(inputs: ControllerShortcutInput[]): boolean {
   const changed = inputs.length > 0 && (inputs.length !== current.inputs.length ||
     inputs.some(input => !current.inputs.some(previous => inputIdentity(previous) === inputIdentity(input))));
   const clickOnly = inputs.some(input => input.source === 'oem' && oemKeys.value.keys.some(key => key.keyId === input.code && key.triggerCapability === 'click-only'));
-  const resetTrigger = changed || (inputs.some(isGpdMenu) && current.trigger !== 'press') ||
+  const resetTrigger = changed || (inputs.some(isEmbeddedGuide) && current.trigger !== 'press') ||
     (clickOnly && current.trigger !== 'press' && current.trigger !== 'double');
   updateRule({ inputs, ...(resetTrigger ? { trigger: 'press' as const } : {}) });
   return resetTrigger;
@@ -533,6 +534,24 @@ function managementKeydown(event: KeyboardEvent): void {
 }
 // Keep explicit repairs apart from normalized-value diffs, and carry them through CAS retry.
 const explicitFields = new Map<string, Set<keyof ControllerShortcutRule>>();
+// The normalized draft may already display the user's intended repair.
+const storedShortcutRecords = computed(() => {
+  const records = new Map<string, Record<string, unknown> | null>();
+  const rows = snapshot.value?.buttonMapping?.rules?.shortcutRules;
+  if (Array.isArray(rows)) rows.forEach((row, index) => {
+    const id = normalizeControllerShortcutRule(row, index)?.id;
+    if (id) records.set(id, records.has(id) ? null : row);
+  });
+  return records;
+});
+function needsExplicitRepair(field: 'trigger' | 'params'): boolean {
+  const rule = activeRule.value;
+  if (!rule || props.presetDraft || newDraft.value || explicitFields.get(rule.id)?.has(field)) return false;
+  const raw = storedShortcutRecords.value.get(rule.id);
+  if (!raw || raw.actionId !== rule.actionId || !Object.prototype.hasOwnProperty.call(raw, field)) return false;
+  if (field === 'trigger') return !CONTROLLER_TRIGGER_OPTIONS.some(option => option.value === raw.trigger);
+  return raw.params === null;
+}
 function touch(): void { ++editorLoadRevision; dirty.value = true; }
 function updateRule(patch: Partial<ControllerShortcutRule>): void {
   const current = activeRule.value;
@@ -681,7 +700,8 @@ function updateParameter(id: string, value: string | number | boolean): boolean 
   if (!current || !parameter) return false;
   const previous = current.params[id] ?? parameter.default;
   if (parameter.type === 'select') {
-    if (typeof value !== 'string' || !parameter.options?.some(option => option.value === value) || value === String(previous)) return false;
+    if (typeof value !== 'string' || !parameter.options?.some(option => option.value === value)) return false;
+    if (value === String(previous) && !needsExplicitRepair('params')) return false;
   } else if (parameter.type === 'boolean') {
     if (typeof value !== 'boolean' || value === Boolean(previous)) return false;
   } else if (typeof value !== 'number' || !Number.isFinite(value) || value === Number(previous) ||
@@ -1521,6 +1541,7 @@ onBeforeUnmount(() => {
                       <span>{{ parameter.label }}</span>
                       <Dropdown v-if="parameter.type === 'select'" :teleport-to="teleportTo" :model-value="String(activeRule.params[parameter.id] ?? parameter.default)"
                         :options="parameter.options || []" color="accent" :disabled="triggerDisabled"
+                        :retry-current="needsExplicitRepair('params')"
                         :commit="(value, accepted) => chooseParameter(parameter.id, value, accepted)" />
                       <input v-else-if="parameter.type === 'number'" type="number" :min="parameter.min" :max="parameter.max" :step="parameter.step || 1"
                         :value="Number(activeRule.params[parameter.id] ?? parameter.default)" :disabled="triggerDisabled" @change="changeNumericParameter(parameter.id, $event)">
@@ -1852,4 +1873,6 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .creation-guide-row{display:flex;align-items:center;justify-content:space-between;gap:8px}.creation-record-entry{min-height:40px;border:1px solid var(--border);background:var(--bg-input);color:var(--accent);border-radius:7px;padding:0 10px;font:600 12px inherit}
+.action-trigger-bubble :deep(.seg.full .seg-btn){flex:1 1 auto;padding-inline:3px}
+.action-trigger-bubble :deep(.seg.full){gap:4px}
 </style>

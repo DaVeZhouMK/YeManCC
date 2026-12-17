@@ -12,10 +12,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'package.json'));
 const { build } = require('esbuild');
 const { parse, compileScript, compileStyle } = require('vue/compiler-sfc');
-const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
 await withBrowserFixtureOutput(process.env.YMCC_UI_BROWSER_OUT, async out => {
-const { chromium } = createRequire(path.join(runtime, '_music-alignment-test.cjs'))('playwright');
+const {launchBootBrowser,workspaceChromium}=await import('./boot_modes_fixture/harness.mjs');
 const source = fs.readFileSync(path.join(root, 'src/views/QuickAppView.vue'), 'utf8');
 const title = source.indexOf('<h3 class="card-title"><InlineIcon name="music"');
 assert(title >= 0, 'Music card was not found');
@@ -59,9 +58,10 @@ const server = createServer((request, response) => {
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const cases = [], errors = [], failures = [], screenshots = [];
-let browser;
+let browser,session;
 try {
-  browser = await chromium.launch({ headless: true, executablePath: process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
+  session=await launchBootBrowser(workspaceChromium,{executablePath:process.env.YMCC_UI_BROWSER_EXE});
+  browser=session.browser;
   const page = await browser.newPage();
   page.on('pageerror', error => errors.push(error.message));
   for (const [width, zoom] of [[420, 1], [580, 1], [1280, 1], [580, 1.25], [580, 1.5]]) {
@@ -93,10 +93,10 @@ try {
     assert(await page.locator('.music-btn.play svg').evaluate(svg => svg.children.length > 0));
     assert(await page.locator('.vol-btn svg').evaluate(svg => svg.children.length > 0));
     const screenshot = path.join(out, `music-card-${width}px-${zoom * 100}pct.png`);
-    await page.locator('.card').screenshot({ path: screenshot });screenshots.push(screenshot);
+    if(process.env.YMCC_UI_BROWSER_OUT){await page.locator('.card').screenshot({ path: screenshot });screenshots.push(screenshot);}
     if (width === 580 && zoom === 1) {
       const actions = path.join(out, 'music-action-buttons.png');
-      await page.locator('.music-actions').screenshot({ path: actions });screenshots.push(actions);
+      if(process.env.YMCC_UI_BROWSER_OUT){await page.locator('.music-actions').screenshot({ path: actions });screenshots.push(actions);}
     }
   }
   const report = { ok: failures.length === 0 && errors.length === 0, cases, failures, screenshots, errors };
@@ -105,7 +105,6 @@ try {
   assert.deepEqual(errors, []);
   assert.equal(failures.length, 0, 'Player button icons/text are not centered; see alignment-report.json');
 } finally {
-  await browser?.close();
-  await new Promise(resolve => server.close(resolve));
+  try{await session?.close();}finally{await new Promise(resolve=>server.close(resolve));}
 }
 });

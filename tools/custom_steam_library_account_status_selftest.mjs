@@ -303,7 +303,8 @@ for (const [i, reply] of malformed.entries()) {
   });
 }
 await run('manual-scan-has-forced-account-recheck-hook', () => {
-  const handler = section("scanLibraryButton.addEventListener('click', async () => {", "$('#pick-root-button').addEventListener");
+  const handler = section("async function startManualLibraryScan(", "scanLibraryButton.addEventListener");
+  assert.match(section("scanLibraryButton.addEventListener", "for(const target of"), /'click', event => startManualLibraryScan\(scanLibraryButton,/);
   assert.match(handler, /void refreshSteamAccountDiscovery\(true\)/);
 });
 await run('background-render-and-events-never-scan-or-retain-a-timer', async () => {
@@ -388,12 +389,17 @@ await run('lost-commit-preflight-releases-confirmation-without-replaying-an-acti
   Object.assign(h.context, {
     selectedTargetArguments: () => ({selectedGameDirectories:['G:\\Game']}),
     showSteamAddNotice: message => notices.push(message),
+    applySteamRuntimeState:()=>{}, workspaceActionPower:false, bindWorkspaceActionInvoke:()=>h.context.invoke,
+    steamActionContextCurrent:ctx=>!!ctx, captureSteamActionContext:()=>({dataRoot:'fixture'}),
+    libraryRenderAllowed:()=>true, activeWorkspaceModal:()=>null, workspaceDropdownCurrent:()=>false,
+    openWorkspaceDropdownState:null, workspaceInputTarget:()=>true, librarySidebarState:()=>({page:'sources'}),
+    activeTab:'games', selectedCommitDirectories:()=>['G:\\Game'], batchSteamCommitPrimaries:dirs=>new Map(dirs.map(dir=>[dir,dir])),
     presentPendingSteamCommit: () => confirmations.push(h.get('pendingSteamCommitArguments')),
   });
   vm.runInContext(`let steamCommitRequestInFlight=false, pendingSteamCommitArguments=null, steamCommitConfirmationPreflight=null;
     ${section("async function requestSteamCommit(", "$('#commit-button').addEventListener")}`, h.context);
   const lookup = h.context.$;
-  h.context.$ = selector => selector === '#steam-commit-modal' ? element(true) : lookup(selector);
+  h.context.$ = selector => selector === '#steam-commit-modal' ? element(true) : selector === '#commit-button' ? {closest:()=>null} : lookup(selector);
   const first = h.context.requestSteamCommit([]);
   assert.equal(h.posted.length, 1);
   await h.fireTimer(); await first;

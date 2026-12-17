@@ -21,7 +21,7 @@ function evaluate(file, imports = {}, globals = {}, expose = []) {
 const models = evaluate('src/bridge/performanceControls.ts');
 const frameModel = evaluate('src/bridge/frameRateModel.ts');
 const personas = evaluate('src/bridge/controllerPersona.ts');
-let failFileWrites=false;
+let failFileWrites=false,failBackupWrite=false;
 let writeTicket=0,writeState='unknown';
 let gameStatusCurrent=true;
 let side='ac', game=null, generation=1, flipOnTdp=false, failSave=false, acceptedLimit=150, clockMs=Date.now(), deviceTemplate='portable';
@@ -36,12 +36,18 @@ const target={getPolicyGame:()=>game,detectPolicyGame:async()=>game,gamePolicyKe
 const sectionRevisions=new Map();
 const repository={SETTINGS_FILE:sourcePath.replace(/game-custom\.json$/i,'yeman-settings.json'),
   validateSettingsRead:async()=>{},
+  readPerformanceScheduleSettings:async includeStartup=>({performanceSchedule:clone(settings.performanceSchedule??{}),
+    bootMode:settings.extensions?.bootModes?.current??null,activeBoot:settings.extensions?.bootModesActiveBoot??null,
+    startupSettings:includeStartup?clone(settings):undefined}),
   getSettingsSectionRevision:key=>{const json=JSON.stringify(settings[key]??{}),previous=sectionRevisions.get(key);if(!previous||previous.json!==json||previous.generation!==generation)sectionRevisions.set(key,{json,generation,revision:(previous?.revision||0)+1});return sectionRevisions.get(key).revision},
   getSettingsGeneration:()=>generation,assertSettingsGeneration:g=>{if(g!==generation)throw Error('generation')},
   readSettingsSection:async key=>clone(settings[key]||{}),mergeSettings:(a,b)=>({...a,...b}),
   saveSettingsSection:async(key,value)=>{if(failSave)throw Error('disk full');settings[key]=clone(value)},replaceSettingsSection:async(key,value)=>{settings[key]=clone(value)},
   updateSettings:async mutate=>{const next=clone(settings);mutate(next);if(failSave)throw Error('disk full');settings=next}};
 const yeman={detectPerformanceTemplate:async()=>deviceTemplate,detectPowerMode:async()=>side,detectPowerModeReliable:async()=>side,ensureRememberedYemanSchemeActive:async()=>{},
+  sliderAggrToWindowsValue:slider=>Math.max(0,Math.min(100,100-Math.round(slider))),
+  setActiveSchemeForPowerScope:async scheme=>{assert.equal(scheme,'test-yeman');return true},
+  setCoreModeForPowerScope:async(side,mode)=>{writes.push({kind:'core',side,mode});return true},
   getTdpHardwareMinimum:()=>2,getTdpHardwareMaximum:()=>150,getTdpExecutionCapability:async()=>({selected:'fixture'}),
   detectCoreArchitecture:async()=>({heterogeneous:true}),PW:{YEMAN:'test-yeman'},getActiveScheme:async()=> 'test-yeman',setActiveScheme:async()=>{},
   setCoreModeAc:async mode=>writes.push({kind:'core',side:'ac',mode}),setCoreModeDc:async mode=>writes.push({kind:'core',side:'dc',mode}),
@@ -89,7 +95,7 @@ const schedule=evaluate('src/bridge/performanceSchedule.ts',{
     gameCustomWriteStatus:async ticket=>({ticket,state:ticket===writeTicket?writeState:'unknown'}),
     gameCustomWriteCurrent:async()=>({ticket:writeTicket,state:writeState,remainingMs:0}),
     exists:async p=>files.has(p),readTextFile:async p=>{profileReadHook?.(p);return files.get(p);},
-    writeTextFileAtomic:async(p,v,_limit,options)=>{profileWrites.push({p,options});if(failFileWrites&&p===sourcePath){writeState='failed';throw Error('disk full');}files.set(p,v);writeState='committed';},
+    writeTextFileAtomic:async(p,v,_limit,options)=>{profileWrites.push({p,options});if(failFileWrites&&p===sourcePath||failBackupWrite&&p===sourcePath+'.bak'){writeState='failed';throw Error('disk full');}files.set(p,v);writeState='committed';},
     writeTextFile:async(p,v)=>{files.set(p,v)},
   }},
   './frameRateLimits':frames,'./settingsRepository':repository,'./gamedetect':{detectGame:async()=>game,isGameStatusCurrent:()=>gameStatusCurrent,isCurrentGameTarget:t=>!!game&&game.pid===t.pid&&String(game.processCreated)===String(t.processCreated)&&(!t.path||t.path.toLowerCase()===game.path.toLowerCase())&&(t.identityGeneration===undefined||t.identityGeneration===game.identityGeneration),validateGameTarget:async()=>game},'./yeman':yeman,'./cpuProfiles':{loadCpuProfiles:async()=>({profiles:{}})},
@@ -352,13 +358,42 @@ await check('旧版专属迁移后可在同一操作内保存自动添加并保�
  const backup=sourcePath+'.bak',oldMain=files.get(sourcePath),oldBackup=files.get(backup),legacy=settings.gameCustom;
  try{
   files.delete(sourcePath);files.delete(backup);
-  settings.gameCustom={version:1,entries:{'a.exe':{enabled:true,displayName:'Legacy A'}},rtss:{'a.exe':{acFps:48}},autoMemory:false};
+  settings.gameCustom={version:1,entries:{'A.EXE':{enabled:true,displayName:'Legacy A',menuBrightness:0,extra:{keep:true}}},rtss:{'a.exe':{acFps:48}},autoMemory:false};
+  const original=clone(settings.gameCustom);
   await schedule.setGameCustomAutoMemory(true,generation);
   const saved=JSON.parse(files.get(sourcePath));
   assert.equal(saved.autoMemory,true);assert.equal(saved.entries['a.exe'].displayName,'Legacy A');
   assert.equal(saved.rtss['a.exe'].acFps,48);assert.equal(JSON.parse(files.get(backup)).autoMemory,false);
-  assert.equal(settings.gameCustom.entries['a.exe'],undefined);
+  assert.deepEqual(JSON.parse(files.get(backup)),original);
+  files.set(sourcePath,'{broken');
+  const recovered=await schedule.loadGameCustomConfig('read-only',{requireReady:true});
+  assert.equal(recovered.entries['a.exe'].menuBrightness,0);
+  assert.equal(recovered.entries['a.exe'].extra.keep,true);
+  assert.equal(recovered.rtss['a.exe'].acFps,48);
+  assert.equal(schedule.getGameCustomRecoveryState().source,'backup');
+  assert.deepEqual(Object.keys(settings.gameCustom.entries),[]);
  }finally{files.set(sourcePath,oldMain);files.set(backup,oldBackup);settings.gameCustom=legacy;}
+});
+for(const failure of ['disk','peer-backup','peer-main'])await check('迁移失败保留原专属设置：'+failure,async()=>{
+ const backup=sourcePath+'.bak',oldMain=files.get(sourcePath),oldBackup=files.get(backup),legacy=settings.gameCustom;
+ const original={version:1,entries:{'a.exe':{enabled:true,menuBrightness:72}},rtss:{'a.exe':{acFps:43}},autoMemory:false};
+ const changed=JSON.stringify({...original,peer:'keep'});
+ try{
+  files.delete(sourcePath);files.delete(backup);settings.gameCustom=clone(original);
+  failBackupWrite=failure==='disk';
+  profileReadHook=p=>{
+   if(failure==='peer-backup'&&p===sourcePath)files.set(backup,changed);
+   if(failure==='peer-main'&&p===backup)files.set(sourcePath,changed);
+  };
+  await assert.rejects(schedule.setGameCustomAutoMemory(true,generation),/disk full|迁移期间已变化/);
+  assert.deepEqual(settings.gameCustom,original);
+  if(failure==='peer-backup')assert.equal(files.get(backup),changed);
+  if(failure==='peer-main')assert.equal(files.get(sourcePath),changed);
+  if(failure==='disk')assert.equal(files.has(backup),false);
+ }finally{
+  failBackupWrite=false;profileReadHook=undefined;settings.gameCustom=legacy;
+  for(const [path,value] of [[sourcePath,oldMain],[backup,oldBackup]])if(value===undefined)files.delete(path);else files.set(path,value);
+ }
 });
 await check('菜单打开后主备均损坏时拒绝局部更新，完整修复保留损坏原件',async()=>{
  const backup=sourcePath+'.bak',oldMain=files.get(sourcePath),oldBackup=files.get(backup);
@@ -394,6 +429,8 @@ await check('自动记忆开关第二次电源读回拒绝晚到的撤销，不�
 });
  console.log(JSON.stringify({ok:true,cases}));process.exit(0);
 }
+const stopProfilePower=profilePower.onSharedPowerLifecycle(()=>{});
+profilePower.beginSharedPowerLifecycleReadback()(profileReady());
 const config=await schedule.loadPerformanceSchedule();const controls=schedule.continuousControlsFromSchedule(config);
 await schedule.saveGameCustomConfig({version:1,entries:{'a.exe':{enabled:true,displayName:'Game A',ac:config.profiles.ac.performance,dc:config.profiles.dc.performance,controls,padPersona:'elite',gyroOverride:'racing',gyroPreset:'racing',inputOverrides:{gyroMotion:{gyroWeight:9.9}}}},rtss:{}});
 await check('性能页仍跟随专属，TDP编辑保留全局和DC',async()=>{
@@ -451,4 +488,5 @@ await check('旧保存overlay不改变全局显示，下一次全局CAS将其退
 await check('旧常驻API没有输入所有权或订阅资源',()=>{
  overlay.startGameInputOverrideWatch();let calls=0;const stop=overlay.subscribeGameInputOverrideState(state=>{calls++;assert.equal(state.locked,false);assert.equal(state.identity,'')});overlay.stopGameInputOverrideWatch();stop();overlay.startGameInputOverrideWatch();overlay.stopGameInputOverrideWatch();assert.equal(calls,1);assert.equal(overlay.getGameInputOverrideState().locked,false);assert.equal(policyListeners.size,0);
 });
+stopProfilePower();
 const result={pass:true,count:cases.length,cases,boundary:'in-memory settings and mocked hardware only',baseInputWrites:baseWrites};const output=process.argv[2];if(output){fs.mkdirSync(output,{recursive:true});fs.writeFileSync(path.join(output,'game-profile-editor-tests.json'),JSON.stringify(result,null,2),{flag:'wx'})}console.log(JSON.stringify(result,null,2));

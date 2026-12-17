@@ -7,6 +7,9 @@ struct SteamLightGamepadLeaseState {
     bool nativeOnly = false;
     std::atomic<ULONGLONG> acknowledgedDeadline{0};
     std::atomic<bool> fallback{false};
+    std::atomic<bool> missingSession{false};
+    ULONGLONG nextSessionCheck = 0; // UI owner only
+    bool sessionRetry = false;
 };
 static std::atomic<std::shared_ptr<SteamLightGamepadLeaseState>> g_steamLightGamepadLeaseState;
 
@@ -145,7 +148,11 @@ static void steamLightGamepadQueue() {
                         sleepSteamLiveProcessMatches(candidate, session.root)) {
                         binding = candidate;
                         boundAccount = session.account;
-                    } else result = {{"ok", false}, {"enabled", false}, {"reason", "steam-instance-unavailable"}};
+                    } else {
+                        if (!session.pid || !session.created || !session.account || session.root.empty())
+                            intent->lease->missingSession.store(true, std::memory_order_release);
+                        result = {{"ok", false}, {"enabled", false}, {"reason", "steam-instance-unavailable"}};
+                    }
                 }
                 if (!binding.is_null() && (!intent->enabled || result.value("ok", false))) {
                     result = steamLiveRequest(boundAccount, {
@@ -260,12 +267,41 @@ static void steamLightGamepadUiChanged() {
             (!lease->fallback.load(std::memory_order_acquire) || lease->proof->power != checkedProof->power))) {
             const auto deadline = lease && lease->nativeOnly == nativeOnly && lease->proof->power == checkedProof->power ?
                 (std::max)(lease->initialDeadline, lease->acknowledgedDeadline.load(std::memory_order_acquire)) : now + kSteamLightGamepadLeaseMs;
+            const bool sameAttempt = lease && nativeOnly && lease->nativeOnly &&
+                lease->session == g_focusSessionSequence && lease->proof->power == checkedProof->power &&
+                lease->proof->intent == checkedProof->intent;
+            const bool retried = sameAttempt && lease->sessionRetry;
+            const bool missing = sameAttempt && lease->missingSession.load(std::memory_order_acquire) &&
+                !lease->acknowledgedDeadline.load(std::memory_order_acquire);
             lease = std::make_shared<SteamLightGamepadLeaseState>();
+            lease->sessionRetry = retried;
+            lease->missingSession.store(missing, std::memory_order_relaxed);
             lease->proof = checkedProof;
             lease->session = g_focusSessionSequence;
             lease->initialDeadline = deadline;
             lease->nativeOnly = nativeOnly;
             g_steamLightGamepadLeaseState.store(lease, std::memory_order_release);
+        }
+        // Deck has no native XInput borrower. Only a newly available cached Steam
+        // session can reopen a failed first acquisition, after OFF has settled.
+        if (nativeOnly && lease->fallback.load(std::memory_order_acquire) &&
+            !lease->sessionRetry && lease->missingSession.load(std::memory_order_acquire) &&
+            !lease->acknowledgedDeadline.load(std::memory_order_acquire) &&
+            previous && !previous->enabled && previous->lease == lease &&
+            previous->serial == g_steamLightGamepadSettledSerial.load(std::memory_order_acquire) &&
+            lease->session == g_focusSessionSequence && lease->proof->power == checkedProof->power &&
+            lease->proof->intent == checkedProof->intent &&
+            now >= lease->nextSessionCheck) {
+            lease->nextSessionCheck = now + kSteamLightGamepadRenewalMs;
+            if (deckLightSteamSessionReady()) {
+                lease = std::make_shared<SteamLightGamepadLeaseState>();
+                lease->proof = checkedProof;
+                lease->session = g_focusSessionSequence;
+                lease->initialDeadline = now + kSteamLightGamepadLeaseMs;
+                lease->nativeOnly = true;
+                lease->sessionRetry = true;
+                g_steamLightGamepadLeaseState.store(lease, std::memory_order_release);
+            }
         }
         enabled = !steamLightGamepadFallbackRequired();
     }

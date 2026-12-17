@@ -59,7 +59,7 @@ int main(){
     MiniRearEvidence evidence;
     J machine={{"resolved",true},{"deviceClass","HandheldCompanion.Devices.OneXPlayerX2MiniPro"}};
     auto snapshot=[&](bool mini=true){
-        return J::parse(ymcc::adaptlog::exportSummary(machine,42,mini,evidence.load(),
+        return J::parse(ymcc::adaptlog::exportSummary(machine,42,mini,evidence.snapshot(),
             static_cast<unsigned>(MiniRearRoute::Keyboard),static_cast<unsigned>(MiniRearRoute::Vendor)).dump());
     };
     assert(snapshot()["miniRear"]["left"]["observed"].empty());
@@ -77,6 +77,17 @@ int main(){
     evidence.deck(true,3,3,3,true);
     assert(snapshot()["miniRear"]["right"]["hostEvidence"]=="accepted-and-rejected");
     assert(snapshot()["miniRear"]["steamConsumptionProven"]==false);
+    assert(snapshot()["miniRear"]["sameFrameSlots"]["mappedAndAccepted"]==3);
+    assert(snapshot()["miniRear"]["sameFrameSlots"]["mappedAndRejected"]==2);
+    MiniRearEvidence split;
+    split.deck(true,1,0,0,true);
+    split.deck(true,2,2,0,true);
+    split.deck(false,0,3,3,true);
+    split.deck(true,0,3,3,true);
+    const auto slots=ymcc::adaptlog::exportSummary(machine,42,true,split.snapshot(),0,0)["miniRear"]["sameFrameSlots"];
+    assert(slots["mappedMissingFromFrame"]==1 && slots["frameMissingFromEffective"]==2);
+    assert(slots["mappedAndAccepted"]==0 && slots["mappedAndRejected"]==0);
+    assert(slots["physicalKeyProven"]==false && slots["steamConsumptionProven"]==false);
     assert(snapshot(false)["miniRear"].is_null());
     machine["resolved"]=false;
     assert(snapshot()["miniRear"].is_null());

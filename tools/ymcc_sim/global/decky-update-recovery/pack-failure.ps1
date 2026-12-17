@@ -2,7 +2,7 @@
 using namespace System.IO
 using namespace System.IO.Compression
 using namespace System.Security.Cryptography
-param([Parameter(Mandatory)][string]$Run,[switch]$Preview,[switch]$Boot)
+param([Parameter(Mandatory)][string]$Run,[switch]$Preview,[switch]$Boot,[ValidatePattern('^[a-f0-9]{64}$')][string]$FailureKey)
 $ErrorActionPreference='Stop'
 $root=[Path]::GetFullPath($Run)
 $sim='G:\YeManCC-Work\Testing\YMCC\Evidence\Build\Sim'
@@ -41,7 +41,12 @@ try {
         if ($data.Length -ne $file.Length) {throw 'Input changed'}
         $relative=[Path]::GetRelativePath($root,$file.FullName).Replace('\','/')
         $hashes.Add($relative,[Convert]::ToHexString([SHA256]::HashData($data)))
-        $s=$zip.CreateEntry($relative).Open()
+        $entry=$zip.CreateEntry($relative)
+        if($Boot -and $FailureKey){
+            $entry.LastWriteTime=[DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)
+            $entry.Comment=$FailureKey
+        }
+        $s=$entry.Open()
         try {$s.Write($data)} finally {$s.Dispose()}
     }
 } finally {$zip.Dispose()}

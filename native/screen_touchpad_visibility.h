@@ -5,6 +5,12 @@
 namespace ymcc::screenpads {
 inline constexpr UINT kOwnerVisibilityMessage=WM_APP+177;
 inline std::array<HWINEVENTHOOK,5> ownerVisibilityHooks{};
+// The UI owner supplies both ports before startup. Standalone owners retain
+// their original native registration and lifetime.
+inline HWINEVENTHOOK (*attachOwnerLocation)(WINEVENTPROC) noexcept=nullptr;
+inline void (*detachOwnerLocation)(HWINEVENTHOOK,WINEVENTPROC) noexcept=nullptr;
+inline HWINEVENTHOOK sharedOwnerLocation=nullptr;
+inline void CALLBACK screenVisibilityObserved(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD);
 inline UINT_PTR ownerVisibilityEpoch=1;
 inline bool ownerVisibilityQueued=false,ownerVisibilityRaiseRequested=false,ownerVisibilityArtworkRequested=false;
 enum class OwnerVisibilityForceSource : unsigned {Unspecified=0,WindowTransition=1,OwnerRefresh=2};
@@ -41,7 +47,12 @@ inline void cancelOwnerVisibilityWork(){
 }
 inline void stopOwnerVisibility(){
     cancelOwnerVisibilityWork();
-    for(auto& hook:ownerVisibilityHooks){if(hook)UnhookWinEvent(hook);hook=nullptr;}
+    for(auto& hook:ownerVisibilityHooks){
+        if(hook&&hook==sharedOwnerLocation)detachOwnerLocation(hook,screenVisibilityObserved);
+        else if(hook)UnhookWinEvent(hook);
+        hook=nullptr;
+    }
+    sharedOwnerLocation=nullptr;
 }
 inline bool queueOwnerVisibility(bool requestRaise=false,bool requestArtwork=false,OwnerVisibilityForceSource source=OwnerVisibilityForceSource::Unspecified){
     const HWND h=owner.load();
@@ -122,7 +133,9 @@ inline void syncOwnerVisibility(){
     }
     constexpr std::array<DWORD,5> events={EVENT_SYSTEM_FOREGROUND,EVENT_OBJECT_SHOW,EVENT_OBJECT_REORDER,EVENT_OBJECT_LOCATIONCHANGE,EVENT_SYSTEM_MINIMIZEEND};
     for(size_t i=0;i<events.size();++i){
-        ownerVisibilityHooks[i]=SetWinEventHook(events[i],events[i],nullptr,screenVisibilityObserved,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
+        if(events[i]==EVENT_OBJECT_LOCATIONCHANGE&&attachOwnerLocation&&detachOwnerLocation)
+            ownerVisibilityHooks[i]=sharedOwnerLocation=attachOwnerLocation(screenVisibilityObserved);
+        else ownerVisibilityHooks[i]=SetWinEventHook(events[i],events[i],nullptr,screenVisibilityObserved,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
         if(!ownerVisibilityHooks[i]){const DWORD error=GetLastError();stopOwnerVisibility();windowError=error?error:ERROR_GEN_FAILURE;return;}
     }
     if(queueOwnerVisibility(true,false,OwnerVisibilityForceSource::OwnerRefresh))beginOwnerVisibilityRechecks();

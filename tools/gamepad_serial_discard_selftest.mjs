@@ -45,12 +45,14 @@ function execute(stage,program,args,stageBudgetMs){
 }
 const symbols=['reportDiscardedMouseShortcut','gamepadSerialStartLocked','gamepadSerialSubmit','gamepadSerialStop'];
 const text=main.toString('utf8');
+const event=text.match(/^struct GamepadSerialEvent \{[\s\S]*?^\};/m);
+assert.ok(event,'Missing production serial event');
 const kind=text.match(/enum class SerialJobKind\s*\{[^}]+\};/);
 assert.ok(kind,'Missing production serial kind');
 const deadline=text.match(/^struct FeedbackStopDeadline\s*\{[^{}]*\};/m);
 assert.ok(deadline,'Missing production feedback deadline');
 fs.writeFileSync(path.join(out,'gamepad_serial_feedback_deadline.inc'),deadline[0]+'\n');
-fs.writeFileSync(path.join(out,'gamepad_serial_discard_consumer.inc'),[kind[0],...symbols.map(name=>extract(text,name).code)].join('\n'));
+fs.writeFileSync(path.join(out,'gamepad_serial_discard_consumer.inc'),['namespace ymcc::gyro_telemetry { struct Record {}; }',event[0],kind[0],...symbols.map(name=>extract(text,name).code)].join('\n'));
 const preamble=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
 const cmd=preamble+`set "CL="\r\nset "_CL_="\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX /O2 /MD /I"${out}" /I"${root}/native" /I"${root}/deps/json" "${fixture}" /Fo"${out}/test.obj" /Fe"${out}/test.exe" ole32.lib\r\nexit /b %errorlevel%\r\n`;
 const compile=path.join(out,'compile.cmd');

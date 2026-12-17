@@ -46,6 +46,13 @@ diagnostic spool to reproduce exit 2 with no record, then checks three original
 player deadlines, refusal of stale work, and return only with fresh controlled
 observations. It does not run Win5 hardware, the actual refresh tool, or a Host.
 
+Standalone Win5 checks use `--scratch` followed by one Win5 selection. The
+exclusive Sim/Temp/S30-win5rv slot is reclaimed only after successful checks
+and confirmed process exits. Explicit output must be fresh and under Sim/Temp,
+Sim/Runs, or the current managed run when one is active. The S30 build then
+lives inside that output. Each pre-Host selection checks the shared 13 RC71L
+assertions before the original directed assertions.
+
 For the Win5 `124337` field-shaped failure, use the fixed Node runner
 `tools/shield_foreground_field_selftest.mjs --output <fresh-directory> --win5-return-veto`.
 This separate direct selection (not part of `all` or the optimization cache)

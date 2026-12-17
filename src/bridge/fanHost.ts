@@ -2977,7 +2977,7 @@ export class FanHostLifecycle {
    * 成功路径各自已有 syncRemoteSessionState，故这里只覆盖失败路径。
    */
   private async resyncSessionFromHost(intentRevision: number, generation: number,
-    hostProcess: FanHostProcess | null, epoch: number, mutationFailure?: unknown): Promise<void> {
+    hostProcess: FanHostProcess | null, epoch: number, mutationFailure?: unknown): Promise<FanState | undefined> {
     // A failed request can outlive OFF, a new curve or a power edge. Its
     // readback cannot become a snapshot owned by that later request.
     if (intentRevision !== this.controlIntentRevisionValue || generation !== this.powerGeneration
@@ -3024,6 +3024,7 @@ export class FanHostLifecycle {
         this.coldOpenAdmission = null;
       }
       this.syncRemoteSessionState(remote);
+      return remote;
     }
   }
 
@@ -6879,10 +6880,19 @@ export class FanHostLifecycle {
         // RecoverAfterHardwareFailure → RestoreHardware(close: true) 会清
         // OpenCalled/OpenEventsCalled）。先按权威快照回灌，下面的自愈重写才会
         // 重新 Open/OpenEvents，而不是写进一个已关闭的会话。
-        await this.resyncSessionFromHost(attempt.intentRevision, attempt.generation, selfHealProcess, attempt.epoch);
+        const readback = await this.resyncSessionFromHost(attempt.intentRevision, attempt.generation, selfHealProcess, attempt.epoch);
         // The readback is another await boundary. An off/close/new curve
         // arriving there must not revive the previous autonomous write.
         if (!this.isHeartbeatIntentCurrent(attempt) || this.recoveryIntent !== null) throw error;
+        // A stale sensor retired the source session. Reacquiring its lease
+        // would restart the same curve without a fresh temperature sample.
+        if (readback?.sourceFanMode === true && readback.sourceFanClosed === true &&
+            readback.sourceFanClosePending === false && readback.hardwareWritesEnabled === false &&
+            typeof readback.lastError === 'string' && readback.lastError.startsWith('HC_TEMPERATURE_STALE:')) {
+          const stale = new FanApiError(readback.lastError, 409, 'HC_TEMPERATURE_STALE');
+          this.parkTerminalControlRefusal(attempt.intentRevision, attempt.generation, selfHealProcess, attempt.epoch, stale);
+          throw stale;
+        }
         const curve = this.activeCurve ? cloneFanNodes(this.desiredCurve ?? this.activeCurve) : null;
         if (curve) {
           // The original repair may Open its own HC session once. Capture that

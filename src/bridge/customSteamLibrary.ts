@@ -1,4 +1,4 @@
-import { app, fs, shell, windowApi } from '@/bridge/api';
+import { app, fs, shell, windowApi, paths } from '@/bridge/api';
 import { invoke, on, IpcRemoteError } from '@/bridge/ipc';
 import { reportFrontendError } from '@/robust/frontendDiagnostics';
 import { beginSharedPowerLifecycleReadback, captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
@@ -17,7 +17,7 @@ export const CUSTOM_STEAM_LIBRARY_TITLE = 'Steam自定义游戏库';
 export const CUSTOM_STEAM_LIBRARY_CLASS = 'YeManSteamLibraryWorkspace';
 /** Canonical installed child directory under the YeManCC program root. */
 export const CUSTOM_STEAM_LIBRARY_ROOT = 'C:\\SOFT\\YeMan\\YeManCC\\CustomSteamLibrary';
-// （legacy 顶层根与只读回退已删，2026-09-17 用户裁决：仅保留两根结构。）
+// Optional durable data root. Portable and per-user roots are also valid.
 export const CUSTOM_STEAM_LIBRARY_DATA_ROOT = 'D:\\YeMan\\CustomSteamLibrary\\data';
 
 export interface CustomSteamLibrarySummary {
@@ -403,10 +403,15 @@ function summaryFromScan(scan: any): CustomSteamLibrarySummary | null {
 export async function readCustomSteamLibrarySummary(signal?: AbortSignal): Promise<CustomSteamLibrarySummary | null> {
   if (signal?.aborted) return null;
   const exeDir = await app.exeDir(undefined, signal).catch(() => '');
+  const [local, hasDurable] = await Promise.all([
+    paths.localAppDataEnvironment().catch(() => null),
+    fs.exists(CUSTOM_STEAM_LIBRARY_DATA_ROOT, MUTATION_READ_MS, signal).catch(() => false),
+  ]);
   const roots = [
-    CUSTOM_STEAM_LIBRARY_DATA_ROOT,
+    hasDurable ? CUSTOM_STEAM_LIBRARY_DATA_ROOT : '',
     exeDir ? joinWindowsPath(exeDir, 'CustomSteamLibrary\\data') : '',
     `${CUSTOM_STEAM_LIBRARY_ROOT}\\data`,
+    local ? joinWindowsPath(local, 'YeMan\\CustomSteamLibrary\\data') : '',
   ].filter(Boolean)
     .filter((root, index, all) => all.indexOf(root) === index);
   for (const root of roots) {

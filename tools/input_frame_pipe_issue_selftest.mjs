@@ -1,3 +1,4 @@
+import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 // Candidate for the ORIGINAL tools/input_frame_pipe_issue_selftest.mjs.
 // No new canonical consumer. Preparation path does not import a subprocess API.
 import fs from 'node:fs';
@@ -29,7 +30,8 @@ if(seen.has('realPipeCase')){
  const {prepareRealPipe}=await import('./real_pipe_prepare.mjs');
  prepareRealPipe({options,seen,repo,mainFile,headerRoot,runnerPath:fileURLToPath(import.meta.url)});
 }else{
-const output=path.resolve(options.out??path.join(repo,'../../../Build/Validation/VirtualInput-Submission-R113-20261016/pipe-issue-formal'));
+await withCalibrationRun(path.resolve(here,'../../../..'),!options.out,async scratch=>{
+const output=options.out?path.resolve(options.out):path.join(scratch,'pipe');
 // Preserve the original run layout, with exclusive names and immutable output.
 const run=options.prepareOnly?output:path.join(output,'runs',new Date().toISOString().replace(/[:.]/g,'-'));
 assert(!fs.existsSync(run),'fresh run required');fs.mkdirSync(run,{recursive:true});
@@ -69,7 +71,9 @@ const legacyCall=block(submit,'actual legacy SUBMIT_FRAME request call',
  '                        g_inputHostFaultHoldsStart.store(true, std::memory_order_release);',
  '                    }\n                }\n            }');
  const localFrameCall=request.includes('InputFrameSubmission* localFrameSubmission = nullptr');
+ const hidFile=[headerRoot,path.join(repo,'native')].map(dir=>path.join(dir,'controller_hid_source_lane.h')).find(fs.existsSync);
  const parts={
+ TRIGGER_TYPE:block(pin(hidFile,'combined-trigger-source').toString('utf8'),'actual combined trigger source type','struct CombinedTriggerFallback {','inline bool basicActive('),
  LOCAL_CONTEXT_CONDITION:block(submit,'actual context classification expression','            } else if(frameSubmission.rejected',') {\n                // Context retirement').replace('            } else if(',''),
  TRANSPORT_UNUSABLE:block(submit,'actual failed frame deactivation and unusable transport condition','                g_inputHostActive = false;\n                g_inputHostHealthySinceTick.store','                if (transportUnusable)'),
  TRANSPORT_FAULT:block(submit,'actual unusable transport handling','                    // R103: transport health cannot erase an accepted PREPARE.','                } else {\n                    g_inputHostLifecycle = "faulted-no-write";'),
@@ -113,7 +117,7 @@ for(const [key,value]of Object.entries(parts)){assert.equal(fixture.split('@@'+k
 write('fixture.cpp',fixture);write('request_cases.inc',pin(path.join(fixtureDirectory,'request_cases.inc'),'parameterized-original-cases'));
 const roots=[headerRoot,path.join(repo,'native'),path.join(repo,'capabilities'),path.join(repo,'deps/json')],headers=new Map();
 function header(file){file=path.resolve(file);const name=path.basename(file);if(headers.has(name)){assert.equal(headers.get(name).origin,file,'header basename collision '+name);return;}const bytes=pin(file,'quoted-header-closure');headers.set(name,{origin:file,bytes});for(const match of bytes.toString('utf8').matchAll(/^\s*#\s*include\s*"([^"\r\n]+)"/gm)){const resolved=[path.resolve(path.dirname(file),match[1]),...roots.map(root=>path.resolve(root,match[1]))].find(fs.existsSync);assert(resolved,'unresolved quoted header '+match[1]);header(resolved);}}
-for(const name of ['input_frame_submission.h','touch_haptic_dispatch.h','game_feedback_receipt.h','windows_motion_submission.h','legion_motion_source.h','legion_motion_message_clock.h','virtual_output_status.h','input_host_pipe_transport.h','input_host_shared_power.h','input_host_compact_frame_reply.h','sleep_power_remote_contract.h','msi_virtual_report_diagnostic.h','virtual_recovery_intent.h','virtual_start_protection.h','HcControllerMotionCapabilityCatalog.h','json.hpp']){const found=roots.map(root=>path.join(root,name)).find(fs.existsSync);assert(found,'required header '+name);header(found);}
+for(const name of ['neptune_gamepad.h','input_frame_submission.h','touch_haptic_dispatch.h','game_feedback_receipt.h','windows_motion_submission.h','legion_motion_source.h','legion_motion_message_clock.h','virtual_output_status.h','input_host_pipe_transport.h','input_host_shared_power.h','input_host_compact_frame_reply.h','sleep_power_remote_contract.h','msi_virtual_report_diagnostic.h','virtual_recovery_intent.h','virtual_start_protection.h','HcControllerMotionCapabilityCatalog.h','json.hpp']){const found=roots.map(root=>path.join(root,name)).find(fs.existsSync);assert(found,'required header '+name);header(found);}
 for(const relative of controllerInputFixtureInputs)pin(path.join(repo,relative),'controller-fixture-input');
 for(const [name,row]of headers)write('source/'+name,row.bytes);
 write('source/windows.h',pin(path.join(fixtureDirectory,'windows.h'),'fake-win32-leaves'));
@@ -151,4 +155,5 @@ if(!options.prepareOnly){
  process.exitCode=Object.keys(result.profiles).length===recipes.length&&Object.values(result.profiles).every(row=>row.passed)&&result.sourceChanged.length===0&&result.expandedSourceStable?0:1;
 }
 
+});
 } // real-pipe manual preparation is exclusive with all original preparation/execution.

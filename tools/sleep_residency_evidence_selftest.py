@@ -14,16 +14,33 @@ def static_wake_parser_binding(native_text,main_text):
     conversions_end=main_text.index('\n}\n',main_text.index('static std::wstring U2W(',conversions_start))+3
     conversions=main_text[conversions_start:conversions_end]
     helpers=section(native_text,'inline std::wstring lower(','// Microsoft C/C++ argv quoting.')
-    splitter=section(native_text,'inline std::string_view takeOutputLine(','inline bool decode(')
+    splitter=section(native_text,'inline std::string_view takeOutputLine(','// Never decode undocumented registry bit masks.')
+    encoding=section(native_text,'    struct ProgressEncoding {','} progressEncoding;')+'};\n'
     overrides=section(native_text,'inline bool parseOverrides(','struct Node {')
     parser=section(native_text,'struct Node {','inline std::wstring property(')
-    inventory_group=section(native_text,'    bool inventoryDevice(', '    std::uint64_t deadline=GetTickCount64()+180000;')
+    inventory_group=section(native_text,'    using Descriptions=', '    std::uint64_t deadline=GetTickCount64()+180000;')
     inventory_body=section(native_text,'    bool inventory(Inventory& out,', '    bool excludedPath(')
     inventory_ports = r"""
+#include "sleep_static_wake_schedule.h"
 #include <setupapi.h>
 """
     inventory_test = r"""
 struct InventoryPropertyProbe {
+    CollectionReadPace collectionReadPace;
+    bool pacingCollection=true;
+    unsigned cycleReads=0, failCycle=0;
+    BOOL QueryThreadCycleTime(HANDLE,ULONG64* cycles) {
+        ++cycleReads;
+        *cycles=cycleReads%2 ? 100 : 80000100;
+        return cycleReads!=failCycle;
+    }
+    std::wstring rawKey=L"@resource",changedKey;
+    unsigned keys=0,localized=0;
+    std::wstring indirectDescription(const wchar_t*) {
+        ++keys;
+        if(++reads==cancelAfter)allowed=false;
+        return keys>1&&!changedKey.empty()?changedKey:rawKey;
+    }
     unsigned admissions=0, reads=0, cancelAfter=0;
     bool allowed=true, instanceUnavailable=false;
     enum class RevokeAt { None, CloseDevices, EnumerateButton, CloseButtons };
@@ -78,7 +95,7 @@ struct InventoryPropertyProbe {
         case SPDRP_SERVICE:return L"service";
         case SPDRP_HARDWAREID:return L"hardware";
         case SPDRP_FRIENDLYNAME:return L"Friendly";
-        case SPDRP_DEVICEDESC:return L"Description";
+        case SPDRP_DEVICEDESC:++localized;return L"Description";
         }
         throw std::runtime_error("unexpected inventory property");
     }
@@ -87,7 +104,7 @@ struct InventoryPropertyProbe {
             '#pragma once\n#define YMCC_STATIC_WAKE_NATIVE_PARSER_BOUND 1\n'
             '#include <windows.h>\n#include <cfgmgr32.h>\n#include <algorithm>\n#include <set>\n#include <sstream>\n#include <string>\n#include <vector>\n'+inventory_ports+
             '#include <map>\n#include <unordered_set>\n'
-            'namespace ymcc { namespace staticwake { namespace native {\n'+conversions+helpers+splitter+overrides+parser+inventory_test+'\n}}}\n')
+            'namespace ymcc { namespace staticwake { namespace native {\n'+conversions+helpers+splitter+overrides+parser+inventory_test+encoding+'\n}}}\n')
 
 def capture_507_binding(source):
     """Exact original parse, completion observation and emission; unrelated callback work is omitted."""

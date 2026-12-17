@@ -552,6 +552,9 @@ inline EvidenceJson bufferedLogEvidence(const char* file,const ymcc::logging::Bu
     }
     EvidenceJson result={{"file",file},{"failureObservations",value.failureObservations},
         {"appendActivityV1",{{"calls",value.appendCalls},{"streamAcceptedLines",value.acceptedLines},
+            {"batch4096Calls",value.batch4096Calls},
+            {"activeFileDeletesV1",{{"count",value.activeDeletes},{"acceptedAtLast",value.acceptedAtDelete},
+                {"scope","local-deleteCurrent-or-domainClear;active-file-only"}}},
             {"scope","writer-instance-cumulative;before-flush;not-durability-or-retained-rows"}}},
         {"counterSaturated",value.failureObservations==ymcc::logging::BufferedDomainLog::CounterLimit},
         {"pendingRows",value.pendingRows},{"streamOpen",value.streamOpen},{"streamGood",value.streamGood},

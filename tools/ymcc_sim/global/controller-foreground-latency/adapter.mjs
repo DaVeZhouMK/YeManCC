@@ -53,7 +53,7 @@ export function getControllerForegroundLatencyAdapters({win5ReturnExit2=false}={
             'tools/ymcc_sim/global/controller-foreground-latency/prehost-output-provenance.mjs',
             'tools/ymcc_sim/global/controller-foreground-latency/prehost-input-provenance.mjs',
             'tools/fixtures/native_visibility_cold/fixture.cpp','tools/fixtures/native_visibility_cold/run.mjs',
-            'tools/boot_modes_fixture/harness.mjs',
+            'tools/boot_modes_fixture/harness.mjs','tools/fixtures/hwinfo_fixture_output.mjs','tools/ymcc_sim/optimization/fixture-storage.ps1',
             'tools/fixtures/msi_owned_return_retired_io/source-binding.mjs',
             'tools/native_game_hid_caps_selftest.mjs','tools/fixtures/native_game_hid_caps/Fixture.cs',
             'tools/ymcc_sim/global/controller-signal-evidence/environment.mjs',

@@ -8620,12 +8620,17 @@ static std::vector<fs::path> firstRunDefaultLibraryRoots() {
     const auto programFiles = environmentPath(L"ProgramFiles", fs::path(L"C:\\Program Files"));
     const auto programFilesX86 = environmentPath(L"ProgramFiles(x86)", fs::path(L"C:\\Program Files (x86)"));
     const auto knownRoots = std::vector<fs::path>{
-        fs::path(L"D:\\Game"), fs::path(L"D:\\Games"), fs::path(L"C:\\Games"),
+        fs::path(L"C:\\Game"), fs::path(L"C:\\Games"),
         programFiles / L"Epic Games", fs::path(L"C:\\WeGameApps\\Games"),
         programFiles / L"EA Games", programFilesX86 / L"Origin Games",
         programFilesX86 / L"Ubisoft\\Ubisoft Game Launcher\\games",
         fs::path(L"C:\\GOG Games"), programFilesX86 / L"GOG Galaxy\\Games"
     };
+    const DWORD drives = GetLogicalDrives();
+    if (!custom_steam_library::missingDurableDrive(L"D:\\",drives)) {
+        add(fs::path(L"D:\\Game"));
+        add(fs::path(L"D:\\Games"));
+    }
     for (const auto& candidate : knownRoots) add(candidate);
 
     // Search only fixed drives and only two levels from each drive root.  We
@@ -9059,6 +9064,9 @@ static fs::path migrateLegacyData(const fs::path& dataRoot,const fs::path& labRo
                 if(canonicalPathKey(path)==canonicalPathKey(candidate))legacyRoots.push_back(candidate);
         }
     } else for(const auto& candidate:custom_steam_library::legacyDataRoots(labRoot)) {
+        // An absent optional volume is not a damaged migration source.
+        // Keep recorded sources above intact for journal validation and recovery.
+        if(custom_steam_library::missingDurableDrive(candidate,GetLogicalDrives()))continue;
         if(canonicalPathKey(candidate)==canonicalPathKey(dataRoot))continue;
         if(!dataRootPathInspectable(candidate))throw std::runtime_error("Legacy root is unreadable or a reparse point");
         std::error_code error;const bool present=fs::is_directory(candidate,error);

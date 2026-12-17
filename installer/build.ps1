@@ -3,7 +3,7 @@ param(
  [string]$WorkspaceRoot = 'G:\YeManCC-Work',
  [Parameter(Mandatory)][string]$ProgramZip,
  [Parameter(Mandatory)][string]$ReleaseManifest,
- [string]$SystemRootSource = 'D:\Win11\TEST\野蛮整合优化系统',
+ [string]$SystemRootSource = $(if ([IO.Directory]::Exists('D:\Win11\TEST\野蛮整合优化系统')) { 'D:\Win11\TEST\野蛮整合优化系统' } else { [IO.Path]::Combine([IO.Path]::GetPathRoot([Environment]::SystemDirectory),'Win11\TEST\野蛮整合优化系统') }),
  [string]$WebViewBootstrapper = 'G:\YeManCC-Work\Environment\InstallerInputs\MicrosoftEdgeWebview2Setup.exe',
  [string]$HwExecutable = 'C:\Program Files\HWiNFO64\HWiNFO64.EXE',
  [string]$BuildRoot,
@@ -32,6 +32,22 @@ $stage=Join-Path $BuildRoot 'payload';$null=New-Item -ItemType Directory -Path $
 $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 Copy-Item -LiteralPath $ProgramZip -Destination (Join-Path $stage 'program.zip')
 if((Get-FileHash -LiteralPath (Join-Path $stage 'program.zip') -Algorithm SHA256).Hash -ne $programHash){throw 'Staged program ZIP identity mismatch'}
+# Installer-only backend. Keep the published program ZIP byte-for-byte unchanged.
+$earlyHashes=@{
+ 'EarlyStart.exe'='60B747E0C2EBEC760CF87BC5D0361B6B47281EF555EF48C3CA05389F276C8ECC'
+ 'Cassia.dll'='9DD228BA4E845EF20CB896B3C31FAEDAAF58066A93EE8058CE8BED2E2132CA20'
+}
+foreach($name in $earlyHashes.Keys){
+ $target=Join-Path $BuildRoot $name
+ Copy-Item -LiteralPath (Join-Path $SystemRootSource "1C盘主文件\EarlyStart\$name") -Destination $target
+ if((Get-FileHash -LiteralPath $target).Hash -ne $earlyHashes[$name]){throw "Unexpected EarlyStart component: $name"}
+}
+$cssName='CssLoader-Standalone-Headless.exe'
+$cssHash='9F9304E89682787BD3A26960EF5E0742538FD722D00014E2CE9832A6572C4E4B'
+$cssSource=Join-Path $SystemRootSource "1C盘主文件\SOFT\CSSLoader Desktop\$cssName"
+$cssStage=Join-Path $stage $cssName
+Copy-Item -LiteralPath $cssSource -Destination $cssStage
+if((Get-FileHash -LiteralPath $cssStage -Algorithm SHA256).Hash -ne $cssHash){throw 'Unexpected CSSLoader headless binary'}
 $runtimeSource=Join-Path $SystemRootSource '2系统环境包\2..NET+VC'
 $mapping=[ordered]@{'desktop.exe'="windowsdesktop-runtime-$desktopRuntimeVersion-win-x64.exe";'vc-x64.exe'='VC_redist.x64.exe';'vc-x86.exe'='VC_redist.x86.exe'}
 $signatures=@()
@@ -81,10 +97,18 @@ $out=Join-Path $BuildRoot ('安装野蛮控制台YeManCC-{0}-{1}.exe' -f $progra
 if((Get-Item -LiteralPath $out).VersionInfo.FileVersion -cne $coreVersion){throw 'Installer file version differs from its release ZIP/revision'}
 $assembly=[Reflection.Assembly]::LoadFile($out)
 $embedded=$assembly.GetManifestResourceStream('core.payload')
+foreach($name in $earlyHashes.Keys){
+ $stream=$assembly.GetManifestResourceStream("early.$name")
+ try {if(!$stream -or (Get-FileHash -InputStream $stream).Hash -ne $earlyHashes[$name]){throw "Embedded EarlyStart hash mismatch: $name"}} finally {if($stream){$stream.Dispose()}}
+}
 if(!$embedded){throw 'Installer payload resource is missing'}
 try {
  $archive=[IO.Compression.ZipArchive]::new($embedded,[IO.Compression.ZipArchiveMode]::Read,$true)
  try {
+  $cssEntry=$archive.GetEntry($cssName)
+  if(!$cssEntry){throw 'Missing installer CSSLoader resource'}
+  $stream=$cssEntry.Open()
+  try {if((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $cssHash){throw 'Embedded CSSLoader hash mismatch'}} finally {$stream.Dispose()}
   $entries=@($archive.Entries | Where-Object FullName -CEQ 'program.zip')
   if($entries.Count -ne 1){throw 'Installer must contain one program ZIP'}
   $stream=$entries[0].Open()
@@ -95,6 +119,8 @@ try {
 if((Get-FileHash -LiteralPath $ProgramZip -Algorithm SHA256).Hash -ne $programHash -or (Get-FileHash -LiteralPath $ReleaseManifest -Algorithm SHA256).Hash -ne $releaseManifestHash){throw 'Release inputs changed during installer build'}
 $sourceHashes=@(Get-ChildItem -LiteralPath $sourceRoot -File -Recurse | ForEach-Object {[ordered]@{Name=$_.FullName.Substring($sourceRoot.Length+1);Sha256=(Get-FileHash -LiteralPath $_.FullName).Hash;Length=$_.Length}})
 $record=[ordered]@{artifact=$out;bytes=(Get-Item -LiteralPath $out).Length;sha256=(Get-FileHash -LiteralPath $out).Hash;manifestSha256=$hash;uiSha256=(Get-FileHash -LiteralPath (Join-Path $sourceRoot 'ui\setup.html')).Hash;source=$sourceHashes;runtimeSignatures=$signatures;hw=@{source=$HwExecutable;version=$hwVersion;fileVersion=$hwFileVersion;sha256=$hwOriginalHash;signature=[string]$hwSig.Status;subject=$hwSig.SignerCertificate.Subject;presetsSource=$hw};webViewRuntimeBundled=$false;webViewBootstrapperBundled=$true;networkPolicy='WEBVIEW2_IF_MISSING_ONLY';firstInstallOnly=$false;localUpdate=$true;fixedInstallRoot='C:\SOFT\YeMan';defenderDefault=$true;defenderScope='7_EXACT_CORE_FILES_6_UNPACK_AND_7_ATOMIC_TEMPORARY_PATHS';defenderSystemTest='NOT_RUN';systemActions='NOT_RUN';fullFixtures='NOT_RUN';programBaselineUnchanged=((Get-FileHash -LiteralPath $ProgramZip).Hash -eq $programHash);compilerSha256=(Get-FileHash -LiteralPath $csc).Hash}
+$record.cssLoaderHeadlessSha256=$cssHash
+$record.earlyStart=$earlyHashes
 $record.programVersion=$programVersion
 $record.installerFileVersion=$coreVersion
 $record.programZipSha256=$programHash

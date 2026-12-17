@@ -5,8 +5,9 @@ import type { Choice } from './mirrorClient';
 declare const SP_REACT: any;
 declare const DFL: any;
 const React = SP_REACT;
-export function AnchoredDropdown(props: { label: any; selectedOption: string; rgOptions: Choice[]; disabled: boolean;
+export function AnchoredDropdown(props:{fallbackFocus?:any; label: any; selectedOption: string; rgOptions: Choice[]; disabled: boolean;
   opened: boolean; onMenuWillOpen: (show: () => void) => boolean; onCancel: () => void; onChange: (choice: Choice) => void }) {
+  const Focusable=DFL.Focusable??props.fallbackFocus;
   const root = React.useRef(null), trigger = React.useRef(null), wasOpen = React.useRef(false);
   const latest = React.useRef(props); latest.current = props;
   const lifetime=React.useRef({active:true}),cycle=React.useRef({opened:props.opened,consumed:false});
@@ -52,7 +53,7 @@ export function AnchoredDropdown(props: { label: any; selectedOption: string; rg
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : (current + (event.key === 'ArrowUp' ? -1 : 1) + options.length) % options.length;
     options[next]?.focus(); event.preventDefault(); event.stopPropagation();
   };
-  return <DFL.Focusable ref={root} className="ymcc-anchored-dropdown" data-ymcc-menu-owner="native-scope"
+  return <Focusable ref={root} className="ymcc-anchored-dropdown" data-ymcc-menu-owner="native-scope"
     focusable={false} flow-children="column" onCancel={nativeCancel.current} onKeyDownCapture={keys}>
     <DFL.DropdownItem label={props.label} selectedOption={props.selectedOption} rgOptions={props.rgOptions}
       // The native dropdown already highlights its trigger. Avoid a second
@@ -67,14 +68,14 @@ export function AnchoredDropdown(props: { label: any; selectedOption: string; rg
       // The native popup is intercepted above. Only this opening's visible
       // inline options can select; late native callbacks cannot open and write.
       onChange={(option: Choice) => select(option?.data)} />
-    {props.opened && <DFL.Focusable className="ymcc-anchored-options" role="listbox" aria-label="方案选项"
+    {props.opened && <Focusable className="ymcc-anchored-options" role="listbox" aria-label="方案选项"
       flow-children="column" focusable={false} onCancel={cancel}>
-      {props.rgOptions.map(option => <DFL.Focusable key={option.data} role="option" aria-selected={option.data === props.selectedOption}
+      {props.rgOptions.map(option => <Focusable key={option.data} role="option" aria-selected={option.data === props.selectedOption}
         aria-disabled={!!option.disabled} focusable={!option.disabled} preferredFocus={option.data === props.selectedOption && !option.disabled}
         className="ymcc-anchored-option" onActivate={() => select(option.data)}>
         {option.label}
-      </DFL.Focusable>)}
-      <DFL.Focusable role="button" className="ymcc-anchored-option ymcc-anchored-cancel" focusable={true} onActivate={cancel}>取消</DFL.Focusable>
-    </DFL.Focusable>}
-  </DFL.Focusable>;
+      </Focusable>)}
+      <Focusable role="button" className="ymcc-anchored-option ymcc-anchored-cancel" focusable={true} onActivate={cancel}>取消</Focusable>
+    </Focusable>}
+  </Focusable>;
 }

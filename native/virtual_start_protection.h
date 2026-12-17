@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 namespace ymcc {
 // Virtual-switch lifecycle contract VC-LIFECYCLE-20261020-R3 (single authority).
@@ -122,11 +123,20 @@ public:
         phase_="verifying";candidateOutcome_=outcome;terminalAt_=now;
         return true;
     }
-    bool finishVerification(Tick ticket, const char* outcome, Tick now) {
+    // A late Deck mount can leave less than ten seconds inside the original
+    // deadline. Only a proven success may settle in its last second.
+    static bool lateNeptuneWindow(const View& v) {
+        return v.locked && v.verificationPending && v.remainingMs<=1000 &&
+            v.inspectionStartedElapsedMs>maxMs-executionInspectionMs &&
+            v.elapsedMs>=v.inspectionStartedElapsedMs+5000 && !v.fallbackAttempts &&
+            v.candidateOutcome=="success" && (v.persona=="elite" || v.persona=="dualsense-edge");
+    }
+    bool finishVerification(Tick ticket, const char* outcome, Tick now, bool lateNeptuneProof=false) {
         std::lock_guard<std::mutex> guard(mx_);
         const auto view=viewLocked(now);
         if (!ticket || ticket!=id_ || phase_!="verifying" ||
-                !view.locked || view.verificationRemainingMs) return false;
+                !view.locked || (view.verificationRemainingMs &&
+                !(lateNeptuneProof && std::string_view(outcome)=="success" && lateNeptuneWindow(view)))) return false;
         phase_=outcome;verificationComplete_=true;return true;
     }
     // Reserve a fallback, never another player admission or a renewed clock.

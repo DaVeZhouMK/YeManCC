@@ -206,6 +206,8 @@ if(writeAudit){
 #include "json.hpp"
 using json=nlohmann::json;using DWORD=uint32_t;using WORD=uint16_t;
 constexpr DWORD ERROR_DEVICE_NOT_CONNECTED=1167,ERROR_SUCCESS=0;
+constexpr DWORD ERROR_CANCELLED=1223;
+static std::atomic<bool> g_exitRequested{false};
 struct XINPUT_VIBRATION{WORD wLeftMotorSpeed,wRightMotorSpeed;};
 static unsigned calls=0,resolves=0;static DWORD response=0;static bool resolved=true;static uint64_t tick=1;
 static DWORD writer(DWORD,XINPUT_VIBRATION*){++calls;return response;}
@@ -228,6 +230,12 @@ int main(){unsigned checks=0;auto check=[&](bool yes,const char* why){++checks;i
  resolved=false;check(ymccXInputSetState14(0,&pulse)==1167&&calls==3,"unresolved API is not invoked");resolved=true;
  check(ymccXInputSetState14(0,nullptr)==1167&&calls==3,"null request is not invoked");
  snapshot=nativeXInputFeedbackWriteEvidence();check(snapshot.at("attempts")==3,"non-invocations never fabricate output");
+ g_exitRequested=true;
+ XINPUT_VIBRATION left{1,0},right{0,1};
+ for(auto* p:{&left,&right,&pulse})
+   check(ymccXInputSetState14(2,p)==ERROR_CANCELLED&&calls==3,"exit suppresses late motor write");
+ check(nativeXInputFeedbackWriteEvidence().at("attempts")==3,"blocked pulse is not a hardware attempt");
+ check(ymccXInputSetState14(2,&zero)==0&&calls==4,"exit still allows an owned stop");
  std::cout<<json{{"pass",true},{"checks",checks},{"actualWriterExecuted",true},{"hardwareIo",false},{"outputCalls",calls}}.dump();return 0;
  }catch(const std::exception&e){std::cerr<<e.what();return 1;}}
 `;

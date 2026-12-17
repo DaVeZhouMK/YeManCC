@@ -64,5 +64,112 @@ int main() {
             "current scope may act after neutral");
     }
 
-    std::cout << checks << " Win5 Menu policy checks passed\n";
+    for (bool fse : {false,true}) for (bool virt : {false,true}) {
+        auto s = base;
+        s.recording = false;
+        s.fse = fse;
+        s.source.intent = virt ? 22 : 26;
+        MenuGesture menu;
+        GuideEdges edges;
+        auto read = [&](Reading value, uint64_t tick) { return menu.observe(s,value,edges,tick); };
+        require(!read(Reading::Up,100),"arm physical source");
+        require(!read(fse ? Reading::Up : Reading::Down,150),"first observation");
+        if (fse) edges.edge(s,true,155);
+        require(!read(fse ? Reading::Up : Reading::Down,200),"Guide hold without repeated notification");
+        if (fse) edges.edge(s,false,260);
+        require(read(Reading::Up,270),"four-way Menu short press");
+        edges = {};
+        require(!read(Reading::Up,280),"exactly one action");
+        require(!read(Reading::Down,300) && read(Reading::Up,390),"ordinal alone survives missing callback");
+        if (!fse) continue;
+        edges.edge(s,true,410);
+        require(!read(Reading::Down,420) && !read(Reading::Up,480),"one path still held");
+        edges.edge(s,false,493);
+        require(read(Reading::Up,510),"two routes one release");
+        edges = {};
+        edges.edge(s,true,520);edges.edge(s,false,537);
+        require(read(Reading::Up,550),"both physical edges between UI reads");
+        edges = {};
+        require(!read(Reading::Down,570)&&read(Reading::Up,620),"ordinal release before late callback");
+        edges.edge(s,true,567);
+        require(!read(Reading::Up,635),"late down");
+        edges.edge(s,false,617);
+        require(!read(Reading::Up,645),"late callback must not duplicate an ordinal press");
+        edges = {};
+        edges.edge(s,true,647);edges.edge(s,false,669);
+        require(read(Reading::Up,675),"a new short tap is not time-debounced away");
+        edges = {};
+        require(!read(Reading::Up,680),"neutral");
+        edges.edge(s,true,700);
+        require(!read(Reading::Up,710),"before loss");
+        edges = {};
+        require(!read(Reading::Up,780),"callback loss is not a release");
+        require(!read(Reading::Up,800),"rearm after loss");
+        edges.edge(s,true,810);
+        require(!read(Reading::Up,830),"before release delivered late");
+        edges.edge(s,false,855);
+        require(!read(Reading::Up,1000),"no replay after gap");
+        edges = {};
+        for(int boundary=0;boundary<8;++boundary){
+            menu.reset();edges={};
+            require(!read(Reading::Up,1100),"rearm after invalidation");
+            edges.edge(s,true,1120);
+            require(!read(Reading::Up,1140),"callback press across transition");
+            edges.edge(s,false,1190);
+            auto changed=s;
+            switch(boundary){
+            case 0: changed.foreground++;break;
+            case 1: changed.source.suspendSerial++;break;
+            case 2: changed.source.intent++;break;
+            case 3: changed.ruleEpoch++;break;
+            case 4: changed.source.episode++;break;
+            case 5: changed.recording=true;break;
+            case 6: changed.fse=false;break;
+            case 7: changed.source.notificationSequence++;break;
+            }
+            require(!menu.observe(changed,Reading::Up,edges,1200),"no cross-session action");
+        }
+        menu.reset();edges={};
+        require(!read(Reading::Up,1500),"arm long hold");
+        edges.edge(s,true,1510);
+        for(uint64_t at=1550;at<=2050;at+=100)require(!read(Reading::Up,at),"long hold quiet");
+        edges.edge(s,false,2060);
+        require(!read(Reading::Up,2070),"callback long press rejected");
+    }
+    for (auto route : {Route::Gpd,Route::OneX2,Route::XboxAlly}) {
+        require(guideCode(codeFor(route)),"separate supported code");
+        for (auto vid : {R"(USB\VID_045E&PID_028E\A)",R"(USB\VID_0B05&PID_1B4C\B)",R"(USB\VID_0B05&PID_1ABE\C)"}) {
+            auto id = usbId(route,vid);
+            bool rog = std::string_view(vid).find("0B05") != std::string_view::npos;
+            require(bool(id.vid)==(rog==(route==Route::XboxAlly)),"exact physical product for family");
+            require(!id.matches(0,0) && !id.matches(id.vid,id.pid+1),"different GameInput PID rejected");
+        }
+        for (auto root : {R"(USB\VID_045E&PID_028E0\A)",R"(USB\VID_0B05&PID_1B4C&MI_05\D)",R"(ROOT\VID_045E&PID_028E\A)",""})
+            require(!usbId(route,root).vid,"reject lookalike, interface and virtual root");
+    }
+    for (auto code : {"guide","home","gkey","lib","special","special2","keyboard",""})
+        require(!guideCode(code),"other capture routes are distinct");
+    for (bool virt : {false,true}) for (bool fse : {false,true}) {
+        Session s=base;s.source.intent=virt?7:4;s.fse=fse;
+        MenuGesture menu;GuideEdges e;
+        auto probeMissing=[&](uint64_t at){return menu.observe(s,Reading::Unavailable,e,at);};
+        require(!probeMissing(100),"no ordinal is not a press");
+        e.edge(s,true,115);require(!probeMissing(150),"only callback down");
+        require(!probeMissing(225),"missing samples never release");
+        e.edge(s,false,230);require(probeMissing(240)==fse,"callback-only complete pair requires FSE");
+        require(!probeMissing(250),"replayed pair suppressed");
+        e={};e.edge(s,true,270);e.edge(s,false,310);
+        require(probeMissing(320)==fse,"second callback-only tap");
+        e={};e.edge(s,true,330);require(!probeMissing(340),"press before focus loss");
+        ++s.foreground;e.edge(s,false,355);require(!probeMissing(360),"no cross-focus release");
+        e={};e.edge(s,true,370);e.edge(s,false,401);require(!probeMissing(580),"sample gap invalidates callback");
+        e={};e.edge(s,true,605);
+        for(uint64_t t=630;t<1120;t+=100)require(!probeMissing(t),"held callback");
+        e.edge(s,false,1120);require(!probeMissing(1130),"callback-only long hold");
+        e={};require(!menu.observe(s,Reading::Up,e,1150),"switch route");
+        require(!menu.observe(s,Reading::Down,e,1170),"ordinal press");
+        require(!probeMissing(1200),"ordinal failure does not release");
+        require(!menu.observe(s,Reading::Up,e,1230),"no borrowed release after loss");
+    }
+    std::cout << checks << " embedded Guide policy checks passed\n";
 }

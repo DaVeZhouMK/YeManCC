@@ -7,7 +7,48 @@ import {bootFixtureChildEnvironment, captureBootFixturePng, createBootFileScratc
 
 const workspace = 'G:/YeManCC-Work';
 // Directed only: do not turn the normal output controls into native builds.
-if (process.argv[2] === '--boot-archive-storage') {
+if (process.argv[2] === '--browser-owner-storage') {
+  assert.equal(process.argv.length,3);
+  const {withBootBrowserScratch}=await import('./boot_modes_fixture/harness.mjs');
+  const {withBrowserFixtureOutput}=await import('./fixtures/browser_fixture_output.mjs');
+  let root;
+  await withBrowserFixtureOutput(null,async out=>{
+    root=path.resolve(out);
+    let profile,session,late,release,closeFails=true;
+    const gate=new Promise(resolve=>{release=resolve;});
+    const factory=()=>({async launch(options){
+      profile=options.downloadsPath;
+      assert.equal(path.dirname(profile),root);
+      return {async close(){if(closeFails)throw Error('synthetic close');}};
+    }});
+    await assert.rejects(withBootBrowserScratch(root,()=>{},async()=>{
+      late=gate.then(()=>launchBootBrowser(factory));
+      session=await launchBootBrowser(factory);
+    }),/unfinished sessions/);
+    assert(fs.existsSync(profile));
+    release();
+    await assert.rejects(late,/owner retired/);
+    await assert.rejects(session.close(),/Browser close failed/);
+    assert(fs.existsSync(profile));
+    closeFails=false;
+    await session.close();
+    assert(!fs.existsSync(profile));
+    const normal=await launchBootBrowser(factory);
+    const remove=fs.rmSync;
+    let attempts=0;
+    try{
+      fs.rmSync=(dir,options)=>{
+        if(dir===profile&&++attempts<=2)throw Object.assign(Error('busy'),{code:'EBUSY'});
+        return remove(dir,options);
+      };
+      await normal.close();
+    }finally{fs.rmSync=remove;}
+    assert.equal(attempts,3);
+    assert(!fs.existsSync(profile));
+  });
+  assert(!fs.existsSync(root));
+  console.log('PASS owned browser profile, missing close, retry, retired launch and cleanup');
+} else if (process.argv[2] === '--boot-archive-storage') {
   assert.equal(process.argv.length,3);
   const {withBootFixtureOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
   let owner;
@@ -149,6 +190,34 @@ if (process.argv[2] === '--boot-archive-storage') {
   console.log('Startup controller: 28 matching settings; fourth-case failure preserves three completed settings');
 } else if (['--browser-storage','--browser-storage-guards'].includes(process.argv[2])) {
   assert.equal(process.argv.length,3);
+  const {checkScratchBudget}=await import('./fixtures/fixture_failure_budget.mjs');
+  const current=path.join(workspace,'boot-file-ui-abcdef');
+  const budget=(count,size,children=0,link=false)=>{
+    const parent=path.dirname(current);
+    return checkScratchBudget(current,'browser',{
+      readdirSync:p=>p===parent?[path.basename(current),'other',...Array.from({length:count},(_,i)=>'boot-file-ui-'+String(i).padStart(6,'0'))]:Array(children).fill('item'),
+      lstatSync:p=>({isSymbolicLink:()=>link,isDirectory:()=>path.dirname(p)===parent,isFile:()=>true,size})
+    });
+  };
+  assert.equal(budget(63,0).runs,63);
+  assert.throws(()=>budget(64,0),/BROWSER_FAILURE_RUN_LIMIT/);
+  assert.equal(budget(1,112*1024*1024,1).bytes,112*1024*1024);
+  assert.throws(()=>budget(1,112*1024*1024+1,1),/BROWSER_FAILURE_BYTE_LIMIT/);
+  assert.equal(budget(1,0,2048).entries,2048);
+  assert.throws(()=>budget(1,0,2049),/BROWSER_FAILURE_ENTRY_LIMIT/);
+  assert.throws(()=>budget(1,0,0,true),/BROWSER_FAILURE_LINK/);
+  const grouped=(count,legacy,size=1,links=1)=>{
+    const parent=path.dirname(current),store=path.join(parent,'browser-failures');
+    return checkScratchBudget(current,'browser',{
+      readdirSync:p=>p===parent?['browser-failures',...Array.from({length:legacy},(_,i)=>'boot-file-ui-'+String(i).padStart(6,'0'))]:
+        p===store?Array.from({length:count},(_,i)=>String(i).padStart(64,'0')+'.zip'):[],
+      lstatSync:p=>({isSymbolicLink:()=>false,isDirectory:()=>path.dirname(p)===parent,isFile:()=>true,nlink:links,size})
+    });
+  };
+  assert.deepEqual(grouped(2,61),{runs:63,entries:2,bytes:2});
+  assert.throws(()=>grouped(3,61),/BROWSER_FAILURE_RUN_LIMIT/);
+  assert.throws(()=>grouped(1,0,112*1024*1024+1),/BROWSER_FAILURE_BYTE_LIMIT/);
+  assert.throws(()=>grouped(1,0,1,2),/BROWSER_FAILURE_LINK/);
   checkBrowserOutputGuards();
   if(process.argv[2]==='--browser-storage')await checkBrowserStorageLifecycle();
 
@@ -194,6 +263,83 @@ if (process.argv[2] === '--boot-archive-storage') {
       throw Error('before evidence');
     }),/before evidence/);
     assert(empty&&!fs.existsSync(empty));
+    let pending,unfinished,profilePath,closeFails=true;
+    await assert.rejects(withBrowserFixtureOutput(null,async out=>{
+      unfinished=path.resolve(out);
+      pending=await launchBootBrowser(()=>({async launch(options){
+        profilePath=options.downloadsPath;
+        fs.writeFileSync(path.join(profilePath,'live.txt'),'live',{flag:'wx'});
+        return {async close(){if(closeFails)throw Error('busy')}};
+      }}));
+      await assert.rejects(pending.close(),/Browser close failed/);
+      assert.fail('unclosed session');
+    }),{code:'ERR_ASSERTION',message:'unclosed session'});
+    assert.deepEqual(fs.readdirSync(path.dirname(unfinished)),[path.basename(unfinished)]);
+    assert.equal(fs.readFileSync(path.join(profilePath,'live.txt'),'utf8'),'live');
+    closeFails=false;
+    await pending.close();
+    assert.deepEqual(fs.readdirSync(unfinished),[]);
+    fs.rmdirSync(unfinished);
+    fs.rmdirSync(path.dirname(unfinished));
+    if (!process.env.YMCC_SIM_MANAGED_RUN) {
+    const {archivePowerShell,archiveEnvironment}=await import('./fixtures/fixture_failure_budget.mjs');
+    const {browserFailureArchive}=await import('./fixtures/browser_fixture_output.mjs');
+    const {createHash,randomUUID}=await import('node:crypto');
+    const store=path.join(path.dirname(owned.root),'browser-failures');
+    const original=new Set(fs.existsSync(store)?fs.readdirSync(store):[]);
+    const key=randomUUID();
+    const receipt=async (message,body)=>{
+      let owner,error;
+      await assert.rejects(withBrowserFixtureOutput(null,async out=>{
+        owner=path.dirname(out);
+        fs.mkdirSync(path.join(out,'logs'));
+        fs.writeFileSync(path.join(out,'logs/browser.log'),body,{flag:'wx'});
+        assert.fail(key+message);
+      }),e=>{error=e;return e.code==='ERR_ASSERTION'&&e.message===key+message;});
+      const archive=browserFailureArchive(error);
+      assert(archive&&!fs.existsSync(owner));
+      assert.equal(path.dirname(archive),store);
+      assert(!original.has(path.basename(archive)));
+      const digest=createHash('sha256').update(fs.readFileSync(archive)).digest('hex').toUpperCase();
+      assert.equal(path.basename(archive),digest+'.zip');
+      return archive;
+    };
+    const first=await receipt('same','controlled result');
+    const firstStamp=fs.statSync(first,{bigint:true}).mtimeNs;
+    const readback=spawnSync(archivePowerShell,['-NoProfile','-NonInteractive','-Command',`
+      $ErrorActionPreference='Stop'
+      $zip=[IO.Compression.ZipFile]::OpenRead($env:YMCC_TEST_ONLY_ARCHIVE)
+      try {
+        if ($zip.Entries.Count -ne 1) {throw 'unexpected count'}
+        $reader=[IO.StreamReader]::new($zip.GetEntry('logs/browser.log').Open())
+        try {$reader.ReadToEnd()} finally {$reader.Dispose()}
+      } finally {$zip.Dispose()}
+    `],{cwd:owned.root,env:{...archiveEnvironment(owned.root,bootFixtureChildEnvironment(owned.root)),YMCC_TEST_ONLY_ARCHIVE:first},encoding:'utf8',windowsHide:true,timeout:15000});
+    assert.ifError(readback.error);
+    assert.equal(readback.status,0,readback.stderr);
+    assert.equal(readback.stdout.trim(),'controlled result');
+    assert.equal(await receipt('same','controlled result'),first);
+    for(const [message,body] of [['different','controlled result'],['same','controlled change']]){
+      const next=await receipt(message,body);
+      assert.notEqual(next,first);
+      fs.unlinkSync(next);
+    }
+    assert.equal(fs.statSync(first,{bigint:true}).mtimeNs,firstStamp);
+    fs.unlinkSync(first);
+    }
+    const explicitOwner=path.join(owned.root,'explicit-session');
+    let unclosed,profileDir;
+    await assert.rejects(withBrowserFixtureOutput(explicitOwner,async()=>{
+      unclosed=await launchBootBrowser(()=>({async launch(opts){
+        profileDir=opts.downloadsPath;
+        assert.equal(path.dirname(profileDir),explicitOwner);
+        return {async close(){}};
+      }}));
+    }),/unfinished sessions/);
+    assert(fs.existsSync(profileDir));
+    await unclosed.close();
+    assert.deepEqual(fs.readdirSync(explicitOwner),[]);
+    fs.rmdirSync(explicitOwner);
     const explicitEmpty=path.join(owned.root,'empty');
     await assert.rejects(withBrowserFixtureOutput(explicitEmpty,async()=>{throw Error('empty explicit');}),/empty explicit/);
     assert.deepEqual(fs.readdirSync(explicitEmpty),[]);

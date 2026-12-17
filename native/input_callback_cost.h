@@ -58,6 +58,7 @@ Json windowScopeGuide() {
         {"descriptions", {
             {"elapsedSpan", "callback entry to frameStarted; waitable fallback includes BUS lock wait"},
             {"cycleUnit", "raw current-thread cycles; frequency dependent, not CPU microseconds"},
+            {"resumeCycles", "During WinMM replay a deferred sample for an admitted frame starts immediately before BUS dispatch"},
             {"gateProvenance", "start/end snapshots; intermediate off/on unobserved; disabled-end not recorded"},
             {"coverage", "preamble only; preHost/sampleLog validity in legacyCycleProvenance; calibration unchanged"},
             {"population", "preamble consumers with end gate enabled; not callback entries or tickCount"}}},
@@ -94,6 +95,9 @@ public:
         // Install a disabled scope too: an enabled outer span must never leak in.
         activeContext = &context_;
     }
+    // Only before a deferred multimedia frame enters the BUS. Elapsed time
+    // still starts at callback entry, even if the cycle counter starts later.
+    void supplyCycles(CycleSample start) noexcept { context_.cyclesStart = start; }
     ~Scope() { activeContext = previous_; }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;

@@ -45,20 +45,69 @@ const arrayValue = (body, params = {}) => {
   });
 };
 const roleTags = { None: 0, Turbo: 1, Keyboard: 2, Home: 3, L4: 4, R4: 5, GKey: 6 };
+import {execFileSync} from 'node:child_process';
+import {archiveEnvironment,archivePowerShell} from '../fixture_failure_budget.mjs';
+import {resolveHwinfoInput,monitorMemoryTemp} from '../hwinfo_fixture_output.mjs';
+
+// Read a bounded, fixed set only. Never unpack the recovery ZIP onto disk.
+function referenceReader(upstream,files){
+  const names=['source-manifest.json','hc-tree.json',...files.map(row=>'sources/hc/'+row.path)];
+  if(names.length!==6||new Set(names).size!==6||names.slice(2).some(item=>!/^sources\/hc\/HandheldCompanion\/Devices\/OneXPlayer\/OneXPlayer(?:3|X1|X2|X2MiniPro)\.cs$/.test(item)))
+    throw Error('Unexpected OneX reference path');
+  const forced=process.env.YMCC_SIM_RECOVERY_ONLY==='1';
+  const required=names.filter(name=>forced||!fs.existsSync(path.join(upstream,name)));
+  const recovered=new Map();
+  if(required.length){
+    const archive=resolveHwinfoInput('G:/YeManCC-Work/模拟夹具-唯一保留/恢复.zip');
+    if(fs.statSync(archive).size>16*1024*1024)throw Error('Recovery archive exceeds limit');
+    const code=`
+      $ErrorActionPreference='Stop'
+      $zip=[IO.Compression.ZipFile]::OpenRead($env:YMCC_REPLAY_ARCHIVE)
+      try{
+        foreach($leaf in ($env:YMCC_REPLAY_NAMES -split ',')){
+          $name='Docs/Research/PcCapabilities-HC-CTW-20261014/upstream/'+$leaf
+          $items=@($zip.Entries|Where-Object FullName -CEQ $name)
+          if($items.Count -ne 1 -or $items[0].Length -gt 400KB){throw 'Missing or oversized reference'}
+          $stream=$items[0].Open()
+          try{
+            $data=[byte[]]::new($items[0].Length)
+            $stream.ReadExactly($data,0,$data.Length)
+            if($stream.ReadByte() -ne -1){throw 'Length mismatch'}
+            [Convert]::ToBase64String($data)
+          }finally{$stream.Dispose()}
+        }
+      }finally{$zip.Dispose()}
+    `;
+    const raw=execFileSync(archivePowerShell,['-NoProfile','-NonInteractive','-Command',code],{
+      windowsHide:true,timeout:15000,maxBuffer:1024*1024,encoding:'utf8',
+      env:{...archiveEnvironment(monitorMemoryTemp()),YMCC_REPLAY_ARCHIVE:archive,YMCC_REPLAY_NAMES:required.join(',')}
+    }).trim().split(/\r?\n/);
+    if(raw.length!==required.length)throw Error('Incomplete OneX references');
+    required.forEach((name,index)=>recovered.set(name,Buffer.from(raw[index],'base64')));
+  }
+  const inputs=new Map();
+  for(const name of names){
+    const bytes=recovered.get(name)??fs.readFileSync(resolveHwinfoInput(path.join(upstream,name)));
+    inputs.set(name,bytes);
+  }
+  return {read:key=>inputs.get(key),inputOrigin:{kind:required.length===0?'files':required.length===names.length?'recovery':'mixed',archiveMembers:required}};
+}
 export function deriveOracle(workspace, fixtureDirectory) {
   const upstream = path.join(workspace, 'Docs/Research/PcCapabilities-HC-CTW-20261014/upstream');
   const pinsBytes = fs.readFileSync(path.join(fixtureDirectory, 'source-pins.json'));
   const pins = JSON.parse(pinsBytes);
-  const manifestBytes = fs.readFileSync(path.join(upstream, 'source-manifest.json'));
+  const {read:readReference,inputOrigin}=referenceReader(upstream,pins.files);
+  const manifestBytes = readReference('source-manifest.json');
   const manifest = JSON.parse(manifestBytes);
-  const treeBytes = fs.readFileSync(path.join(upstream, 'hc-tree.json'));
+  const treeBytes = readReference('hc-tree.json');
+  if(sha(treeBytes)!=='bde314799cbec28ccf3c96f2c77dbdabc410ddbb6c4aa0a6fe6a5f4989709c01')throw Error('Unexpected HC tree digest');
   const tree = JSON.parse(treeBytes);
   if (tree.sha !== pins.commit || tree.truncated !== false) throw Error('Fixed HC tree is incomplete or belongs to a different commit');
   if (pins.commit !== 'a250b19a4b7e29dac3b383f2d1ac517d1af43e4e' || sha(manifestBytes) !== pins.manifestSha256)
     throw Error('Fixed HC manifest/commit mismatch');
   const sources = new Map(), provenance = [];
   for (const pin of pins.files) {
-    const bytes = fs.readFileSync(path.join(upstream, 'sources/hc', pin.path));
+    const bytes = readReference('sources/hc/'+pin.path);
     const blob = sha(Buffer.concat([Buffer.from(`blob ${bytes.length}\0`), bytes]), 'sha1');
     const rows = manifest.filter(r => r.project === 'hc' && r.path === pin.path);
     const entries = tree.tree.filter(r => r.path === pin.path && r.type === 'blob');
@@ -139,7 +188,7 @@ export function deriveOracle(workspace, fixtureDirectory) {
   };
   // HC also has a generic length branch; this library deliberately admits only
   // 64/65 documented by these comments, rejecting other lengths (not guessing).
-  const originalX1 = fs.readFileSync(path.join(upstream, 'sources/hc/HandheldCompanion/Devices/OneXPlayer/OneXPlayerX1.cs'), 'utf8');
+  const originalX1 = readReference('sources/hc/HandheldCompanion/Devices/OneXPlayer/OneXPlayerX1.cs').toString('utf8');
   if (!/65-byte HID/.test(originalX1) || !/report ID 0x00 followed by the 64-byte protocol frame/.test(originalX1))
     throw Error('Documented 65-byte output convention missing');
   function payloadFor(cls, name, values) {
@@ -187,7 +236,7 @@ export function deriveOracle(workspace, fixtureDirectory) {
     return { cls, canonicalClass:`${sources.get(cls).namespace}.${cls}`, model:i+1, lineage:chain, configOwner:config.owner, vid:integer(assignment('vendorId')), pids,
       usagePage:integer(filters[0][1]), usage:integer(filters[0][2]), roles, clickRoles:modelClickRoles, init };
   });
-  return { commit:pins.commit, upgrades, manifestSha256:sha(manifestBytes), treeSha256:sha(treeBytes), sourcePinsSha256:sha(pinsBytes), provenance, wire,
+  return { inputOrigin,commit:pins.commit, upgrades, manifestSha256:sha(manifestBytes), treeSha256:sha(treeBytes), sourcePinsSha256:sha(pinsBytes), provenance, wire,
     clickRoles:clickFlags.map(flag => roleTags[flagRole[flag]]), clickMs, models };
 }
 export function cppOracle(o) {

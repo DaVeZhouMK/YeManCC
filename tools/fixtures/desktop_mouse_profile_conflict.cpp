@@ -77,7 +77,7 @@ static auto g_desktopMouseProfile = defaults();
 static bool g_desktopMouseProfileLoaded = false;
 static bool mouseModeSteamDeckBlocked() { return false; }
 static json mouseModeSteamDeckState(bool) { return {{"ok", false}}; }
-static bool desktopMousePhysicalDeck() { return false; }
+static bool desktopMouseDeckUnsupported(bool=true) { return false; }
 static json desktopMouseDeckRejection() { return {{"ok", false}}; }
 static std::string mouseModeSelectedBackend() { return "ymcc"; }
 static void desktopMouseBoundary() { require(locks == 0, "runtime published under file lock"); ++boundaries; }

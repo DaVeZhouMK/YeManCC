@@ -26,15 +26,15 @@ div.gamepadcontextmenu_contextMenuContents_sIgB- {
 }
 
 /* Recent games and library */
-.libraryassetimage_Image_24_Au:not(
-    .gamepadhomerecentgames_RecentGamesBackgroundImage_3Mp8R
+:is(.libraryassetimage_Image_24_Au,.K8IaOsBnrKc-):not(
+    :is(.gamepadhomerecentgames_RecentGamesBackgroundImage_3Mp8R,._--wf8MurgEk-)
   ) {
   border-radius: var(--round-radius-size);
 }
-.appportrait_LibraryItemBox_WYgDg {
+:is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-) {
   border-radius: var(--round-radius-size);
 }
-.BasicUI .appportrait_LibraryItemBox_WYgDg::after {
+.BasicUI :is(.appportrait_LibraryItemBox_WYgDg,._8yMpZzQWXLQ-)::after {
   border-radius: var(--round-radius-size);
 }
 .gamepadsearch_ResultTemplateImage_3K3Bx {
@@ -43,40 +43,40 @@ div.gamepadcontextmenu_contextMenuContents_sIgB- {
 .BasicUI .libraryassetimage_GreyBackground_2E7G8 {
   border-radius: var(--round-radius-size);
 }
-.BasicUI .allcollections_Collection_3IWn- {
+.BasicUI :is(.allcollections_Collection_3IWn-,.wtOWS2NgsTY-) {
   border-radius: var(--round-radius-size);
   overflow: hidden; /* This is to prevent the collection image from overflowing the collection box */
 }
 .steamdeckcompatfilter_CompatFilterDialog_21qvB {
   border-radius: var(--round-radius-size);
 }
-.steamdeckcompatfilter_CompatFilterDialogRow_O7cW3:nth-child(1) {
+:is(.steamdeckcompatfilter_CompatFilterDialogRow_O7cW3,._26930BFWSQU-):nth-child(1) {
   border-radius: var(--round-radius-size) var(--round-radius-size) 0px 0px;
 }
-.steamdeckcompatfilter_CompatFilterDialogRow_O7cW3:nth-child(4) {
+:is(.steamdeckcompatfilter_CompatFilterDialogRow_O7cW3,._26930BFWSQU-):nth-child(4) {
   border-radius: 0px 0px var(--round-radius-size) var(--round-radius-size);
 }
-.steamdeckcompatfilter_CompatFilterDialogRow_O7cW3:last-child {
+:is(.steamdeckcompatfilter_CompatFilterDialogRow_O7cW3,._26930BFWSQU-):last-child {
   border-radius: var(--round-radius-size);
 }
-.steamdeckcompatfilter_CompatFilterDialogRow_O7cW3:nth-of-type(
+:is(.steamdeckcompatfilter_CompatFilterDialogRow_O7cW3,._26930BFWSQU-):nth-of-type(
     1
   ):nth-last-child(3) {
   border-radius: var(--round-radius-size) !important;
 }
 .BasicUI
-  .appfilterpane_Container_170Np
-  .appfilterpane_FilterArea_1ennW
-  .appfilterpane_FilterBucket_1axoi {
+  :is(.appfilterpane_Container_170Np,.yayQUvZlsGE-)
+  :is(.appfilterpane_FilterArea_1ennW,.GN-0bwAsDmI-)
+  :is(.appfilterpane_FilterBucket_1axoi,.z4fNsCaK-Mc-) {
   border-radius: var(--round-radius-size);
 }
-.appportrait_AppPortraitBanner_N8aJr {
+:is(.appportrait_AppPortraitBanner_N8aJr,.lQZUTlSqfik-) {
   border-radius: var(--round-radius-size);
 }
 .gamepadlibrary_AppGridFilterHeader_eGFYo {
   border-radius: var(--round-radius-size);
 }
-.basicgamecarousel_TextBoxCarouselContents_3bvCH {
+:is(.basicgamecarousel_TextBoxCarouselContents_3bvCH,.vBiGF8lDUsk-) {
   border-radius: var(--round-radius-size);
 }
 .discoveryqueuewidget_DiscoveryQueueWidgetCtn_1iOb7 {
@@ -84,20 +84,20 @@ div.gamepadcontextmenu_contextMenuContents_sIgB- {
 }
 
 /* What's new */
-.gamepadhomewhatsnew_Darkener_1n_1X {
+:is(.gamepadhomewhatsnew_Darkener_1n_1X,._9OEsn6DT2WI-) {
   border-radius: var(--round-radius-size) var(--round-radius-size) 0px 0px;
 }
-.gamepadhomewhatsnew_EventImage_116GS {
+:is(.gamepadhomewhatsnew_EventImage_116GS,.xxKtycWiKv4-) {
   border-radius: var(--round-radius-size) var(--round-radius-size) 0px 0px;
 }
-.gamepadhomewhatsnew_EventInfo_6TGe7 {
+:is(.gamepadhomewhatsnew_EventInfo_6TGe7,.I-r-wFQ3AGI-) {
   border-radius: 0px 0px var(--round-radius-size) var(--round-radius-size);
 }
-.recentlycompleted_RecentlyCompletedItem_3OC7i {
+:is(.recentlycompleted_RecentlyCompletedItem_3OC7i,._7VxhS0Xvkcw-) {
   border-radius: var(--round-radius-size);
   overflow: hidden;
 }
-.marketingmessages_MarketingMessage_28UlE {
+:is(.marketingmessages_MarketingMessage_28UlE,.iZ7xdOPPeZ4-) {
   border-radius: var(--round-radius-size);
   overflow: hidden;
 }
@@ -120,20 +120,20 @@ div.gamepadcontextmenu_contextMenuContents_sIgB- {
 }
 
 /* Trending among friends (annoying to mess with outlines with, sorry if this is confusing lol) */
-.gamecapsule_GameCapsule_fXdhj .gamecapsule_BottomBar_3-GyQ {
+:is(.gamecapsule_GameCapsule_fXdhj,.NrGnZkQ0oug-) .gamecapsule_BottomBar_3-GyQ {
   height: 30px;
   border-radius: 0px 0px var(--round-radius-size) var(--round-radius-size);
 }
-.gamecapsule_GameCapsule_fXdhj
+:is(.gamecapsule_GameCapsule_fXdhj,.NrGnZkQ0oug-)
   > .libraryassetimage_GreyBackground_2E7G8
-  > img.libraryassetimage_Image_24_Au.libraryassetimage_Visibility_3d_bT.libraryassetimage_Visible_yDr03 {
+  > img:is(.libraryassetimage_Image_24_Au,.K8IaOsBnrKc-):is(.libraryassetimage_Visibility_3d_bT,.dinkfHEjtCU-):is(.libraryassetimage_Visible_yDr03,.lscFlVVPwOY-) {
   border-radius: 0px;
 }
-.gamecapsule_GameCapsule_fXdhj > .libraryassetimage_GreyBackground_2E7G8 {
+:is(.gamecapsule_GameCapsule_fXdhj,.NrGnZkQ0oug-) > .libraryassetimage_GreyBackground_2E7G8 {
   border-radius: var(--round-radius-size) var(--round-radius-size) 0px 0px;
   overflow: hidden;
 }
-.gamecapsule_GameCapsule_fXdhj {
+:is(.gamecapsule_GameCapsule_fXdhj,.NrGnZkQ0oug-) {
   background-color: #00000000;
 }
 .gamecapsule_Friends_3gKVI {
@@ -148,39 +148,39 @@ div.gamepadcontextmenu_contextMenuContents_sIgB- {
 .gamepadhomefriends_GoToFriends_MVc_6 {
   border-radius: var(--round-radius-size);
 }
-.gamepadhomefriends_InGameGame_KLo2n {
+:is(.gamepadhomefriends_InGameGame_KLo2n,.GDYXs6k77UA-) {
   border-radius: var(--round-radius-size);
 }
 .BasicUI
-  .appactivityday_ActivityAchievementUnlocked_yJLy7
-  .appactivityday_PrimaryAchievement_26Qli {
+  :is(.appactivityday_ActivityAchievementUnlocked_yJLy7,.ZGwXZgwwKa8-)
+  :is(.appactivityday_PrimaryAchievement_26Qli,.Gx7eqwMln4w-) {
   border-radius: var(--round-radius-size);
 }
-.appactivityday_Event_UVeN0 {
+:is(.appactivityday_Event_UVeN0,.gD19oc1L2Rg-) {
   border-radius: var(--round-radius-size);
   border-image: none;
   overflow: hidden;
 }
 .appactivityday_PlayedGameFirstTime_3fdEo
-  > .appactivityday_EventHeadline_QCKBq:first-child:nth-last-child(2),
+  > :is(.appactivityday_EventHeadline_QCKBq,.D9hIaX3EcCo-):first-child:nth-last-child(2),
 .appactivityday_ReceivedNewGame_35ZQ6
-  > .appactivityday_EventHeadline_QCKBq:only-child,
+  > :is(.appactivityday_EventHeadline_QCKBq,.D9hIaX3EcCo-):only-child,
 .appactivityday_AddedGameToWishlist_x6i4r
-  > .appactivityday_EventHeadline_QCKBq:only-child {
+  > :is(.appactivityday_EventHeadline_QCKBq,.D9hIaX3EcCo-):only-child {
   border-radius: var(--round-radius-size);
 }
-.BasicUI .appactivityday_Event_UVeN0 .appactivityday_EventBody_NEMXh {
+.BasicUI :is(.appactivityday_Event_UVeN0,.gD19oc1L2Rg-) :is(.appactivityday_EventBody_NEMXh,.jxUdB556VLE-) {
   border-radius: 0px 0px var(--round-radius-size) var(--round-radius-size);
 }
 .BasicUI
-  .appactivityday_ActivityAchievementUnlocked_yJLy7
-  .appactivityday_PrimaryAchievement_26Qli {
+  :is(.appactivityday_ActivityAchievementUnlocked_yJLy7,.ZGwXZgwwKa8-)
+  :is(.appactivityday_PrimaryAchievement_26Qli,.Gx7eqwMln4w-) {
   border-radius: var(--round-radius-size);
 }
 .BasicUI
-  .appactivityday_ScreenshotCarousel_1pdQd
-  .appactivityday_CarouselThumbs_1tRKR
-  .appactivityday_CarouselThumb_1Lot- {
+  :is(.appactivityday_ScreenshotCarousel_1pdQd,.EwFXsgNKZ2Y-)
+  :is(.appactivityday_CarouselThumbs_1tRKR,._3-L-bZeHRd4-)
+  :is(.appactivityday_CarouselThumb_1Lot-,.b-BH1oyJBVA-) {
   border-radius: var(--round-radius-size);
   overflow: hidden;
 }
@@ -199,57 +199,57 @@ div.gamepadcontextmenu_contextMenuContents_sIgB- {
   border-radius: var(--round-radius-size);
 }
 .BasicUI
-  .appdetailssection_AppDetailsSectionContainer_31ptF.appdetailssection_RightColumnSection_3KfxI {
+  :is(.appdetailssection_AppDetailsSectionContainer_31ptF,.EbDIB4Z1fD4-).appdetailssection_RightColumnSection_3KfxI {
   border-radius: var(--round-radius-size);
 }
 .BasicUI .spotlightgameplaysummary_SummaryAchievement_qBmIH {
   border-radius: var(--round-radius-size);
 }
-.posttextentry_PostTextEntry_3x31A .posttextentry_PostTextEntryArea_1JlC2 {
+:is(.posttextentry_PostTextEntry_3x31A,.oFIS05jaupg-) :is(.posttextentry_PostTextEntryArea_1JlC2,._3hcvNUmPUSU-) {
   border-radius: var(--round-radius-size);
 }
-.appdetailsachievementssection_AchievementCarouselItem_mbFSn.appdetailsachievementssection_Detailed_3KGi6 {
+:is(.appdetailsachievementssection_AchievementCarouselItem_mbFSn,.lmIWrepvPEk-):is(.appdetailsachievementssection_Detailed_3KGi6,.Eourr3W9m3g-) {
   border-radius: var(--round-radius-size);
 }
-.BasicUI .appdetailscommunityfeed_CommunityItem_3QS6O {
+.BasicUI :is(.appdetailscommunityfeed_CommunityItem_3QS6O,.gBdJVA30Ado-) {
   border-radius: var(--round-radius-size);
 }
-.appdetailscommunityfeed_ArtItem_1aP1b {
+:is(.appdetailscommunityfeed_ArtItem_1aP1b,.boBrj7odr8A-) {
   border-radius: var(--round-radius-size) var(--round-radius-size) 0px 0px;
 }
 .appdetailsgameinfopanel_DeckVerifiedInfo_IIJei
   .appdetailsgameinfopanel_Details_3sfpA {
   border-radius: var(--round-radius-size);
 }
-.BasicUI .appdetailsprimarylinkssection_Anchor_DY4_w {
+.BasicUI :is(.appdetailsprimarylinkssection_Anchor_DY4_w,.BkYwzsc5k-w-) {
   border-radius: var(--round-radius-size);
 }
-.basicappdetailssectionstyler_DeckVerifiedFeedbackConfirmationContainer_3G0l_,
-.basicappdetailssectionstyler_DeckVerifiedFeedbackContainer_3Y8xV {
+:is(.basicappdetailssectionstyler_DeckVerifiedFeedbackConfirmationContainer_3G0l_,.tGbGaunWcf0-),
+:is(.basicappdetailssectionstyler_DeckVerifiedFeedbackContainer_3Y8xV,.RDbIgAKqR-E-) {
   border-radius: var(--round-radius-size);
 }
-.basicappdetailssectionstyler_DeckVerifiedFeedbackConfirmationContainer_3G0l_
-  .basicappdetailssectionstyler_DeckVerifiedFeedbackButton_2F-oC,
-.basicappdetailssectionstyler_DeckVerifiedFeedbackContainer_3Y8xV
-  .basicappdetailssectionstyler_DeckVerifiedFeedbackButton_2F-oC {
+:is(.basicappdetailssectionstyler_DeckVerifiedFeedbackConfirmationContainer_3G0l_,.tGbGaunWcf0-)
+  :is(.basicappdetailssectionstyler_DeckVerifiedFeedbackButton_2F-oC,._7flllsOPSg4-),
+:is(.basicappdetailssectionstyler_DeckVerifiedFeedbackContainer_3Y8xV,.RDbIgAKqR-E-)
+  :is(.basicappdetailssectionstyler_DeckVerifiedFeedbackButton_2F-oC,._7flllsOPSg4-) {
   border-radius: var(--round-radius-size);
 }
 .BasicUI .appdetailssection_Highlight_38t1m {
   border-radius: var(--round-radius-size) var(--round-radius-size) 0 0;
 }
-.appdetailsactivitysection_NoActivity_2-kDc,
-.appdetailsactivitysection_Loading_3UShz {
+:is(.appdetailsactivitysection_NoActivity_2-kDc,.htWNfomNmC8-),
+:is(.appdetailsactivitysection_Loading_3UShz,._5atyWeN2Qw4-) {
   border-radius: var(--round-radius-size);
 }
 .appdetailsgameinfopanel_DeckVerifiedInfo_IIJei {
   border-radius: var(--round-radius-size);
 }
-.basicappdetailssectionstyler_AppActionButton_QsZdW.appactionbutton_PlayButtonContainer_1FnJ6 {
+.basicappdetailssectionstyler_AppActionButton_QsZdW:is(.appactionbutton_PlayButtonContainer_1FnJ6,.-hiWGIFEsJs-) {
   border-radius: var(--round-radius-size);
   overflow: hidden;
 }
 .basicappdetailssectionstyler_AppButtons_1thLD /* This makes the button a circle */
-  .appdetailsplaysection_MenuButton_3qDWQ {
+  :is(.appdetailsplaysection_MenuButton_3qDWQ,._9bDYflwE-1c-) {
   border-radius: var(--round-radius-size);
 }
 
@@ -271,7 +271,7 @@ div.gamepadcontextmenu_contextMenuContents_sIgB- {
   border-radius: var(--round-radius-size);
 }
 
-button.appdetailsbutton_AppDetailsButton_3Cdin.appdetailsbutton_BottomRight_3nJyY.DialogButton.gamepaddialog_Button_1kn70,
+button:is(.appdetailsbutton_AppDetailsButton_3Cdin,.d3J8HVSgp8Y-):is(.appdetailsbutton_BottomRight_3nJyY,.X7iFWcf0VTY-).DialogButton.gamepaddialog_Button_1kn70,
 button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddialog_Button_1kn70.Focusable {
   border-radius: var(--round-radius-size) !important;
 }
@@ -285,21 +285,21 @@ button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddi
 }
 
 /* Downloads */
-.downloads_Button_3oavR.gamepaddialog_Button_1kn70.DialogButton[type="button"], /* This makes the button a circle */
-.downloads_SectionItem_1VNuY,
-.downloads_RemoveAllButton_1GdR5 {
+:is(.downloads_Button_3oavR,._7857uPIMnqs-).gamepaddialog_Button_1kn70.DialogButton[type="button"], /* This makes the button a circle */
+:is(.downloads_SectionItem_1VNuY,.JrWOCrOivs0-),
+:is(.downloads_RemoveAllButton_1GdR5,._3L2aCcDqMvY-) {
   border-radius: var(--round-radius-size) !important;
 }
-.downloads_Active_IbePL
-  > .downloads_SectionList_OINnO
-  > .downloads_SectionItemWrapper_21P7c
-  > .downloads_SectionItem_1VNuY {
+:is(.downloads_Active_IbePL,.siWAbdBaY88-)
+  > :is(.downloads_SectionList_OINnO,.PIL45o0G4NE-)
+  > :is(.downloads_SectionItemWrapper_21P7c,.bUnE1y97uIw-)
+  > :is(.downloads_SectionItem_1VNuY,.JrWOCrOivs0-) {
   border-radius: 0px !important;
 }
-.downloadgraph_HeroContainer_3WauY > .libraryassetimage_GreyBackground_2E7G8,
-.downloadgraph_HeroContainer_3WauY
+:is(.downloadgraph_HeroContainer_3WauY,.nUoIZrDM8PQ-) > .libraryassetimage_GreyBackground_2E7G8,
+:is(.downloadgraph_HeroContainer_3WauY,.nUoIZrDM8PQ-)
   > .libraryassetimage_GreyBackground_2E7G8
-  > .libraryassetimage_Image_24_Au {
+  > :is(.libraryassetimage_Image_24_Au,.K8IaOsBnrKc-) {
   border-radius: 0px !important;
 }
 
@@ -311,7 +311,7 @@ button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddi
 }
 
 /* Main-Menu Guides */
-.overlayguides_GuideListItemBase_1etIu {
+:is(.overlayguides_GuideListItemBase_1etIu,.Y7xsZhuwcf0-) {
   border-radius: var(--round-radius-size);
 }
 
@@ -330,14 +330,14 @@ button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddi
 /* Achievements Page */
 
 .achievementsheader_StatsBlock__gDkI,
-.achievementspage_AchievementTabs_gxNvE
+:is(.achievementspage_AchievementTabs_gxNvE,.WBQbEjeAHww-)
   .achievementslist_AchievementListItemBase_2Kmn7,
-.achievementspage_AchievementTabs_gxNvE
+:is(.achievementspage_AchievementTabs_gxNvE,.WBQbEjeAHww-)
   .achievementslist_GlobalAchievementListItem_316Uo {
   border-radius: var(--round-radius-size);
 }
 
-.achievementspage_CompareButtonContainer_1UeO0
+:is(.achievementspage_CompareButtonContainer_1UeO0,.HU174aj2ckY-)
   button.gamepaddropdown_DropDownControlButton_28bny.DialogButton.gamepaddialog_Button_1kn70.Focusable {
   border-radius: var(--round-radius-size) !important;
 }
@@ -355,15 +355,15 @@ button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddi
   border-radius: var(--round-radius-size) !important;
 }
 
-.controllerconfigurator_interstitial_ControlLabel_tGJeF,
+:is(.controllerconfigurator_interstitial_ControlLabel_tGJeF,.FuSijoBHmHA-),
 .controllerconfiguratorchooseconfiguration_ConfigurationButton_2luCN, /* This is selecting a controller layout */
-.controllerconfigurator_CommunityConfigsCallout_1xfC8 {
+:is(.controllerconfigurator_CommunityConfigsCallout_1xfC8,.OVnBwxD7R70-) {
   border-radius: var(--round-radius-size);
 }
 
-.appproperties_AppProperties_1FyBL
+:is(.appproperties_AppProperties_1FyBL,._2udqjZxUYZ8-)
   .DialogBody
-  .appproperties_TopGapSmall_2evqi {
+  :is(.appproperties_TopGapSmall_2evqi,.IN3GpAx-C90-) {
   margin-top: 0px !important;
 }
 
@@ -407,15 +407,15 @@ button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddi
   border-radius: 0px !important;
 }
 
-.BasicUI .appactionbutton_ButtonChild_2AzIX {
+.BasicUI :is(.appactionbutton_ButtonChild_2AzIX,.ucMtLnTJ6s4-) {
   overflow: hidden;
 }
-.BasicUI .appactionbutton_ButtonChild_2AzIX.Focusable:focus:focus::after {
+.BasicUI :is(.appactionbutton_ButtonChild_2AzIX,.ucMtLnTJ6s4-).Focusable:focus:focus::after {
   transform: none;
 }
 
 /* Activate Product Dialog */
-.activateproductdialog_ProductActivationInfoContainer_1Amz7 {
+:is(.activateproductdialog_ProductActivationInfoContainer_1Amz7,.NWwAW94ua-c-) {
   border-radius: var(--round-radius-size);
 }
 
@@ -425,7 +425,7 @@ button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddi
 }
 
 /* Download icon and bar */
-.header_HeaderDownloadContainer_2ssr3 .libraryassetimage_Container_1R9r2 {
+:is(.header_HeaderDownloadContainer_2ssr3,._0ts4QogDehI-) :is(.libraryassetimage_Container_1R9r2,.pkvzFzigwfA-) {
   border-radius: var(--round-radius-size) !important;
 }
 .header_HeaderDownloadProgressBarBackground_vo3Tt {
@@ -436,11 +436,11 @@ button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddi
 
 /* Retain radius/spacing rules; remove only decoration from their surfaces. */
 .BasicUI .focusring_FocusRing_1IZrQ,
-.BasicUI .appactionbutton_ButtonChild_2AzIX,
+.BasicUI :is(.appactionbutton_ButtonChild_2AzIX,.ucMtLnTJ6s4-),
 .BasicUI button.gamepaddialog_Button_1kn70,
 .BasicUI .gamepadcontextmenu_contextMenuContents_sIgB-,
 .BasicUI .ModalPosition_Content,
-.BasicUI .header_Header_1E_SL,
+.BasicUI :is(.header_Header_1E_SL,.fWRX0yh9hj0-),
 .BasicUI .footer_BasicFooter_3T1iF {
     filter: none!important;
     backdrop-filter: none!important;
@@ -450,7 +450,7 @@ button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddi
     transition: none!important;
     will-change: auto!important;
 }
-.BasicUI .appactionbutton_ButtonChild_2AzIX::after {
+.BasicUI :is(.appactionbutton_ButtonChild_2AzIX,.ucMtLnTJ6s4-)::after {
     display: none!important;
 }
 
@@ -460,4 +460,4 @@ button.appdetailsactivitysection_FetchMoreContainer_39Zur.DialogButton.gamepaddi
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-f2a3b738282d5024: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-cb3b4b8dab818b30: 1; }
+:root { --ymcc-content-b2197faa6986a2fd: 1; }

@@ -37,6 +37,7 @@ namespace YeMan.Setup {
    new Target("gaming-start", @"Software\Microsoft\Windows\CurrentVersion\GamingConfiguration", "StartupToGamingHome", "dword", false),
    new Target("gaming-device", @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OEM", "DeviceForm", "dword", true),
    new Target("gamebar-controller", @"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled", "dword", false),
+   new Target("gamebar-xbox-guide", @"Software\Microsoft\GameBar", "LegacyGamepadXboxGuideButtonEnabled", "dword", false),
    new Target("gpu-scheduling", @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode", "dword", true)
   };
 

@@ -151,7 +151,8 @@ static struct {
  bool signalOwnerWake() const {++publicWakeSignals;return !failPublicWakeSignal;}
 } g_sleepPowerDispatch;
 static ::std::atomic<uint64_t> g_sharedPowerSuspendSerial{0};
-static struct { ULONGLONG dispatchFileTime=0; } g_sgInternalSleepRequest;
+#include "fan_sleep_request_marker.inc"
+static SgInternalSleepRequestState g_sgInternalSleepRequest;
 static struct { bool active() const {return false;} void shutdown(){} } g_radialOverlay;
 ::std::atomic<::ymcc::sleeprequest::Mode> g_sgAutomaticSleepTarget;
 bool g_sgModernStandbyActive=false,renewS4=true;
@@ -1007,6 +1008,68 @@ static void testCoordinatorS0SuccessorDuringPolicy(){
  }
 }
 static void testCoordinatorS0FanDelivery(){
+ // 20261215 205559 / 222406. kernel-power-506 and the 507 residency
+ // record share BootId 1 and the listed V2 ID. Remove it for the negative control.
+ struct Tail { ULONGLONG s4,entry,exit,duration; unsigned scenario; };
+ for(auto t:{Tail{134418000796355524,134418105772465399,134418105773639983,117877,9},
+             Tail{134418118795313716,134418127264175934,134418127264631599,46082,13},
+             Tail{134418134671721006,134418172854568586,134418172856261184,170274,17}}){
+  for(bool paired:{false,true}){
+   reset();active=true;useKernelControlEvidence=true;
+   fakeTick=t.exit+10000000;
+   const auto owner=currentPowerGeneration();
+   g_sleepPowerDispatch.boundary={t.s4-1,3};
+   g_sgOriginalHibernateIngress={owner,t.s4,WM_SG_S4_WAKE,owner};
+   g_powerLifecycle=PowerLifecycle::Suspended;
+   fanSharedS4(owner,t.s4);
+   check("December 15 original 107 reaches the shared wake owner",
+         s4CommonWake==1&&g_sgAcceptedS4WakeFileTime==t.s4);
+   g_powerLifecycle=PowerLifecycle::Resuming;
+   const auto ticket=recordPowerResumeReady(owner,capturePowerResumeBoundary(t.s4),true);
+   g_powerLifecycle=PowerLifecycle::Ready;
+   drain();(void)fanHostScheduleEmergencyResume(owner);
+   check("December 15 first Ready submits the S4 Fan resume",ticket&&resumes.size()==1);
+   const auto beforeEntry=closes.size();
+   const auto firstCommits=commitCalls;
+   g_sgLatestSleepEntryFileTime=t.entry;
+   g_sgKernelCycles.record(506,{t.entry,owner,20,0,false,false,0,{1,paired?t.scenario:0u}});
+   dispatchFact(506,t.entry);drain();
+   ymcc::sleeppower::KernelCycleSample exit{t.exit,owner,1,t.duration,false,true,0,{1,t.scenario}};
+   g_sgKernelCycles.recognizeIdleDisplayExit(exit,true,0,t.s4);
+   g_sgKernelCycles.record(507,exit);
+   (void)fanSharedS0(1,t.exit);drain();fanCloseWake(currentFanPowerGeneration());
+   (void)fanSharedS0(1,t.exit);drain();
+   check("December 15 post-S4 tail requires same-session evidence and forwards at most once",
+         closes.size()==beforeEntry+1&&resumes.size()==1+unsigned(paired)&&commitCalls==firstCommits);
+  }
+ }
+ for(int variant=0;variant<11;++variant){
+  reset();active=true;useKernelControlEvidence=true;
+  g_sleepPowerDispatch.boundary={50,3};
+  const auto owner=currentPowerGeneration();
+  g_sgAcceptedS4WakeFileTime=100;
+  g_sgOriginalHibernateIngress={variant==1?owner-1:owner,100,WM_SG_S4_WAKE,owner};
+  g_sgLatestSleepEntryFileTime=200;
+  g_sgKernelCycles.record(506,{200,owner,variant==2?1:20,0,false,false,0,{1,17}});
+  dispatchFact(506,200);
+  if(variant!=7)drain();
+  ymcc::sleeppower::KernelCycleSample exit{300,owner,1,10,false,true,0,{1,variant==3?18:17}};
+  g_sgKernelCycles.recognizeIdleDisplayExit(exit,true,0,100);
+  g_sgKernelCycles.record(507,exit);
+  if(variant==4)sharedPowerPending=true;
+  if(variant==5)hardwareGate=false;
+  if(variant==6)sleepRetry=true;
+  if(variant==8)g_sleepPowerDispatch.boundary={150,4};
+  if(variant==9)g_sgKernelCycles.record(506,{310,owner,20});
+  if(variant==10)g_sgAcceptedS4WakeFileTime=0;
+  (void)fanSharedS0(1,300);
+  drain();fanCloseWake(currentFanPowerGeneration());
+  (void)fanSharedS0(1,300);drain();
+  const bool recover=variant==0||variant==7;
+  check("post-S4 no-sleep tail restores only matching Ready Fan once, including delayed Close",
+        closes.size()==1&&resumes.size()==unsigned(recover)&&commitCalls==0&&
+        !sharedPowerLifecycleSnapshot().value("fanStartupWakeGeneration",0ULL));
+ }
  for(bool reversed:{false,true})for(unsigned retirement:{0u,1u,2u}){
   reset();active=true;g_powerLifecycle.store(PowerLifecycle::Suspended);
   const auto shared=currentPowerGeneration();
@@ -1259,6 +1322,18 @@ static void testCoordinatorReadbackS4FanDelivery(){
         s4CommonWake==0&&g_sgAcceptedS4WakeFileTime==0&&resumes.empty());
   }
  }
+ reset();active=true;g_powerLifecycle=PowerLifecycle::Suspended;
+ fakeTick=original107+journalDelay;
+ g_sleepPowerDispatch.boundary={sameSuspend,4};
+ g_sgInternalSleepRequest.kind=SgRetryKind::UnexpectedWake;
+ g_sgInternalSleepRequest.dispatchFileTime=sameSuspend;
+ g_sgInternalSleepRequest.callFileTime=original107+1;
+ fanSharedS4(currentPowerGeneration(),original107);
+ check("S4 exit during retry preparation cannot publish a wake for the new call",
+       !s4CommonWake&&!g_sgAcceptedS4WakeFileTime&&resumes.empty());
+ fanSharedS4(currentPowerGeneration(),original107+2);
+ check("later original S4 exit still reaches the common wake once",
+       s4CommonWake==1&&g_sgAcceptedS4WakeFileTime==original107+2);
  reset();active=true;g_sgLatestSleepEntryFileTime=100;
  const auto mixedOwner=currentPowerGeneration();
  rejectPublicWakePost=true;

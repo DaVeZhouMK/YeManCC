@@ -7,7 +7,7 @@ import { createGamepadPresenter, EMPTY_GAMEPAD_PRESENTATION } from '@/bridge/gam
 import { createPressFeedback } from '@/bridge/controllerPressFeedback';
 import { createControllerPreviewTrace } from '@/robust/controllerPreviewTrace';
 import ControllerDeviceDiagram from '@/components/ControllerDeviceDiagram.vue';
-import { CONTROLLER_DIAGRAMS, controllerDiagramPersona, type DiagramPersona } from '@/bridge/controllerDeviceDiagram';
+import { CONTROLLER_DIAGRAMS, controllerDiagramPersona, diagramOemKey, type DiagramPersona } from '@/bridge/controllerDeviceDiagram';
 import { controllerOemDisplayCatalog, controllerOemPhysicalKeys, controllerOemPhysicalPressedKeys } from '@/bridge/controllerOemPresentation';
 import { oemObservationCurrent, oneXOemObservationKeys } from '@/bridge/controllerFeatureStatus';
 
@@ -413,7 +413,11 @@ const previewFrameStyle = computed(() => {
   return { '--preview-reference-ratio': String(ratio), '--preview-device-scale': String(model.width / model.height / ratio) };
 });
 const exteriorSpecialKeys = specialKeys;
-const additionalBackKeys = computed(() => catalogKeys.value.filter(isAdditionalBackKey));
+const additionalBackKeys = computed(() => {
+  const model = CONTROLLER_DIAGRAMS[diagramPersona.value];
+  return catalogKeys.value.filter(key => isAdditionalBackKey(key) &&
+    (!model.nodes || !model.controls.some(control => diagramOemKey(control, displayOemKeys.value)?.keyId === key.keyId)));
+});
 const backPositions = [
   { x: 92, y: 229, right: false }, { x: 328, y: 229, right: true },
   { x: 81, y: 264, right: false }, { x: 339, y: 264, right: true },
@@ -579,7 +583,7 @@ function oemLabel(key: OemSpecialKey): string {
           <path d="M140 306h22m96 0h22" /><text x="210" y="310">背部按键 · 透视</text>
         </g>
       </svg>
-      <div v-if="additionalBackKeys.length && !CONTROLLER_DIAGRAMS[diagramPersona].nodes" class="oem-additional-back" aria-label="其他背部按键">
+      <div v-if="additionalBackKeys.length" class="oem-additional-back" aria-label="其他背部按键">
         <div class="oem-caption">其他背部按键</div>
         <div class="oem-capsules">
           <span v-for="key in additionalBackKeys" :key="key.keyId" class="oem-capsule" :class="oemClass(key)"

@@ -218,7 +218,7 @@ export function deckySidebarDescription(state: DeckySidebarState | null): string
   const launchMessages:Record<string,string>={
     'linked-token-query':'无法取得启动所需的关联令牌，请检查 YMCC 启动方式与 Windows 登录会话',
     'caller-token-elevation-type':'无法确认 YMCC 启动令牌类型',
-    'shell-token-elevated':'Windows 桌面也在以管理员权限运行，当前没有可用的普通权限桌面令牌',
+    'shell-token-elevated':'Windows 桌面也在以管理员权限运行，Decky 没有可用的普通权限桌面。桌面恢复普通权限后，YMCC 会在 Steam 大屏中自动重试。',
     'shell-token-integrity':'Windows 桌面令牌不满足普通权限启动条件',
     'shell-token-identity':'Windows 桌面与 YMCC 的用户或登录会话不同，已停止加载器启动',
   };

@@ -70,7 +70,7 @@ static void ipc_on(const char* cmd, std::function<json(const json&)> fn) { ipc[c
 static void registerRecording() {
 ${receiver}
 }
-namespace ymcc::win5Menu { static constexpr auto keyId="win5-menu-fixture"; }
+static const char* embeddedGuideCode(){return "win5-menu-fixture";}
 static void qualifiedWin5RecordingBranch(bool recording) {
 ${win5Branch}
 }

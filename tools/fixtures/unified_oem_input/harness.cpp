@@ -69,7 +69,10 @@ static void checkFreshGatesAndReturn(){
  }
  const std::string deck="hc.device.SteamDeck";setIdentity(YmccFamily::ValveSteamDeck,deck);
  const auto query=actualOemKeysGet();check(query.at("keys").size()==2,"Deck retains two declared keys");
- for(const auto& key:query.at("keys"))check(key.at("captureImplemented")==false&&key.at("captureRoute")=="physical-neptune-reader-unimplemented","registered Deck alias must not invent a physical reader");
+ for(const auto& key:query.at("keys"))check(key.at("captureImplemented")==true&&key.at("captureRoute")=="neptune-hid"&&key.at("triggerCapability")=="full"&&!key.contains("captureReason"),"Deck reuses its authenticated HID reader");
+ check(gamepadOemPressedKeys(kOemBitSpecial)==json::array({"special"})&&gamepadOemPressedKeys(kOemBitSpecial2)==json::array({"special2"}),"Deck keys independent");
+ setIdentity(YmccFamily::ValveSteamDeck,"HandheldCompanion.Devices.SteamMachine");
+ check(actualOemKeysGet().at("keys").empty(),"non-Deck class cannot claim Neptune");
  for(const auto family:families)for(const char* cls:{"","unknown","HandheldCompanion.Devices.AYANEOFlip1SFuture"}){
   setIdentity(family,cls);oemBackMappingRefreshGate(false,"disabled",false);
   check(g_oemBackProfileId.load()==oemChordProfileIdFor(family,std::string(cls)),"unknown and reviewed extensions retain original family fallback");
@@ -103,6 +106,21 @@ static void checkOneXVendorCatalogConsumers(){
  for(const char* cls:{"HandheldCompanion.Devices.OneXPlayerX1","HandheldCompanion.Devices.OneXPlayerX2","HandheldCompanion.Devices.OneXPlayer3","HandheldCompanion.Devices.OneXPlayerApexFuture"})check(ymcc::capabilities::oem::onex::physicalKeyIds(cls,"orangelp")[0].empty(),"Apex physical identity grouping does not alter other OneX models");
 
 }
+static void checkGpdMenus(){
+ for(const char* board:{"WIN2","G1618-03","G1618-04","G1618-05","G1617-01","G1617-02","G1617-02-L",
+                        "G1619-03","G1619-04","G1619-05","G1638-01"}){
+  MachineIdentity id{"GPD",board,board};ymccResolveFamily(id);g_machineIdentity=id;
+  const auto keys=actualOemKeysGet().at("keys");
+  const bool menu=std::string_view(board)!="WIN2";
+  check(id.resolved&&ymcc::win5Menu::menuBoard(id.manufacturer,id.product,id.deviceClass)==menu,"actual GPD board pairing");
+  if(!menu){check(keys.empty(),"Win2 does not invent a source");continue;}
+  const auto& key=keys.back();
+  check(key.at("keyId")=="gpd-menu"&&key.at("triggerCapability")=="click-only"&&
+        key.at("physicalForm")=="embedded"&&key.at("keyboardContributions").empty(),"dedicated Menu, never a mouse or keyboard chord");
+  check(!ymcc::win5Menu::menuBoard("OTHER",id.product,id.deviceClass)&&
+        !ymcc::win5Menu::menuBoard("GPD",id.product+"-FAKE",id.deviceClass),"refuse unknown GPD DMI");
+ }
+}
 static void checkWinMax3(){
  namespace gpd=ymcc::capabilities::oem::gpd;
  check(gpd::winMax3.consumerClass==max3FanIdentity[0]&&gpd::winMax3.deviceId==max3FanIdentity[1]&&
@@ -127,7 +145,8 @@ static void checkWinMax3(){
  check(g_oemBackProfileId.load()==int(OemChordProfileId::GpdWin5)&&g_oemHooksWanted.load(),
        "MAX3 consumes the Win5 chord profile without virtual back mapping");
  const auto max3=actualOemKeysGet();
- check(max3.at("deviceId")==max3FanIdentity[1]&&max3.at("keys").size()==5,"MAX3 query exposes the shared model and five trial keys");
+ check(max3.at("deviceId")==max3FanIdentity[1]&&max3.at("keys").size()==6 && max3.at("keys").back().at("keyId")==ymcc::win5Menu::keyId,
+       "MAX3 query preserves five trial keys plus standalone Menu");
  g_gpdBackIfaceReady.store(true);
  const auto& profile=oemChordProfileFor(g_oemBackProfileId.load());
  for(int i=0;i<profile.count;++i){
@@ -139,7 +158,7 @@ static void checkWinMax3(){
  setIdentity(YmccFamily::Gpd,"HandheldCompanion.Devices.GPDWin5");
  const auto win5=actualOemKeysGet().at("keys");
  check(win5.size()==6&&win5.back().at("keyId")==ymcc::win5Menu::keyId,"Win5 keeps its own Menu route");
- for(size_t i=0;i<max3.at("keys").size();++i)
+ for(size_t i=0;i<5;++i)
   check(win5[i]==max3.at("keys")[i],"MAX3 reuses the five Win5 trial key declarations unchanged");
 }
 static void checkApexAir(){
@@ -217,9 +236,75 @@ static void checkApexAir(){
  check(g_oemKeyMask.load()==kOemBitKeyboard,"removing Raw state leaves Keyboard's LL state intact");
  g_oemRawAdmitDev=g_oemOneXCommonRawOwner=nullptr;clearKeys();
 }
+static void checkDedicatedRoutes(){
+ using namespace ymcc::win5Menu;
+ auto resolve=[](const char* manufacturer,const char* model){
+  g_machineIdentity={};g_machineIdentity.manufacturer=manufacturer;g_machineIdentity.product=model;
+  ymccResolveFamily(g_machineIdentity);g_machineIdentity.resolved=true;
+ };
+ auto expect=[&](const char* maker,const char* board,Route route){
+  resolve(maker,board);
+  check(embeddedGuideRoute()==route&&std::string_view(embeddedGuideCode())==codeFor(route),"exact DMI selects Guide");
+  const auto response=actualOemKeysGet();int count=0;
+  for(const auto& key:response.at("keys"))if(guideCode(key.at("keyId").get<std::string>())){
+   ++count;
+   check(key.at("keyId")==codeFor(route)&&key.at("triggerCapability")=="click-only"&&key.at("captureRoute")=="embedded-guide","isolated single-press catalog");
+  }
+  check(count==1&&win5MenuBoard(),"one scoped Guide");
+  g_machineIdentity.resolved=false;check(!win5MenuBoard(),"unresolved board denied");
+  g_machineIdentity.resolved=true;g_machineIdentity.manufacturer="OTHER";check(!win5MenuBoard(),"wrong manufacturer denied");
+ };
+ expect("GPD","G1618-05",Route::Gpd);
+ for(const char* model:{"RC73XA","RC73YA"})expect("ASUSTEK COMPUTER INC.",model,Route::XboxAlly);
+ for(const char* maker:{"ONE-NETBOOK","ONE-NETBOOK TECHNOLOGY CO., LTD."})
+  for(const char* model:{"ONEXPLAYER 2 ARP23","ONEXPLAYER 2 PRO ARP23P","ONEXPLAYER 2 PRO ARP23P EVA-01"})expect(maker,model,Route::OneX2);
+ for(const char* model:{"RC71L","RC72LA","RC73XA-FAKE","RC73Y",""}){resolve("ASUSTEK COMPUTER INC.",model);check(!win5MenuBoard(),"no classic or lookalike ROG");}
+ for(const char* model:{"ONEXPLAYER X1 A","ONEXPLAYER APEX","ONEXPLAYER X2","ONEXPLAYER 2 ARP23X","ONEXPLAYER 3"}){resolve("ONE-NETBOOK",model);check(!win5MenuBoard(),"no unrelated OneX Guide");}
+ auto other=[](YmccFamily family,const char* cls,const char* existing){
+  setIdentity(family,std::string("HandheldCompanion.Devices.")+cls);
+  const auto response=actualOemKeysGet();bool found=false;
+  for(const auto& key:response.at("keys")){
+   const auto id=key.at("keyId").get<std::string>();
+   check(!guideCode(id),"no alias to unrelated hardware inputs");
+   if(id==existing)found=true;
+  }
+  check(found&&!win5MenuBoard(),"existing alternative path preserved");
+ };
+ other(YmccFamily::MsiClaw,"ClawA1M","qs");
+ other(YmccFamily::Ayanero,"AYANEOKUN","guide");
+ other(YmccFamily::OneXPlayer,"OneXPlayerX1","special");
+ other(YmccFamily::OneXPlayer,"OneXPlayer3","gkey");
+ other(YmccFamily::OneXPlayer,"OneXPlayerApex","keyboard");
+ other(YmccFamily::ValveSteamDeck,"SteamDeck","special2");
+}
+// SystemVersion here is a simulated DMI field, never the HID firmware.
+static void checkStableChassisKeys(){
+ for(const auto board:{"MS-1T41","MS-1T42","MS-1T52","MS-1T8K","MS-1T91","G1618-05","ONEXPLAYER APEX","ONEXPLAYER 3"}){
+  const std::string_view b=board;
+  const bool claw=b.starts_with("MS-");
+  const char* maker=claw?"MICRO-STAR INTERNATIONAL CO., LTD.":b=="G1618-05"?"GPD":"ONE-NETBOOK";
+  json baseline;int profile=-1;
+  for(const auto version:{"","10F","V03","1002-C","UNKNOWN-NEW"}){
+   g_machineIdentity={};g_machineIdentity.manufacturer=maker;g_machineIdentity.product=board;
+   g_machineIdentity.systemVersion=version;ymccResolveFamily(g_machineIdentity);g_machineIdentity.resolved=true;
+   oemBackMappingRefreshGate(true,"steamdeck",true);
+   auto keys=actualOemKeysGet().at("keys");
+   check(!keys.empty(),"stable chassis has no OEM keys");
+   if(baseline.is_null()){baseline=keys;profile=g_oemBackProfileId.load();}
+   check(keys==baseline&&profile==g_oemBackProfileId.load(),"system version changed dedicated or rear route");
+   if(claw){
+    check(g_machineIdentity.family==YmccFamily::MsiClaw,"Claw board lost");
+    for(const auto id:{"claw","qs","m1","m2"}){
+     bool found=false;for(const auto& k:keys)if(k.at("keyId")==id)found=true;
+     check(found,"Claw dedicated or rear key missing");
+    }
+   }
+  }
+ }
+}
 int main(int argc,char** argv){try{
- if(argc==2&&std::string_view(argv[1])=="--winmax3-only")checkWinMax3();
+ if(argc==2&&std::string_view(argv[1])=="--winmax3-only"){checkWinMax3();checkGpdMenus();}
  else if(argc==2&&std::string_view(argv[1])=="--apex-air-only")checkApexAir();
- else{checkAliasConsumers();checkFreshGatesAndReturn();checkOneXVendorCatalogConsumers();checkWinMax3();checkApexAir();}
+ else{checkAliasConsumers();checkFreshGatesAndReturn();checkOneXVendorCatalogConsumers();checkGpdMenus();checkWinMax3();checkApexAir();checkDedicatedRoutes();checkStableChassisKeys();}
  std::cout<<json{{"status","PASS"},{"checks",checks},{"selections",selections},{"pressReleaseCycles",pressCycles},{"completeProductionGate",true},{"productionQuery",true},{"productionHook",true},{"hardwareIo",false}}.dump()<<'\n';return 0;
 }catch(const std::exception& error){std::cout<<json{{"status","FAIL"},{"checks",checks},{"error",error.what()}}.dump()<<'\n';return 1;}}

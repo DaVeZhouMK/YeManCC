@@ -1,17 +1,31 @@
 import fs from 'node:fs';
+import * as budget from './fixture_failure_budget.mjs';
 import path from 'node:path';
-import {createBootFileScratch, fixtureOutputDirectory} from '../boot_modes_fixture/harness.mjs';
-import {checkContents, withStandaloneWriter} from './hwinfo_fixture_output.mjs';
+import {createFixtureCaseScratch,createBootFileScratch, fixtureOutputDirectory,withBootBrowserScratch} from '../boot_modes_fixture/harness.mjs';
+import {archiveBrowserFailure,checkContents, withStandaloneOutputWriter, withBrowserScratchWriter} from './hwinfo_fixture_output.mjs';
 
 // Legacy browser scripts set driver temp paths in process.env. Do not overlap
 // two invocations even when both belong to the same managed run.
+const archives=new WeakMap();
+export const browserFailureArchive=error=>archives.get(error);
 let running = false;
 export async function withBrowserFixtureOutput(requested, run) {
   if (running) throw Error('FIXTURE_STORAGE_BUSY: browser fixture');
   const target = requested == null ? null : fixtureOutputDirectory(requested);
   const execute = async limits => {
     const scratch = target ? null : createBootFileScratch();
-    const out = target ?? scratch.root;
+    let work,settled=false;
+    if (scratch) {
+      try {
+        budget.checkScratchBudget(scratch.root,'browser');
+        work=createFixtureCaseScratch(scratch.root);
+      } catch (error) {
+        fs.rmdirSync(scratch.root);
+        throw error;
+      }
+    }
+    const out = target ?? work.root;
+    const owner = target ?? scratch.root;
     if (target) fs.mkdirSync(target);
     const created = fs.lstatSync(out, {bigint:true});
     const keys = ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
@@ -22,7 +36,7 @@ export async function withBrowserFixtureOutput(requested, run) {
         throw Error('Browser fixture output replaced');
       }
       if (limits) {
-        checkContents(out, limits);
+        checkContents(owner, limits);
         const {bavail,bsize} = fs.statfsSync(out, {bigint:true});
         if (bavail*bsize < BigInt(limits.minimumFreeBytes)) throw Error('FIXTURE_STORAGE_FREE_SPACE');
       }
@@ -31,23 +45,46 @@ export async function withBrowserFixtureOutput(requested, run) {
       for (const key of keys) process.env[key] = out;
       let result;
       try {
-        result = await run(out.split(path.sep).join('/'));
+        const invoke=()=>run(out.split(path.sep).join('/'));
+        result = await withBootBrowserScratch(out,verifyOutput,invoke,()=>{settled=true;});
         if (process.exitCode) throw Error('Browser fixture exit code: ' + process.exitCode);
       } catch (failure) {
         try {
           verifyOutput();
-          // Never recursively remove failed evidence, even if a writer races the check.
-          if (scratch && fs.readdirSync(out).length === 0) fs.rmdirSync(out);
+          // Retain unsettled sessions. Archive only verified, completed assertion failures.
+          if (scratch && settled) {
+            if (!fs.readdirSync(out).length) {
+              fs.rmdirSync(out);
+              fs.rmdirSync(owner);
+            } else if (limits && failure?.code==='ERR_ASSERTION') {
+              const usage=checkContents(owner,limits);
+              const {bavail,bsize}=fs.statfsSync(owner,{bigint:true});
+              const reserve=16*1024*1024;
+              if (usage.files>0 && usage.entries<=130 && usage.bytes<=64*1024*1024 &&
+                  (usage.entries<limits.runEntries && usage.bytes+reserve<=limits.runBytes &&
+                   bavail*bsize>=BigInt(limits.minimumFreeBytes)+BigInt(reserve))) {
+                const archive=archiveBrowserFailure(work,owner,budget,failure);
+                if(path.dirname(archive)!==owner){
+                  fs.rmdirSync(owner);
+                  archives.set(failure,archive);
+                  console.error('Browser assertion archive: '+archive);
+                }
+              }
+            }
+          }
         } catch (error) {
           throw new AggregateError([failure,error],'Browser fixture and output verification failed',{cause:failure});
         }
         throw failure;
       }
       verifyOutput();
-      scratch?.remove();
+      if (scratch) {
+        work.remove();
+        fs.rmdirSync(owner);
+      }
       return result;
     } catch (error) {
-      if (fs.existsSync(out)) console.error('Browser fixture retained for inspection: ' + out);
+      if (fs.existsSync(owner)) console.error('Browser fixture retained for inspection: ' + owner);
       throw error;
     } finally {
       keys.forEach((key,i) => {
@@ -58,6 +95,7 @@ export async function withBrowserFixtureOutput(requested, run) {
   };
   running = true;
   try {
-    return await (process.env.YMCC_SIM_MANAGED_RUN ? execute() : withStandaloneWriter(execute));
+    const writer=target?withStandaloneOutputWriter:withBrowserScratchWriter;
+    return await (process.env.YMCC_SIM_MANAGED_RUN ? execute() : writer(execute));
   } finally { running = false; }
 }

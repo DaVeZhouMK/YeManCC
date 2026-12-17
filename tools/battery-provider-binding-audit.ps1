@@ -12,7 +12,7 @@ function Project([string]$pattern) {
     if($matches.Count -ne 1){throw "Expected one reviewed source projection: $pattern"}
     $matches[0].Value
 }
-$factory=Project '(?ms)^    public static IChargeProvider Open\(Route route,string powerRoot\)=>route\.RouteId switch\r?\n    \{.*?^    \};'
+$factory=Project '(?ms)^    public static IChargeProvider Open\(Route route,string powerRoot,Identity identity\)=>route\.RouteId switch\r?\n    \{.*?^    \};'
 $ecMembers=@('internal const string X2MiniProRouteId','bool Direct','ushort Address','int Pause','int Resume') | ForEach-Object {
     Project ('(?m)^    '+[regex]::Escape($_)+'[^\r\n]+;')
 }
@@ -23,7 +23,7 @@ $deckGate=Project '(?ms)^    void CheckFirmware\(\)\r?\n    \{.*?^    \}'
 $decode=[regex]::Escape('int board=ReadByte(0xfe7003bd),fw=ReadByte(0xfe700c4c)|(ReadByte(0xfe700c4d)<<8);')
 $fwLiteral='(?<firmware>0[xX][0-9a-fA-F]{1,4})'
 $term='board==(?<board>[0-9]{1,3})&&(?:fw=='+$fwLiteral+'|new\[\]\{'+$fwLiteral+'(?:,'+$fwLiteral+')*\}\.Contains\(fw\))'
-$shape='\A    void CheckFirmware\(\)\r?\n    \{\r?\n        '+$decode+'\r?\n        if\(!\('+$term+'(?:\|\|'+$term+')*\)\)throw new IOException\("[^"\r\n]*"\);\r?\n    \}\z'
+$shape='\A    void CheckFirmware\(\)\r?\n    \{\r?\n        '+$decode+'\r?\n\r?\n        if\(board==6&&!reviewedJupiter\)throw new IOException\("[^"\r\n]*"\);\r?\n        if\(!\('+$term+'(?:\|\|'+$term+')*\)\)throw new IOException\("[^"\r\n]*"\);\r?\n    \}\z'
 $consumerGate=[regex]::Match($deckGate,$shape,[Text.RegularExpressions.RegexOptions]::CultureInvariant)
 if(!$consumerGate.Success){throw 'Unreviewed Deck pair predicate shape; verify the new decoding and accepted domain before comparing.'}
 $consumerBoards=@($consumerGate.Groups['board'].Captures|ForEach-Object {[int]$_.Value}|Sort-Object -Unique)
@@ -37,6 +37,7 @@ using System.IO;
 using System.Linq;
 using System.Collections.Generic;
 namespace BatteryProviderBindingAudit {
+public sealed record Identity(string BoardProduct,string Bios);
 public sealed record Route(string RouteId);
 public interface IChargeProvider {}
 sealed class AsusProvider : IChargeProvider {}
@@ -56,7 +57,8 @@ $($ecMembers -join "`n")
     public int PauseValue=>Pause;
     public int ResumeValue=>Resume;
 }
-sealed class DeckProvider(string powerRoot) : IChargeProvider {
+sealed class DeckProvider(string powerRoot,Identity identity) : IChargeProvider {
+    readonly bool reviewedJupiter=identity.BoardProduct=="Jupiter" && identity.Bios is "F7A0119" or "F7A0120";
     int board,fw;
     byte ReadByte(long address) => address switch {
         0xfe7003bd => (byte)board, 0xfe700c4c => (byte)fw, 0xfe700c4d => (byte)(fw>>8),
@@ -75,10 +77,10 @@ $factory
 public sealed record Selection(string Provider,bool? Direct,int? Register,int? Pause,int? Resume);
 public static class Probe {
     public static Selection Resolve(string id) {
-        var p=Providers.Open(new(id),"inert");
+        var p=Providers.Open(new(id),"inert",new("",""));
         return p is EcProvider ec ? new(p.GetType().Name,ec.IsDirect,ec.Register,ec.PauseValue,ec.ResumeValue) : new(p.GetType().Name,null,null,null,null);
     }
-    public static bool DeckAllows(int board,int fw)=>((DeckProvider)Providers.Open(new("valve-deck-firmware"),"inert")).Allows(board,fw);
+    public static bool DeckAllows(int board,int fw)=>((DeckProvider)Providers.Open(new("valve-deck-firmware"),"inert",new("Jupiter","F7A0120"))).Allows(board,fw);
 }}
 "@
 Add-Type -TypeDefinition $code

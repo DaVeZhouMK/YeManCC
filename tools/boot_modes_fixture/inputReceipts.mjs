@@ -5,7 +5,7 @@ const idle=()=>new Promise(resolve=>setImmediate(resolve));
 const settle=async()=>{for(let n=0;n<12;n++)await idle();};
 const writes=q=>q.calls.filter(row=>row.op==='settings.update').length;
 const result=q=>q.settings.extensions.bootModesStartupResult;
-const evidence=(a,states={})=>{
+export const evidence=(a,states={})=>{
  const input=a.ports.settings.input,request=a.inputReceipts.inputApplicationRequest(input);
  const proof={protocol:'ymcc.input-application.v1',boot:input.startupObservedBoot,inputRevision:request.revision,
   inputConfigHash:request.hash,persona:request.persona,inputState:request.target?'active':'disabled',
@@ -34,6 +34,46 @@ export async function confirmInputReceipt(a){
 }
 
 export async function runInputReceiptCases({test,out,runtimeBundle}){
+ await test('physical Deck retires deferred mouse after Steam releases a masked backend',async()=>{
+  for(const id of ['global','xbox','steam','xbox-steam']){
+   const a=await runtimeBundle(out),q=a.ports;
+   try{
+    Object.assign(q.settings.gamepad,{mouseBackend:'ymcc',mouseMode:'auto'});
+    Object.assign(q.state.mouse,{backend:'ymcc',mode:'auto',on:false,controlAllowed:false,ymccAvailable:false});
+    q.state.boundPersona='steamdeck';
+    q.settings.input.outputTarget.persona='disabled';
+    await start(a,id,{target:true,gyro:false});
+    await settle();
+    assert(result(q).pending.some(s=>s.includes('等待提供程序连接')));
+    q.state.boundPersona=null;
+    await q.emitMemoryIpc('mouseMode.changed',{});await settle();
+    assert(result(q).skipped.some(s=>s.includes('Steam Deck 真机')));
+    assert(!result(q).pending.some(s=>s.includes('模拟鼠标')));
+    assert(!result(q).applied.includes('模拟鼠标'));
+    assert.equal(q.settings.gamepad.mouseMode,'auto');
+    assert(!q.calls.some(c=>c.op.startsWith('mouse.')));
+    assert.equal(q.ipcListenerCount('mouseMode.changed'),0);
+   }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();}
+  }
+ });
+ await test('physical Deck skips unavailable YMCC mouse only with confirmed capability across four modes',async()=>{
+  for(const id of ['global','xbox','steam','xbox-steam'])for(const deck of [true,false]){
+   const a=await runtimeBundle(out),q=a.ports;
+   try{
+    Object.assign(q.settings.gamepad,{mouseBackend:'ymcc',mouseMode:'auto'});
+    Object.assign(q.state.mouse,{backend:'ymcc',mode:'auto',on:false,controlAllowed:false,
+     ymccAvailable:!deck,reason:'backend_stopped'});
+    q.settings.input.outputTarget.persona='disabled';
+    const r=await start(a,id,{target:true,gyro:false});
+    assert.equal(q.settings.input.outputTarget.persona,'elite');
+    assert.equal(r.skipped.some(s=>s.includes('Steam Deck 真机')),deck);
+    assert.equal(r.pending.some(s=>s.includes('等待提供程序连接')),!deck);
+    assert.equal(q.settings.gamepad.mouseMode,'auto');
+    assert.equal(q.settings.gamepad.mouseBackend,'ymcc');
+    assert(!q.calls.some(c=>c.op.startsWith('mouse.')));
+   }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();}
+  }
+ });
  await test('input receipt validates native schema, exact counters, enclosing Host and immutable request',async()=>{
   const a=await runtimeBundle(out),p=a.inputReceipts,raw=evidence(a);
   assert(p.inputApplicationFromGamepad(raw));
@@ -157,6 +197,16 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    try{
     await settle();await emit(a,evidence(a,{inputState:'waiting'}));
     assert.equal(result(q).modules.input.state,'saved');assert.equal(result(q).modules.gyro.state,'disabled');
+    // A stale OFF proof must not outrun a failed or quarantined return.
+    for(const field of ['physicalReturnPending','physicalReturnFailed']){
+     const premature=evidence(a);
+     premature.virtualOutput[field]=true;
+     const count=writes(q);
+     await emit(a,premature);
+     assert.equal(writes(q),count);
+     assert.equal(result(q).modules.input.state,'saved');
+     assert.notEqual(q.settings.input.applyStatus,'safe-stop');
+    }
     await emit(a);assert.equal(result(q).modules.input.state,'disabled');assert.equal(q.settings.input.applyStatus,'safe-stop');
     assert.equal(q.settings.input.hostAcknowledgedRevision,null);assert.equal(q.settings.input.hostAcknowledgedConfigHash,null);
     assert.notEqual(q.settings.input.appliedRevision,q.settings.input.revision);rows.push({mode:id,offConfirmed:true,hostAckInvented:false});

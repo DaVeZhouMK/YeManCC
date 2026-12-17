@@ -2,8 +2,12 @@
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';import {buildEditorPreview} from './controller_shortcut_editor_preview.mjs';
-const root=process.cwd(),out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Build/Tasks/ControllerShortcutFullAudit-20261031/ui');fs.mkdirSync(out,{recursive:true});
-
+import {workspaceChromium,launchBootBrowser,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+import {resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+const root=process.cwd();
+const explicit=process.argv[2]&&!process.argv[2].startsWith('--')?path.resolve(process.argv[2]):null;
+assert(!process.argv.includes('--case')||process.argv[process.argv.indexOf('--case')+1],'Missing editor case');
 const selectedCase=process.argv.includes('--case')?process.argv[process.argv.indexOf('--case')+1]:'';
 assert(!selectedCase||['aya-editor-actions','onex-editor-actions','recording-start-feedback'].includes(selectedCase),'Unknown editor selection');
 const durableEndpoint=process.env.YMCC_OEM_DURABLE_ENDPOINT,durableDirectory=process.env.YMCC_OEM_DURABLE_DIRECTORY;
@@ -11,16 +15,35 @@ assert(!!durableEndpoint===!!durableDirectory,'Both explicit durable storage fie
 assert(!durableEndpoint||selectedCase==='aya-editor-actions','Durable storage belongs to the existing AYA editor selection');
 const durableSettings=durableEndpoint?{endpoint:durableEndpoint,directory:durableDirectory}:null;
 const durableRpc=async(command,args={})=>{assert(durableSettings,'Owned durable settings adapter required');const r=await fetch(durableSettings.endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command,args})});const reply=await r.json();assert(reply.ok,reply.error);return reply.result;};
+await withBrowserFixtureOutput(explicit,async out=>{
+const executablePath=process.env.YMCC_UI_BROWSER_EXE?resolveHwinfoInput(process.env.YMCC_UI_BROWSER_EXE):null;
+const openBrowser=()=>launchBootBrowser(workspaceChromium,{executablePath});
+const visited=new WeakSet();
+async function openPreview(page,html){
+ if(!html)return page.goto(pathToFileURL(path.join(out,'actual-editor/editor.html')).href);
+ const url='http://ymcc-fixture.invalid/editor';
+ if(!visited.has(page)){
+  await page.route('**/*',route=>route.request().url()===url?route.fulfill({contentType:'text/html; charset=utf-8',body:html}):route.abort());
+  visited.add(page);
+ }
+ await page.goto(url);
+}
+async function preparePreview(memorySettings,options){
+ if(explicit||durableSettings){
+   const settingsPath=path.join(out,'memory-settings.json');
+   writeBootFixtureFile(out,'memory-settings.json',JSON.stringify(memorySettings));
+   await buildEditorPreview({root,settingsPath,out:path.join(out,'actual-editor'),...options});
+   return null;
+ }
+ const {html,manifest}=await buildEditorPreview({root,memorySettings,...options});
+ writeBootFixtureFile(out,'source-manifest.json',JSON.stringify(manifest));
+ return html;
+}
 if(selectedCase==='recording-start-feedback'){
  assert(!fs.existsSync(path.join(out,'ACCEPTANCE.json'))&&!fs.existsSync(path.join(out,'FAILURE.json')),'Use a fresh evidence directory');
- const settingsPath=path.join(out,'memory-settings.json');
  const rule={id:'recording-fixture-rule',origin:'custom',enabled:true,actionId:'window.summon',inputs:[{source:'controller',code:'y'}],trigger:'press',params:{}};
- fs.writeFileSync(settingsPath,JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:[rule],shortcutRulesInitialized:true}}},gamepad:{},quickApps:{apps:[]}}));
- const previewOut=path.join(out,'actual-editor');
- await buildEditorPreview({root,settingsPath,out:previewOut,withGamepadEngine:true,recordingFeedback:true});
- const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
- const {chromium}=createRequire(path.join(runtime,'_recording-feedback.cjs'))('playwright');
- const browser=await chromium.launch({channel:'msedge',headless:true}),checks=[],errors=[];
+ const html=await preparePreview({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:[rule],shortcutRulesInitialized:true}}},gamepad:{},quickApps:{apps:[]}},{withGamepadEngine:true,recordingFeedback:true});
+ const session=await openBrowser(),{browser}=session,checks=[],errors=[];
  let scenario;
  try{
   const page=await browser.newPage({viewport:{width:1280,height:720},hasTouch:true});
@@ -32,7 +55,7 @@ if(selectedCase==='recording-start-feedback'){
   const ensureUiRecording=active=>page.locator(`.combo-input-editor[data-recording="${active}"]`).waitFor();
   async function exercise(selector,input,outcome){
    scenario=`${page.viewportSize().height} ${selector} ${input} ${outcome}`;
-   await page.goto(pathToFileURL(path.join(previewOut,'editor.html')).href);
+   await openPreview(page,html);
    await page.locator('.rule-row').first().waitFor();
    if(selector==='.creation-record-entry')await page.locator('.new-action').click();
    else{await page.locator('.rule-row').first().click();await page.locator('.action-manage-cancel').click();}
@@ -86,7 +109,7 @@ if(selectedCase==='recording-start-feedback'){
   }
   async function exercisePicker(input,height){
    scenario=`${height} OEM input with ${input}`;
-   await page.goto(pathToFileURL(path.join(previewOut,'editor.html')).href);
+   await openPreview(page,html);
    await page.locator('.rule-row').first().waitFor();
    await page.evaluate(()=>window.__editorPreview.setCatalog('rog'));
    await page.locator('.rule-row').first().click();
@@ -167,7 +190,7 @@ if(selectedCase==='recording-start-feedback'){
   fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify({pass:true,selectedCase,checks,errors,resolutions:[720,800],recordingIo:'memory only',physicalInput:false},null,2));
  }catch(error){
   fs.writeFileSync(path.join(out,'FAILURE.json'),JSON.stringify({pass:false,selectedCase,scenario,checks,errors,error:String(error)},null,2));throw error;
- }finally{await browser.close();}
+ }finally{await session.close();}
 }else if(selectedCase==='aya-editor-actions'||selectedCase==='onex-editor-actions'){
  assert(!fs.existsSync(path.join(out,'ACCEPTANCE.json')),'Existing editor evidence is immutable');
  const catalogPath=process.argv[process.argv.indexOf('--native-catalog-report')+1];
@@ -177,16 +200,15 @@ if(selectedCase==='recording-start-feedback'){
  const oneX=selectedCase==='onex-editor-actions',familyId=oneX?'onexplayer':'ayanero';
  const selectedModels=(oneX?['OneXPlayerApex','OneXPlayer3','OneXPlayerX1','OneXPlayerX2','OneXPlayerX2MiniPro']:['AYANEOAIR1S','AYANEONEXT2','AYANEO3']).map(x=>'HandheldCompanion.Devices.'+x);
  const profiles=Object.fromEntries(selectedModels.map(model=>{const c=report.modelCatalogs[model];assert(c?.supported&&c.familyId===familyId&&c.deviceClass===model&&c.keys.length,model);return[model,c]}));
- const settingsPath=path.join(out,'memory-settings.json');fs.writeFileSync(settingsPath,JSON.stringify({input:{buttonMapping:{rules:{shortcutRules:[],shortcutRulesInitialized:true}},virtualEnabled:false},gamepad:{},quickApps:{apps:[]}}));
+ const memorySettings={input:{buttonMapping:{rules:{shortcutRules:[],shortcutRulesInitialized:true}},virtualEnabled:false},gamepad:{},quickApps:{apps:[]}};
  const durableSeed=durableSettings?JSON.parse(fs.readFileSync(path.join(root,'PowerControl/settings-defaults-v1.json'),'utf8')):null;
  if(durableSeed){durableSeed.input.virtualEnabled=false;durableSeed.input.buttonMapping.rules={shortcutRules:[],shortcutRulesInitialized:true};durableSeed.extensions={...durableSeed.extensions,ayaDurableSentinel:{keep:'unrelated-fields-preserved',nested:[1,{v:'unchanged'}]}};await durableRpc('fixture.seed',{document:durableSeed});}
- await buildEditorPreview({root,settingsPath,out:path.join(out,'actual-editor'),catalogProfiles:profiles,durableSettings});
- const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_task.cjs')('playwright');
- const browser=await chromium.launch({channel:'msedge',headless:true}),checks=[],errors=[],savedInputs=[];let page;
+ const html=await preparePreview(memorySettings,{catalogProfiles:profiles,durableSettings});
+ const session=await openBrowser(),{browser}=session,checks=[],errors=[],savedInputs=[];let page;
  const check=(ok,name)=>{assert(ok,name);checks.push(name)};
  try{
   page=await browser.newPage({viewport:{width:1280,height:720}});page.setDefaultTimeout(6000);page.on('pageerror',e=>errors.push(String(e)));
-  await page.goto(pathToFileURL(path.join(out,'actual-editor/editor.html')).href);await page.locator('.new-action').waitFor();
+  await openPreview(page,html);await page.locator('.new-action').waitFor();
   for(const height of [720,800]){await page.setViewportSize({width:1280,height});
    for(const model of selectedModels){
     if(durableSettings){await durableRpc('fixture.seed',{document:durableSeed});await page.evaluate(()=>window.__editorPreview.durableReload());}
@@ -237,14 +259,14 @@ if(selectedCase==='recording-start-feedback'){
   fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify({pass:true,selectedCase,checks,errors,models:selectedModels,savedInputs:savedInputs.length,nativeCatalog:{path:catalogPath,sha256:createHash('sha256').update(catalogBytes).digest('hex')},settingsIo:durableSettings?'actual editor -> settingsRepository/API -> bounded stdio bridge -> original native Win32 storage bodies':'memory CAS using production normalizer and evaluator',physicalInput:false,actualNativeDiskCommit:!!durableSettings,storageScope:durableSettings?{directory:durableDirectory,explicitAdapter:true,nativeIpcHandler:false,runtimeRefresh:false,deviceAdmission:false}:null},null,2));
   console.log('PASS '+checks.length+' actual '+familyId+' editor save checks; '+savedInputs.length+' saved rule snapshots');
  }catch(error){fs.writeFileSync(path.join(out,'FAILURE.json'),JSON.stringify({pass:false,checks,errors,error:String(error),lastInput:page?await page.evaluate(()=>structuredClone(window.__editorPreview.settings.input)).catch(()=>null):null,savedInputs:savedInputs.length},null,2));if(page)await page.screenshot({path:path.join(out,'failure.png')}).catch(()=>{});throw error}
- finally{await browser.close()}
+ finally{await session.close()}
 }else{
 const require=createRequire(path.join(root,'package.json')),module={exports:{}};new Function('module','exports','require',require('esbuild').buildSync({entryPoints:[path.join(root,'src/bridge/controllerShortcutRules.ts')],bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text)(module,module.exports,require);const model=module.exports;
-const actions=model.CONTROLLER_SHORTCUT_ACTIONS.filter(a=>a.available),defaults=model.NATIVE_DEFAULT_SHORTCUTS.map(d=>model.nativeDefaultRule(d.defaultKey)),settingsPath=path.join(out,'memory-settings.json');
-fs.writeFileSync(settingsPath,JSON.stringify({input:{},gamepad:Object.fromEntries(defaults.map(d=>[d.defaultKey,true])),quickApps:{apps:[{id:'audit-app',name:'审计应用',path:'C:/Audit/demo.exe'}]}}));await buildEditorPreview({root,settingsPath,out:path.join(out,'actual-editor'),withGamepadEngine:true});
-const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_task.cjs')('playwright'),browser=await chromium.launch({channel:'msedge',headless:true}),checks=[],errors=[],exports=[],controlExports=[];let page;
+const actions=model.CONTROLLER_SHORTCUT_ACTIONS.filter(a=>a.available),defaults=model.NATIVE_DEFAULT_SHORTCUTS.map(d=>model.nativeDefaultRule(d.defaultKey));
+const html=await preparePreview({input:{},gamepad:Object.fromEntries(defaults.map(d=>[d.defaultKey,true])),quickApps:{apps:[{id:'audit-app',name:'审计应用',path:'C:/Audit/demo.exe'}]}},{withGamepadEngine:true});
+const session=await openBrowser(),{browser}=session,checks=[],errors=[],exports=[],controlExports=[];let page;
 function check(ok,name){assert(ok,name);checks.push(name)}
-try{page=await browser.newPage({viewport:{width:1280,height:720}});page.setDefaultTimeout(6000);page.on('pageerror',e=>errors.push(String(e)));await page.goto(pathToFileURL(path.join(out,'actual-editor/editor.html')).href);await page.locator('.rule-row').first().waitFor();
+try{page=await browser.newPage({viewport:{width:1280,height:720}});page.setDefaultTimeout(6000);page.on('pageerror',e=>errors.push(String(e)));await openPreview(page,html);await page.locator('.rule-row').first().waitFor();
 const saved=()=>page.evaluate(()=>structuredClone(window.__editorPreview.settings.input));const writes=()=>page.evaluate(()=>window.__editorPreview.writes);const reopen=async()=>{await page.evaluate(()=>window.__editorPreview.setCatalog('two'));await page.locator('.new-action').waitFor()};const select=async i=>{await page.locator('.rule-row').nth(i).click();await page.locator('.action-manage-cancel').click()};
 const apply=async()=>{const n=await writes();await page.locator('[data-editor-action=apply]').click();await page.waitForFunction(n=>window.__editorPreview.writes>n,n);await page.waitForFunction(()=>document.querySelector('[data-editor-action=apply]')?.disabled)};
 const record=async(input,creation=false)=>{await page.locator(creation?'.creation-record-entry':'.record-action').click();await page.waitForFunction(()=>window.__editorPreview.recording);await page.evaluate(inputs=>{const p=window.__editorPreview;p.emit('shortcut.recording.gamepad',{inputs,released:false});p.emit('shortcut.recording.gamepad',{inputs,released:true})},input);await page.waitForFunction(()=>!window.__editorPreview.recording)};
@@ -328,7 +350,18 @@ for (const height of [720,800]) {
  await select(0);await record([{source:'controller',code:'x'}]);await page.evaluate(()=>{const p=window.__editorPreview;p.closeSaveOriginal=p.save;p.save=(expected,patch)=>({ok:false,reason:'write-failed',currentRevision:p.settings.input.revision,value:structuredClone(p.settings.input)})});
  await page.locator('[data-editor-action=close]').click();await page.locator('[data-close-choice=save]').click();await page.locator('.editor-close-error').waitFor();
  check((await page.locator('.editor-close-error').innerText()).includes('保存失败')&&await page.locator('.editor-dialog').count()===1,height+' failed save stays open with a visible failure');
- check(await page.locator('[data-close-choice=cancel]').evaluate(n=>n===document.activeElement),height+' failed save restores usable modal focus');
+ await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+ const afterFailure=await page.evaluate(()=>({choice:document.activeElement?.dataset.closeChoice,tag:document.activeElement?.tagName,cls:document.activeElement?.className,disabled:document.activeElement?.disabled}));
+ check(['cancel','save'].includes(afterFailure.choice)&&!afterFailure.disabled,height+' immediate failure retains a usable focused control');
+ // Hold the second failure until the disabled controls have actually rendered.
+ await page.evaluate(()=>{const p=window.__editorPreview,fail=p.save;p.save=(...args)=>new Promise(resolve=>{p.finishFailedSave=()=>resolve(fail(...args));});});
+ await page.locator('[data-close-choice=save]').click();
+ await page.waitForFunction(()=>window.__editorPreview.finishFailedSave&&document.querySelectorAll('[data-close-choice]:disabled').length===3);
+ await page.evaluate(()=>{if(document.activeElement instanceof HTMLElement)document.activeElement.blur();});
+ check(await page.evaluate(()=>document.activeElement===document.body),height+' pending failure has no focused button');
+ await page.evaluate(()=>window.__editorPreview.finishFailedSave());
+ await page.locator('.editor-close-error').waitFor();
+ check(await page.locator('[data-close-choice=cancel]').evaluate(n=>n===document.activeElement&&!n.disabled),height+' failed save restores usable modal focus');
  await page.evaluate(()=>{const p=window.__editorPreview;p.save=p.closeSaveOriginal});await page.locator('[data-close-choice=save]').click();await page.waitForFunction(()=>window.__editorPreview.closed);
  await reopen();await select(0);await record([{source:'controller',code:'b'}]);await page.evaluate(()=>window.__editorPreview.failNativeSync=true);await page.locator('[data-editor-action=close]').click();await page.locator('[data-close-choice=save]').click();await page.locator('.editor-close-error').waitFor();
  check((await page.locator('.editor-close-error').innerText()).includes('未同步')&&await page.locator('.editor-dialog').count()===1,height+' native synchronization failure cannot silently exit');
@@ -361,6 +394,7 @@ await page.evaluate(async()=>{const p=window.__editorPreview;await p.mountCard(f
 await page.evaluate(async rows=>{const p=window.__editorPreview;await p.mountCard(false);p.settings.input.buttonMapping.rules.shortcutRules=[rows[0],{...rows[1],id:'disabled-unavailable',enabled:false,inputs:[{source:'oem',code:'offline'}]}];p.save=(expected,patch)=>({ok:false,reason:'write-failed',currentRevision:p.settings.input.revision,value:structuredClone(p.settings.input)});await p.mountCard(true)},defaults);await page.locator('.shortcut-toggle').first().waitFor();n=await writes();const beforeCardFail=JSON.stringify(await saved());await page.locator('.shortcut-toggle').first().click();await page.waitForFunction(()=>!document.querySelector('.shortcut-toggle')?.disabled);check(await writes()===n&&JSON.stringify(await saved())===beforeCardFail,'card write failure retains the saved document');check((await page.locator('.status-line').first().innerText()).includes('配置写入失败'),'card write failure reports a write failure rather than an invented concurrent change');await page.evaluate(()=>{const p=window.__editorPreview;p.save=p.originalSave});await page.locator('.shortcut-toggle').first().click();await page.waitForFunction(n=>window.__editorPreview.writes>n,n);check((await saved()).buttonMapping.rules.shortcutRules[1].enabled===false&& (await saved()).buttonMapping.rules.shortcutRules[1].inputs[0].code==='offline','card edits remain saveable while a disabled unavailable binding is retained');
 await page.evaluate(async()=>{const p=window.__editorPreview;await p.mountCard(false);p.settings.input.buttonMapping.rules={shortcutRulesInitialized:true,shortcutRules:'damaged'};await p.mountCard(true)});await page.locator('.shortcut-editor-open').waitFor();check(await page.locator('.shortcut-toggle').count()===0&&(await page.locator('.status-line').first().innerText()).includes('规则表异常'),'control-page card never reseeds an initialized damaged table and exposes recovery');
 check(errors.length===0,'no browser runtime exceptions');fs.writeFileSync(path.join(out,'SAVED-INPUTS.json'),JSON.stringify(exports,null,2));fs.writeFileSync(path.join(out,'CONTROL-SAVED-INPUTS.json'),JSON.stringify(controlExports,null,2));fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify({pass:true,checks,errors,defaults:8,newOutputs:actions.length,resolutions:[720,800],settingsIo:'memory',physicalInput:false},null,2));console.log('PASS '+checks.length+' actual editor/card full save checks');
-}catch(error){fs.writeFileSync(path.join(out,'FAILED-ACCEPTANCE.json'),JSON.stringify({pass:false,checks,errors,error:String(error)},null,2));if(page){await page.screenshot({path:path.join(out,'failure.png')});fs.writeFileSync(path.join(out,'failure.html'),await page.content())}throw error}finally{await browser.close()}
+}catch(error){fs.writeFileSync(path.join(out,'FAILED-ACCEPTANCE.json'),JSON.stringify({pass:false,checks,errors,error:String(error)},null,2));if(page){await page.screenshot({path:path.join(out,'failure.png')});if(explicit)fs.writeFileSync(path.join(out,'failure.html'),await page.content())}throw error}finally{await session.close()}
 
 }
+});

@@ -14,7 +14,10 @@ export const controllerConsumerSources=[
  'native/input_host_shared_power.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','native/msi_power_rearm_work_runtime.h',
  'native/input_host_compact_frame_reply.h','native/sleep_power_remote_contract.h',
  'tools/fixtures/input_power_gate_r122/shared-power-prepare.mjs','tools/fixtures/input_frame_pipe_issue/request_cases.inc',
- 'native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/input_host_pipe_transport.h','native/virtual_output_status.h','native/windows_motion_submission.h','native/legion_motion_source.h','native/legion_motion_message_clock.h',
+ 'native/input_host_recovery_health.h','native/controller_axis_calibration.h','native/screen_touchpads.h',
+ 'native/controller_axis_calibration_runtime.h','native/msi_virtual_report_diagnostic_runtime.h',
+ 'tools/fixtures/hwinfo_fixture_output.mjs','tools/ymcc_sim/optimization/fixture-storage.ps1',
+ 'native/neptune_source_runtime.h','native/controller_hid_source_lane.h','native/neptune_gamepad.h','native/neptune_input_protocol.h','native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/input_host_pipe_transport.h','native/virtual_output_status.h','native/windows_motion_submission.h','native/legion_motion_source.h','native/legion_motion_message_clock.h',
  'tools/ymcc_sim/global/controller-catalog/adapter.mjs','tools/ymcc_sim/global/controller-catalog/inputs.mjs',
 ];
 export function controllerInputTestDefinition(repo){const shared=getCapabilityCatalogAdapters(repo)[0];return {sources:[...new Set([...shared.evidenceInputs,...controllerConsumerSources])],artifacts:shared.artifactInputs};}

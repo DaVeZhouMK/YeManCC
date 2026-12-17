@@ -289,7 +289,8 @@ struct FixtureFanRequests final : ymcc::fan_resume::RequestOwner {
   const auto ticket=RequestOwner::offer(generation,power,now,manual,intent,write,session);
   if(traceOffers&&offers.size()<8)offers.push_back({
    {"fan",generation},{"generation",power.generation},{"serial",power.suspendSerial},{"notification",power.notification},
-   {"publication",power.publication},{"flags",power.flags},{"phase",power.phase},{"tick",now},{"manual",manual},
+   {"publication",power.publication},{"registrationRevision",power.registrationRevision},
+   {"flags",power.flags},{"phase",power.phase},{"tick",now},{"manual",manual},
    {"intent",intent},{"write",write},{"session",session},{"returnedRequest",ticket.request},{"pendingAfter",pending()}});
   return ticket;
  }
@@ -4373,7 +4374,8 @@ int main(int argc,char** argv){
     const auto captured=probe.captureCurrent();
     const auto stamp=[](const ymcc::fan_resume::PowerStamp& p){
      return json{{"generation",p.generation},{"suspendSerial",p.suspendSerial},{"notification",p.notification},
-                 {"publication",p.publication},{"phase",p.phase},{"flags",p.flags}};
+                 {"publication",p.publication},{"registrationRevision",p.registrationRevision},
+                 {"phase",p.phase},{"flags",p.flags}};
     };
     json detail={{"original",stamp(before.power)},{"currentCaptured",captured},{"pending",g_fanResumeRequestOwner.pending()}};
     if(captured){

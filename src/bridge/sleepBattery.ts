@@ -1,4 +1,12 @@
-export interface Outcome {at:number;end:number;ms:number;status:'entered'|'failed'|'rejected'|'timeout'|'unexpected'}
+interface SleepEnergy {
+ PowerStateAc?:boolean
+ SleepEnergyCapacityAtStart?:number
+ SleepEnergyCapacityAtEnd?:number
+ SleepFullEnergyCapacityAtStart?:number
+ SleepFullEnergyCapacityAtEnd?:number
+ EnergyDrain?:number
+}
+export interface Outcome {at:number;end:number;ms:number;status:'entered'|'failed'|'rejected'|'timeout'|'unexpected';energy?:SleepEnergy}
 export interface Point {at:number; tick:number; cycle:number; pct:number; kind:number; dc:boolean;run?:string;outcome?:Outcome;game?:{desktop?:boolean;name?:string;title?:string;path?:string}|null}
 export function latestPercent(points:Point[]){
  for(let i=points.length-1;i>=0;i--){
@@ -18,7 +26,25 @@ export function outcomePoints(outcomes:Outcome[],run:string):Point[]{
   Number.isSafeInteger(o.ms)&&o.ms>=0&&o.ms<=o.end-o.at&&['entered','failed','rejected','timeout','unexpected'].includes(o.status))
   .map(o=>({at:o.at,tick:0,cycle:o.end,kind:3,pct:-1,dc:false,run,outcome:o}))
 }
-type Session={start:number;end:number;ms:number|null;loss:number|null;game:Point['game'];points:Point[];status:string;reason:string}
+type Session={start:number;end:number;ms:number|null;loss:number|null;game:Point['game'];points:Point[];status:string;reason:string;ac?:boolean}
+function sleepLoss(e:SleepEnergy,fallback:number|null):number|null{
+ if(e.PowerStateAc===true)return null
+ const {SleepEnergyCapacityAtStart:a,SleepEnergyCapacityAtEnd:b,
+  SleepFullEnergyCapacityAtStart:full,SleepFullEnergyCapacityAtEnd:last}=e
+ if(a===undefined||b===undefined||full===undefined||last===undefined||e.PowerStateAc!==false)return fallback
+ if(![a,b,full,last].every(Number.isSafeInteger)||full!==last||full<=0||full>=0xffffffff||
+  a<=0||a>full||b<=0||b>a)return null
+ // Equal counters can coexist with nonzero Windows drain. Never infer a percentage from that rate.
+ if(a===b)return e.EnergyDrain===0?0:null
+ return (a-b)*100/full
+}
+export function sleepLossLabel(row:Pick<Session,'loss'|'ac'>){
+ if(row.ac)return '插电'
+ if(row.loss===null)return '—'
+ if(row.loss===0)return '无变化'
+ if(row.loss<0.01)return '<0.01%'
+ return Number(row.loss.toFixed(2))+'%'
+}
 const reasons={entered:'',failed:'未进入睡眠',rejected:'系统拒绝入睡',timeout:'入睡超时',unexpected:'意外唤醒'}
 export function sleepSessions(data:Point[]){
  const rows:Session[]=[]
@@ -61,6 +87,10 @@ export function sleepSessions(data:Point[]){
   }
   row.points.push(p)
   if(interval){row.start=o.at;row.end=o.end;row.ms=o.status==='entered'?o.ms:null}
+  if(interval&&o.status==='entered'&&o.energy){
+   row.ac=o.energy.PowerStateAc===true
+   row.loss=sleepLoss(o.energy,row.loss)
+  }
   if(o.status==='failed'&&row.ms!==null){
    row.status='异常睡眠'
    row.reason='入睡中断'

@@ -5,6 +5,7 @@ const props = defineProps<{
   status: { text: string; detail: string; tone: 'on' | 'off' | 'warning' | 'pending' };
   gyroSupported: boolean; gyroEnabled: boolean; backButtons: number;
   physicalGyroSupported?: boolean | null;
+  deckMotionCurrent?: boolean | null;
   physicalBackButtons?: number | null;
   physicalBackButtonsCaptured?: number | null;
   usage?: OemInputUsage | null; virtualEnabled?: boolean; persona?: string;
@@ -19,7 +20,7 @@ function selectFeature(id: string): void {
 const virtualLabel = computed(() => props.status.text.replace(/^虚拟手柄[-－·\s]*/, '').replace('状态待确认', '待确认').replace('成功开启', '已开启').replace('Steam未开启实际无效', 'Steam未运行'));
 const lights = computed(() => controllerFeatureStatuses({usage: props.usage, virtualEnabled: props.virtualEnabled === true,
   persona: props.persona || 'disabled', gyroSupported: props.gyroSupported, gyroEnabled: props.gyroEnabled,
-  physicalGyroSupported: props.physicalGyroSupported, observedKeys: props.observedKeys}));
+  deckMotionCurrent: props.deckMotionCurrent, physicalGyroSupported: props.physicalGyroSupported, observedKeys: props.observedKeys}));
 const detail = computed(() => lights.value.find(light => light.id === selected.value));
 </script>
 <template>

@@ -72,6 +72,7 @@ struct Scenario {
     size_t chunkLimit=SIZE_MAX;
     ULONGLONG readTickMs=0, advanceAtStallMs=0;
     std::function<void()> onHeaders;
+    DWORD sendError = 0;
 };
 static std::vector<Scenario> scenarios;
 static size_t requestCount = 0, cursor = 0;
@@ -119,6 +120,7 @@ static BOOL fakeWinHttpSetOption(HINTERNET,DWORD option,LPVOID value,DWORD) {
 }
 static BOOL fakeWinHttpAddRequestHeaders(HINTERNET, LPCWSTR value, DWORD, DWORD) { requestHeaders.back() += value; return TRUE; }
 static BOOL fakeWinHttpSendRequest(HINTERNET handle,LPCWSTR,DWORD,LPVOID,DWORD,DWORD,DWORD_PTR context) {
+    if(current.sendError){SetLastError(current.sendError);return FALSE;}
     if(fixtureCallback&&context)fixtureCallback(handle,context,WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE,nullptr,0);return TRUE;
 }
 static BOOL fakeWinHttpReceiveResponse(HINTERNET handle,LPVOID) {
@@ -384,6 +386,7 @@ static IpcFn queueUpdateState(const json& args=fixturePolicyWrite(json::object()
     return ipc_withIsolationGuard("app.updateState",bindUpdateStateRead(args));
 }
 static json fixtureClearCache(const json& args){return queueCacheClear(args)(args);}
+static void traceLogTry(const char*, ...) noexcept {}
 //__PRODUCTION_MANIFEST_TRANSPORT__
 //__PRODUCTION_MANIFEST_BINDER__
 static IpcFn queueManifest(const json& args){return ipc_withIsolationGuard("app.checkUpdate",bindUpdateManifestCheck(args));}
@@ -977,6 +980,62 @@ static int updaterManifestSerialization(){
     const auto expired=queueManifest(fixturePolicyWrite(foreground));fixtureTick+=40001;
     bool deadline=false;try{expired(foreground);}catch(const std::exception& e){deadline=std::string(e.what()).find("deadline exceeded (phase=queue)")!=std::string::npos;}
     check(deadline&&requestCount==2,"manifest uses one native deadline including queue wait");
+    const json official={{"url",std::string(ymcc::update_download::manifestUrl)}};
+    const json fresh={{"version","99.0.0"},{"sha256",std::string(64,'a')}};
+    for(DWORD code:{ERROR_WINHTTP_TIMEOUT,ERROR_WINHTTP_CONNECTION_ERROR}){
+        auto disconnected=full("");disconnected.sendError=code;
+        reset("manifest-send-"+std::to_string(code),{disconnected,full(fresh.dump())});
+        auto args=official;args["background"]=code==ERROR_WINHTTP_CONNECTION_ERROR;
+        check(runManifest(args)==fresh&&requestCount==2&&requestHosts[0]==L"raw.githubusercontent.com"&&
+              requestHosts[1]==L"api.github.com"&&requestHeaders[1].find(L"application/vnd.github.raw+json")!=std::wstring::npos&&
+              fixtureClosedHandles==6&&g_officialUpdateOffer.load(),"recover failed send through official API");
+    }
+    auto offline=full("");offline.sendError=ERROR_WINHTTP_CONNECTION_ERROR;
+    const auto rejects=[&](std::string_view expected){
+        try{(void)runManifest(official);}catch(const std::exception& e){return e.what()==expected;}
+        return false;
+    };
+    auto stalled=full("");stalled.stallHeaders=true;stalled.advanceAtStallMs=7100;
+    reset("manifest-primary-stall",{stalled,full(fresh.dump())});
+    check(runManifest(official)==fresh&&requestCount==2,"primary cannot consume the backup budget");
+    reset("manifest-slow-primary",{stalled,offline,full(fresh.dump())});
+    check(runManifest(official)==fresh&&requestCount==3&&requestHosts.back()==L"raw.githubusercontent.com",
+          "if API fails after a short probe, allow one longer Raw attempt");
+    reset("manifest-both-down",{offline,offline,full(fresh.dump())});
+    check(rejects("UPDATE_MANIFEST_UNAVAILABLE")&&requestCount==2&&!g_officialUpdateOffer.load()&&
+          fixtureClosedHandles==6&&!fixtureCallbackContext,"both routes failed without granting authority");
+    check(runManifest(official)==fresh&&requestCount==3,"fresh manual retry recovers after outage");
+    auto expiredRoute=stalled;expiredRoute.advanceAtStallMs=41000;
+    reset("manifest-total-budget",{expiredRoute});
+    bool timedOut=false;
+    try{runManifest(official);}catch(const std::exception& e){timedOut=std::string_view(e.what()).starts_with("HTTP request deadline exceeded")||std::string_view(e.what())=="UPDATE_MANIFEST_UNAVAILABLE";}
+    check(timedOut&&requestCount==1&&!g_officialUpdateOffer.load(),"route change never resets total deadline");
+    auto revoked=full("bad");revoked.onHeaders=[]{fixturePowerRevocations.revoke();};
+    reset("manifest-retired-route",{revoked});
+    check(rejects("Update manifest check retired by power transition")&&requestCount==1,"no fallback after revocation");
+    auto paused=full("bad");paused.onHeaders=[]{g_poolCancel=true;};
+    reset("manifest-cancel-route",{paused});
+    check(rejects("Update manifest check cancelled")&&requestCount==1,"no fallback on cancellation");
+    reset("manifest-custom",{offline});
+    bool directFailed=false;
+    try{runManifest(foreground);}catch(const std::exception& e){directFailed=std::string_view(e.what()).find("12030")!=std::string_view::npos;}
+    check(directFailed&&requestCount==1&&!g_officialUpdateOffer.load(),"no API or trust for unrelated URLs");
+    auto redirect=full(fresh.dump());redirect.status=302;
+    auto limited=redirect;limited.status=429;
+    reset("manifest-redirect",{redirect,limited});
+    check(rejects("UPDATE_MANIFEST_UNAVAILABLE")&&!g_officialUpdateOffer.load(),"reject redirect and rate limit even with JSON");
+    reset("manifest-corrupt",{bad,full(fresh.dump()),offline,full(payload)});
+    check(runManifest(official)==fresh&&requestCount==2,"recover malformed primary");
+    const auto pinned=g_officialUpdateOffer.load();
+    check(rejects("UPDATE_MANIFEST_INVALID")&&g_officialUpdateOffer.load()==pinned,"malformed API hash preserves prior offer");
+    json older=fresh;older["version"]="98.0.0";
+    json other=fresh;other["sha256"]=std::string(64,'b');
+    reset("manifest-drift",{full(fresh.dump()),full(older.dump()),full(fresh.dump()),offline,full(older.dump()),offline,full(other.dump())});
+    check(runManifest(official)==fresh&&requestCount==1,"healthy primary costs one GET");
+    check(runManifest(official)==fresh&&requestCount==3,"stale primary falls through");
+    const auto saved=g_officialUpdateOffer.load();
+    check(rejects("UPDATE_MANIFEST_STALE")&&saved==g_officialUpdateOffer.load(),"no rollback through API");
+    check(rejects("UPDATE_MANIFEST_CONFLICT")&&saved==g_officialUpdateOffer.load(),"no same-version hash swap through API");
     const json report={{"status","PASS"},{"checks",checks},{"realNetwork",false},{"actualCheckUpdateHandler",true},{"actualManifestTransport",true}};
     writeText(fixtureRoot/"manifest-serialization.json",report.dump(2));
     std::cout<<"UPDATER_MANIFEST_SERIALIZATION "<<report.dump()<<"\n";return 0;

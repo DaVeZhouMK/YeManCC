@@ -54,7 +54,7 @@ export function preHostDescriptorContract(adapter,repoRoot){
         membership:snapshot.membership,headerDeclaration:snapshot.headerDeclaration,
         childEnvironment:'constructed-from-empty;fixed-tools;private-owned-output-paths',
         platform:{release:os.release(),version:os.version(),architecture:process.arch},
-        outputPathClass:'owned-core-Evidence/Build/S30-xxxxxx/Unoptimized',
+        outputPathClass:'owned-case/foreground-field/S30-xxxxxx/Unoptimized',
         nodePreload:'none',productMainExecuted:false,hardwareAcceptance:false};
     return {contract,tools:snapshot.inputPins.map(({path,sha256})=>({path,sha256})),sourceInputs:SOURCES,
         environmentIdentity:sha(JSON.stringify({selection:contract.selection,childEnvironment:contract.childEnvironment,nodePreload:contract.nodePreload,platform:contract.platform}))};
@@ -67,7 +67,7 @@ function context(repoRoot,caseDir,selection){
     need(producer.passed===true&&producer.status==='PASS'&&producer.selection===selection&&producer.productMainExecuted===false&&
         producer.hardwareAccess===false&&producer.realSteamOrSleep===false,'PRODUCER_SCOPE_OR_STATUS');
     const workspace=path.resolve(producer.workspace),build=path.join(workspace,'Unoptimized');
-    need(key(path.dirname(workspace))===key(path.join(core,'Evidence/Build'))&&/^S30-[a-z0-9]{6}$/i.test(path.basename(workspace)),'WORKSPACE_OWNERSHIP');
+    need(key(path.dirname(workspace))===key(output)&&/^S30-[a-z0-9]{6}$/i.test(path.basename(workspace)),'WORKSPACE_OWNERSHIP');
     const expected={before:path.join(output,'prehost-inputs.before.json'),after:path.join(output,'prehost-inputs.after.json'),outputs:path.join(output,'prehost-output-provenance.json')};
     const sidecars={};
     for(const [name,pin]of [['before',producer.inputProvenance?.before],['after',producer.inputProvenance?.after],['outputs',producer.outputProvenance]]){

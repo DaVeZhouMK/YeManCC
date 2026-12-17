@@ -24,6 +24,8 @@ import './styles/gamepad.css';
 import '../CustomSteamLibrary/workspace-ui/controller-keys.css';
 import './styles/integratedConsole.css';
 
+import { applyAppearance } from './locale/render';
+applyAppearance();
 const app = createApp(App);
 app.use(createPinia());
 app.use(router);

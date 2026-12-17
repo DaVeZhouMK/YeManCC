@@ -50,7 +50,9 @@ if($external){
     ([IO.File]::GetAttributes($FrameFile) -band [IO.FileAttributes]::ReparsePoint)){throw 'HUD web or frame input missing or redirected'}
 }
 $out=Join-Path (Get-FixtureStoragePolicy).root ('Runs\DesktopHud-'+[guid]::NewGuid().ToString('N'))
-Invoke-FixtureStorageRun $out {
+. (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+$hudAction = {
+ param([string]$out)
  $prior=[Environment]::GetEnvironmentVariables()
  $originalDirectory=[Environment]::CurrentDirectory
  Push-Location -LiteralPath $out
@@ -82,28 +84,16 @@ Invoke-FixtureStorageRun $out {
    }
    Write-Output "Desktop HUD: generated $total bytes from mainline"
   }
-  $vcvars='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
-  $lines=& $env:ComSpec /d /s /c "`"$vcvars`" >nul && set"
-  if($LASTEXITCODE -ne 0){throw 'vcvars failed'}
-  foreach($line in $lines){if($line -match '^([^=]+)=(.*)$'){[Environment]::SetEnvironmentVariable($matches[1],$matches[2],'Process')}}
-  $env:TEMP=$out
-  $env:TMP=$out
   foreach($key in 'CL','_CL_','LINK','_LINK_','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'){
    [Environment]::SetEnvironmentVariable($key,$null,'Process')
   }
-  if(!$env:WindowsSdkDir -or !([string]$env:WindowsSDKVersion).Trim('\')){
-   $kits=Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
-   $sdk=Get-ChildItem (Join-Path $kits Include) -Directory -Filter '10.*' |
-    Where-Object { [IO.File]::Exists((Join-Path $_.FullName 'um\windows.h')) -and
-     [IO.File]::Exists((Join-Path $kits "Lib\$($_.Name)\um\x64\user32.lib")) } |
-    Sort-Object {[version]$_.Name} -Descending | Select-Object -First 1
-   if(!$sdk){throw 'Windows SDK not found'}
-   foreach($part in 'ucrt','shared','um','winrt','cppwinrt'){$env:INCLUDE+=";$($sdk.FullName)\$part"}
-   foreach($part in 'ucrt','um'){$env:LIB+=";$kits\Lib\$($sdk.Name)\$part\x64"}
-  }
   $exe=Join-Path $out 'desktop-native-selftest.exe'
-  & cl.exe /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /DUNICODE /D_UNICODE (Join-Path $root 'tools\monitor_desktop_native_selftest.cpp') ("/I"+(Join-Path $root 'deps\webview2\build\native\include')) ("/I"+(Join-Path $root 'deps\json')) ("/Fo"+(Join-Path $out 'harness.obj')) ("/Fe"+$exe) /link /SUBSYSTEM:CONSOLE (Join-Path $root 'deps\webview2\build\native\x64\WebView2LoaderStatic.lib') user32.lib gdi32.lib ole32.lib shlwapi.lib version.lib advapi32.lib
-  if($LASTEXITCODE -ne 0){throw 'native harness compile failed'}
+  Invoke-YmccFixtureCompilerEnvironment {
+   $cppwinrt=Join-Path $sdk.selected 'sdk\Include\10.0.26100.0\cppwinrt'
+   Assert-YmccFixturePlainDirectory $cppwinrt
+   & $compiler "/I$cppwinrt" /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /DUNICODE /D_UNICODE (Join-Path $root 'tools\monitor_desktop_native_selftest.cpp') ("/I"+(Join-Path $root 'deps\webview2\build\native\include')) ("/I"+(Join-Path $root 'deps\json')) ("/Fo"+(Join-Path $out 'harness.obj')) ("/Fe"+$exe) /link /SUBSYSTEM:CONSOLE (Join-Path $root 'deps\webview2\build\native\x64\WebView2LoaderStatic.lib') user32.lib gdi32.lib ole32.lib shlwapi.lib version.lib advapi32.lib
+   if($LASTEXITCODE -ne 0){throw 'native harness compile failed'}
+  }
   Assert-FixtureDirectory $out
   [IO.File]::Delete((Join-Path $out 'harness.obj'))
   if($VerifyFrameStorage){
@@ -143,4 +133,10 @@ Invoke-FixtureStorageRun $out {
   }
   foreach($name in $prior.Keys){[Environment]::SetEnvironmentVariable($name,$prior[$name],'Process')}
  }
+}
+
+if($CompileOnly -or $VerifyFrameStorage){
+ Invoke-YmccWorkspaceFixture -Prefix 'desktop-hud-frame' -ToolsDirectory $PSScriptRoot -SingleScratch -Action $hudAction
+}else{
+ Invoke-FixtureStorageRun $out { & $hudAction $out }
 }

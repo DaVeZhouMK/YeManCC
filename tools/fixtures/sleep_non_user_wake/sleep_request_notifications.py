@@ -48,6 +48,7 @@ def run(context):
                        function('sgKnownIdleDisplayExit', kernel, noexcept=True),
                        '[[maybe_unused]] '+function('sgKernelPowerWakePredatesLatestEntry', timeout),
                        function('sgNonUserWakeAccountingDenied', kernel, noexcept=True)))
+    enums.append(block('struct SgInternalSleepRequestState {')+';\nstatic SgInternalSleepRequestState g_sgInternalSleepRequest;')
     parts = {'ENUMS': '\n'.join(enums), 'RESULT': block('struct SgSystemSleepRequestResult {')+';',
              'USER_VETO': function('sgUserWakeCancelsSleepIntent'), 'READER': reader, 'SENDER': sender,
              'BUTTON_MODE': button_mode, 'KERNEL_ENTRY': entry,

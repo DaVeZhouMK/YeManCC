@@ -26,7 +26,8 @@ static std::wstring self(){wchar_t file[32768];GetModuleFileNameW(nullptr,file,3
 static std::string utf8(const std::wstring& v){const auto n=WideCharToMultiByte(CP_UTF8,0,v.data(),int(v.size()),nullptr,0,nullptr,nullptr);std::string b(n,'\0');WideCharToMultiByte(CP_UTF8,0,v.data(),int(v.size()),b.data(),n,nullptr,nullptr);return b;}
 static void check(bool ok,const char* name){if(!ok)throw std::runtime_error(name);std::cout<<"PASS "<<name<<'\n';}
 int wmain(int argc,wchar_t** argv){if(argc==2&&std::wstring(argv[1])==L"--dummy"){Sleep(15000);return 0;}try{
- if(argc!=2)throw std::runtime_error("isolated output required");auto out=std::filesystem::absolute(argv[1]);std::filesystem::create_directories(out);
+ const bool fileCheck=argc==3&&std::wstring(argv[2])==L"--file-check";
+ if(!fileCheck&&argc!=2)throw std::runtime_error("isolated output required");auto out=std::filesystem::absolute(argv[1]);std::filesystem::create_directories(out);
  const auto root=out/(L"fixture-"+std::to_wstring(GetCurrentProcessId()));std::filesystem::create_directories(root);
  const auto steamPath=root/L"steam.exe",cssPath=root/L"CssLoader-Standalone-Headless.exe",script=root/L"steam-appearance.ps1",link=root/L"link.txt";
  for(const auto& file:{steamPath,cssPath})std::filesystem::copy_file(self(),file);
@@ -34,6 +35,30 @@ int wmain(int argc,wchar_t** argv){if(argc==2&&std::wstring(argv[1])==L"--dummy"
  Child steam;start(steam,steamPath);FILETIME b{},e{},k{},u{};GetProcessTimes(steam.handle,&b,&e,&k,&u);
  steamsession::Session session{root.wstring(),GetProcessId(steam.handle),0,(ULONGLONG(b.dwHighDateTime)<<32)|b.dwLowDateTime};
  nlohmann::json records=nlohmann::json::array();
+ if(fileCheck){
+  const auto probe=[&](const std::filesystem::path& entry,const std::filesystem::path& backend,const char* expected,DWORD code){
+   {std::ofstream f(link);f<<utf8(backend.wstring());}
+   steamcssuse::Cleanup detail;unsigned failed=0;
+   steamcssuse::Runtime runtime(false,35821,noEditor);
+   check(runtime.initialize(entry.wstring(),link.wstring(),3000,30,[&](const auto& stage,const auto&,const auto&,const auto& result){
+    if(stage=="idle-helper-failed"){detail=result;++failed;}
+   },100),"file precondition fixture initialized");
+   deckylaunch::Handle done;done.value=runtime.confirmAndIdle(session,true);
+   runtime.shutdown();
+   auto log=deckydiag::record("steam-css-use",{{"stage","idle-helper-failed"},{"launchStage",detail.launchStage},{"error",detail.error}});
+   std::cout<<log.dump()<<std::endl;
+   check(!done.value&&failed==1&&!launchAttempts&&log.at("launchStage")==expected&&log.at("error")==code,
+    "file check must retain component and error without launching");
+  };
+  const auto absent=root/L"absent";
+  probe(script,absent/cssPath.filename(),"backend-file",ERROR_PATH_NOT_FOUND);
+  std::filesystem::create_directory(absent);
+  probe(script,absent/cssPath.filename(),"backend-file",ERROR_FILE_NOT_FOUND);
+  probe(absent/script.filename(),cssPath,"appearance-entry",ERROR_FILE_NOT_FOUND);
+  std::filesystem::create_directory(absent/cssPath.filename());
+  probe(script,absent/cssPath.filename(),"backend-file",ERROR_DIRECTORY);
+  return 0;
+ }
  for(const auto& item:std::vector<std::pair<std::string,DWORD>>{{"shell-not-available",ERROR_NOT_FOUND},{"create-process-with-token",ERROR_PRIVILEGE_NOT_HELD},{"child-token-verification",ERROR_ACCESS_DENIED}}){
   failureStage=item.first;failureCode=item.second;launchAttempts=0;std::atomic<unsigned> failures{0},starts{0},secondary{0};steamcssuse::Cleanup detail;
   Child css;start(css,cssPath);steamcssuse::Runtime runtime(false,35821,noEditor);

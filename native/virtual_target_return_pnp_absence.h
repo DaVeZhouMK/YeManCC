@@ -135,7 +135,7 @@ inline bool utf16(std::wstring_view text)noexcept{
 // Parse the entire returned byte range before admitting a family match. A valid
 // first entry cannot conceal an unterminated tail, empty middle or junk suffix.
 inline bool multiSz(const wchar_t* data,ULONG bytes,bool& family,FamilyPolicy policy=FamilyPolicy::AllSupported,
-                    bool* unclassified=nullptr,const char** matchedRule=nullptr){
+                    bool* unclassified=nullptr,const char** matchedRule=nullptr,bool localNeptune=false){
     family=false;if(unclassified)*unclassified=false;
     if(matchedRule)*matchedRule=nullptr;
     const char* firstRule=nullptr;
@@ -156,6 +156,8 @@ inline bool multiSz(const wchar_t* data,ULONG bytes,bool& family,FamilyPolicy po
         if(!family){
             firstRule=policy==FamilyPolicy::AllSupported?supportedRule(member):
                 (psHardware(member)?"ps-hardware":nullptr);
+            if(localNeptune && firstRule && std::string_view(firstRule)=="steam-deck-composite")
+                firstRule=nullptr; // Keep inspecting every other hardware ID.
             family=firstRule!=nullptr;
         }
         if(policy==FamilyPolicy::PsProfile && unclassified && fold(trim(member))==L"ROOT\\HIDMAESTRO")*unclassified=true;
@@ -202,8 +204,10 @@ template<class Reader> struct Set {
 };
 }
 template<class Reader>
-inline Result verifyWithPolicy(const std::vector<std::string>& knownExactIds,Reader& reader,FamilyPolicy policy){
+inline Result verifyWithPolicy(const std::vector<std::string>& knownExactIds,Reader& reader,FamilyPolicy policy,
+        std::string_view localRoot={},bool (*localBus)(DEVINST)=nullptr){
     unsigned scanned=0;bool profileUnknown=false;
+    bool localSeen=false;
     try{
         if(knownExactIds.size()>maxKnownExactIds)return {State::Unknown,Reason::InvalidKnownIds};
         std::set<std::string> known;
@@ -277,7 +281,11 @@ inline Result verifyWithPolicy(const std::vector<std::string>& knownExactIds,Rea
             };
             if(type!=DEVPROP_TYPE_STRING_LIST)return invalidProperty(Reason::HardwareIdsType);
             bool family=false,unclassified=false;
-            if(!leafDetail::multiSz(hardware.data(),bytes,family,policy,&unclassified,&hardwareRule))return invalidProperty(Reason::HardwareIdsShape);
+            const bool neptune=policy==FamilyPolicy::AllSupported && !localSeen && localBus &&
+                localRoot.starts_with("USB\\VID_28DE&PID_1205\\") && localRoot.size()>22 &&
+                folded==localRoot && localBus(info.DevInst);
+            if(neptune)localSeen=true;
+            if(!leafDetail::multiSz(hardware.data(),bytes,family,policy,&unclassified,&hardwareRule,neptune))return invalidProperty(Reason::HardwareIdsShape);
             if(family)return finish({State::Present,Reason::SupportedFamilyPresent,scanned});
             if(policy==FamilyPolicy::PsProfile && leafDetail::psInstance(observed))return finish({State::Present,Reason::SupportedFamilyPresent,scanned});
             if(policy==FamilyPolicy::PsProfile && (unclassified||leafDetail::psCandidate(observed)))profileUnknown=true;

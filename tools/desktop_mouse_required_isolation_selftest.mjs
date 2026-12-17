@@ -75,7 +75,9 @@ struct NativeDesktopMouseRequest {
     static constexpr unsigned kSummonReturnHandoff = 16;
     static constexpr unsigned kRefreshVetoReturned = 32;
     static constexpr unsigned kStartupProofTimeoutReturned=64;
-    static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned;
+    static constexpr unsigned kExternalGapReturned=128;
+    static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned|kExternalGapReturned;
+    mutable std::atomic<bool> externalStartupGap{false};
     static constexpr std::uint64_t kStartupTimeoutMs = 12000;
     mutable std::atomic<int> input{0};
     mutable std::atomic<std::uint64_t> startupProofUntil{0};
@@ -292,6 +294,19 @@ int main() {
     if(prepareReconnect([]{return true;})!=0 || pendingStage!="external-priority-owner" ||
        g_nativeDesktopMouseRequest.load()!=failed) return 66;
     activeLoan->route=candidate->route;
+    failed->reconnect=Request::kLeaseReturned|Request::kExternalGapReturned;
+    failed->externalLoan=std::make_shared<ymcc::externalpad::DesktopMouseLoan>();
+    if(prepareReconnect([]{return true;})!=0 || pendingStage!="external-priority-owner" ||
+       g_nativeDesktopMouseRequest.load()!=failed)return 91;
+    failed->externalLoan=activeLoan;
+    focusCurrent=false;
+    if(nativeDesktopMouseStartCandidate(failed,fixturePower))return 92;
+    focusCurrent=true;
+    if(prepareReconnect([]{return true;})!=0 || pendingStage!="submitted" ||
+       !g_nativeDesktopMouseRequest.load()->refreshVetoRetrySpent)return 93;
+    g_nativeDesktopMouseRequest=failed;
+    failed->externalLoan.reset();
+    failed->reconnect=Request::kLeaseReturned|Request::kSourceDisconnected;
     if(prepareReconnect([]{return true;})!=0 || pendingStage!="submitted" ||
        g_nativeDesktopMouseRequest.load()->externalLoan!=activeLoan) return 67;
     {

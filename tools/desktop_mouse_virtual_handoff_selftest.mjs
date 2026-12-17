@@ -35,7 +35,11 @@ if(sampler.includes('kColdTimeout')){
 if(sampler.includes('sample.discoveryPass'))
     assert.match(sampler,/diagnosticReadIdentity,disconnectedMask,discoveryPass\};\s*nativeDesktopMouseObserveXinput\(g_inputHostFallbackXinputRead,admittedMask\);/);
 const requestGuard=fs.readFileSync(process.argv[4]??path.join(root,'native/main.cpp'),'utf8');
-const consumer=[discoveryInterval,...['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
+const consumer=[discoveryInterval,
+    // This fixture has no classic Ally board. Keep the production port-cycle selector.
+    'static bool nativeAllyClassicRoot(const std::string&){return false;}',
+    extract(isolation,'nativeRogCycleRoot').code,
+    ...['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','desktopMouseStopAndReturn','focusLightFallbackMatches',
   'desktopMouseRetireUnselectedLeaseLocked','desktopMouseRetireUnselectedLease',
   'desktopMouseJoyLaunchAllowed','desktopMouseJoyStartPending',
@@ -169,12 +173,20 @@ assert.match(mousePump,/if\(desktopMouseRetireUnselectedLease\(\)\)return;\s*if\
 assert.match(mousePump,/desktopMouseDispatchUnbound\(e,frame\)/);
 assert.match(apply,/backend=="joyxoff"\?desktopMouseRetireUnselectedLeaseLocked\(\):std::nullopt;\s*if\(!\(retired\?\*retired:desktopMouseDisarm\(\)\)\)/);
 const dispatch=extract(main,'inputHostRunQueuedLifecycleWork').code;
+const gate=dispatch.match(/(const bool prioritySuspended=[^;]+;)\s*if \(([^{}]+)\) \{\s*if\(reason\.rfind\("runtime-transport-recovery:/);
+assert.ok(gate,'Check the actual external priority suppression before lifecycle dispatch');
+assert.match(dispatch,/else if \(reason == "msi-native-foreground"\) \{\s*if\(!prioritySuspended\)inputHostRetryColdOffOnNativeForeground\([^;]+;\s*msiNativeForegroundHandleWork\(/);
+const loanDispatch=[extract(isolation,'externalPriorityDesktopMouseLoanCurrent').code,
+  extract(fs.readFileSync(path.join(root,'native/external_controller_priority_runtime.h'),'utf8'),'externalPriorityRevokeDesktopMouseLoan').code,
+  extract(main,'externalPriorityMouseForegroundWork').code,
+  'static bool testSuppress(const std::string& reason){'+gate[1]+'return '+gate[2]+';}'].join('\n');
 assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason,moduleReplay?sleepRepairPower:nullptr)')>0);
 assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason,moduleReplay?sleepRepairPower:nullptr)')<dispatch.indexOf('inputHostStart()'));
 const preamble=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
 const results={};
 for(const [variant,flags] of [['Checked','/Od /RTC1 /MDd'],['Optimized','/O2 /MD']]){
   const dir=path.join(out,variant);fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,'desktop_mouse_loan_dispatch.inc'),loanDispatch);
   fs.writeFileSync(path.join(dir,'desktop_mouse_virtual_handoff_consumer.inc'),consumer);
   fs.writeFileSync(path.join(dir,'desktop_mouse_physical_return.inc'),physicalReturn);
   fs.writeFileSync(path.join(dir,'desktop_mouse_stale_enable.inc'),withdrawal);

@@ -172,7 +172,9 @@ export function freeze(repo, out, options = {}) {
   require('settings-family-guard-before-selected-side-application', ordered(get('inputCaptureRefreshRealStickSettings'),
     ['inputCaptureLegionControllerMotionRoute()', 'legionMotionSelectSensorIndex(']));
   require('onGamepad-real-controller-sample-snapshot-and-process', ordered(get('inputCaptureOnGamepad'),
-    ['legionMotionSnapshot(', 'inputCaptureLegionMotion(controllerMotion,']));
+    ['deckMotionRoute ? neptuneMotionSnapshot(now) : legionMotionSnapshot(now)',
+     'deckMotionRoute ? inputCaptureNeptuneMotion : inputCaptureLegionMotion;',
+     'controllerMotionRoute ? processController(controllerMotion,']));
   const gamepadBody=get('inputCaptureOnGamepad'),calibrationAt=gamepadBody.indexOf('inputCaptureGyroCalibrationTick(');
   const calibrationGate=gamepadBody.lastIndexOf('if (!controllerMotionRoute) {',calibrationAt);
   require('onGamepad-windows-calibration-route-is-excluded',calibrationAt>=0&&calibrationGate>=0&&

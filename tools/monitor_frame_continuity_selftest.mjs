@@ -1,20 +1,22 @@
 // Native publication proofs, latest-only fast display budget, shared clock and
 // actual Vue layout continuity. Inert hardware/IPC, no desktop/game input.
+import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {createServer} from 'node:http';
 import {monitorHudVuePlugin} from './monitor_hud_vue_build.mjs';
 import {pathToFileURL} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {resolveHwinfoBaseline, withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {resolveHwinfoBaseline, withHwinfoFixtureOutput, withMonitorModelOutput, importMonitorBundle} from './fixtures/hwinfo_fixture_output.mjs';
 
 const root=process.cwd();
 const args=process.argv.slice(2);
 const browserMode=args[0]==='--browser' && args.length===3;
 const nativeMode=args[0]==='--native-current' && args.length===1;
 const losslessGapReplay=args[0]==='--snapshot-lossless-gap' && args.length===1;
-const replayMode=losslessGapReplay || (args[0]==='--snapshot-replay' && args.length===1);
+const noTargetReplay=args[0]==='--snapshot-no-target' && args.length===1;
+const replayMode=noTargetReplay || losslessGapReplay || (args[0]==='--snapshot-replay' && args.length===1);
 if (!(args.length===1 && args[0]==='--model-only') && !browserMode && !nativeMode && !replayMode) {
-  throw Error('Use --model-only, --native-current, --snapshot-replay < NDJSON, --snapshot-lossless-gap < NDJSON, or --browser <workspace Playwright entry> <workspace Chromium executable>');
+  throw Error('Use --model-only, --native-current, --snapshot-replay < NDJSON, --snapshot-lossless-gap < NDJSON, --snapshot-no-target < NDJSON, or --browser <workspace Playwright entry> <workspace Chromium executable>');
 }
 if (process.env.YMCC_CONTINUITY_OUT) throw Error('YMCC_CONTINUITY_OUT is retired; this fixture uses self-cleaning scratch');
 const workspace='G:/YeManCC-Work';
@@ -33,12 +35,13 @@ function workspaceFile(value) {
 }
 const [playwright,executablePath]=browserMode ? args.slice(1).map(workspaceFile) : [];
 if (process.env.ESBUILD_BINARY_PATH) throw Error('Unset ESBUILD_BINARY_PATH for this fixture');
-await withHwinfoFixtureOutput(null,'hud-continuity',async(out,childEnv)=>{
+const withOutput=nativeMode||browserMode?withHwinfoFixtureOutput:withMonitorModelOutput;
+await withOutput(null,nativeMode?'hud-continuity-native':'hud-continuity',async(out,childEnv)=>{
 const nativeReceipt=nativeMode?runNativeContinuity(out,childEnv):null;
 const require=createRequire(path.join(root,'package.json')),results=[];
 const esbuildPath=workspaceFile(require.resolve('esbuild'));
 const esbuildBinary=workspaceFile(createRequire(esbuildPath).resolve(`@esbuild/win32-${process.arch}/esbuild.exe`));
-const scopedEnv={TEMP:out,TMP:out,TMPDIR:out,ESBUILD_BINARY_PATH:esbuildBinary};
+const scopedEnv={...(out?{TEMP:out,TMP:out,TMPDIR:out}:{}),ESBUILD_BINARY_PATH:esbuildBinary};
 const previous=Object.fromEntries(Object.keys(scopedEnv).map(key=>[key,process.env[key]]));
 let stop;
 Object.assign(process.env,scopedEnv);
@@ -46,11 +49,12 @@ try {
 const {build,stop:stopBuild}=require(esbuildPath);stop=stopBuild;
 function check(name,fn){fn();results.push({name,ok:true});}
 const exports=`export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/monitorHudFreshness.ts';export * from './src/bridge/monitorFrameTime.ts';export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorData.ts';export * from './src/bridge/monitorHudClock.ts';export * from './src/bridge/monitorControlFramerate.ts';`;
-const model=await build({stdin:{contents:exports,loader:'ts',resolveDir:root},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'inert',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>({path:a.path,namespace:'inert'}));b.onLoad({filter:/.*/,namespace:'inert'},a=>({contents:a.path==='./ipc'?'export async function invoke(){throw Error("No IO")}export const isNativeRuntime=false;export function on(){return()=>{}}':'export const fs={};export const windowApi={};',loader:'ts'}));}}]});fs.writeFileSync(path.join(out,'continuity-model.mjs'),model.outputFiles[0].text);const m=await import('file:///'+path.join(out,'continuity-model.mjs').replaceAll('\\','/'));
+const model=await build({stdin:{contents:exports,loader:'ts',resolveDir:root},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'inert',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>({path:a.path,namespace:'inert'}));b.onLoad({filter:/.*/,namespace:'inert'},a=>({contents:a.path==='./ipc'?'export async function invoke(){throw Error("No IO")}export const isNativeRuntime=false;export function on(){return()=>{}}':'export const fs={};export const windowApi={};',loader:'ts'}));}}]});const m=await importMonitorBundle(model,'monitor-continuity-model');
 const packet=(fps,at,hwDown=false,seq=1)=>({schema:1,available:true,session:1234,relayEpoch:0,generation:7,seq,collectedAt:at,heartbeatAt:at,hwinfoOkAt:hwDown?null:at,topActive:false,fpsActive:true,hwDown,top:null,fps:fps?JSON.stringify(fps):null});
 function admit(fps,at,down=false){const hub=m.createMonitorDataHub({now:()=>at,invoke:async()=>null,readTextFile:async()=>'',setTimer:()=>1,clearTimer:()=>{}});return hub.admitDisplayPublication(packet(fps,at,down));}
 if(replayMode){
   const observations=[];
+  let writer,active=0;
   let at=0;
   const hub=m.createMonitorDataHub({now:()=>at,invoke:async()=>null,readTextFile:async()=>'',setTimer:()=>1,clearTimer:()=>{}});
   for(const line of fs.readFileSync(0,'utf8').trim().split(/\r?\n/)){
@@ -62,6 +66,26 @@ if(replayMode){
     const view=hub.admitDisplayPublication(raw);
     assert(view,`Snapshot ${raw.seq} was not admitted`);
     const hud=m.hudFromUniformSnapshot(view,at),output=hud.values.fps??null;
+    if(noTargetReplay){
+      assert(Number.isSafeInteger(row.writerPid)&&row.writerPid>0);
+      assert(typeof row.writerProcessCreation100ns==='string'&&/^[1-9]\d+$/.test(row.writerProcessCreation100ns));
+      writer??=[row.writerPid,row.writerProcessCreation100ns];
+      assert.deepEqual([row.writerPid,row.writerProcessCreation100ns],writer,'Mixed monitor writers');
+      assert.equal(raw.fps,null);
+      assert.equal(raw.available,true);
+      assert.equal(row.producer?.healthy,true);
+      assert.equal(typeof raw.fpsActive,'boolean');
+      if(raw.fpsActive){
+        assert.equal(row.hwinfoFpsEvidence?.presented,'no-game');
+        assert.equal(row.hwinfoFpsEvidence?.displayed,'no-game');
+        active++;
+      }
+      assert.equal(view.fps,null);
+      assert.equal(output,null);
+      assert.equal(hud.values.fps1??null,null);
+      assert.equal(hud.values.frametime??null,null);
+      assert.deepEqual(hud.frameTimes,[]);
+    }
     if(fps?.fpsSource==='rtss'){
       assert.equal(view.fps,null);
       assert.equal(output,null);
@@ -96,6 +120,11 @@ if(replayMode){
   if(losslessGapReplay){
     assert.deepEqual(observations.map(({seq,hudFps})=>[seq,hudFps]),[[269,60],[270,60],[271,60],[272,null]]);
     console.log(JSON.stringify({ok:true,observations}));
+    return;
+  }
+  if(noTargetReplay){
+    assert(active>=2,'Repeated no-target observations required');
+    console.log(JSON.stringify({ok:true,writer,total:observations.length,active,first:observations[0].seq,last:observations.at(-1).seq}));
     return;
   }
   assert(observations.some(row=>row.source==='rtss'),'Replay needs a negative RTSS control');
@@ -261,7 +290,7 @@ function runNativeContinuity(out,env){
   const batch=out+'/compile.cmd',exe=out+'/continuity.exe',receipt=out+'/NATIVE-CONTINUITY.json';
   for(const key of Object.keys(env))if(/^(CL|_CL_|LINK|_LINK_|LIBPATH|VSCMD_DEBUG)$/i.test(key))delete env[key];
   env.VSCMD_SKIP_SENDTELEMETRY='1';
-  fs.writeFileSync(batch,['@echo off',`call "${vc}" >nul`,'if errorlevel 1 exit /b %errorlevel%',
+  fs.writeFileSync(batch,[calibrationToolchainPreamble(vc),
     `cl /nologo /std:c++20 /EHsc /utf-8 /MT /W4 /WX "${sourceRoot}/tools/monitor_frame_continuity_selftest.cpp" /Fo"${out}/continuity.obj" /Fe"${exe}"`,
     'exit /b %errorlevel%'].join('\r\n'));
   const options={cwd:out,env,encoding:'utf8',windowsHide:true,timeout:60000,maxBuffer:2e6};

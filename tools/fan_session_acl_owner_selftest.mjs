@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { extract } from './fixtures/legion_motion_consumer/extract_main.mjs';
 import { calibrationFixtureChildEnvironment, calibrationToolchainPreamble, makeFreshCalibrationFixtureOutput,
-  reclaimCalibrationFixtureScratch } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+  withCalibrationRun } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const workspace = path.resolve(repo, '../../..');
@@ -26,7 +26,8 @@ if (auditPython) {
     fs.statSync(auditPython).isFile() && path.relative(auditPython, fs.realpathSync.native(auditPython)) === '',
     'Audit Python must be a non-redirected workspace file');
 }
-const out = name ? path.join(evidence, name) : path.join(workspace, 'Temp', 'lc-' + randomBytes(6).toString('hex'));
+await withCalibrationRun(workspace,!name,async (ownedScratch,retireScratch)=>{
+const out = name ? path.join(evidence, name) : ownedScratch;
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const inputs = ['native/fan_session_acl.h', 'tools/fan_session_acl_owner_selftest.cpp',
   'tools/fan_session_acl_owner_selftest.mjs', 'tools/fixtures/hc_reviewed_calibration/toolchain.mjs',
@@ -147,7 +148,7 @@ print(json.dumps(dict(sha256=hashlib.sha256(raw).hexdigest(),bytes=len(raw),rows
   assert.equal(sha(fs.readFileSync(actual)), before);
   return receipt;
 }
-makeFreshCalibrationFixtureOutput(workspace, out);
+if(!ownedScratch)makeFreshCalibrationFixtureOutput(workspace,out);
 let resultSha;
 try {
   try {
@@ -193,6 +194,7 @@ try {
   process.exitCode = report.compileExit || report.runExit || 0;
 } finally {
   if (!name) {
-    console.log('FIXTURE_SCRATCH_RECLAIMED ' + JSON.stringify(reclaimCalibrationFixtureScratch(workspace, out)));
+    console.log('FIXTURE_SCRATCH_RECLAIMED ' + JSON.stringify(retireScratch()));
   }
 }
+});

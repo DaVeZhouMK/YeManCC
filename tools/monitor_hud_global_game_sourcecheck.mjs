@@ -20,7 +20,7 @@ check('window geometry never becomes a new telemetry collector',!s.includes('HWi
 check('native timers are only the existing contact, radial fade and lease timers',
   (s.match(/SetTimer\(/g)||[]).length===(s.match(/SetTimer\((?:s->hwnd|hwnd),(?:holdTimer|radialFadeTimer|leaseTimer),/g)||[]).length&&!stack.includes('SetTimer('));
 check('mapping shares the watcher and successful desktop-frame cadence, with no own timer',mapping.includes('hudstack::Watch displayWatch_')&&mapping.includes('hudstack::raiseEvent(event)')&&
-  s.includes('if(config.visibleFramePlaced&&IsWindowVisible(s->hwnd))config.visibleFramePlaced(s->hwnd);')&&
+  /if\(\(config\.visibleFramePlaced\|\|config\.windowShown\|\|redisplayed\)&&IsWindowVisible\(s->hwnd\)\)\{[^]*?if\(!placementCurrent\(\)\)return;\s*\}\s*if\(config\.visibleFramePlaced\)config\.visibleFramePlaced\(s->hwnd\);\s*\}/.test(s)&&
   main.includes('if(g_gamepadStatusOverlay.enabled())g_gamepadStatusOverlay.checkDesktopStack(monitor);')&&!mapping.includes('SetTimer('));
 check('desktop and mapping share composition target setup, with one mapping fallback',
   s.includes('hudcomposition::attachRoot(')&&composition.includes('hudcomposition::attachRoot(')&&

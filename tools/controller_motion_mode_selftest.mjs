@@ -7,12 +7,10 @@ import {spawnSync} from 'node:child_process';
 const runner=fileURLToPath(import.meta.url);
 const repo=path.resolve(path.dirname(runner),'..');
 const workspace=path.resolve(repo,'../../..');
-const root=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/AutomaticCalibration/SessionMode');
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const options={};
 for(let i=2;i<process.argv.length;++i){assert(['--out','--vcvars'].includes(process.argv[i])&&process.argv[i+1],`Invalid option ${process.argv[i]}`);options[process.argv[i].slice(2)]=process.argv[++i];}
-const out=path.resolve(options.out||path.join(root,`${new Date().toISOString().replace(/[:.]/g,'-')}-${crypto.randomBytes(3).toString('hex')}`));
-assert.equal(path.dirname(out).toLowerCase(),root.toLowerCase(),'Evidence requires a fresh direct SessionMode child');
-fs.mkdirSync(root,{recursive:true});assert.equal(fs.realpathSync(root).toLowerCase(),path.resolve(root).toLowerCase(),'Redirected evidence root');fs.mkdirSync(out);
+await withMotionOutput(workspace,options.out,async (out,retained)=>{
 const sha=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
 const relative=file=>path.relative(out,file).replaceAll('\\','/');
 const json=(file,data)=>fs.writeFileSync(path.join(out,file),JSON.stringify(data,null,2)+'\n');
@@ -65,7 +63,7 @@ try{
  if(!vcvars){const vswhere=path.join(process.env['ProgramFiles(x86)']||'C:/Program Files (x86)','Microsoft Visual Studio/Installer/vswhere.exe');
   const install=ok(run(vswhere,['-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath'],'compiler-discovery.log'),'MSVC discovery').trim();
   assert(install&&!/[\r\n]/.test(install));vcvars=path.join(install,'VC/Auxiliary/Build/vcvars64.bat');}
- assert(fs.existsSync(vcvars));const setup=`call ${quote(vcvars)} >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\n`;
+ assert(fs.existsSync(vcvars));const setup=calibrationToolchainPreamble(vcvars);
  const metadataCmd=path.join(out,'compiler-metadata.cmd');
  fs.writeFileSync(metadataCmd,'@echo off\r\n'+setup+'where cl.exe\r\necho VCToolsVersion=%VCToolsVersion%\r\necho WindowsSDKVersion=%WindowsSDKVersion%\r\n');
  const metadata=ok(run(process.env.ComSpec||'cmd.exe',['/d','/c',metadataCmd],'compiler-metadata.log'),'MSVC metadata');
@@ -119,5 +117,6 @@ try{
   'Coverage: Manual0 initialization and false/true reconciliation; repeated frames without repeated writes; both toggle directions; invalidation without a native call; unknown/current/wrong-key/retired queries; failed selection/create and no token revival; each Ops/ReadOps callback replaced independently plus all callbacks replaced together; optional ReadOps removed; both changed and reused native pointer addresses; new keys reusing an address; unchanged select preserving known/unknown cache; offset/native axes/dt/quaternion continuity.\n\n'+
   'Callback traces are in each callbacks.json and run.log, with callback bank, slot and owner generation. Direct order/count/value assertions and explicit dt/first-quaternion pins are primary; a second untouched actual Session provides supplementary trajectory comparison. The sample/session implementation is not copied as an oracle.\n\n'+
   'The callbacks follow the existing serialized nonthrowing/non-reentrant C ABI contract. No exception, reentry or concurrency guarantee is added or tested. No DLL/hardware/device/sleep/main integration or physical calibration/sensor-fusion behavior is proved. Compiler setup emits only compiler location/version/SDK metadata, never a full environment SET dump.\n');
- console.log(JSON.stringify({status:receipt.status,evidence:out,configurations:receipt.configurations.map(({name,cases,checks,events,failures})=>({name,cases,checks,events,failures})),mutationCoverage:receipt.mutationCoverage},null,2));
-}catch(error){receipt.status='failed';receipt.error=error.stack||String(error);save();console.error(receipt.error);console.error(`Evidence: ${out}`);process.exitCode=1;}
+ console.log(JSON.stringify({status:receipt.status,evidence:retained?out:null,configurations:receipt.configurations.map(({name,cases,checks,events,failures})=>({name,cases,checks,events,failures})),mutationCoverage:receipt.mutationCoverage},null,2));
+}catch(error){receipt.status='failed';receipt.error=error.stack||String(error);save();console.error(receipt.error);if(retained)console.error(`Evidence: ${out}`);process.exitCode=1;}
+});

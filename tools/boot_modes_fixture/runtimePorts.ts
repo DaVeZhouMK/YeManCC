@@ -207,7 +207,7 @@ export async function readBootSteamStartup(){
  const service=state.earlyService??{known:true,installed:true,automatic:true,running:true};
  return {known:true,enabled:state.steam,conflict,command:state.steam?'recognized':conflict?'conflict':'empty-or-absent',
   file:state.earlyFile??{known:true,exists:!!state.earlyCommand,bytes:new TextEncoder().encode(state.earlyCommand?state.earlyCommand+'\r\n':'').length,canonical:state.steam&&!conflict,encoding:state.earlyCommand?'utf-8':'unknown'},
-  service:{known:service.known===true,installed:service.installed===true,automatic:service.automatic===true,running:service.running===true}};
+  service:{known:service.known===true,installed:service.installed===true,filesPresent:service.filesPresent!==false,automatic:service.automatic===true,running:service.running===true}};
 }
 export async function writeGamingHomeStartup(enabled:boolean,repairHandheld=enabled,selection?:GamingHomeSelection,requireOwner?:()=>Promise<unknown>){
  record('startup.xbox',enabled);
@@ -339,8 +339,20 @@ export const deckySidebar={async get(){return await hooks.deckyGet?.()??{enabled
 export const registry={
  async read(hive:string,key:string,name:string){record('registry.read',{hive,key,name});if(hive==='HKCU'&&key==='Software\\Microsoft\\GameBar'&&name==='UseNexusForGameBarEnabled'){await hooks.gameBarRead?.();return 'gameBarControllerWindows' in state?state.gameBarControllerWindows:null;}return name==='Joyxoff'?state.joyStartup:name==='ACSettingIndex'||name==='DCSettingIndex'?state.brightnessRaw??null:null;},
  async write(hive:string,key:string,name:string,value:number){record('registry.write',{hive,key,name,value});if(hive!=='HKCU'||key!=='Software\\Microsoft\\GameBar'||name!=='UseNexusForGameBarEnabled'||![0,1].includes(value))throw Error('Unexpected memory registry write');await hooks.gameBarWrite?.();if(state.gameBarWriteRejected)return false;if(!state.gameBarNoReadback)state.gameBarControllerWindows=value;return true;},
- async readGameBarController(scope:readonly number[],revision:number){await hooks.gameBarReadWire?.(scope,revision);return registry.read('HKCU','Software\\Microsoft\\GameBar','UseNexusForGameBarEnabled');},
- async writeGameBarController(enabled:boolean,scope:readonly number[],revision:number){await hooks.gameBarWire?.(scope,revision);return registry.write('HKCU','Software\\Microsoft\\GameBar','UseNexusForGameBarEnabled',Number(enabled));}
+ async readGameBarController(scope:readonly number[],revision:number){
+  await hooks.gameBarReadWire?.(scope,revision);
+  const desktop=await registry.read('HKCU','Software\\Microsoft\\GameBar','UseNexusForGameBarEnabled');
+  return 'gameBarLegacyGuide' in state ? {desktop,legacyGuide:state.gameBarLegacyGuide}:desktop;
+ },
+ async writeGameBarController(enabled:boolean,scope:readonly number[],revision:number){
+  await hooks.gameBarWire?.(scope,revision);
+  if(state.gameBarControllerWindows!==Number(enabled)&&!await registry.write('HKCU','Software\\Microsoft\\GameBar','UseNexusForGameBarEnabled',Number(enabled)))return false;
+  if('gameBarLegacyGuide' in state&&state.gameBarLegacyGuide!==Number(!enabled)){
+   record('registry.write',{hive:'HKCU',key:'Software\\Microsoft\\GameBar',name:'LegacyGamepadXboxGuideButtonEnabled',value:Number(!enabled)});
+   if(!state.gameBarNoReadback)state.gameBarLegacyGuide=Number(!enabled);
+  }
+  return true;
+ }
 };
 export const PW={YEMAN:'1cb8b882-a900-4b9f-9bac-99d151e64441'};
 export async function detectPowerModeReliable(){return 'powerMode' in state?state.powerMode:'ac';}

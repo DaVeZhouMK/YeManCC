@@ -483,6 +483,20 @@ for(const family of ['ROGAlly','ClawCG3EM','GPDWin5','OneXPlayerX1Mini','Lenovo.
  });
 }
 
+await check('X2 Mini Pro: stale temperature retirement cannot loop through lease repair',async()=>{
+ const f=await fixture('OneXPlayerX2MiniPro'),original=f.h.snapshot.bind(f.h),before=f.h.enabledAt.length;
+ try{
+  f.h.failHeartbeatOnce=true;
+  f.h.snapshot=()=>({...original(),state:'Ready',sourceFanMode:true,sourceFanClosed:true,sourceFanClosePending:false,
+   hardwareWritesEnabled:false,hardwareWrites:false,openCalled:false,openEventsCalled:false,lastError:'HC_TEMPERATURE_STALE: test'});
+  await assert.rejects(f.life.heartbeat(),(e:unknown)=>e instanceof FanApiError&&e.errorCode==='HC_TEMPERATURE_STALE');
+  await f.clock.advance(60000);
+  assert.equal(f.h.enabledAt.length,before);assert.equal(f.clock.intervals(),0);
+  f.h.snapshot=original;await f.life.apply(curve);
+  assert.equal(f.h.enabledAt.length,before+1);assert.equal(f.clock.intervals(),1);
+  return {automaticReplays:0,manualRetry:true};
+ }finally{f.h.snapshot=original;await f.done();}
+});
 for(const family of ['ROGAlly','ClawCG3EM','GPDWin5','OneXPlayerX1Mini','Lenovo.LegionGo'])await check(`${family}: current heartbeat repair owns its original HC Open session increment`,async()=>{
  const f=await fixture(family),owner=f.life as any,originalHeartbeat=f.h.heartbeat.bind(f.h),originalEnable=f.h.enable.bind(f.h),beforeWrites=f.h.enabledAt.length;
  const beforeSession=owner.sessionGeneration;

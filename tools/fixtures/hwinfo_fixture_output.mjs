@@ -59,11 +59,13 @@ export function checkContents(root, limits) {
 
 // Standalone writers share the managed storage reservation policy.
 // Run.ps1 already reserves space and watches its managed descendants.
-function standaloneLimits(temp) {
+function standaloneLimits(temp,profile) {
     const powershell=path.join(workspace,'Environment/Toolchains/PowerShell/7.4.6/pwsh.exe');
     const query = childProcess.spawnSync(powershell, [
         '-NoLogo','-NoProfile','-NonInteractive','-Command',
-        "$ErrorActionPreference='Stop'\n. ./tools/ymcc_sim/optimization/fixture-storage.ps1\nGet-FixtureStorageStatus -CheckWriters | ConvertTo-Json -Compress -Depth 4",
+        "$ErrorActionPreference='Stop'\n. ./tools/ymcc_sim/optimization/fixture-storage.ps1\nGet-FixtureStorageStatus -CheckWriters"+
+        (['committed-delivery','boot','browser','monitor-native','hud-module','standalone-output','native-scratch'].includes(profile)?' -ScratchProfile '+profile:'')+
+        ' | ConvertTo-Json -Compress -Depth 4',
     ], {
         cwd: mainline, windowsHide: true, timeout: 15000, maxBuffer: 65536, encoding: 'utf8',
         env: {...process.env, TEMP: temp, TMP: temp, TMPDIR: temp, PSModuleAnalysisCachePath: 'NUL', POWERSHELL_TELEMETRY_OPTOUT: '1'},
@@ -82,6 +84,19 @@ function standaloneLimits(temp) {
 
 const standaloneScope = new AsyncLocalStorage();
 export function withStandaloneWriter(action) {
+    return reserveStandaloneWriter(action,'default');
+}
+export function withStandaloneOutputWriter(action,{nativeScratch=false}={}) {
+    if(process.env.YMCC_SIM_MANAGED_RUN) {
+        fixtureScratchParent();
+        return action();
+    }
+    return reserveStandaloneWriter(action,nativeScratch?'native-scratch':'standalone-output');
+}
+export function withBrowserScratchWriter(action) {
+    return reserveStandaloneWriter(action,'browser');
+}
+function reserveStandaloneWriter(action,profile) {
     const temp = fixtureScratchParent();
     const file = path.join(storage,'.monitor-writer.lock');
     // Same tested Windows _O_TEMPORARY and UV_FS_O_EXLOCK ABI as openCacheLock.
@@ -108,7 +123,7 @@ export function withStandaloneWriter(action) {
     }
     return withFinalCheck(() => {
         identity = fs.fstatSync(fd,{bigint:true});
-        reservation = {limits:standaloneLimits(temp), active:true};
+        reservation = {limits:standaloneLimits(temp,profile), active:true};
         return standaloneScope.run(reservation, action, reservation.limits, fd);
     },release);
 }
@@ -143,21 +158,62 @@ export function resolveHwinfoBaseline(source, expectedSha256) {
     return baseline;
 }
 
-function archiveBootFailure(scratch,owner,{writeFailureArchive,archivePowerShell,archiveEnvironment}) {
+function archiveBootFailure(scratch,owner,budget) {
+    return archiveScratchFailure(scratch,owner,budget,false);
+}
+
+export function archiveBrowserFailure(scratch,owner,budget,failure) {
+    if (path.dirname(scratch.root)!==owner || !/^scratch-[a-z0-9]{6}$/i.test(path.basename(scratch.root)) ||
+        !/^boot-file-ui-[a-z0-9]{6}$/i.test(path.basename(owner))) throw Error('Invalid browser scratch');
+    const key=crypto.createHash('sha256').update(JSON.stringify([process.argv.slice(1),failure?.code,failure?.message])).digest('hex');
+    return archiveScratchFailure(scratch,owner,budget,true,key);
+}
+
+function archiveScratchFailure(scratch,owner,{writeFailureArchive,archivePowerShell,archiveEnvironment},browser,key) {
     const remaining=Number(process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS??Infinity)-Date.now();
     if(!(remaining>3000))throw Error('Insufficient archive time');
     const work=scratch.root;
     const packer=path.join(mainline,'tools/ymcc_sim/global/decky-update-recovery/pack-failure.ps1');
-    const child=childProcess.spawnSync(archivePowerShell,['-NoProfile','-NonInteractive','-File',packer,'-Run',work,'-Boot'],
+    const child=childProcess.spawnSync(archivePowerShell,['-NoProfile','-NonInteractive','-File',packer,'-Run',work,'-Boot',...(key?['-FailureKey',key]:[])],
         {cwd:owner,env:archiveEnvironment(owner),encoding:'utf8',windowsHide:true,timeout:Math.min(15000,remaining-2000),maxBuffer:24*1024*1024});
-    if(child.error||child.status!==0)throw Error('Boot failure packer unavailable');
+    if(child.error||child.status!==0)throw Error('Fixture failure packer unavailable');
     const {archive,files,sha256}=JSON.parse(child.stdout);
     const data=Buffer.from(archive,'base64');
     const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex').toUpperCase();
-    if(data.length>16*1024*1024||hash(data)!==sha256||!files['boot-modes-runtime.json'])throw Error('Invalid boot archive');
-    const dest=path.join(owner,'failure.zip');
+    if(data.length>16*1024*1024||hash(data)!==sha256||!(browser?Object.keys(files).length:files['boot-modes-runtime.json']))throw Error('Invalid fixture archive');
+    let dest=path.join(owner,'failure.zip');
     checkDirectory(owner);
-    writeFailureArchive(dest,data);
+    // Only a byte-identical assertion archive with the same entry point and
+    // failure key is reusable. Original evidence is never replaced.
+    if(browser&&key&&!process.env.YMCC_SIM_MANAGED_RUN){
+        const parent=path.dirname(owner);
+        const store=path.join(parent,'browser-failures');
+        const fixed=path.join(store,sha256+'.zip');
+        const existing=fs.lstatSync(store,{throwIfNoEntry:false});
+        if(existing)checkDirectory(store);
+        if(existing&&fs.lstatSync(fixed,{throwIfNoEntry:false})){
+            const stat=checkEntry(fixed,false);
+            if(stat.size!==data.length||!fs.readFileSync(fixed).equals(data))throw Error('Browser archive digest mismatch');
+            dest=fixed;
+        }
+        // Retain compatibility with evidence written before the shared directory.
+        if(dest!==fixed)for(const name of fs.readdirSync(parent)){
+            if(!/^boot-file-ui-[a-z0-9]{6}$/i.test(name)||name===path.basename(owner))continue;
+            const candidate=path.join(parent,name,'failure.zip');
+            checkDirectory(path.dirname(candidate));
+            const stat=fs.lstatSync(candidate,{throwIfNoEntry:false});
+            if(!stat||stat.size!==data.length||!stat.isFile()||stat.nlink!==1)continue;
+            checkEntry(candidate,false);
+            if(fs.readFileSync(candidate).equals(data)){dest=candidate;break;}
+        }
+        if(path.dirname(dest)===owner){
+            if(!existing)fs.mkdirSync(store);
+            checkDirectory(store);
+            writeFailureArchive(fixed,data);
+            dest=fixed;
+        }
+    }
+    if(path.dirname(dest)===owner)writeFailureArchive(dest,data);
     const identity=file=>{
         const stat=fs.lstatSync(file,{bigint:true});
         return [stat.dev,stat.ino,stat.birthtimeNs,stat.ctimeNs,stat.mtimeNs,stat.size,stat.nlink].join(':');
@@ -214,7 +270,10 @@ export function withBootFixtureOutput(args,run,{ephemeral=false}={}) {
         const prior=keys.map(key=>process.env[key]);
         try {
             for(const key of keys) process.env[key]=output;
-            const result=await run(output,writer,ephemeral?()=>archiveBootFailure(scratch,owner,budget):undefined);
+            const result=await run(output,writer,ephemeral?()=>{
+                _measure(output);
+                return archiveBootFailure(scratch,owner,budget);
+            }:undefined);
             retain=ephemeral&&result!==true;
             return result;
         } finally {
@@ -243,6 +302,19 @@ export function importMonitorBundle(result, name) {
 
 // For write:false builds with in-memory imports only. Never allocate a scratch
 // directory or silently recreate a deleted managed run for a read-only check.
+export async function withMonitorModelOutput(explicit,prefix,run) {
+    if(explicit)return withHwinfoFixtureOutput(explicit,prefix,run);
+    const dir=monitorMemoryTemp();
+    const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+    const old=keys.map(key=>process.env[key]);
+    try {
+        for(const key of keys)process.env[key]=dir;
+        return await run(null);
+    } finally {
+        keys.forEach((key,i)=>{if(old[i]===undefined)delete process.env[key];else process.env[key]=old[i]});
+    }
+}
+
 export function monitorMemoryTemp() {
     if (path.relative(mainline, process.cwd()) !== '') throw new Error('Run from the sole workspace mainline');
     checkDirectory(mainline);
@@ -257,7 +329,8 @@ export function withHwinfoFixtureOutput(explicit, prefix, run, { logCleanup = co
     if (explicit) {
         const output = resolveHwinfoOutput(explicit);
         if (!process.env.YMCC_SIM_MANAGED_RUN) {
-            return withStandaloneWriter((limits,writer) => runFixture(output,prefix,run,logCleanup,limits,writer));
+            const profile=['hud-host','hud-carrier'].includes(prefix)?'hud-module':'standalone-output';
+            return reserveStandaloneWriter((limits,writer) => runFixture(output,prefix,run,logCleanup,limits,writer),profile);
         }
         return runFixture(output,prefix,run,logCleanup);
     }
@@ -266,10 +339,11 @@ export function withHwinfoFixtureOutput(explicit, prefix, run, { logCleanup = co
     // lock or let a deferred callback reuse an already released reservation.
     const owner = standaloneScope.getStore();
     const scratch = (limits,writer) => runFixture(null,prefix,run,logCleanup,limits,writer,retainScratch);
-    return owner?.active ? scratch(owner.limits) : withStandaloneWriter(scratch);
+    const profile=['game-lifetime','hud-continuity-native','fps1-bound','fps1-proof','fps-publisher','session-cleanup','detail-bounds','process-exclusions','snapshot-envelope','sleep-api'].includes(prefix)?'monitor-native':prefix;
+    return owner?.active ? scratch(owner.limits) : reserveStandaloneWriter(scratch,profile);
 }
 
-export function withFreshFixtureOutput(explicit,run) {
+export function withFreshFixtureOutput(explicit,run,{boundedOutput=false}={}) {
     const output=resolveHwinfoOutput(explicit);
     const start=(limits,writer)=>{
         checkDirectory(mainline);
@@ -279,7 +353,8 @@ export function withFreshFixtureOutput(explicit,run) {
         fs.mkdirSync(output);
         return runFixture(output,null,run,null,limits,writer);
     };
-    return process.env.YMCC_SIM_MANAGED_RUN ? start() : withStandaloneWriter(start);
+    if (process.env.YMCC_SIM_MANAGED_RUN) return start();
+    return boundedOutput ? withStandaloneOutputWriter(start) : withStandaloneWriter(start);
 }
 
 export function withPerformanceOutput(output,run) {

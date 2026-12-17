@@ -25,7 +25,7 @@ struct TypedTail {
     DWORD copiedBytes=0,limitBytes=0,error=0;
 };
 template<bool Typed>
-static auto readTailCore(const std::wstring& path,DWORD cap=2*1024*1024) {
+static auto readTailCore(const std::wstring& path,DWORD cap=2*1024*1024,std::string* spare=nullptr) {
     std::conditional_t<Typed,TypedTail,Tail> t;
     if constexpr(Typed)t.limitBytes=cap;
     else t.meta={{"available",false},{"truncated",false},{"limitBytes",cap}};
@@ -44,7 +44,25 @@ static auto readTailCore(const std::wstring& path,DWORD cap=2*1024*1024) {
     if(!GetFileSizeEx(h,&size)||size.QuadPart<0){CloseHandle(h);if constexpr(Typed)t.status=TailStatus::SizeUnavailable;else t.meta["reason"]="size-unavailable";return t;}
     const auto take=static_cast<DWORD>(std::min<LONGLONG>(size.QuadPart,cap));
     LARGE_INTEGER offset{};offset.QuadPart=size.QuadPart-take;
-    DWORD got=0;t.bytes.resize(take);
+    // Reuse allocation only. Always overwrite the entire requested range
+    // and publish only the bytes reported by this ReadFile, including short reads.
+    if constexpr(Typed){
+        if(spare){
+            if(spare->capacity()>=take)t.bytes.swap(*spare);
+            else {
+                const bool growing=!spare->empty();
+                std::string{}.swap(*spare);
+                // A growing console log can exhaust the spare on every probe.
+                // Reserve only after observed growth and stay within the read cap.
+                if(growing && take<cap){
+                    try{t.bytes.reserve(take+std::min<DWORD>(cap-take,64*1024));}
+                    catch(const std::bad_alloc&){/* Retry with the exact size below. */}
+                }
+            }
+        }
+    }
+    DWORD got=0;
+    try{t.bytes.resize(take);}catch(...){CloseHandle(h);throw;}
     const bool ok=SetFilePointerEx(h,offset,nullptr,FILE_BEGIN)&&ReadFile(h,t.bytes.data(),take,&got,nullptr);
     const DWORD error=ok?0:GetLastError();CloseHandle(h);
     if(!ok){t.bytes.clear();

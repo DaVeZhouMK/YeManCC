@@ -528,7 +528,70 @@ static bool checkRestartWindow(const std::wstring& root) {
         window.dump().find("buttons")==std::string::npos;
 }
 
+#include "buffered_domain_log.h"
+#include "tick_log_encoding.h"
+#include "legion_motion_source.h"
+namespace ymcc::inputHost::diagnostics {struct Scope {static bool active(){return false;}};}
+static bool domainLogEnabled(const char*){return true;}
+static void inputHostDeferDomainDiagnostic(const char*,const char*,const json&){}
+static const std::string* inputHostCriticalDiagnosticReplayDomainPayload(){return nullptr;}
+static const std::string* inputHostCriticalDiagnosticReplayTime(){return nullptr;}
+static std::string nativeLifecycleTimestamp(){return "fixture";}
+static std::wstring yemancc_data_dir(){return fspath::current_path().wstring();}
+static std::mutex g_domainLogMx;
+static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];
+#include "neptune-domain.h"
+
+static int neptuneFixture(unsigned count,bool mixed,bool pending=false){
+    g_inputCapturePath=(fspath::current_path()/L"input-capture.jsonl").wstring();
+    if(fspath::exists(g_inputCapturePath)||fspath::exists(L"gyro-motion-samples.log"))return 21;
+    const auto now=GetTickCount64();
+    const bool deckMotionRoute=true;
+    const double gx=1,gy=2,gz=3,ax=4,ay=5,az=6;
+    struct {std::string gyroFamily="winrt";} sensorMeta;
+    if(mixed)inputCaptureQueueSample({{"kind","sample"},{"t",now}});
+    for(unsigned i=0;i<count;++i){
+        std::optional<ymcc::legion_motion::Sample> controllerMotion;
+        controllerMotion.emplace();
+        controllerMotion->capturedAt=now;
+        controllerMotion->context={1,2};
+        controllerMotion->neptuneRevision=22;
+        controllerMotion->sequence=i;
+        if(pending && i+1==count)inputCaptureDrainQueuedSamples();
+#include "neptune-capture.inc"
+        if(i==0||i+1==count){
+            const auto statusTick=GetTickCount64();
+            appendDomainLog("gyro","gyro-status-second",{
+#include "neptune-status.inc"
+                {"sampleTickMs",statusTick},{"gyroSeq",0}});
+        }
+    }
+    if(!pending)inputCaptureDrainQueuedSamples();
+    std::ofstream("queue.json")<<inputCaptureQueueEvidenceForExport().dump();
+    if(!domainLogExportSourceBoundary("gyro-sampling",[]{
+        fspath::copy_file("gyro-motion-samples.log","status-boundary.log");
+    }))return 24;
+    if(!inputCaptureExportSourceBoundary([]{
+        fspath::copy_file("input-capture.jsonl","capture-boundary.log");
+    }))return 25;
+    if(pending)inputCaptureDrainQueuedSamples();
+    g_inputCaptureLog.close();
+    g_domainLogStreams[3].close();
+    if(g_inputCaptureLog.fail()||fspath::exists(L"gyro-motion.log"))return 22;
+    std::cout<<json{{"writerPid",GetCurrentProcessId()},
+        {"writerProcessCreation100ns",ymcc::sleepfactlog::writerCreation100nsJson()}}.dump()<<'\n';
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if(argc==3 && std::wstring_view(argv[1])==L"--neptune"){
+        const std::wstring_view scenario(argv[2]);
+        if(scenario==L"normal")return neptuneFixture(5,false);
+        if(scenario==L"overflow")return neptuneFixture(257,false);
+        if(scenario==L"mixed")return neptuneFixture(256,true);
+        if(scenario==L"pending")return neptuneFixture(5,false,true);
+        return 23;
+    }
     if (argc!=2) return 1;
     if(std::wstring_view(argv[1])==L"--restart-window-stdin"){
         if(_setmode(_fileno(stdin),_O_BINARY)==-1)return 17;

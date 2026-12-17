@@ -57,7 +57,32 @@ static bool nativeForegroundRootCandidate(const std::string& root) {return ymcc:
 static bool nativeForegroundGameInputAdmitted(bool sameRoot,bool virtualIdentity,unsigned vendor,unsigned product,unsigned page,unsigned usage) {
     return ymcc::nativeForeground::gameInputAdmitted(nativeForegroundProfile(),sameRoot,virtualIdentity,vendor,product,page,usage);
 }
+// RC71L shares its Xbox 360 identity with ordinary external pads. Keep the
+// extra grammar local to foreground isolation, outside virtual source policy.
+static bool nativeAllyClassicBoard(){
+    return g_machineIdentity.family==YmccFamily::AsusRogAllyClassic &&
+        g_machineIdentity.deviceClass=="HandheldCompanion.Devices.ROGAlly" &&
+        nativeForegroundProfile()==ymcc::nativeForeground::Profile::Rog &&
+        ymcc::nativeForeground::hasModel(g_machineIdentity.product,{"RC71L"});
+}
+static bool nativeAllyClassicRoot(const std::string& root){
+    return nativeAllyClassicBoard() && ymcc::nativeForeground::rootCandidate(ymcc::nativeForeground::Profile::Gpd,root);
+}
+static bool nativeRogCycleRoot(ymcc::nativeForeground::Profile profile,const std::string& root){
+    return ymcc::nativeForeground::nativeRootPortCycleAllowed(profile,root) ||
+        (profile==ymcc::nativeForeground::Profile::Rog && nativeAllyClassicRoot(root));
+}
+static bool nativeIsolationUniqueRoot(ymcc::nativeForeground::Profile profile,const std::vector<std::string>& roots){
+    return ymcc::nativeForeground::uniqueSourceRoot(profile,roots) ||
+        (profile==ymcc::nativeForeground::Profile::Rog && roots.size()==1 && nativeAllyClassicRoot(roots.front()));
+}
+static bool nativeIsolationGameInput(bool same,bool virt,unsigned vid,unsigned pid,unsigned page,unsigned usage){
+    return nativeForegroundGameInputAdmitted(same,virt,vid,pid,page,usage) ||
+        (vid==0x045e && pid==0x028e && nativeAllyClassicBoard() && same && !virt && page==1 && (usage==4 || usage==5));
+}
 static bool nativeForegroundCurrentXusbTargetAdmitted(const std::string& root,const ymcc::msi::NativeForegroundXusbInterface& item) {
+    if(nativeAllyClassicRoot(root))return _stricmp(root.c_str(),item.instanceId.c_str())==0 &&
+        ymcc::nativeForeground::xusbTargetAdmitted(ymcc::nativeForeground::Profile::Gpd,root,item);
     return ymcc::nativeForeground::xusbTargetAdmitted(nativeForegroundProfile(),root,item);
 }
 static std::wstring nativeRefreshWriterRecordPath() {
@@ -92,7 +117,9 @@ struct NativeDesktopMouseRequest {
     static constexpr unsigned kSummonReturnHandoff=16; // one cold successor, never an input proof
     static constexpr unsigned kRefreshVetoReturned=32;
     static constexpr unsigned kStartupProofTimeoutReturned=64;
-    static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned;
+    static constexpr unsigned kExternalGapReturned=128;
+    static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned|kExternalGapReturned;
+    mutable std::atomic<bool> externalStartupGap{false};
     static constexpr uint64_t kStartupTimeoutMs=12000;
     std::wstring route,reader;
     std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan> externalLoan;
@@ -342,6 +369,7 @@ struct MsiNativeForegroundTestIo {
     std::function<bool()> postHideAdmitSelectedSource; // only the existing standard-admission leaf, never real device IO offline
     std::function<bool()> ui;
     std::function<bool()> xboxFse;
+    std::function<int(const std::string&)> classicConnector;
     std::function<bool()> fullscreenGame;
     std::function<void()> queue;
     std::function<void(const std::string&)> virtualQueue;
@@ -500,14 +528,18 @@ static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& snapshot,bool
         line=trim_ascii(line);
         if(line.empty())continue;
         if(line.find('\0')!=std::string::npos)return false;
-        const auto pathCommand=[&](const char* command){
-            const auto prefix=std::string(command)+" \"";
-            return line.rfind(prefix,0)==0 && line.size()>prefix.size()+1 && line.back()=='"' &&
-                line.find('"',prefix.size())==line.size()-1;
+        // Build both representations from the same validated line. Keep them
+        // local until the entire reply, including cloak and inverse, is valid.
+        const auto appendPath=[&](std::string_view prefix,std::string& raw,std::vector<std::wstring>& paths){
+            if(!line.starts_with(prefix) || line.size()<=prefix.size()+1 || line.back()!='"' ||
+               line.find('"',prefix.size())!=line.size()-1)return false;
+            raw.append(line).push_back('\n');
+            paths.emplace_back(U2W(line.substr(prefix.size(),line.size()-prefix.size()-1)));
+            return true;
         };
-        if(section==0 && pathCommand("--dev-hide"))captured.hiddenRaw+=line+"\n";
-        else if(section<=1 && pathCommand("--app-reg")){
-            section=1;captured.applicationsRaw+=line+"\n";
+        if(section==0 && appendPath("--dev-hide \"",captured.hiddenRaw,captured.hidden))continue;
+        if(section<=1 && appendPath("--app-reg \"",captured.applicationsRaw,captured.applications)){
+            section=1;
         }else if(section<=1 && (line=="--cloak-on" || line=="--cloak-off")){
             section=2;cloakObserved=true;captured.cloakRaw=line;captured.cloaking=line=="--cloak-on";
         }else if(section==2 && (line=="--inv-on" || line=="--inv-off")){
@@ -515,8 +547,6 @@ static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& snapshot,bool
         }else return false;
     }
     if(!cloakObserved || !inverseObserved)return false;
-    captured.hidden=hidHideParseCommandPaths(captured.hiddenRaw,"--dev-hide");
-    captured.applications=hidHideParseCommandPaths(captured.applicationsRaw,"--app-reg");
     captured.valid=true;
     snapshot=std::move(captured);
     return true;
@@ -1031,10 +1061,11 @@ static void msiNativeForegroundObserveSourceOnEdge(const HidHidePhysicalIdentity
     if((!g_msiNativeForegroundSourceRetryNeeded.load(std::memory_order_acquire) &&
         !watchEdge) || !sourceGeneration ||
         !nativeForegroundFamilyAllowed())return;
-    if(!source.resolved || !nativeForegroundGameInputAdmitted(true,
+    if(!source.resolved || !nativeIsolationGameInput(true,
         hidHideIsVirtualIdentity(source.deviceInstanceId,source.baseContainerDeviceInstanceId),
         source.vendorId,source.productId,source.usagePage,source.usage) ||
-        !nativeForegroundRootCandidate(source.baseContainerDeviceInstanceId))return;
+        (!nativeForegroundRootCandidate(source.baseContainerDeviceInstanceId) &&
+         !nativeAllyClassicRoot(source.baseContainerDeviceInstanceId)))return;
     if(inputHostConfiguredPersona()!="disabled" || g_msiNativeForegroundPowerHold || !g_inputReady ||
         g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready || inputHostExitFenceRaised())return;
     // Never block the input reader behind a slow CLI/port operation. Recheck
@@ -1104,7 +1135,7 @@ static void msiNativeForegroundSourceArrival(HANDLE rawDevice) {
 #endif
     RID_DEVICE_INFO information{};information.cbSize=sizeof(information);UINT bytes=sizeof(information);
     if(GetRawInputDeviceInfoW(rawDevice,RIDI_DEVICEINFO,&information,&bytes)==static_cast<UINT>(-1) ||
-        information.dwType!=RIM_TYPEHID || !nativeForegroundGameInputAdmitted(true,false,
+        information.dwType!=RIM_TYPEHID || !nativeIsolationGameInput(true,false,
             information.hid.dwVendorId,information.hid.dwProductId,information.hid.usUsagePage,information.hid.usUsage))return;
     if(hidHideResolveRawInputIdentity(rawDevice,source,&generation))msiNativeForegroundObserveSourceOnEdge(source,generation,arrivalEdge);
 }
@@ -1372,7 +1403,7 @@ static MsiNativeForegroundXusbInventory msiNativeForegroundXusbInventory(
     return {false,"test-xusb-inventory-not-injected",{}}; // NEVER real I/O in regression
 #endif
     MsiNativeForegroundXusbInventory result;
-    if(!nativeForegroundRootCandidate(source.baseContainerDeviceInstanceId)){
+    if(!nativeForegroundRootCandidate(source.baseContainerDeviceInstanceId) && !nativeAllyClassicRoot(source.baseContainerDeviceInstanceId)){
         result.reason="xusb-source-root-unverified";return result;
     }
     static const GUID xusbGuid={0xEC87F1E3,0xC13B,0x4100,{0xB5,0xF7,0x8B,0x84,0xD5,0x42,0x60,0xCB}};
@@ -1434,9 +1465,19 @@ static bool msiNativeForegroundXusbInventoryMaySettle(const MsiNativeForegroundX
         inventory.reason=="xusb-instance-unverified" || inventory.reason=="xusb-parent-chain-unverified";
 }
 
+static int externalPriorityUsbPortKindWithEvidence(const std::string&,json*,DWORD);
+static bool nativeAllyClassicInternal(const std::string& root,const std::vector<std::wstring>& locations){
+    if(locations.size()!=1 || _wcsicmp(locations.front().c_str(),
+        L"PCIROOT(0)#PCI(0801)#PCI(0003)#USBROOT(0)#USB(2)")!=0)return false;
+#ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
+    return g_msiNativeForegroundTestIo.classicConnector && g_msiNativeForegroundTestIo.classicConnector(root)==0;
+#else
+    return externalPriorityUsbPortKindWithEvidence(root,nullptr,0)==0;
+#endif
+}
 static bool nativeForegroundRogCurrentXusbTargets(const std::string& root,std::vector<std::string>& targets,bool* retryable=nullptr) {
     if(retryable)*retryable=false;
-    if(!ymcc::nativeForeground::nativeRootPortCycleAllowed(nativeForegroundProfile(),root))return false;
+    if(!nativeRogCycleRoot(nativeForegroundProfile(),root))return false;
     HidHidePhysicalIdentity anchor;anchor.baseContainerDeviceInstanceId=root;
     const auto inventory=msiNativeForegroundXusbInventory(anchor);
     if(retryable)*retryable=msiNativeForegroundXusbInventoryMaySettle(inventory);
@@ -1620,10 +1661,14 @@ static int msiNativeForegroundCycleLocked(bool restoring,const HidHidePhysicalId
             MsiNativeForegroundHelperReceipt::NoAttempt);return 2;
     }
     if(!gameSource && s.profile!=ymcc::nativeForeground::Profile::Msi &&
-        !(s.nativeRootPortCycle && ymcc::nativeForeground::nativeRootPortCycleAllowed(s.profile,s.root))){
+        !(s.nativeRootPortCycle && nativeRogCycleRoot(s.profile,s.root))){
         s.helperFailure="root-port-cycle-not-admitted";return 2;
     }
     if(s.locations.empty()){s.helperFailure="helper-location-missing";return 2;}
+    if(s.nativeRootPortCycle && nativeAllyClassicRoot(s.root) &&
+       !nativeAllyClassicInternal(s.root,msiForegroundIsolationLocations(s.root))){
+        s.helperFailure="rc71l-internal-port-changed";return 2;
+    }
     const bool lateDesktopLeaf=ordinary && !restoring && gameSource && s.desktopLateLeafSpent &&
         s.nextRefreshTarget+1==s.refreshTargets.size();
     if(s.nativeRootPortCycle && !restoring && !msiNativeForegroundLeaseCurrent()){
@@ -1941,7 +1986,7 @@ static int nativeForegroundRefreshLocked(bool restoring,bool exitOwner=false,con
     if(lease.nativeRootPortCycle){
         lease.refreshPlanAttemptEdge=g_msiNativeForegroundEdge.load(std::memory_order_acquire);
         lease.refreshPlanForRestore=restoring;
-        if(!ymcc::nativeForeground::nativeRootPortCycleAllowed(lease.profile,lease.root))return 2;
+        if(!nativeRogCycleRoot(lease.profile,lease.root))return 2;
         return msiNativeForegroundCycleLocked(restoring);
     }
     if(lease.profile==ymcc::nativeForeground::Profile::Msi)return msiNativeForegroundCycleLocked(restoring);
@@ -2106,6 +2151,11 @@ static unsigned nativeDesktopMouseCompletedReturnFlags(const MsiNativeForeground
        !lease.refreshSeriesActive && lease.deferredVirtualWork.empty()){
         if(lease.desktopStartupRefreshVeto)return Request::kLeaseReturned|Request::kRefreshVetoReturned;
         if(lease.desktopStartupProofTimedOut)return Request::kLeaseReturned|Request::kStartupProofTimeoutReturned;
+        const auto& mouse=lease.desktopMouse;
+        if(mouse && mouse->externalLoan && !mouse->refreshVetoRetrySpent &&
+           mouse->externalStartupGap.load(std::memory_order_acquire) &&
+           !mouse->externalLoan->revoked.load(std::memory_order_acquire))
+            return Request::kLeaseReturned|Request::kExternalGapReturned;
     }
     return Request::kLeaseReturned;
 }
@@ -3379,11 +3429,11 @@ static void msiNativeForegroundRefreshGameSourceLocked() {
         const bool physical=candidate.resolved && !hidHideIsVirtualIdentity(candidate.deviceInstanceId,candidate.baseContainerDeviceInstanceId);
         if(lease.profile==ymcc::nativeForeground::Profile::Msi && physical && candidate.vendorId==0x0db0 && candidate.productId==0x1902 &&
             candidate.usagePage==1 && (candidate.usage==4 || candidate.usage==5))mixed=true;
-        if(physical && nativeForegroundGameInputAdmitted(true,false,candidate.vendorId,candidate.productId,candidate.usagePage,candidate.usage)){
+        if(physical && nativeIsolationGameInput(true,false,candidate.vendorId,candidate.productId,candidate.usagePage,candidate.usage)){
             nativeRoots.push_back(candidate.baseContainerDeviceInstanceId);source=candidate;
         }
     }
-    if(mixed || !ymcc::nativeForeground::uniqueSourceRoot(lease.profile,nativeRoots) || ascii_lower(source.baseContainerDeviceInstanceId)!=ascii_lower(lease.root)){
+    if(mixed || !nativeIsolationUniqueRoot(lease.profile,nativeRoots) || ascii_lower(source.baseContainerDeviceInstanceId)!=ascii_lower(lease.root)){
         msiNativeForegroundReceipt("game-source-deferred","current-source-not-unique");return;
     }
     bool complete=false;std::vector<HidHideInterfaceRecord> inventory;
@@ -3396,7 +3446,7 @@ static void msiNativeForegroundRefreshGameSourceLocked() {
     inventory=hidHideBuildSourceInterfaceInventory(lease.root,source.deviceInstanceId,&complete);
     bool admitted=false;
     for(const auto& candidate:inventory)if(ascii_lower(candidate.instanceId)==ascii_lower(observed.first.deviceInstanceId) &&
-        nativeForegroundGameInputAdmitted(ascii_lower(candidate.baseContainerDeviceInstanceId)==ascii_lower(lease.root),
+        nativeIsolationGameInput(ascii_lower(candidate.baseContainerDeviceInstanceId)==ascii_lower(lease.root),
             hidHideIsVirtualIdentity(candidate.instanceId,candidate.baseContainerDeviceInstanceId),
             candidate.vendorId,candidate.productId,candidate.usagePage,candidate.usage))admitted=true;
     const bool canSettle=!lease.gameSourceRecheckSpent && !lease.desktopMouse &&
@@ -3430,13 +3480,17 @@ static void msiNativeForegroundRefreshGameSourceLocked() {
             if(msiNativeForegroundXusbInventoryMaySettle(xusb))scheduleRecheck("current-same-root-xusb-inventory-unsettled");
             msiNativeForegroundReceipt("game-source-deferred","win5-fse-replacement-root-unverified");return;
         }
-        const auto permit=g_controllerIsolationHidPermit.load(std::memory_order_acquire);
-        if(!permit || permit->edge!=lease.edge || permit->power!=lease.power || permit->suspendSerial!=lease.suspendSerial ||
-           permit->root!=U2W(lease.root))return;
-        if(!lease.win5FseReplacementSpent){
-            auto next=std::make_shared<ymcc::isolationhid::Permit>(*permit);
-            next->preferredPath=U2W(observed.first.sourcePath);
-            replacementPermit=std::move(next);
+        // Ordinary fullscreen games use XInput and never receive an FSE reader permit.
+        // The same-root visibility transaction still owns their replacement HID.
+        if(lease.win5FseRootRefresh){
+            const auto permit=g_controllerIsolationHidPermit.load(std::memory_order_acquire);
+            if(!permit || permit->edge!=lease.edge || permit->power!=lease.power || permit->suspendSerial!=lease.suspendSerial ||
+               permit->root!=U2W(lease.root))return;
+            if(!lease.win5FseReplacementSpent){
+                auto next=std::make_shared<ymcc::isolationhid::Permit>(*permit);
+                next->preferredPath=U2W(observed.first.sourcePath);
+                replacementPermit=std::move(next);
+            }
         }
     }
     if(lease.nativeRootPortCycle){
@@ -3518,16 +3572,19 @@ static void msiNativeForegroundRefreshGameSourceLocked() {
     // The replacement cycle can itself change the HID instance. Keep the
     // verified path in this lease without restarting the port or reader again.
     if(lease.win5ExactRootRefresh() && lease.win5FseReplacementSpent){
-        msiNativeForegroundReceipt("game-source-covered","win5-fse-config-only-after-replacement");
+        msiNativeForegroundReceipt("game-source-covered",lease.win5GameRootRefresh?
+            "win5-game-config-only-after-replacement":"win5-fse-config-only-after-replacement");
         return;
     }
     int refresh;
-    if(replacementPermit){
+    if(lease.win5ExactRootRefresh()){
         lease.win5FseReplacementSpent=true;
-        controllerIsolationHidWithdrawPermit();
-        lease.win5FseReaderAfterRefresh=std::move(replacementPermit);
+        if(replacementPermit){
+            controllerIsolationHidWithdrawPermit();
+            lease.win5FseReaderAfterRefresh=std::move(replacementPermit);
+        }
         refresh=nativeForegroundRefreshLocked(false,false,nullptr,&target);
-        if(refresh==0)publishWin5FseReaderAfterRefreshLocked(lease);
+        if(refresh==0 && lease.win5FseRootRefresh)publishWin5FseReaderAfterRefreshLocked(lease);
     }else refresh=lease.nativeRootPortCycle?nativeForegroundRefreshLocked(false):msiNativeForegroundCycleLocked(false,&observed.first);
     if(refresh==2 || refresh==MsiNativeForegroundLease::kPowerDeferred){(void)msiNativeForegroundRestoreLocked("game-source-refresh-failed");return;}
     msiNativeForegroundReceipt(refresh==0?"game-source-refresh-accepted":"game-source-refresh-wait","current-same-root-game-interface");
@@ -3840,6 +3897,7 @@ static void msiNativeForegroundLogAdmission(const ymcc::msi::NativeForegroundFac
         {"nativeVisibilityReturnPending",o.nativeVisibilityReturnPending}});}catch(...){}
 }
 
+static bool inputHostExternalMouseHistoryCleanLocked(const NativeDesktopMouseRequest& request);
 static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* ready=nullptr) {
     if(!msiNativeForegroundReadyWorkAdmitted(ready))return;
     if(msiColdReturnMaintainOwner("cold-native-work"))return;
@@ -3873,7 +3931,10 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     // it includes the very historical duty this cold observer must settle.
     if(!s.active && facts.nativeChoice && !facts.virtualEnabled && facts.uiOwned &&
         facts.powerReady && !facts.exitFence){
-        if(!inputHostNativeVisibilityColdReturnOrQueueLocked("native-ui-before-hide")){
+        const bool priorityMouse=desktop && desktop->externalLoan &&
+            g_externalPriorityVirtualSuspended.load(std::memory_order_acquire);
+        if(!(priorityMouse ? inputHostExternalMouseHistoryCleanLocked(*desktop) :
+                inputHostNativeVisibilityColdReturnOrQueueLocked("native-ui-before-hide"))){
             msiNativeForegroundLogAdmission(facts,admission,suspendSerial,Gate::coldVisibilityReturn);return;
         }
         desktop.reset();
@@ -4014,7 +4075,7 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
             (source.usage==4 || source.usage==5))otherPhysicalMsiGameSource=true;
         if(s.desktopMouse && (source.baseContainerDevicePath.empty() ||
             _wcsicmp(U2W(source.baseContainerDevicePath).c_str(),s.desktopMouse->route.c_str())!=0))continue;
-        if(source.resolved && nativeForegroundGameInputAdmitted(true,!physical,
+        if(source.resolved && nativeIsolationGameInput(true,!physical,
             source.vendorId,source.productId,source.usagePage,source.usage))candidates.push_back(source);
     }
     // A unique 1901 alone is insufficient if a CURRENT 1902 gaming source is
@@ -4022,7 +4083,7 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     // Do not assume which one is this machine's integrated controller.
     std::vector<std::string> candidateRoots;
     for(const auto& candidate:candidates)candidateRoots.push_back(candidate.baseContainerDeviceInstanceId);
-    facts.currentUniqueSource=ymcc::nativeForeground::uniqueSourceRoot(s.profile,candidateRoots) && !otherPhysicalMsiGameSource;
+    facts.currentUniqueSource=nativeIsolationUniqueRoot(s.profile,candidateRoots) && !otherPhysicalMsiGameSource;
     if(!facts.currentUniqueSource){
         g_msiNativeForegroundSourceRetryNeeded=true;
         // After returning the USB root, Raw Input can miss the re-enumeration edge.
@@ -4048,11 +4109,17 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         msiNativeForegroundReceipt("deferred","replacement-source-root-changed");return;
     }
     s.root=source.baseContainerDeviceInstanceId;
-    if(!nativeForegroundRootCandidate(s.root)){
+    const bool classic=nativeAllyClassicRoot(s.root);
+    if(!nativeForegroundRootCandidate(s.root) && !classic){
         g_msiNativeForegroundSourceRetryNeeded=true;msiNativeForegroundReceipt("deferred","native-source-usb-root-unverified");return;
     }
-    s.nativeRootPortCycle=ymcc::nativeForeground::nativeRootPortCycleAllowed(s.profile,s.root);
+    s.nativeRootPortCycle=nativeRogCycleRoot(s.profile,s.root);
     auto locations=msiForegroundIsolationLocations(s.root);
+    if(classic && (s.desktopMouse || !sourceDiscoveryComplete.value_or(false) ||
+        source.vendorId!=0x045e || source.productId!=0x028e ||
+        !nativeAllyClassicInternal(s.root,locations))){
+        msiNativeForegroundReceipt("deferred","rc71l-internal-source-unverified");return;
+    }
     if(sourceRescan && sourceRescanSameRoot && !ymcc::msi::samePhysicalLocation(s.locations,locations)){
         msiNativeForegroundReceipt("deferred","replacement-source-location-changed");return;
     }
@@ -4060,6 +4127,7 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     if(s.desktopMouse && s.desktopMouse->externalLoan){
         const auto& loan=*s.desktopMouse->externalLoan;
         if(!externalPriorityDesktopMouseLoanCurrent(*s.desktopMouse) ||
+            (loan.externalOnly && (!sourceDiscoveryComplete.value_or(false) || discovered.size()!=1)) ||
             hidHideUpper(s.root)!=loan.root || s.locations.empty() ||
             hidHideUpper(W2U(s.locations.front()))!=loan.location){
             msiNativeForegroundReceipt("deferred","external-priority-loan-identity-changed");return;
@@ -4104,7 +4172,7 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     }
     auto targets=s.profile==ymcc::nativeForeground::Profile::Msi?hidHidePhysicalTargets(source):std::vector<std::string>{source.deviceInstanceId};
     bool mainCurrent=false,otherGameCurrent=false;
-    for(const auto& item:inventory)if(nativeForegroundGameInputAdmitted(
+    for(const auto& item:inventory)if(nativeIsolationGameInput(
         ascii_lower(item.baseContainerDeviceInstanceId)==ascii_lower(s.root),
         hidHideIsVirtualIdentity(item.instanceId,item.baseContainerDeviceInstanceId),item.vendorId,item.productId,item.usagePage,item.usage)){
         if(ascii_lower(item.instanceId)==ascii_lower(source.deviceInstanceId))mainCurrent=true;
@@ -4137,6 +4205,9 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     for(const auto& item:xusb.interfaces)if(nativeForegroundCurrentXusbTargetAdmitted(s.root,item)){
         hidHideAppendTarget(targets,item.instanceId);
         hidHideAppendTarget(s.xusbTargets,item.instanceId);
+    }
+    if(classic && (s.xusbTargets.size()!=1 || xusb.interfaces.size()!=1)){
+        msiNativeForegroundReceipt("deferred","rc71l-exact-xusb-unverified");return;
     }
     // The ROG root-port route never disables a HID leaf. Keep the leaf
     // quarantine for every route that actually requests HID-node refresh.
@@ -4191,7 +4262,8 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     }
     const auto readerPath=W2U(hidHideCurrentModulePath());
     if(s.desktopMouse && s.desktopMouse->externalLoan &&
-        (!s.before.cloaking || !hidHideContainsPath(s.before.applications,readerPath) ||
+        ((!s.desktopMouse->externalLoan->externalOnly &&
+          (!s.before.cloaking || !hidHideContainsPath(s.before.applications,readerPath))) ||
          std::any_of(targets.begin(),targets.end(),[&](const auto& target){
              return hidHideContainsPath(s.before.hidden,target);
          }))){

@@ -47,7 +47,7 @@ export function steamDeckMouseMessage(reason?: string): string {
     case 'steam-not-running': return '请先启动并登录 Steam，再选择 SteamDeck鼠标。';
     case 'live-controller-identity-changed': return '当前手柄连接暂未确认，本次切换未完成。';
     case 'live-device-selection-unconfirmed': return '尚未确认只应用于此手柄，未继续调整灵敏度。';
-    case 'steamdeck-not-enabled': return '请先开启 SteamDeck 虚拟手柄。';
+    case 'steamdeck-not-enabled': return '请使用 SD 真机原生模式或开启 SteamDeck 虚拟手柄。';
     case 'live-read-unavailable':
     case 'steam-account-changed':
     case 'steam-session-starting':

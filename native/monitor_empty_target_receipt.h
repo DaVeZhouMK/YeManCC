@@ -34,9 +34,15 @@ class Receipt {
     ULONGLONG at_{};
     std::string body_;
 public:
-    bool canDefer(const std::wstring& path, bool eligible, Key key, ULONGLONG now) const noexcept {
-        return eligible && !body_.empty() && key == key_ && now >= at_ && now - at_ < maximumAge &&
-            matchesFile(path, body_);
+    bool canDefer(const std::wstring& path, bool eligible, Key key, ULONGLONG now,
+                  ULONGLONG qualifiedAt) const noexcept {
+        if (!eligible || body_.empty() || key != key_ || now < at_) return false;
+        // A newly exhausted background scan can confirm the same invalid
+        // target at the next 30 s inventory pass. Never renew the write time
+        // on a hit. Bound stale disk generation/ts even with frequent scans.
+        const bool freshlyConfirmed = qualifiedAt > at_ && qualifiedAt <= now &&
+            now - qualifiedAt <= 1000 && now - at_ < 60000;
+        return (now - at_ < maximumAge || freshlyConfirmed) && matchesFile(path, body_);
     }
     void record(bool eligible, bool written, Key key, ULONGLONG now, std::string body) noexcept {
         body_.clear();
