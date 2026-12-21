@@ -19,6 +19,7 @@ export async function emitMemoryIpc(event:string,data:any={}){if(event==='gamepa
 export let generation = 1;
 export let settings: any;
 export let state: any;
+export function getLastGamepadState(){return state?.bootPadSnapshot??null;}
 export function record(op:string,value?:any) { calls.push({op,value:copy(value ?? null)}); if(faults[op]) { faults[op]--; throw new Error('injected:'+op); } }
 export function reset() {
  lastGamepadState=undefined; calls.length=0;ipcEvents.length=0;for(const key of Object.keys(hooks))delete hooks[key]; for(const key of Object.keys(faults)) delete faults[key]; generation++;
@@ -91,6 +92,7 @@ export async function compareAndSwapInputSettings(expected:number,patch:any,isCu
  return {ok:true,value:copy(settings.input),...(options.globalShortcuts?{globalShortcutRules:globalShortcutContainer(settings)}:{})};
 }
 export async function loadPerformanceSchedule(){return typeof state.performanceLoad==='function'?state.performanceLoad():copy(settings.performanceSchedule);}
+export function cachedPerformanceTemplate(){return hooks.cachedTemplate?.()??'portable';}
 export async function detectPerformanceTemplate(){return await hooks.performanceTemplate?.()??'portable';}
 export const snapshotPerformanceSchedule=(value:any)=>typeof state.performanceSnapshot==='function'?state.performanceSnapshot(value):copy(value);
 export const continuousControlsFromSchedule=(config:any)=>typeof state.performanceControls==='function'?state.performanceControls(config):copy(config.controls);
@@ -184,7 +186,7 @@ export async function screenTouchpadsSaveProfiles(profiles:any,expectedProfiles:
  state.touch=staged;return nativeResult??{ok:true,settingsSaved:true,reason:'saved',profiles:copy(staged)};
 }
 export async function setTrayResident(enabled:boolean){record('tray.set',enabled);}
-export const shell={async execute(path:string,args:any,bootContext?:any,permit?:{current:()=>boolean}){if(bootContext&&!permit?.current())return false;record('app.launch',{path,args});await hooks.shellExecute?.(path,copy(bootContext));if(bootMouseExpired(bootContext)||(bootContext&&!permit?.current()))return false;(state.softwareEffects??=[]).push({op:'launch',path});return true;},async open(path:string){record('app.open',path);},async run(path:string,args:any[],timeout:any){record('app.run',{path,args,timeout});return {exitCode:state.shellExit??0,stdout:'',stderr:''};}};
+export const shell={async execute(path:string,args:any,bootContext?:any,permit?:{current:()=>boolean},startup?:{id:string;token:string}|{quickAppGrant:{id?:unknown}}){if(bootContext&&!permit?.current())return false;record('app.launch',{path,args,...(startup?'quickAppGrant' in startup?startup:{commonStartup:startup}:{})});await hooks.shellExecute?.(path,copy(bootContext));if(bootMouseExpired(bootContext)||(bootContext&&!permit?.current()))return false;(state.softwareEffects??=[]).push({op:'launch',path});return true;},async open(path:string){record('app.open',path);},async run(path:string,args:any[],timeout:any){record('app.run',{path,args,timeout});return {exitCode:state.shellExit??0,stdout:'',stderr:''};}};
 export const display={async getModes(){await hooks.displayRead?.();return {...copy(state.displayModes??{current:'',modes:[]}),powerCurrent:()=>true};},async setMode(mode:any,options:{origin?:string}={}){record('display.set',mode);(state.preferenceOrigins??=[]).push({part:'display',origin:options.origin});if(state.displayModes)state.displayModes.current=mode.id;return hooks.displayResult?hooks.displayResult():{...copy(mode),ok:true};}};
 export const gamepadFeedback={}; export const wakePassword={async set(enabled:boolean,options:{origin?:string}={}){record('wakePassword.set',enabled);(state.preferenceOrigins??=[]).push({part:'wake-password',origin:options.origin});const preferenceSaved=!faults['wakePassword.save'];if(!preferenceSaved)faults['wakePassword.save']--;return {ok:true,known:true,enabled,preferenceSaved};}};
 export const getPolicyGame=()=>state.policyGame??null;
@@ -200,10 +202,11 @@ export async function setLosslessScalingEnabled(...args:any[]){record('lossless.
 export async function getAutomaticSleepRecovery(){return copy(state.recovery);}
 export async function setAutomaticSleepRecovery(enabled:boolean,options:{origin?:string}={}){record('recovery.set',enabled);(state.preferenceOrigins??=[]).push({part:'recovery',origin:options.origin});state.recovery.enabled=enabled;return {ok:true,enabled};}
 export async function readGamingHomeConfiguration(){await hooks.gamingHomeRead?.();return {deviceForm:state.deviceForm,startupValue:state.xbox?1:0,startupEnabled:state.xbox,homeApp:state.homeApp};}
+const hasOtherEarlyCommand=()=>!!state.earlyCommand&&state.earlyCommand!=='"C:\\SOFT\\YeMan\\PowerControl\\YeManSteam.bat"';
 export async function readBootSteamStartup(){
  await hooks.steamStartupRead?.();
  if(faults['preparation.steam.read']){faults['preparation.steam.read']--;throw Error('injected:preparation.steam.read');}
- const conflict=!!state.earlyCommand&&state.earlyCommand!=='"C:\\SOFT\\YeMan\\PowerControl\\YeManSteam.bat"';
+ const conflict=hasOtherEarlyCommand();
  const service=state.earlyService??{known:true,installed:true,automatic:true,running:true};
  return {known:true,enabled:state.steam,conflict,command:state.steam?'recognized':conflict?'conflict':'empty-or-absent',
   file:state.earlyFile??{known:true,exists:!!state.earlyCommand,bytes:new TextEncoder().encode(state.earlyCommand?state.earlyCommand+'\r\n':'').length,canonical:state.steam&&!conflict,encoding:state.earlyCommand?'utf-8':'unknown'},
@@ -231,6 +234,7 @@ export async function steamMasterSet(enabled:boolean,repairCommand=false,options
  await hooks.steamStartupWrite?.(copy(submitted));
  if(submitted.bootContext)await hooks.steamStartupOwnerRead?.();
  if(bootSteamStartupExpired(submitted.bootContext,enabled))throw Error('BOOT_STEAM_STARTUP_REQUEST_EXPIRED');
+ if(!repairCommand&&hasOtherEarlyCommand())throw Error('custom .earlystart command');
  state.steam=enabled;state.earlyCommand=enabled?'"C:\\SOFT\\YeMan\\PowerControl\\YeManSteam.bat"':'';
  if(repairCommand)record('startup.commandRepair',true);
 }
@@ -296,12 +300,29 @@ function readFrameSlot(){
   powerScope:power.hardwareWritesAllowed&&!power.notificationPending&&power.phase==='ready'?[power.generation,power.suspendSerial,power.observedNotificationSequence]:undefined};
 }
 export async function invoke(op:string,args:any){record('ipc.'+op,args);if(op==='power.lifecycle')return copy(state.powerLifecycle??defaultReceiptPower);
+ if(op==='game.corePolicy.detect'){await hooks.cpuArchitectureRead?.();return {detected:true,heterogeneous:true,smtAvailable:true,efficiencyClasses:[0,1]};}
+ if(op==='game.menuLevel'&&state.compactDevices&&args.action==='system.volume'){
+  if(args.value!==undefined){
+   if(args.expected!==state.compactDevices.volume||args.source!=='boot-fixture')throw Error('volume changed');
+   state.compactDevices.volume=args.value;
+  }
+  return {ok:true,source:'boot-fixture',value:state.compactDevices.volume};
+ }
+ if(op==='game.menuTools'&&state.compactDevices&&['wifi','bt'].includes(args.kind)&&args.op==='power'){
+  if(state.compactDevices.reject===args.kind)return {ok:false,error:'radio denied'};
+  state.compactDevices[args.kind]=args.enabled;
+  return {ok:true,enabled:args.enabled};
+ }
+ if(op==='steam.links.config.get'&&!args?.key){
+  const fixed={steamscale:readFrameSlot().row,steamcheat:{enabled:false,token:'steamcheat:absent'}};
+  return copy(state.commonApps??{ok:true,fixed,custom:[]});
+ }
  if(op==='steam.links.config.get'&&args?.key==='steamscale'){
   if(state.linkedVerifyPending){state.linkedVerifyPending=false;await hooks.frameStartupRead?.();}
-  else await hooks.frameStartupBaselineRead?.();
+  else {state.linkedVerifyPending=true;await hooks.frameStartupBaselineRead?.();}
   return readFrameSlot();
  }
- if(op==='bootMode.legacyStartup.retire')return retireLegacyStartup(args);if(op==='steam.startup.get')return 'nativeStartupReply' in state?copy(state.nativeStartupReply):readBootSteamStartup();if(op==='input.shortcutRuntime.get'){const target=settings.input.outputTarget,motion=settings.input.gyroMotion;const reply=copy(state.shortcutRuntime??{active:false,persona:target.persona,virtualEnabled:target.persona!=='disabled'&&(target.buttonMappingEnabled===true||target.gyroEnabled===true),gyroEnabled:target.gyroEnabled===true&&motion.enabled===true});await hooks.shortcutRead?.();return reply;}if(op==='display.setMode')return {...copy(args),ok:true};if(op==='display.getModes')return copy(state.displayModes??{current:'',modes:[]});if(op==='fxsound.setEnabled'){if(args?.enabled!==true)throw Error('boot must only request FxSound ON');await hooks.fxSet?.(copy(args.bootContext));if(bootMouseExpired(args.bootContext))return {ok:false,reason:'boot_request_expired',state:{known:false}};(state.softwareEffects??=[]).push({op:'fx'});await hooks.fxCompleted?.();return {ok:true,copied:false,reused:true,repaired:false,reason:'静默启动',state:{known:true,installed:true,running:true,enabled:true,selected:true,preset:'移动端通用音频优化',output:'fixture FxSound',reason:''}};}if(op==='input.gameOverride.session')return hooks.nativeSession?.() ?? 'fixture-native-session-1';if(op==='bootMode.startup.identity')return hooks.bootIdentity ? hooks.bootIdentity() : 'fixture-windows-boot-1';throw new Error('Unexpected native operation: '+op);}
+ if(op==='bootMode.legacyStartup.retire')return retireLegacyStartup(args);if(op==='steam.startup.get')return 'nativeStartupReply' in state?copy(state.nativeStartupReply):{...await readBootSteamStartup(),launchFilePresent:state.launchFilePresent!==false};if(op==='input.shortcutRuntime.get'){const target=settings.input.outputTarget,motion=settings.input.gyroMotion;const reply=copy(state.shortcutRuntime??{active:false,persona:target.persona,virtualEnabled:target.persona!=='disabled'&&(target.buttonMappingEnabled===true||target.gyroEnabled===true),gyroEnabled:target.gyroEnabled===true&&motion.enabled===true});await hooks.shortcutRead?.();return reply;}if(op==='display.setMode')return {...copy(args),ok:true};if(op==='display.getModes')return copy(state.displayModes??{current:'',modes:[]});if(op==='fxsound.setEnabled'){if(args?.enabled!==true)throw Error('boot must only request FxSound ON');await hooks.fxSet?.(copy(args.bootContext));if(bootMouseExpired(args.bootContext))return {ok:false,reason:'boot_request_expired',state:{known:false}};(state.softwareEffects??=[]).push({op:'fx'});await hooks.fxCompleted?.();return {ok:true,copied:false,reused:true,repaired:false,reason:'静默启动',state:{known:true,installed:true,running:true,enabled:true,selected:true,preset:'移动端通用音频优化',output:'fixture FxSound',reason:''}};}if(op==='input.gameOverride.session')return hooks.nativeSession?.() ?? 'fixture-native-session-1';if(op==='bootMode.startup.identity')return hooks.bootIdentity ? hooks.bootIdentity() : 'fixture-windows-boot-1';throw new Error('Unexpected native operation: '+op);}
 export const bootPlatform={async read(){return state.platform?copy(state.platform):{known:true,supported:true,active:state.xbox};},async set(_before:any,active:boolean){record('platform.set',active);state.xbox=active;return {ok:true,known:true,supported:true,active};}};
 export async function readBootDisplay(){return {...(await hooks.bootDisplaySnapshot?.() ?? {brightness:50,resolution:'1280x800',hz:'60'}),powerCurrent:()=>true};}
 export async function applyBootBrightness(percent:number){record('brightness.set',percent);return hooks.brightnessResult?hooks.brightnessResult():{saved:true,applied:true};}
@@ -325,14 +346,14 @@ export async function saveFanPresetSelection(preset:string,expected:any){
 export function getFanPresetCurve(preset:string){record('fan.curve',preset);return copy(state.fanFeature.presetCurves?.[preset]??DEFAULT_FAN_PRESET_CURVES[preset as keyof typeof DEFAULT_FAN_PRESET_CURVES]);}
 export { screenTouchpadDefaults } from '../../src/bridge/screenTouchpadDefaults';
 export const STEAM_ADDONS=[{key:'steamscale',exe:'C:/fixture/LosslessScaling.exe'}];
-export const proc={async findExact(path:string){record('process.find',path);await hooks.processRead?.(path);return {found:false};}};
+export const proc={async findExact(path:string){record('process.find',path);await hooks.processRead?.(path);return {found:state.runningApps?.includes(path)===true};}};
 export const fs={async exists(path:string){record('file.exists',path);await hooks.fileRead?.(path);return true;}};
 export async function getSleepPowerPlanOptimizationEnabled(){return false;}
 export async function setStaticWakeAutoScanEnabled(value:boolean,options:BootPreferenceWrite={}){record('sleep.staticWake',value);(state.sleepOrigins??=[]).push({part:'staticWake',origin:options.origin});if(hooks.sleepStaticWrite)await hooks.sleepStaticWrite(value,options);else settings.sleep={...settings.sleep,staticWakeAutoScanEnabled:value};}
 export async function setSleepPowerPlanOptimizationEnabled(value:boolean,options:{origin?:string}={}){record('sleep.plan',value);(state.sleepOrigins??=[]).push({part:'plan',origin:options.origin});return true;}
 export async function reactivateCurrentScheme(){record('sleep.reactivate');return true;}
 export function captureSleepPowerWrite(){return {powerAdmission:{expectedPowerGeneration:1,expectedPowerNotificationSequence:0}};}
-export const deckySidebar={async get(){return await hooks.deckyGet?.()??{enabled:false,phase:'off'};},async setEnabled(enabled:boolean,options:{origin?:string}={}){record('decky.set',enabled);(state.preferenceOrigins??=[]).push({part:'decky',origin:options.origin});return {enabled,phase:enabled?'loader-started':'off',mirrorConnected:enabled,powerReady:true};}};
+export const deckySidebar={async get(){return await hooks.deckyGet?.()??{enabled:false,phase:'off'};},async setEnabled(enabled:boolean,options:{origin?:string}={}){record('decky.set',enabled);(state.preferenceOrigins??=[]).push({part:'decky',origin:options.origin});return await hooks.deckySet?.(enabled)??{enabled,phase:enabled?'loader-started':'off',mirrorConnected:enabled,powerReady:true};}};
 
 
 // Retired startup entries are configuration only; removing them never stops a current mouse owner.

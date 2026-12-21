@@ -42,7 +42,10 @@ export function createSettingsFixture(compiled, initial, initialBackup, options 
           const { cmd, args } = message;
           let result;
           if (cmd === 'settings.location') result = { directory, file, backup: file + '.bak' };
-          else if (cmd === 'settings.read') {
+          else if (cmd === 'settings.reset' && options.resetSettings) {
+            if (key(args.path) !== key(file)) throw Error('settings reset escaped fixture');
+            result = await options.resetSettings(args);
+          } else if (cmd === 'settings.read') {
             if (![key(file), key(file + '.bak')].includes(key(args.path))) throw Error('settings read escaped fixture');
             if (state.readFailure) throw Error('fixture sharing/read error');
             if (options.storage) result = await options.storage.read(args);
@@ -148,7 +151,7 @@ export function createSettingsFixture(compiled, initial, initialBackup, options 
   vm.runInNewContext(compiled, {
     module, exports: module.exports, console, setTimeout, clearTimeout, queueMicrotask,
     structuredClone, TextEncoder, TextDecoder,
-    localStorage:{getItem:()=>null,removeItem(){}},
+    localStorage:options.localStorage ?? {getItem:()=>null,removeItem(){}},
     window: { chrome: { webview }, dispatchEvent() {}, addEventListener() {}, removeEventListener() {} }, document: {},
     CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
   }, { filename: 'production-settings-baseline-consumer.cjs' });

@@ -118,11 +118,18 @@ __CLASSIFIER_RECEIPT_FIELDS__
   sgQueueWork(SgWork::WakeSuspend,generation,0,nullptr,nullptr,false);
   assert(g_sgWorkQ.size()==(retained?1:2));
   auto fresh=g_sgWorkQ.back();
-  assert(fresh.wakeGameQueuedFileTime==350&&fresh.wakeGameKnownEntry==300&&fresh.wakeManualPauseFence==old.wakeManualPauseFence);
+  // A later qualified 506 invalidates the first wake even within the same generation.
+  assert(old.wakeManualPauseFence==1&&!old.gameWakeKernelCurrent(300));
+  assert(fresh.wakeGameQueuedFileTime==350&&fresh.wakeGameKnownEntry==300&&fresh.wakeManualPauseFence==2);
   if(retained){g_sgWorkQ.clear();assert(sgRetainWorkDeliveryLocked(fresh,false));}
   SgWorkItem selected{};
   if(!retained)assert(sgTakeWorkDeliveryLocked(selected)&&selected.wakeGameQueuedFileTime==200&&!selected.gameWakeKernelCurrent(300));
   assert(sgTakeWorkDeliveryLocked(selected)&&selected.wakeGameQueuedFileTime==350&&selected.gameWakeKernelCurrent(300));
+  assert(!sgTakeWorkDeliveryLocked(selected));
+  // Redelivery after dequeue must still keep the first fence of this new boundary.
+  fixtureQueueTime=400;g_sgManualPauseSerial=3;
+  sgQueueWork(SgWork::WakeSuspend,generation,0,nullptr,nullptr,false);
+  assert(sgTakeWorkDeliveryLocked(selected)&&selected.wakeManualPauseFence==fresh.wakeManualPauseFence);
   assert(!sgTakeWorkDeliveryLocked(selected));
   queueRows.push_back({{"retained",retained},{"ordinaryDuplicateCoalesced",true},{"successorSurvives",true}});
  }

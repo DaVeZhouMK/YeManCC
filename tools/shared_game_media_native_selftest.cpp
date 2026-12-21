@@ -426,6 +426,21 @@ static int videoSleep(const fs::path& root){
  auto entry=store.publish(store.begin({{"appId",38801},{"name","Stream sleep fixture"}}),input,true);store.finish(entry);
  const auto url=server.expose(store,entry);
  check(httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"Ready allows a cached video request");
+ check(httpGet(url,"GET","Range: bytes=0-19\r\n").starts_with("HTTP/1.1 206"),"valid range");
+ check(httpGet(url,"GET","Range: bytes=0-19\r\n").ends_with(std::string("\0\0\0\x18" "ftypisom-fixture",20)),"expected bytes");
+ check(httpGet(url,"GET","Range: bytes=999999999-\r\n").starts_with("HTTP/1.1 416"),"invalid range");
+ check(httpGet(url,"HEAD","Range: bytes=-10\r\n").starts_with("HTTP/1.1 206"),"partial HEAD");
+ check(httpGet(url,"HEAD","",false,true).starts_with("HTTP/1.1 403"),"token still needed");
+ check(httpGet(url,"HEAD","",true,false).starts_with("HTTP/1.1 403"),"host still checked");
+ fs::path mediaPath;check(server.expose(store,entry,nullptr,&mediaPath)==url,"path resolved");
+ auto busy=CreateFileW(custom_steam_library::ioPath(mediaPath).c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+ check(busy!=INVALID_HANDLE_VALUE,"lock fixture");
+ const auto unavailable=httpGet(url,"HEAD");
+ const auto invalid=httpGet(url,"GET","Range: bytes=999999999-\r\n");
+ CloseHandle(busy);
+ check(unavailable.starts_with("HTTP/1.1 404"),"busy file unavailable");
+ check(invalid.starts_with("HTTP/1.1 416"),"busy file invalid range");
+ check(httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"access restored");
  // Revoking a read under the publish lock must not reconcile its newer-looking projection.
  auto withdrawn=entry;withdrawn["deleted"]=true;withdrawn["bindingRevision"]=entry.value("bindingRevision",uint64_t{0})+1;
  unsigned checkpoints=0;bool publishRejected=false;
@@ -440,15 +455,17 @@ static int videoSleep(const fs::path& root){
   const int receiveBuffer=8192;setsockopt(socket,SOL_SOCKET,SO_RCVBUF,reinterpret_cast<const char*>(&receiveBuffer),sizeof receiveBuffer);
   const DWORD timeout=2000;setsockopt(socket,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof timeout);
   check(connect(socket,reinterpret_cast<sockaddr*>(&address),sizeof address)==0,"slow reader connects");
-  const auto request="GET "+url.substr(slash)+" HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  const auto request="GET "+url.substr(slash)+" HTTP/1.1\r\nHost: 127.0.0.1:"+std::to_string(port)+"\r\nConnection: close\r\n\r\n";
   check(send(socket,request.data(),static_cast<int>(request.size()),0)==static_cast<int>(request.size()),"slow reader sends request");
-  char first[1];check(recv(socket,first,sizeof first,0)==1&&first[0]=='H',"slow reader starts the real video response");
+  char status[12]{};
+  check(recv(socket,status,sizeof status,MSG_WAITALL)==sizeof status&&
+        std::string_view(status,sizeof status)=="HTTP/1.1 200","slow reader starts the real video response");
   return peer;
  };
  {
   const auto first=hold(),second=hold();
   server.sleepChanged();
-  char byte;check(recv(first->socket,&byte,1,0)==1&&byte=='T',"same-scope publication preserves the running transfer");
+  char byte;check(recv(first->socket,&byte,1,0)==1&&byte==' ',"same-scope publication preserves the running transfer");
   stage=2;server.sleepChanged();
   const auto start=GetTickCount64();
   check(httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"coalesced Ready releases the two old worker slots and serves a new request");

@@ -2,6 +2,6 @@
 #pragma once
 namespace ymcc::batterycharge {
 inline constexpr int kHostProtocol=2;
-inline constexpr const char* kHostSourceId="5973d9defa2eb489821b75ecf6f243da85b2ef94a50b110b06bcd9f0a9cebebc";
+inline constexpr const char* kHostSourceId="7b185302e61f604ed2325f7c0ec0d10e420258f625eed305436a62b872f14066";
 inline constexpr const char* kHostImplementation="in-process-60s-msi-cg3em-ap-v1";
 }

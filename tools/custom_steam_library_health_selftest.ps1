@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
-  [string]$PackageRoot = ''
+  [string]$PackageRoot = '',
+  [switch]$StorageCheckOnly,
+  [switch]$RunStagedProbe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -77,40 +79,44 @@ function Invoke-HealthProbe([string]$Root, [string]$DataRoot, [bool]$ExpectSucce
   }
 }
 
+$workspace = 'G:\YeManCC-Work'
 $sourceRoot = [IO.Path]::GetFullPath($PackageRoot)
-Assert-True (Test-Path -LiteralPath (Join-Path $sourceRoot 'CustomSteamLibrary.exe') -PathType Leaf) 'package host is missing'
-Assert-True (Test-Path -LiteralPath (Join-Path $sourceRoot 'SteamArtworkLab.exe') -PathType Leaf) 'package worker is missing'
-Assert-True (Test-Path -LiteralPath (Join-Path $sourceRoot 'workspace-ui\index.html') -PathType Leaf) 'package UI is missing'
+if (-not $RunStagedProbe) {
+  $node = Join-Path $workspace 'Environment\Toolchains\nodejs\node-v22.14.0-win-x64\node.exe'
+  $stage = Join-Path $PSScriptRoot 'fixtures\custom_steam_library_health.mjs'
+  $mode = if ($StorageCheckOnly) { 'storage' } else { 'probe' }
+  $prior = @{}
+  try {
+    foreach ($key in 'NODE_OPTIONS','NODE_V8_COVERAGE','NODE_COMPILE_CACHE','NODE_DISABLE_COMPILE_CACHE') {
+      $prior[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
+      [Environment]::SetEnvironmentVariable($key,$null,'Process')
+    }
+    $env:NODE_DISABLE_COMPILE_CACHE = '1'
+    & $node $stage $sourceRoot $mode
+    if ($LASTEXITCODE -ne 0) { throw "health fixture failed with code $LASTEXITCODE" }
+  } finally {
+    foreach ($key in $prior.Keys) { [Environment]::SetEnvironmentVariable($key,$prior[$key],'Process') }
+  }
+  return
+}
 
-$tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
-$testRoot = Join-Path $tempParent ('yeman-custom-health-' + [guid]::NewGuid().ToString('N'))
-Assert-True $testRoot.StartsWith($tempParent + '\', [StringComparison]::OrdinalIgnoreCase) 'unsafe temporary test path'
+$testRoot = [IO.Path]::GetFullPath($env:YMCC_HEALTH_SCRATCH)
+$sim = Join-Path $workspace 'Testing\YMCC\Evidence\Build\Sim'
+$parent = Split-Path -Parent $testRoot
+$managed = $parent -eq $env:YMCC_SIM_MANAGED_RUN -and (Split-Path -Parent $parent) -eq (Join-Path $sim 'Runs')
+Assert-True (-not $StorageCheckOnly -and ($managed -or $parent -eq (Join-Path $sim 'Temp'))) 'invalid scratch parent'
+Assert-True ((Split-Path -Leaf $testRoot) -cmatch '^hwinfo-standalone-output-[a-zA-Z0-9]{6}$') 'unexpected scratch name'
+Assert-True ($testRoot -eq $env:TEMP -and $testRoot -eq $env:TMP) 'unexpected temporary root'
 $portableRoot = Join-Path $testRoot 'package'
-$dataRoot = Join-Path $testRoot 'data'
 $brokenRoot = Join-Path $testRoot 'broken'
-$previousDataRoot = [Environment]::GetEnvironmentVariable('YEMAN_STEAM_BIG_PICTURE_DATA_ROOT', 'Process')
-
+$dataRoot = Join-Path $testRoot 'data'
+Assert-True ($portableRoot -eq $sourceRoot -and $dataRoot -eq $env:YEMAN_STEAM_BIG_PICTURE_DATA_ROOT) 'staged root mismatch'
 try {
-  New-Item -ItemType Directory -Force -Path $portableRoot, $dataRoot, $brokenRoot | Out-Null
-  Get-ChildItem -LiteralPath $sourceRoot -Force | Copy-Item -Destination $portableRoot -Recurse -Force
-  Get-ChildItem -LiteralPath $sourceRoot -Force | Copy-Item -Destination $brokenRoot -Recurse -Force
-  $brokenUi = [IO.Path]::GetFullPath((Join-Path $brokenRoot 'workspace-ui'))
-  Assert-True $brokenUi.StartsWith([IO.Path]::GetFullPath($testRoot) + '\', [StringComparison]::OrdinalIgnoreCase) 'unsafe broken UI deletion target'
-  Remove-Item -LiteralPath $brokenUi -Recurse -Force
-  [Environment]::SetEnvironmentVariable('YEMAN_STEAM_BIG_PICTURE_DATA_ROOT', $dataRoot, 'Process')
   Invoke-HealthProbe $portableRoot $dataRoot $true
   Invoke-HealthProbe $brokenRoot $dataRoot $false
   Write-Output 'custom steam library health self-test: PASS'
   Write-Output 'success: independent hidden startup, WebView2, worker, data-root and marker authentication'
   Write-Output 'failure: missing workspace-ui emitted a failed marker without hanging the updater'
 } finally {
-  [Environment]::SetEnvironmentVariable('YEMAN_STEAM_BIG_PICTURE_DATA_ROOT', $previousDataRoot, 'Process')
   Stop-TestWebViewProcesses $testRoot
-  $resolvedTestRoot = [IO.Path]::GetFullPath($testRoot)
-  Assert-True ($resolvedTestRoot.StartsWith($tempParent + '\', [StringComparison]::OrdinalIgnoreCase) -and $resolvedTestRoot -eq $testRoot) 'unsafe cleanup target'
-  for ($attempt = 1; $attempt -le 20 -and (Test-Path -LiteralPath $testRoot); $attempt++) {
-    Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $testRoot) { Start-Sleep -Milliseconds 250 }
-  }
-  if (Test-Path -LiteralPath $testRoot) { throw "health self-test temporary directory cleanup failed: $testRoot" }
 }

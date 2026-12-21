@@ -70,6 +70,36 @@ Case 'direct deployment only seeds the locked Mem Reduct INI when absent' {
  Copy-InstalledLockedPowerControlAssets $projectFixture $fixture $target (Join-Path $fixture 'backup') | Out-Null
  Need ([IO.File]::ReadAllText($ini) -ceq 'factory configuration') 'Direct deployment did not seed a fresh installation'
 }
+Case 'locked OpenSpeedy DLLs retain the backup and skip only an identical mapped destination' {
+ $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'deploy-installed.ps1'),[ref]$null,[ref]$null)
+ foreach($name in 'Get-FullPath','Get-Sha256','Copy-WithBackup','Copy-InstalledLockedPowerControlAssets'){
+  $fn=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true)
+  Need ($null -ne $fn) "Production function missing $name"
+  . ([scriptblock]::Create($fn.Extent.Text))
+ }
+ foreach($bits in 32,64){
+  $relative="OpenSpeedy/speedpatch$bits.dll"
+  $fixture=Join-Path $evidence "mapped-$bits"; $src=Join-Path $fixture 'source'
+  $target=Join-Path $fixture 'installed/PowerControl'; $backup=Join-Path $fixture 'installed/backups/first'
+  Put $src $relative 'current'; Put $target $relative 'current'
+  $dll=Join-Path $target $relative
+  $entry=@{releasePath=$relative;assetPath=$relative;fallbackPath=$relative;sha256=(Get-Sha256 (Join-Path $src $relative))}
+  Put $src 'tools/release-assets.lock.json' (@{files=@($entry)} | ConvertTo-Json -Depth 4)
+  $held=[IO.File]::Open($dll,'Open','Read','Read')
+  try{ Copy-InstalledLockedPowerControlAssets $src $fixture $target $backup | Out-Null }
+  finally{ $held.Dispose() }
+  Need ((Get-Sha256 (Join-Path $backup "PowerControl/$relative")) -eq $entry.sha256) 'Missing backup of identical DLL'
+  Put $target $relative 'changed'
+  $held=[IO.File]::Open($dll,'Open','Read','Read')
+  $blocked=$false
+  try{ Copy-InstalledLockedPowerControlAssets $src $fixture $target $backup | Out-Null }
+  catch{ if(($_.Exception.HResult -band 65535) -ne 32){throw}; $blocked=$true }
+  finally{ $held.Dispose() }
+  Need ($blocked -and [IO.File]::ReadAllText($dll) -ceq 'changed') 'Different DLL silently accepted while held'
+  Copy-InstalledLockedPowerControlAssets $src $fixture $target $backup | Out-Null
+  Need ((Get-Sha256 $dll) -eq $entry.sha256) 'Different DLL not updated after release'
+ }
+}
 Case 'valid staged baseline produces a hash-bound updater rule' {
  $stage=New-Stage 'valid';$binding=Assert-YmccSettingsBaseline $project $stage
  Need ($binding.userData -eq 'preserve' -and $binding.revision -eq 1) 'Wrong updater rule'

@@ -1,11 +1,36 @@
 #requires -Version 7.4
 param([Parameter(Mandatory)][ValidateSet('submission','report_observation','sdk_memory','sdk_queue')][string]$Suite,
-      [switch]$Worker)
+      [switch]$Worker, [switch]$ReadSdkReports, [switch]$ReadEdgeReports, [switch]$ReadEliteStates)
 $ErrorActionPreference = 'Stop'
+if (([int]$ReadSdkReports.IsPresent + [int]$ReadEdgeReports.IsPresent + [int]$ReadEliteStates.IsPresent) -gt 1) { throw 'Choose one report layout' }
+if (($ReadSdkReports -or $ReadEdgeReports -or $ReadEliteStates) -and (!$Worker -or $Suite -ne 'sdk_memory')) { throw 'Expected SDK memory worker' }
 if (!$Worker) {
     $json = & "$PSHOME/pwsh.exe" -NoProfile -NonInteractive -File $PSCommandPath -Suite $Suite -Worker
     if ($LASTEXITCODE -ne 0) { throw "Pad fixture worker failed ($LASTEXITCODE)" }
     return $json -join [Environment]::NewLine
+}
+$arguments = [string[]]@(':memory:')
+if ($ReadSdkReports -or $ReadEdgeReports -or $ReadEliteStates) {
+    # 512 hex reports need 67,584 ASCII bytes with the field reader's JSON separators.
+    $buffer = [char[]]::new(73729)
+    $count = [Console]::In.ReadBlock($buffer,0,$buffer.Length)
+    if ($count -eq $buffer.Length) { throw 'SDK input exceeds 72 Ki characters' }
+    $reports = [string]::new($buffer,0,$count) | ConvertFrom-Json -NoEnumerate -Depth 3
+    if ($reports -isnot [array] -or $reports.Count -lt 1 -or $reports.Count -gt 512) { throw 'Invalid report batch' }
+    if ($ReadEliteStates) { $arguments += ':elite:' }
+    if ($ReadEdgeReports) { $arguments += ':edge:' }
+    foreach ($hex in $reports) {
+        if ($ReadEliteStates) {
+            if ($hex -isnot [string] -or $hex -notmatch '^[0-9a-f]{54}\z') { throw 'Invalid Elite state' }
+            continue
+        }
+        if ($ReadEdgeReports) {
+            if ($hex -isnot [string] -or $hex -notmatch '^[0-9a-f]{126}\z') { throw 'Invalid Edge report' }
+            continue
+        }
+        if ($hex -isnot [string] -or $hex -notmatch '^01000940[0-9a-f]{120}\z') { throw 'Invalid SD64 report' }
+    }
+    $arguments = [string[]]($arguments + $reports)
 }
 $sdkMode = $Suite.StartsWith('sdk_')
 $source = if ($sdkMode) { "steamdeck_${Suite}_selftest.cs" } else { "steamdeck_pad_${Suite}_selftest.cs" }
@@ -63,7 +88,7 @@ $flags = [Reflection.BindingFlags]'NonPublic, Static'
 $receipt = ($types | Where-Object FullName -eq 'PadFixtureReceipt').GetField('Json',$flags)
 if ($null -ne $receipt.GetValue($null)) { throw 'Run in a fresh PowerShell process' }
 $main = ($types | Where-Object FullName -eq $entry).GetMethod('Main',$flags)
-$code = $main.Invoke($null, (, [string[]]@(':memory:')))
+$code = $main.Invoke($null, (, $arguments))
 $result = $receipt.GetValue($null) | ConvertFrom-Json
 if (($before -join ',') -ne ((Get-FileHash -LiteralPath $files).Hash -join ',')) { throw 'Inputs changed' }
 $failures = @($result.cases | Where-Object { !$_.ok })

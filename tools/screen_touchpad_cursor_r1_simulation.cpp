@@ -176,7 +176,7 @@ namespace ymcc::screenpads {
 // decisions, resource preparation, polling and observer all come from real headers.
 inline HINSTANCE instance=nullptr;
 inline std::mutex mutex;
-enum class Mode {Mouse,Deck};
+enum class Mode {Mouse,Deck,DualSense};
 struct Owner {struct Pad{bool down=false;};std::array<Pad,2> pads{};std::array<Mode,2> modes{Mode::Deck,Mode::Deck};Mode mode(int side)const{return modes[side];}};
 inline Owner core;
 #include "screen_touchpad_cursor.h"

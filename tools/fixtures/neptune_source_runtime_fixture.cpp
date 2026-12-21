@@ -46,12 +46,18 @@ static std::uint64_t tickMs=100,powerId=3,publicationId=1;
 static auto GetTickCount64(){return tickMs;}
 static auto currentPowerGeneration(){return powerId;}
 static std::atomic<unsigned> g_xinputTopologyEpoch{4},g_xinputSlotIdentityEpoch{5};
-static auto readSharedSystemPower(){return publicationId;}
-namespace ymcc::sleeppower {
-struct SharedPowerV1{std::uint64_t id;};
-static bool capturePowerObservation(auto get,SharedPowerV1& p){p.id=get();return p.id!=0;}
-static bool samePowerRevocation(SharedPowerV1 a,SharedPowerV1 b){return a.id&&a.id==b.id;}
-static bool powerObservationCurrent(auto get,const SharedPowerV1& p){return p.id==get();}
+#include "sleep_power_observation.h"
+#include "legion_motion_message_clock.h"
+static std::atomic<ULONGLONG> g_lastPowerResumeCommitTick{0};
+static std::optional<DWORD> messageTime;
+static uint64_t suspendSerial=1,notification=1;
+static bool readerKnown=true;
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,uint32_t bytes){
+    if(!readerKnown||!out||bytes!=sizeof(*out))return 0;
+    *out={};out->generation=powerId;out->publicationRevision=publicationId;
+    out->suspendSerial=suspendSerial;out->observedNotificationSequence=notification;
+    out->flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    return 1;
 }
 static struct {std::uint64_t pendingFor(int)const{return 0;}} g_xinputDeferredFeedbackStop;
 static bool gamepadSerialScheduleFeedbackStop(std::uint64_t,int){return true;}
@@ -64,9 +70,11 @@ static bool denyOpen=false,denyQueue=false;
 static DWORD lastError;
 static DWORD GetLastError(){return lastError;}
 static std::vector<std::pair<HANDLE,std::array<BYTE,65>>> writes;
+static std::function<void()> afterOpen,afterWrite;
 static HANDLE CreateFileW(const wchar_t* path,int,int,void*,int,int,void*){
     if(denyOpen){lastError=5;return INVALID_HANDLE_VALUE;}
     ++opens;
+    if(afterOpen)afterOpen();
     return std::wstring(path)==L"first"?&first:&second;
 }
 static void CloseHandle(HANDLE){++closes;}
@@ -79,6 +87,7 @@ static bool HidD_SetFeature(HANDLE h,const BYTE* data,ULONG len){
     std::array<BYTE,65> bytes{};
     std::memcpy(bytes.data(),data,65);
     writes.emplace_back(h,bytes);
+    if(afterWrite)afterWrite();
     return lastError==0;
 }
 #include "neptune_source_runtime.h"
@@ -135,12 +144,14 @@ static std::vector<uint64_t> edges;
 static uint64_t oemProducerBegin(OemProducerId){return active=++sequence;}
 static bool oemProducerCancel(OemProducerId,uint64_t gen){check(gen==active,"retire exact owner");active=0;return true;}
 static bool oemProducerPublish(OemProducerId,uint64_t gen,uint64_t mask,uint64_t observed,const ymcc::sleeppower::SharedPowerV1* power){
-    check(gen==active && gen && observed==UINT64_MAX && power->id==publicationId,"scoped Neptune edge");
+    check(gen==active && gen && observed==UINT64_MAX &&
+          ymcc::sleeppower::powerObservationCurrent(&readSharedSystemPower,*power),"scoped Neptune edge");
     if(queueBlocked)return false;
     edges.push_back(mask);return true;
 }
 #include "neptune_shortcut_source.h"
 static void receive(HANDLE rawDevice,Identity resolved,const RAWINPUT* packet,UINT receivedBytes,unsigned resolvedGeneration=3){
+    [[maybe_unused]] const DWORD deckMessageTime=messageTime.value_or(static_cast<DWORD>(tickMs));
 @@RAW@@
 }
 struct Target {
@@ -372,6 +383,33 @@ static void runModel(std::string model){
     {
         auto& counts=ns::padCounts[0];
         auto tap=[&](){p[11]=8;receive(&first,{},&packet,size);p[11]=0;receive(&first,{},&packet,size);};
+        const auto oldWrites=writes.size();
+        const auto oldOpens=opens;
+        tap();
+        check(!jobs.empty(),"pending Deck cue before the sleep boundary");
+        ++suspendSerial;
+        receive(&first,{},&packet,size);
+        drain();
+        check(writes.size()==oldWrites&&opens==oldOpens,"same generation fresh HID report cannot revive a pre-suspend pad cue");
+        ++notification;
+        p[11]=8;receive(&first,{},&packet,size);
+        check(jobs.empty(),"first held contact on the new notification is a baseline");
+        p[11]=0;receive(&first,{},&packet,size);drain();
+        const auto renewed=writes.size();
+        tap();++publicationId;drain();
+        check(writes.size()==renewed+1,"same-authority republish permits the new cue");
+        const auto revokeAndRefresh=[&](){++notification;receive(&first,{},&packet,size);};
+        const auto preOpen=opens;
+        afterOpen=revokeAndRefresh;
+        tap();drain();afterOpen={};
+        check(opens==preOpen+1&&opens==closes&&writes.size()==renewed+1,
+              "new source data during open cannot authorize the previous cue");
+        p[11]=24;receive(&first,{},&packet,size);
+        p[11]=0;receive(&first,{},&packet,size);
+        afterWrite=revokeAndRefresh;
+        drain();afterWrite={};
+        check(writes.size()==renewed+2&&writes.back().second[3]==0&&opens==closes,
+              "revocation between sides blocks the second pad cue despite fresh data");
         const auto initial=writes.size();
         unsigned prior=counts.openFailed;
         denyOpen=true;tap();drain();denyOpen=false;lastError=0;
@@ -472,6 +510,8 @@ static void runModel(std::string model){
     check(!ns::current(token)&&!read().tick,"expired report retired");
     receive(&first,{},&packet,size);
     ++publicationId;
+    check(ns::current(token)&&read().tick,"same power republish preserves the source");
+    ++suspendSerial;
     check(!ns::current(token)&&!read().tick,"sleep publication retired");
     receive(&first,{},&packet,size);
     check(!motor(&token,&motors,false).attempted,"touch or manual not admitted");
@@ -563,7 +603,43 @@ static void dedicated(const char* board){
         send(2,true);check(edges.size()==3&&edges[1]==kOemBitSpecial2&&edges.back()==0,"valid recovery tap");
     }
     send(1);edges.clear();++publicationId;send(1);
+    check(edges.empty()&&neptuneOemCurrent(),"same power republish keeps the existing hold");
+    ++suspendSerial;send(1);
     check(edges.empty()&&!neptuneOemCurrent(),"power serial change invalidates old hold");
+    for(unsigned round=0;round<2;++round){
+        send(0);send(1);edges.clear();
+        const auto oldToken=ns::feedbackToken();
+        ++notification;
+        check(!ns::current(oldToken)&&!ns::online(),"notification retires old report before the next generation");
+        readerKnown=false;send(1);
+        check(!neptuneOemCurrent()&&edges.empty(),"unknown publication cannot release held input");
+        ++powerId;++suspendSerial;readerKnown=true;ns::invalidate();
+        check(!inputHostWakePhysicalHandshakeReady(),"no HID handshake from registration alone");
+        if(round==1)tickMs=(1ull<<32)+0xfffffffeull;
+        g_lastPowerResumeCommitTick=tickMs;
+        messageTime=static_cast<DWORD>(tickMs-1);
+        send(0);
+        check(!ns::online()&&!neptuneOemCurrent()&&edges.empty(),"queued pre-sleep neutral cannot arm a resumed shortcut");
+        ++*messageTime;
+        send(1);
+        check(!ns::online()&&edges.empty(),"same tick as Ready is unordered");
+        tickMs+=ns::maxAgeMs+1;
+        messageTime=static_cast<DWORD>(tickMs-ns::maxAgeMs);
+        send(0);
+        check(!ns::online()&&edges.empty(),"processing cannot refresh an expired post-Ready neutral");
+        messageTime=static_cast<DWORD>(tickMs+2);
+        send(0);
+        check(!ns::online()&&edges.empty(),"future queue tick cannot arm the shortcut");
+        messageTime=static_cast<DWORD>(tickMs+1-ns::maxAgeMs);
+        send(1);
+        check(ns::online()&&!neptuneOemCurrent()&&edges.empty(),"exact age limit retains held source only");
+        ++tickMs;
+        check(!ns::online(),"queue age does not restart at dispatch");
+        messageTime.reset();
+        send(1);
+        check(!ns::current(oldToken)&&ns::online()&&edges.empty()&&!neptuneOemCurrent(),
+              "fresh Deck report restores source without reviving held shortcut");
+    }
     send(0);auto previous=active;edges.clear();send(1,true,true);
     check(previous!=active&&edges==std::vector<uint64_t>{0},"invalid earlier report breaks continuity");
     queueBlocked=true;edges.clear();send(1);queueBlocked=false;send(1);

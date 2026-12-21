@@ -1,6 +1,8 @@
 /** Supporting lane of settings.boot-modes-file-ui. Original IPC and owned IO. */
 import fs from 'node:fs';import path from 'node:path';import {createHash} from 'node:crypto';
-import {repo} from './harness.mjs';
+import assert from 'node:assert/strict';
+import {gzipSync,gunzipSync} from 'node:zlib';
+import {repo,bootFixtureOutputFile,fixtureOutputDirectory} from './harness.mjs';
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 export function prepareTouchProfilesNative({out,main,slice,groups}){
  const root=path.join(out,'production'),seen=new Map();
@@ -121,4 +123,63 @@ static HWND WINAPI fixtureTouchNoWindow(DWORD,LPCWSTR,LPCWSTR,DWORD,int,int,int,
 #undef CreateWindowExW
 `;
  return {guard,ioPorts,touchHeaders,touchHandler,touchDispatch,includeRoot:root,extraInputs:inputs.map(row=>row.path)};
+}
+
+// The compiler has exited. Preserve the exact input bytes, not a future checkout.
+export function packTouchHeaders(out,pending){
+ const dir=fixtureOutputDirectory(path.join(out,'native'));
+ const root=fixtureOutputDirectory(path.join(dir,'production'));
+ const manifest=bootFixtureOutputFile(dir,'touch-source.json');
+ const manifestBytes=fs.readFileSync(manifest);
+ const {headers}=JSON.parse(manifestBytes);
+ assert(Array.isArray(headers)&&headers.length>0&&headers.length<=256);
+ const unique=new Set(),entries=[];
+ let total=0;
+ for(const {path:relative,sha256} of headers){
+  assert(typeof relative==='string'&&/^(native\/[\w.-]+\.h|deps\/json\/json\.hpp)$/.test(relative));
+  assert(!unique.has(relative.toLowerCase()));
+  unique.add(relative.toLowerCase());
+  const file=bootFixtureOutputFile(path.dirname(path.join(root,relative)),path.basename(relative));
+  const stat=fs.lstatSync(file,{bigint:true});
+  total+=Number(stat.size);
+  assert(total<=16*1024*1024);
+  const bytes=fs.readFileSync(file);
+  assert.equal(sha(bytes),sha256,'Touch source differs: '+relative);
+  entries.push({relative,file,stat,sha256,bytes});
+ }
+ const archive='production.json.gz',target=bootFixtureOutputFile(dir,archive);
+ const packed=gzipSync(JSON.stringify(entries.map(e=>[e.relative,e.bytes.toString('base64')])));
+ assert(packed.length<=16*1024*1024);
+ fs.writeFileSync(target,packed,{flag:'wx',flush:true});
+ const saved=fs.readFileSync(target);
+ assert(saved.equals(packed));
+ const rows=JSON.parse(gunzipSync(saved,{maxOutputLength:24*1024*1024}).toString('utf8'));
+ assert.equal(rows.length,entries.length);
+ function verify(e){
+  const file=bootFixtureOutputFile(path.dirname(e.file),path.basename(e.file));
+  const stat=fs.lstatSync(file,{bigint:true});
+  assert(stat.ino===e.stat.ino&&stat.birthtimeNs===e.stat.birthtimeNs&&stat.size===e.stat.size);
+  assert(fs.readFileSync(file).equals(e.bytes));
+ }
+ entries.forEach((e,i)=>{
+  assert.equal(rows[i][0],e.relative);
+  assert(Buffer.from(rows[i][1],'base64').equals(e.bytes));
+  verify(e);
+ });
+ const group={
+  verify(){
+   assert(fs.readFileSync(bootFixtureOutputFile(dir,archive)).equals(packed));
+   assert(fs.readFileSync(bootFixtureOutputFile(dir,'touch-source.json')).equals(manifestBytes));
+   entries.forEach(verify);
+  },
+  retire(){
+   for(const e of entries){verify(e);fs.unlinkSync(e.file);}
+   for(const sub of ['deps/json','deps','native','']){
+    const folder=fixtureOutputDirectory(path.join(root,sub));
+    if(fs.existsSync(folder)&&!fs.readdirSync(folder).length)fs.rmdirSync(folder);
+   }
+  }
+ };
+ if(pending)pending.push(group);else{group.verify();group.retire();}
+ return {archive,files:entries.length,bytes:total,packed:packed.length,sha256:sha(packed)};
 }

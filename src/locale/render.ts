@@ -7,7 +7,8 @@ function read(raw: string | null) {
   let data
   try { data = JSON.parse(raw || '{}') } catch { /* use defaults */ }
   return {
-    size: [110, 120].includes(data?.size) ? data.size : 100,
+    // Keep the retired XL preference at the largest available size.
+    size: data?.size === 120 ? 110 : [90, 110].includes(data?.size) ? data.size : 100,
     font: [1, 2].includes(data?.font) ? data.font : 0,
     lang: data?.lang === 'en' ? 'en' : 'zh-CN',
   }

@@ -11,7 +11,8 @@ param(
     [switch]$IncludeFseRecovery,
     [switch]$IncludeSummonRecovery,
     [switch]$IncludeExternalGapRecovery,
-    [switch]$IncludeExactRequests
+    [switch]$IncludeExactRequests,
+    [switch]$IncludeEarlyTopologyRecovery
 )
 $ErrorActionPreference='Stop'
 
@@ -223,7 +224,8 @@ function Read-MouseContext($Rows,[long]$Generation) {
     $stageCounts=[ordered]@{}
     $pendingWithoutRequestCounts=[ordered]@{auto=[ordered]@{};on=[ordered]@{}}
     $pendingStages=@('mode-off','external-priority-owner','power-not-ready','virtual-persona',
-        'retry-route-not-ready','initial-route-not-ready','admission-changed','waiting')
+        'retry-route-not-ready','initial-route-not-ready','admission-changed','waiting',
+        'request-context-changed','power-context-changed','policy-context-changed','request-replaced','source-binding-changed')
     $observations=@(foreach($entry in $Rows){
         $row=$entry.row
         if(!(Is-UInt $row.powerGeneration) -or $row.powerGeneration -ne $Generation){continue}
@@ -562,9 +564,10 @@ function Read-FseExternalPriorityWindow($Exit,$Markers,$PriorityRows,$MouseRows)
         firstPending=if($pending.Count){$pending[0]};lastPending=if($pending.Count){$pending[-1]}}
 }
 
-function Read-ExternalGapRecovery($Zip,[string[]]$Names,$OutputEvidence) {
+function Read-SamePadRecovery($Zip,[string[]]$Names,$OutputEvidence,[string]$EventName,$MouseRows) {
+    $autoOnly=$EventName -ceq 'desktop-mouse-early-topology-recovery'
     $foreign=0;$unqualified=0
-    $markers=@(foreach($entry in (Read-Event $Zip $Names 'desktop-mouse-external-gap-recovery' -WithLocation)){
+    $markers=@(foreach($entry in (Read-Event $Zip $Names $EventName -WithLocation)){
         $row=$entry.row
         if(!(Is-UInt $row.pid) -or !$row.pid){++$unqualified;continue}
         if(!(Same-Writer $row)){++$foreign;continue}
@@ -580,7 +583,8 @@ function Read-ExternalGapRecovery($Zip,[string[]]$Names,$OutputEvidence) {
     $episodes=@(foreach($group in ($markers | Group-Object -Property powerGeneration,successorStartedTick)){
         $first=$group.Group[0]
         $moves=@($OutputEvidence.samples | Where-Object {
-            $_.requestTickMs -eq $first.successorStartedTick -and $_.requestPowerGeneration -eq $first.powerGeneration
+            $_.requestTickMs -eq $first.successorStartedTick -and $_.requestPowerGeneration -eq $first.powerGeneration -and
+                (!$autoOnly -or $_.requestMode -ceq 'auto')
         })
         $episode=[ordered]@{powerGeneration=$first.powerGeneration;successorStartedTick=$first.successorStartedTick;
             rows=@($group.Group);status='RETRY_SUBMITTED'}
@@ -593,6 +597,29 @@ function Read-ExternalGapRecovery($Zip,[string[]]$Names,$OutputEvidence) {
             $episode['claimStatus']=$move.archivedClaim.status
             $episode['submittedTickMs']=$move.submittedTickMs
             $episode['retryToSubmitMs']=$move.requestToSubmitMs
+        }
+        elseif($autoOnly){
+            # First-move capture is optional. Match only the successor's own Auto claim.
+            $refresh=$null
+            foreach($entry in $MouseRows){
+                $row=$entry.row
+                if($row.mode -cne 'auto' -or !(Test-DesktopIntent $row) -or
+                   $row.desktopIsolationRequestStartedTick -ne $first.successorStartedTick -or
+                   $row.powerGeneration -ne $first.powerGeneration -or
+                   (Get-RequestStage $row) -cne 'CLAIM_MARKER'){continue}
+                if(!(Is-UInt $row.pid) -or !(Is-UInt $row.powerGeneration) -or !$row.on -or !$row.stateKnown -or
+                   (Get-AcquisitionStamp $row $true) -cne "request:$($first.successorStartedTick)"){
+                    $episode.status='UNQUALIFIED_CLAIM'
+                    break
+                }
+                if($refresh -and $refresh -ne $row.desktopIsolationRefreshTick){$episode.status='AMBIGUOUS';break}
+                if(!$refresh){$sequence=$row.sequence}
+                $refresh=$row.desktopIsolationRefreshTick
+            }
+            if($episode.status -ceq 'RETRY_SUBMITTED' -and $refresh){
+                $episode.status='CLAIM_WITHOUT_VERIFIED_OUTPUT'
+                $episode['firstClaimSequence']=$sequence
+            }
         }
         $episode
     })
@@ -810,7 +837,8 @@ try {
     if($IncludeRouteCounters){$report['routeCounters']=Read-RouteCounters $availability.desktopMouseRouteEvidence $op $exportTick}
     if($IncludeFseRecovery){$report['fseRecovery']=Read-FseRecovery $log $lifecycleNames $cycles $report.firstMouseOutput}
     if($IncludeSummonRecovery){$report['summonRecovery']=Read-SummonRecovery $log $lifecycleNames $exportTick}
-    if($IncludeExternalGapRecovery){$report['externalGapRecovery']=Read-ExternalGapRecovery $log $lifecycleNames $report.firstMouseOutput}
+    if($IncludeExternalGapRecovery){$report['externalGapRecovery']=Read-SamePadRecovery $log $lifecycleNames $report.firstMouseOutput 'desktop-mouse-external-gap-recovery' $cycles}
+    if($IncludeEarlyTopologyRecovery){$report['earlyTopologyRecovery']=Read-SamePadRecovery $log $lifecycleNames $report.firstMouseOutput 'desktop-mouse-early-topology-recovery' $cycles}
     if($IncludeExactRequests){$report['exactRequests']=Read-ExactRequests $cycles $exportTick}
     $report | ConvertTo-Json -Depth 7
 } finally {$log.Dispose()}

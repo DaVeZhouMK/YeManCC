@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {CASES,MODULE,REPO,moduleSources,compilerArtifacts} from './adapter.mjs';
+import {CASES,MODULE,REPO,moduleSources,compilerArtifacts,priorityShell} from './adapter.mjs';
 import {sourcePath,runProcess} from '../runner.mjs';
 import {calibrationToolchainPreamble} from '../../../fixtures/hc_reviewed_calibration/toolchain.mjs';
 const sha=value=>crypto.createHash('sha256').update(value).digest('hex');
@@ -110,7 +110,7 @@ export async function runControllerPriority(id,evidenceDir,{repoRoot=REPO}={}){
  const toolFiles=compilerArtifacts().map(file=>({path:file,sha256:hash(file)}));need(toolFiles.length>=3,'INSTALLED_MSVC_TOOLCHAIN_REQUIRED');
  const vcvars='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
  const toolchain=path.join(root,'installed-toolchain.cmd');fs.writeFileSync(toolchain,calibrationToolchainPreamble(vcvars));
- const powershell=process.env.YMCC_SIM_PWSH||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe';
+ const powershell=priorityShell();
  need(fs.existsSync(powershell),'POWERSHELL_7_REQUIRED');const steps=[];
  async function execute(label,sourceRoot){
   const dir=path.join(root,label);fs.mkdirSync(dir);const privateTemp=path.join(dir,'private-temp');fs.mkdirSync(privateTemp);

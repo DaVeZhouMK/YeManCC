@@ -4,6 +4,8 @@ import ts from 'typescript';
 import * as Vue from 'vue';
 import { parse, compileScript } from 'vue/compiler-sfc';
 
+import {singleFixtureFile} from './fixtures/single_fixture_file.mjs';
+await singleFixtureFile(async save=>{
 const read = relative => fs.readFileSync(new URL(`../${relative}`, import.meta.url), 'utf8');
 const deferred = () => Promise.withResolvers();
 const ready = (generation = 4, publicationRevision = 11) => ({ known:true, phase:'ready', hardwareWritesAllowed:true,
@@ -279,5 +281,7 @@ await testEditor('editor unmount cancels the read and ignores the receipt and la
 });
 assert.deepEqual(editorFailures,[]);
 const result=JSON.stringify({ok:true,cases,nativeCalls:0,browserRun:false,templateCompiled:true},null,2);
-if(process.argv[2])fs.writeFileSync(process.argv[2],result,{flag:'wx'});
+save(result);
 console.log(result);
+
+});

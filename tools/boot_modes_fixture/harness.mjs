@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import path from 'node:path';
-import {createRequire} from 'node:module';
+import nodeModule,{createRequire} from 'node:module';
 import {createHash,randomInt,randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 export const repo=path.resolve(import.meta.dirname,'../..');
@@ -233,6 +233,22 @@ export function importBootMemoryModule(name,contents){
  if(!/^[a-z0-9-]+$/.test(name))throw Error('Invalid boot memory module name');
  const sha=createHash('sha256').update(contents).digest('hex');
  const label=Buffer.from('\n//# sourceURL=ymcc-fixture://'+name+'/'+sha+'.mjs\n');
+ // The startup suite creates hundreds of independent owners. A distinct
+ // base64 URL per import pins the entire bundle in the ESM cache key.
+ // Keep the same bytes and fresh ESM evaluation, with a short one-use URL.
+ if(name==='boot-runtime'&&typeof nodeModule.registerHooks==='function'){
+  const url='ymcc-fixture://'+name+'/'+sha+'.mjs?instance='+randomUUID();
+  const source=Buffer.concat([contents,label]).toString('utf8');
+  const hook=nodeModule.registerHooks({
+   resolve(specifier,context,next){
+    return specifier===url?{url,shortCircuit:true}:next(specifier,context);
+   },
+   load(request,context,next){
+    return request===url?{format:'module',source,shortCircuit:true}:next(request,context);
+   }
+  });
+  return import(url).finally(()=>hook.deregister());
+ }
  const encoded=Buffer.concat([contents,label]).toString('base64');
  return import('data:text/javascript;base64,'+encoded+'#instance='+(++runtimeInstance));
 }

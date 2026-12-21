@@ -262,9 +262,9 @@ await check('独立自定义快捷规则卡和两段说明文案不再存在',()
 });
 await check('真实页面只有一个编辑器入口，位于快捷卡标题右侧同一头部',async()=>{
   const f=await fixture();const nodes=descendants(f.container),button=nodes.find(n=>hasClass(n,'shortcut-editor-open'));
-  assert(button);assert.equal(nodes.filter(n=>n.type==='button'&&n.textContent==='打开编辑器').length,1);
+  assert(button);assert.equal(nodes.filter(n=>n.type==='button'&&n.textContent==='设置手柄快捷键').length,1);
   assert(hasClass(button.parent,'shortcut-header-actions'));assert(hasClass(button.parent.parent,'card-head'));
-  assert(button.parent.parent.textContent.includes('手柄快捷操作'));assert.equal(button.props['aria-haspopup'],'dialog');
+  assert(button.parent.parent.children.some(n=>hasClass(n,'card-title')&&n.textContent.trim()==='手柄快捷键'));assert.equal(button.props['aria-haspopup'],'dialog');
   assert.equal(nodes.filter(n=>hasClass(n,'shortcuts-card')).length,1);assert.equal(f.saveCount,0);
   assert(!f.container.textContent.includes('OEM → 虚拟背键'));assert(!f.container.textContent.includes('同源的真实规则'));f.unmount();
 });

@@ -428,6 +428,7 @@ inline LRESULT CALLBACK buttonProc(HWND h,UINT m,WPARAM w,LPARAM lp) {
     if(m==WM_POINTERCAPTURECHANGED||m==WM_CANCELMODE){handleButtonCaptureLoss(index,GET_POINTERID_WPARAM(w),m==WM_CANCELMODE);return 0;}
     return DefWindowProcW(h,m,w,lp);
 }
+#include "screen_steam_menu_key.h"
 inline const unsigned char* buttonGlyph(int profile,int index) {
     if(index==0)return glyphs::ymcc;
     if(index==1)return profile==1?glyphs::steam:profile==2?glyphs::ps:glyphs::xbox;
@@ -443,6 +444,7 @@ inline bool renderButton(int index,int transparency,bool force,DWORD* submission
     const int width=rc.right-rc.left,height=rc.bottom-rc.top;if(width<1 || height<1)return false;
     const int applied=appliedProfile.load();const Config cfg=getConfig();
     const int profile=(index==1 || index==2) && cfg.standaloneSpecialMode==StandaloneSpecialMode::SteamDeck?1:applied==0?standaloneSpecialProfile(cfg):applied;
+    const bool steamKey=profile==1 && (index==1 || index==2);
     const bool pressed=buttonFeedbackPressed[index];transparency=outlineFeedbackTransparency(transparency,pressed);
     const int padding=pressGlowPadding(cfg.scale),frameWidth=width+padding*2,frameHeight=height+padding*2;
     const auto& cached=buttonUploads[index];
@@ -461,11 +463,11 @@ inline bool renderButton(int index,int transparency,bool force,DWORD* submission
     if(!allocatePressBitmap(art,width,height))return false;
     HDC memory=art.dc;auto* pixels=art.pixels;constexpr int opacity=255;
     // Only artwork scales down: every HWND/hit target and anchor stays unchanged.
-    // Common Y/Steam are font-rendered; QAM is an analytic vector-circle trio.
-    const bool textIcon=index==0 || (profile==1 && (index==1 || index>=3));
-    const bool circleIcon=profile==1 && index==2;
-    const auto* glyph=textIcon || circleIcon?nullptr:buttonGlyph(profile,index);
-    if(glyph) {
+    const bool textIcon=index==0 || (profile==1 && index>=3);
+    const auto* glyph=textIcon || steamKey?nullptr:buttonGlyph(profile,index);
+    if(steamKey) {
+        if(!drawSteamMenuKey(art,index==2)){art.reset();return false;}
+    } else if(glyph) {
         int x0=64,y0=64,x1=0,y1=0;
         for(int y=0;y<64;y++)for(int x=0;x<64;x++)if(glyph[y*64+x]){x0=std::min(x0,x);y0=std::min(y0,y);x1=std::max(x1,x+1);y1=std::max(y1,y+1);}
         const double iconScale=profile==2?.50:1.0;
@@ -479,21 +481,9 @@ inline bool renderButton(int index,int transparency,bool force,DWORD* submission
             const DWORD a=(DWORD)std::lround(value*opacity/255);
             pixels[(dy+y)*width+dx+x]=(a<<24)|(a<<16)|(a<<8)|a;
         }
-    } else if(circleIcon) {
-        const double diameter=height*.66*.30,radius=diameter/2,step=diameter*1.65;
-        for(int dot=-1;dot<=1;dot++) {
-            const double cx=width/2.0+dot*step,cy=height/2.0;
-            for(int y=std::max(0,(int)std::floor(cy-radius-1));y<std::min(height,(int)std::ceil(cy+radius+1));y++)
-                for(int x=std::max(0,(int)std::floor(cx-radius-1));x<std::min(width,(int)std::ceil(cx+radius+1));x++) {
-                    const double coverage=std::clamp(radius+.5-std::hypot(x+.5-cx,y+.5-cy),0.0,1.0);
-                    const DWORD a=(DWORD)std::lround(opacity*coverage);pixels[y*width+x]=(a<<24)|(a<<16)|(a<<8)|a;
-                }
-        }
     } else {
-        static constexpr const wchar_t* names[]={L"Y",L"STEAM",L"",L"L4",L"L5",L"R4",L"R5"};
-        // GDI cap-height is about 72% of its em. Reference glyphs used 66% of
-        // button height; match 70% Y / 30% Steam / 80% existing back labels.
-        const double fontHeight=index==0?height*.66*.70/.72:index==1?height*.66*.30/.72:height*.52*.80;
+        static constexpr const wchar_t* names[]={L"Y",L"",L"",L"L4",L"L5",L"R4",L"R5"};
+        const double fontHeight=index==0?height*.66*.70/.72:height*.52*.80;
         HFONT font=CreateFontW(std::max(1,(int)std::lround(fontHeight)),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
         const auto previousFont=SelectObject(memory,font);SetTextColor(memory,RGB(255,255,255));SetBkMode(memory,TRANSPARENT);
         RECT text{0,0,width,height};SIZE extent{};
@@ -526,12 +516,12 @@ inline bool renderButton(int index,int transparency,bool force,DWORD* submission
         upload.ink.right=std::max(upload.ink.right,(LONG)x+1);upload.ink.bottom=std::max(upload.ink.bottom,(LONG)y+1);
     }
     for(int y=0;y<height;y++)for(int x=0;x<width;x++) {
-        const DWORD stroke=outlineBorderPixel(x,y,width,height,0);if(stroke)pixels[y*width+x]=stroke;
+        const DWORD stroke=steamKey?steamKeyBorder(x,y,width,height):outlineBorderPixel(x,y,width,height,0);if(stroke)pixels[y*width+x]=stroke;
     }
     buttonArtwork[index]=upload;
     }
     auto& frame=buttonFrames[index][pressed?1:0];
-    if(!buildPressFrame(art,frame,padding,pressed))return false;
+    if(!buildPressFrame(art,frame,padding,pressed,false,steamKey))return false;
     const BYTE alpha=outlineAlpha(transparency);
     if(dryRun && !buttonArtTestPrefix.empty() && buttonPermitted(getConfig(),index)) {
         const auto file=buttonArtTestPrefix.wstring()+L"-"+std::to_wstring(index)+L".bgra";

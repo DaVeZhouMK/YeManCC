@@ -7,11 +7,42 @@ import {createRequire} from 'node:module';
 import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {singleFixtureFile} from './fixtures/single_fixture_file.mjs';
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
+
+await singleFixtureFile(async save=>{
+ const report=await withHwinfoFixtureOutput(null,'browser',async (dir,env)=>{
+  const previous={};
+  for(const key of ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR']){
+   previous[key]=process.env[key];process.env[key]=dir;
+  }
+  try{return await runBrowser(dir,env);}
+  finally{for(const [key,value] of Object.entries(previous)){
+   if(value===undefined)delete process.env[key];else process.env[key]=value;
+  }}
+ },{logCleanup:()=>{}});
+ save(JSON.stringify(report,null,2)+'\n');
+ console.log(JSON.stringify(report,null,2));
+});
+
+async function runBrowser(dir,env){
 const startedAt=Date.now(),sha256=data=>createHash('sha256').update(data).digest('hex');
 const root=process.cwd(),require=createRequire(path.join(root,'package.json'));
 const {build}=require('esbuild');
-const runtime='C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const {chromium}=createRequire(path.join(runtime,'_settings-startup-recovery.cjs'))('playwright');
+const workspace=path.resolve(root,'../../..');
+const modules=displayOwnerDirectory(process.env.YMCC_UI_BROWSER_MODULE_DIR||
+ path.join(workspace,'Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
+const load=createRequire(path.join(modules,'_settings-startup-recovery.cjs'));
+const driver=fs.realpathSync.native(load.resolve('playwright'));
+displayOwnerDirectory(path.dirname(driver));
+const {chromium}=load(driver);
+const defaults=['monitor-historical-browser-20261213-intake/browsers','WakePasswordPw-20261207']
+ .map(folder=>path.join(workspace,'Temp',folder,'chromium_headless_shell-1194/chrome-win/headless_shell.exe'));
+const executablePath=process.env.YMCC_UI_BROWSER_EXE||defaults.find(file=>fs.existsSync(file));
+assert(executablePath&&path.isAbsolute(executablePath),'Missing local headless browser');
+displayOwnerDirectory(path.dirname(executablePath));
+assert(fs.lstatSync(executablePath).isFile()&&!path.relative(executablePath,fs.realpathSync.native(executablePath)));
 const entry=`
 import * as repo from './src/bridge/settingsRepository';
 import {showRouteFallback,clearRouteFallback} from './src/robust/routeFallback';
@@ -25,7 +56,7 @@ showRouteFallback('启动页面未能完成加载','schedule',true,error);return
 const compiled=await build({stdin:{contents:entry,resolveDir:root,loader:'ts'},bundle:true,write:false,metafile:true,format:'iife',platform:'browser',define:{'process.env.NODE_ENV':'"production"'}});
 const inputIdentity=Object.keys(compiled.metafile.inputs).filter(p=>p!=='<stdin>').map(p=>({path:path.resolve(root,p),sha256:sha256(fs.readFileSync(path.resolve(root,p)))}));
 inputIdentity.push({path:fileURLToPath(import.meta.url),sha256:sha256(fs.readFileSync(fileURLToPath(import.meta.url)))});
-const toolIdentity=[process.execPath,require.resolve('esbuild')].map(p=>({path:p,sha256:sha256(fs.readFileSync(p))}));
+const toolIdentity=[process.execPath,require.resolve('esbuild'),driver,executablePath].map(p=>({path:p,sha256:sha256(fs.readFileSync(p))}));
 const bootstrap=`window.chrome??={};let receiver;window.__powerEvent=data=>receiver({data:{event:'power.lifecycleChanged',data}});window.chrome.webview={addEventListener(t,f){if(t!=='message')throw Error('Unexpected event');receiver=f},postMessage(m){window.__nativeFixtureRequest(m).then(result=>receiver({data:{id:m.id,result}}),error=>receiver({data:{id:m.id,error:error.message}}))}};`;
 const html='<!doctype html><meta charset="utf-8"><title>YMCC startup recovery test</title><div id="app"><button id="underlying">underlying</button><main id="page">loading</main></div><script>'+bootstrap+'</script><script src="/fixture.js"></script>';
 const server=createServer((q,r)=>{r.setHeader('Content-Type',q.url==='/fixture.js'?'text/javascript; charset=utf-8':'text/html; charset=utf-8');r.end(q.url==='/fixture.js'?compiled.outputFiles[0].text:html)});
@@ -91,7 +122,7 @@ const recover=p=>p.getByRole('button',{name:'备份并重置应用配置',exact:
 const accept=p=>p.getByRole('button',{name:'确认重置',exact:true});
 const cancel=p=>p.getByRole('button',{name:'取消重置',exact:true});
 try{
- browser=await chromium.launch({headless:true,channel:'msedge',args:['--explicitly-allowed-ports='+server.address().port]});
+ browser=await chromium.launch({headless:true,executablePath,env,downloadsPath:dir,tracesDir:dir,args:['--explicitly-allowed-ports='+server.address().port]});
  for(const suspend of [true,false])await check(`power scope retires pending recovery confirmation (${suspend?'suspend then ready':'ready only'})`,async()=>{
   const g=await fixture();
   await g.page.evaluate(()=>window.__show('Recovery','schedule',true));
@@ -116,7 +147,7 @@ try{
  await check('native semantic confirm checks the original presentation scope before clicking recovery',async()=>{
   const action=provenance=>f.page.evaluate(provenance=>window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action:'confirm',provenance}})),provenance);
   await recover(f.page).focus();
-  await f.page.evaluate(state=>window.__powerEvent(state),power(2));
+  f.fx.power=power(2);await f.page.evaluate(state=>window.__powerEvent(state),f.fx.power);
   await action(null);
   assert.equal(await cancel(f.page).count(),0);
   await action({inputPowerScope:[1,1,1],inputPowerPublicationRevision:3});
@@ -463,6 +494,7 @@ try{
  });
  assert.deepEqual(pageErrors,[]);
  for(const input of inputIdentity)assert.equal(sha256(fs.readFileSync(input.path)),input.sha256,'source drift during browser run: '+input.path);
- const report={startedAt:new Date(startedAt).toISOString(),durationMs:Date.now()-startedAt,inputIdentity,toolIdentity,bundleSha256:sha256(compiled.outputFiles[0].text),browserVersion:browser.version(),legacyStartupBlockAssertionsUpdated:true,legacyFailureRetained:true,passed:cases.length,failed:0,cases,pageErrors,actualApiAndIpc:true,actualRepositoryAndFallback:true,nativeServicesMemoryOnly:true,realSettingsWritten:false,actualProductLaunched:false,hardwareOperations:false};console.log(JSON.stringify(report,null,2));
- if(process.argv[2])fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2)+'\n');
-}finally{if(browser)await browser.close();await new Promise(r=>server.close(r))}
+ const report={startedAt:new Date(startedAt).toISOString(),durationMs:Date.now()-startedAt,inputIdentity,toolIdentity,bundleSha256:sha256(compiled.outputFiles[0].text),browserVersion:browser.version(),legacyStartupBlockAssertionsUpdated:true,legacyFailureRetained:true,passed:cases.length,failed:0,cases,pageErrors,actualApiAndIpc:true,actualRepositoryAndFallback:true,nativeServicesMemoryOnly:true,realSettingsWritten:false,actualProductLaunched:false,hardwareOperations:false};
+ return report;
+}finally{try{if(browser)await browser.close();}finally{await new Promise(r=>server.close(r));}}
+}

@@ -225,6 +225,13 @@ def verify_files(run, manifest):
 
 
 def prepare(args):
+    source_bytes = (REPO / 'native/main.cpp').read_bytes()
+    source_hash = sha(source_bytes)
+    if args.baseline_sha256 and source_hash != args.baseline_sha256.lower():
+        raise RuntimeError(f'parent R28 baseline hash {args.baseline_sha256} does not match actual {source_hash}')
+    source = source_bytes.decode('utf-8-sig')
+    p = extract(source)
+    header, candidate = generated_header(p)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     plan_path = OUTPUT / 'PREDECLARED-PLAN.json'
     if plan_path.exists():
@@ -234,14 +241,6 @@ def prepare(args):
         save(plan_path, PLAN, exclusive=True)
     run = OUTPUT / ('prepare-' + dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '-' + uuid.uuid4().hex[:6])
     run.mkdir()
-    source_bytes = (REPO / 'native/main.cpp').read_bytes()
-    source_hash = sha(source_bytes)
-    if args.baseline_sha256 and source_hash != args.baseline_sha256.lower():
-        save(run / 'baseline-refused.json', {'actual': source_hash, 'parentExpected': args.baseline_sha256})
-        raise RuntimeError('parent R28 baseline hash does not match actual native source')
-    source = source_bytes.decode('utf-8-sig')
-    p = extract(source)
-    header, candidate = generated_header(p)
     write(run / 'native-main.snapshot.cpp', source_bytes)
     write(run / 'json.hpp', (REPO / 'deps/json/json.hpp').read_bytes())
     write(run / 'fixture.cpp', Path(__file__).with_suffix('.cpp').read_bytes())

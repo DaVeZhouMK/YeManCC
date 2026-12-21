@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {spawnSync} from 'node:child_process';import {createHash} from 'node:crypto';
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {calibrationToolchainPreamble,withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const args=process.argv.slice(2),positional=[];let selected=null,mainSource=null;
 for(let i=0;i<args.length;++i){
  if(args[i]==='--selected'){assert.equal(selected,null,'Duplicate selection');selected=args[++i];assert.ok(['release-retry','mode-save','shortcut-modes','isolation-stop','external-owner','desktop-speed','joy-speed','application-copy-boundary'].includes(selected),'Unknown mouse policy selection');}
  else if(args[i]==='--main-source'){assert.equal(mainSource,null,'Duplicate main source');assert.ok(args[i+1]&&!args[i+1].startsWith('--'),'Missing main source');mainSource=path.resolve(args[++i]);}
  else {assert.ok(!args[i].startsWith('--'),'Unknown mouse policy option: '+args[i]);positional.push(args[i]);}
 }
-assert.equal(positional.length,1,'Expected one evidence directory');
-const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(positional[0]);fs.mkdirSync(out,{recursive:true});
+assert(positional.length<=1,'Expected at most one evidence directory');
+const root=path.resolve(import.meta.dirname,'..');
+await withMotionOutput(path.resolve(root,'../../..'),positional[0],async out=>{
 const resultPath=path.join(out,'mouse-policy-result.json');
 assert.equal(path.relative(out,fs.realpathSync(out)),'','Evidence directory must resolve to itself');
 assert.equal(fs.lstatSync(resultPath,{throwIfNoEntry:false}),undefined,'Existing mouse policy receipt');
@@ -99,3 +100,4 @@ for(const variant of selected==='desktop-speed'?['Checked','Optimized','desktop-
 }
 for(const [f,h]of Object.entries(hashes))assert.equal(hash(path.resolve(root,f)),h,'Input changed: '+f);
 fs.writeFileSync(resultPath,JSON.stringify({status:'PASS',selection:selected,sourceHashes:hashes,results},null,2),{flag:'wx'});console.log(JSON.stringify({status:'PASS',selection:selected,results},null,2));
+});

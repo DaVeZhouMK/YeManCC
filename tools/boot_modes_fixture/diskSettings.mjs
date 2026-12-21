@@ -93,6 +93,226 @@ export function prepareDiskSettings(out,options={}){
  const close=()=>closing??=finish();
  return {invoke,safe,root,evidence,close};
 }
+import {createHash} from 'node:crypto';
+import {gzipSync,gunzipSync} from 'node:zlib';
+
+// Concatenating complete gzip members retains the original byte digests.
+// The per-case receipts remain authoritative even if the index changes.
+const dataName='cases.jsonl.gz',indexName='cases.index.json';
+const nativeCase=/^(?:native-first|native-invalid|transaction)-[a-z0-9_-]+$/i;
+function caseBytes(parent,receipt){
+ const dir=fixtureOutputDirectory(path.dirname(parent));
+ if(receipt.directory!==undefined){
+  assert(nativeCase.test(receipt.directory)&&receipt.directory===path.basename(parent),'Invalid native case directory');
+ }else assert.equal(path.basename(dir),'files');
+ const index=bootFixtureOutputFile(dir,indexName);
+ assert(fs.statSync(index).size<=256*1024,'Oversized case index');
+ const rows=JSON.parse(fs.readFileSync(index,'utf8'));
+ assert(Array.isArray(rows)&&rows.length>0&&rows.length<=512,'Invalid case index');
+ let position=0,start;
+ const names=new Set();
+ for(const [name,length,digest] of rows){
+  assert(typeof name==='string'&&/^[\w.-]+$/.test(name)&&!names.has(name.toLowerCase()));
+  names.add(name.toLowerCase());
+  assert(Number.isSafeInteger(length)&&length>0&&length<=16*1024**2&&/^[a-f0-9]{64}$/.test(digest));
+  if(name===path.basename(parent)){
+   assert.equal(length,receipt.packed);
+   assert.equal(digest,receipt.sha256);
+   start=position;
+  }
+  position+=length;
+ }
+ assert(start!==undefined&&position<=128*1024**2,'Unknown case or oversized disk bundle');
+ const fd=fs.openSync(bootFixtureOutputFile(dir,dataName),'r');
+ try{
+  assert.equal(fs.fstatSync(fd).size,position);
+  const bytes=Buffer.alloc(receipt.packed);
+  assert.equal(fs.readSync(fd,bytes,0,bytes.length,start),bytes.length);
+  return bytes;
+ }finally{fs.closeSync(fd);}
+}
+
+export function bundleUiEvidence(out,report,pending){
+ if(report.pass!==true)return;
+ assert(report.assertions.length<=512);
+ const rows=report.assertions.filter(row=>row.height&&row.fileEvidence&&!row.fileEvidence.directory);
+ return bundleCases(out,report,rows,false,pending);
+}
+
+export function bundleNativeEvidence(out,report,pending){
+ if(report.pass!==true)return;
+ assert(report.assertions.length<=512);
+ const rows=[];
+ for(const assertion of report.assertions){
+  if(!Array.isArray(assertion.evidence))continue;
+  for(const {fileEvidence} of assertion.evidence){
+   if(fileEvidence?.directory&&nativeCase.test(fileEvidence.directory)){
+    rows.push({name:fileEvidence.directory,fileEvidence});
+   }
+  }
+ }
+ return bundleCases(out,report,rows,true,pending);
+}
+
+export function publishDiskReport(out,name,report,pending,write){
+ if(report.pass===true)for(const group of pending)group.verify();
+ const text=JSON.stringify(report,null,2);
+ write(out,name,text);
+ assert.equal(fs.readFileSync(bootFixtureOutputFile(out,name),'utf8'),text,'Disk report readback mismatch');
+ if(report.pass!==true)return;
+ // Validate all groups before the first destructive step.
+ try{
+  for(const group of pending)group.verify();
+  for(const group of pending)group.retire();
+ }catch(error){
+  // Mark our own receipt failed, but never replace a concurrent writer's change.
+  report.pass=false;
+  report.evidenceFailure=String(error.stack||error);
+  if(fs.readFileSync(bootFixtureOutputFile(out,name),'utf8')===text)
+   write(out,name,JSON.stringify(report,null,2));
+  throw error;
+ }
+}
+
+function bundleCases(out,report,rows,native,pending){
+ if(rows.length<2)return;
+ assert(rows.length<=512&&report.assertions.every(row=>row.pass===true));
+ fixtureOutputDirectory(out);
+ const dir=fixtureOutputDirectory(native?out:path.join(out,'files'));
+ const data=bootFixtureOutputFile(dir,dataName),index=bootFixtureOutputFile(dir,indexName);
+ const entries=[],names=new Set();
+ let packed=0;
+ for(const {name,fileEvidence:receipt} of rows){
+  assert(typeof name==='string'&&(native?nativeCase:/^(720|800)-[\w.-]+$/).test(name)&&!names.has(name.toLowerCase()),'Invalid case name');
+  names.add(name.toLowerCase());
+  const parent=fixtureOutputDirectory(path.join(dir,name));
+  assert.deepEqual(fs.readdirSync(parent),['evidence.jsonl.gz']);
+  readDiskEvidence(parent,receipt);
+  const file=bootFixtureOutputFile(parent,receipt.archive);
+  const original=fs.lstatSync(file,{bigint:true});
+  entries.push({parent,file,original,receipt,name});
+  packed+=receipt.packed;
+ }
+ if(packed>128*1024**2)return;
+ const listing=JSON.stringify(entries.map(({name,receipt:r})=>[name,r.packed,r.sha256]));
+ assert(Buffer.byteLength(listing)<=256*1024);
+ assert(!fs.existsSync(index)&&!fs.existsSync(data),'Disk bundle exists');
+ const fd=fs.openSync(data,'wx');
+ try{
+  for(const {file,receipt} of entries){
+   const bytes=fs.readFileSync(file);
+   assert.equal(bytes.length,receipt.packed);
+   assert.equal(createHash('sha256').update(bytes).digest('hex'),receipt.sha256);
+   fs.writeFileSync(fd,bytes);
+  }
+  fs.fsyncSync(fd);
+ }finally{fs.closeSync(fd);}
+ fs.writeFileSync(index,listing,{flag:'wx',flush:true});
+ // Verify every range before retiring any original, including the final member.
+ function verify({parent,file,original,receipt}){
+  fixtureOutputDirectory(parent);
+  assert.deepEqual(fs.readdirSync(parent),[receipt.archive]);
+  const current=fs.lstatSync(bootFixtureOutputFile(parent,receipt.archive),{bigint:true});
+  for(const k of ['dev','ino','birthtimeNs','mtimeNs','size'])assert.equal(current[k],original[k]);
+  const bytes=caseBytes(parent,receipt);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'),receipt.sha256);
+  assert(bytes.equals(fs.readFileSync(file)));
+ }
+ const group={
+  verify:()=>entries.forEach(verify),
+  retire(){
+   for(const entry of entries){
+    verify(entry);
+    fs.unlinkSync(entry.file);
+    fs.rmdirSync(entry.parent);
+   }
+  }
+ };
+ group.verify();
+ if(pending)pending.push(group);else group.retire();
+ return {directory:native?'.':'files',archive:dataName,index:indexName,packed,cases:entries.length};
+}
+// File UI captures snapshots at different steps. Publish each step immediately,
+// including on a later assertion failure. Each gzip member holds one JSON line.
+export function readDiskEvidence(dir,receipt){
+ const parent=fixtureOutputDirectory(dir);
+ assert(receipt?.archive==='evidence.jsonl.gz'&&Number.isSafeInteger(receipt.packed)&&receipt.packed>0&&
+   receipt.packed<=16*1024*1024&&Number.isSafeInteger(receipt.files)&&receipt.files>0&&receipt.files<=128,
+   'Invalid disk evidence receipt');
+ const file=bootFixtureOutputFile(parent,receipt.archive);
+ let compressed;
+ if(fs.existsSync(file)){
+  assert.equal(fs.statSync(file).size,receipt.packed);
+  compressed=fs.readFileSync(file);
+ }else compressed=caseBytes(parent,receipt);
+ assert.equal(createHash('sha256').update(compressed).digest('hex'),receipt.sha256,'Disk evidence digest');
+ const raw=gunzipSync(compressed,{maxOutputLength:24*1024*1024}).toString('utf8');
+ assert(raw.endsWith('\n'),'Incomplete disk evidence');
+ const lines=raw.slice(0,-1).split('\n');
+ assert.equal(lines.length,receipt.files);
+ const records=new Map(),names=new Set();
+ let total=0;
+ for(const line of lines){
+  const {path:relative,base64}=JSON.parse(line);
+  assert(typeof relative==='string'&&typeof base64==='string');
+  bootFixtureOutputFile(parent,relative.replace(/^persisted\//,''));
+  const key=relative.toLowerCase();
+  assert(!names.has(key),'Duplicate disk evidence');
+  names.add(key);
+  const data=Buffer.from(base64,'base64');
+  assert(data.toString('base64')===base64,'Invalid disk evidence encoding');
+  total+=data.length;
+  assert(total<=16*1024*1024,'Disk evidence exceeds per-case budget');
+  records.set(relative,data);
+ }
+ assert.equal(total,receipt.bytes);
+ return records;
+}
+
+export function createDiskEvidence(dir,compact){
+ const parent=fixtureOutputDirectory(dir);
+ const name='evidence.jsonl.gz',seen=new Set();
+ const digest=createHash('sha256');
+ let prior,bytes=0,packed=0;
+ const save=(relative,raw)=>{
+  const leaf=relative.replace(/^persisted\//,'');
+  const target=relative===leaf?parent:path.join(parent,'persisted');
+  const file=bootFixtureOutputFile(target,leaf);
+  if(!compact){
+   fs.mkdirSync(target,{recursive:true});
+   fs.writeFileSync(file,raw,{flag:'wx'});
+   return;
+  }
+  assert(!seen.has(relative.toLowerCase()),'Repeated disk artifact: '+relative);
+  const payload=Buffer.isBuffer(raw)?raw:Buffer.from(raw);
+  assert(bytes+payload.length<=16*1024*1024&&seen.size<128,'Disk evidence exceeds per-case budget');
+  const record=Buffer.from(JSON.stringify({path:relative,base64:payload.toString('base64')})+'\n');
+  const member=gzipSync(record,{level:1});
+  assert(packed+member.length<=16*1024*1024,'Disk archive exceeds per-case budget');
+  const archive=bootFixtureOutputFile(parent,name);
+  const fd=fs.openSync(archive,prior?'r+':'wx+');
+  try{
+   const stat=fs.fstatSync(fd,{bigint:true});
+   assert(stat.isFile()&&stat.nlink===1n&&stat.size===BigInt(packed)&&
+    (!prior||(prior.ino===stat.ino&&prior.dev===stat.dev&&prior.birthtimeNs===stat.birthtimeNs)),
+    'Disk archive changed during capture');
+   if(prior){
+    const prefix=Buffer.alloc(packed);
+    assert.equal(fs.readSync(fd,prefix,0,packed,0),packed);
+    assert.equal(createHash('sha256').update(prefix).digest('hex'),prior.digest,'Disk archive content changed');
+   }
+   assert.equal(fs.writeSync(fd,member,0,member.length,packed),member.length);
+   const saved=Buffer.alloc(member.length);
+   assert.equal(fs.readSync(fd,saved,0,saved.length,packed),saved.length);
+   assert(gunzipSync(saved,{maxOutputLength:record.length}).equals(record),'Disk archive readback mismatch');
+   prior=fs.fstatSync(fd,{bigint:true});
+   prior.digest=digest.update(member).copy().digest('hex');
+   packed+=member.length;bytes+=payload.length;seen.add(relative.toLowerCase());
+  }finally{fs.closeSync(fd);}
+ };
+ return {save,receipt:()=>compact?{archive:name,sha256:prior?.digest,files:seen.size,bytes,packed}:undefined};
+}
+
 export async function createDiskRuntime(dir,native,options={}){
  fixtureOutputDirectory(dir);
  if(options.storageDirectory)fixtureOutputDirectory(options.storageDirectory);
@@ -108,21 +328,26 @@ export async function createDiskRuntime(dir,native,options={}){
  a.ports.hooks.mouseRead=refreshMouseFacts;a.ports.hooks.mouseWrite=refreshMouseFacts;a.ports.hooks.mouseBackend=refreshMouseFacts;
  a.ports.hooks.steamStartupOwnerRead=refreshMouseFacts;
  a.ports.hooks.legacyStartupMutation=refreshMouseFacts;
+ // FxSound validates the same boot owner after the startup claim is persisted.
+ a.ports.hooks.fxSet=refreshMouseFacts;
+ a.ports.hooks.touchWrite=refreshMouseFacts;
  return a;};
  const a=await moduleAt('initial');
+ const evidence=createDiskEvidence(dir,options.compactEvidence);
+ const capture=name=>evidence.save(name,fs.readFileSync(native.safe(file)));
  const flush=()=>{
-  fs.writeFileSync(dir+'/file-trace.json',JSON.stringify(trace,null,2));
-  const evidence=dir+'/persisted';fs.mkdirSync(evidence,{recursive:true});
+  evidence.save('file-trace.json',JSON.stringify(trace,null,2));
   const skippedAtomicTemps=[];
   for(const name of fs.readdirSync(config)){
    if(!name.startsWith('yeman-settings.json'))continue;
    // A timed-out request may still own its scratch file. Only copy the published artifacts.
    if(/\.ymcc\.\d+\.\d+\.tmp$/.test(name)){skippedAtomicTemps.push(name);continue;}
-   fs.copyFileSync(path.join(config,name),path.join(evidence,name));
+   evidence.save('persisted/'+name,fs.readFileSync(bootFixtureOutputFile(config,name)));
   }
-  if(skippedAtomicTemps.length)fs.writeFileSync(dir+'/skipped-atomic-temps.json',JSON.stringify(skippedAtomicTemps,null,2));
+  if(skippedAtomicTemps.length)evidence.save('skipped-atomic-temps.json',JSON.stringify(skippedAtomicTemps,null,2));
+  return evidence.receipt();
  };
- return {...store,a,bind,moduleAt,read:()=>JSON.parse(raw(file)),writeRaw:value=>fs.writeFileSync(file,typeof value==='string'?value:JSON.stringify(value,null,2)),startup:(boot,session)=>native.invoke(file,{operation:'startup',boot,session}),flush};
+ return {...store,a,bind,moduleAt,capture,read:()=>JSON.parse(raw(file)),writeRaw:value=>fs.writeFileSync(file,typeof value==='string'?value:JSON.stringify(value,null,2)),startup:(boot,session)=>native.invoke(file,{operation:'startup',boot,session}),flush};
 }
 
 

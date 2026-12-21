@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import {createRequire} from 'node:module';
+import {singleFixtureFile} from './fixtures/single_fixture_file.mjs';
+await singleFixtureFile(async save=>{
 const root=path.resolve(import.meta.dirname,'..'),req=createRequire(path.join(root,'package.json')),{build}=req('esbuild'),sha=f=>crypto.createHash('sha256').update(fs.readFileSync(path.join(root,f))).digest('hex');
 const state={data:{radialMenu:null,other:{retained:1}},generation:1,hold:false,release:null,publication:11,observed:11,wire:null};globalThis.__radialSettingsFixture=state;globalThis.window=new EventTarget();let events=0;window.addEventListener('ymcc:radial-settings-changed',()=>events++);
 const sourceHashes=Object.fromEntries(['src/radial/settings.ts','src/radial/model.ts','tools/radial_settings_selftest.mjs'].map(f=>[f,sha(f)]));
@@ -76,5 +78,8 @@ try{
    state.replaceRepositoryBeforeReceiptCheck = false;
   }
  });
- const result={pass:true,cases,checks:cases.length,sourceHashes,consumer:'src/radial/settings.ts with actual Vue reactive objects; repository IO is memory-only',hardwareWrites:0,configurationWrites:0,physicalAcceptance:false};if(process.argv[2])fs.writeFileSync(process.argv[2],JSON.stringify(result,null,2),{flag:'wx'});console.log(JSON.stringify({pass:true,checks:cases.length}));
+ const result={pass:true,cases,checks:cases.length,sourceHashes,consumer:'src/radial/settings.ts with actual Vue reactive objects; repository IO is memory-only',hardwareWrites:0,configurationWrites:0,physicalAcceptance:false};save(JSON.stringify(result,null,2));
+ console.log(JSON.stringify({pass:true,checks:cases.length}));
 }finally{delete globalThis.__radialSettingsFixture;}
+
+});

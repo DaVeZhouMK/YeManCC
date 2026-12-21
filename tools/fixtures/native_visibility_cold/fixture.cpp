@@ -41,7 +41,8 @@ static uint64_t currentPowerGeneration(){return powerGeneration;}
 static uint64_t inputHostStartProtectionNow(){return 100;}
 static auto profile=ymcc::nativeForeground::Profile::Gpd;
 static auto nativeForegroundProfile(){return profile;}
-static bool inputHostTargetReturnHistorySettledLocked(){return true;}
+static bool targetSettled=true;
+static bool inputHostTargetReturnHistorySettledLocked(){return targetSettled;}
 static bool inputHostTargetReturnStartupRootRefreshedLocked(const std::string&,uint64_t,uint64_t,uint64_t){return false;}
 static bool inputHostNativeVisibilityColdReturnLocked(const char*,bool,bool,uint64_t=0);
 static unsigned startupRefreshOffers=0;
@@ -350,9 +351,39 @@ int main(int argc,char** argv){try{
   if(!s.markStartupRootObservedHidden(s.record()->revision,emptyDuty.transactionId))throw std::runtime_error("seed-startup-observation");
   for(const auto& p:emptyDuty.paths)if(!s.settleVisibilityPath(s.record()->revision,emptyDuty.transactionId,p.instanceId))throw std::runtime_error("seed-settle");}
  hidden.clear();
+ g_externalPriorityVirtualSuspended=true;
+ const auto verifyLoan=[](){return ymcc::inputHost::nativeVisibilityReturn::returnColdLocked(
+     "native-mouse-loan-history",false,false,0,nullptr,true);};
+ const auto markedBytes=bytes(recordPath);
+ check(verifyLoan() && !isPending(false),"external-mouse-allows-refresh-only-after-startup-retires");
+ g_shortcutRecordingActive=true;
+ check(!verifyLoan(),"external-mouse-refresh-only-still-requires-current-scope");
+ g_shortcutRecordingActive=false;
+ check(!callCold(false,"ordinary") && !snapshotCalls && !unhideCalls && !startupRefreshOffers &&
+     bytes(recordPath)==markedBytes,"external-mouse-verification-preserves-tail-and-exclusive-owner");
+ g_externalPriorityVirtualSuspended=false;
+ // Target return can finish after priority took over. Its one resume call
+ // then cannot run configuration work, leaving only a scheduling hint.
+ namespace history=ymcc::inputHost::nativeVisibilityReturn;
+ targetSettled=false;
+ check(inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false) &&
+     history::startupRefreshDeferred && !isPending(false),"startup-refresh-waits-for-target");
+ g_externalPriorityVirtualSuspended=true;
+ check(!verifyLoan(),"deferred-refresh-cannot-bypass-outstanding-target");
+ targetSettled=true;
+ check(!inputHostNativeVisibilityColdReturnLocked("startup-target-return-settled",false,true,requestId) &&
+     history::startupRefreshDeferred,"priority-interrupts-startup-resume");
+ check(verifyLoan() && !snapshotCalls && !unhideCalls && !startupRefreshOffers &&
+     bytes(recordPath)==markedBytes,"settled-target-deferred-refresh-does-not-strand-loan");
+ g_externalPriorityVirtualSuspended=false;
  check(inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==1&&unhideCalls==0,
      "restart-between-config-return-and-refresh-recovers-empty-marked-tail");
  reset(work,"boot-continuation-same-intent");clearPending();seed(true);failUnhideAt=2;
+ g_externalPriorityVirtualSuspended=true;
+ const auto outstanding=bytes(recordPath);
+ check(!verifyLoan() && isPending(false) && !snapshotCalls && !unhideCalls && !startupRefreshOffers &&
+     bytes(recordPath)==outstanding,"external-mouse-still-rejects-outstanding-paths");
+ g_externalPriorityVirtualSuspended=false;
  check(!inputHostNativeVisibilityColdReturnLocked("startup-owned-return",true,false)&&startupRefreshOffers==0,
      "original-startup-retains-refresh-evidence-across-first-pass-failure");
  check(inputHostNativeVisibilityColdReturnLocked("original-cold-return-continuation",false,true)&&startupRefreshOffers==1,

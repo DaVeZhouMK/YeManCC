@@ -176,9 +176,11 @@ static void inputCaptureReviewedCalibrationReject(const char* reason) {
     g_calibSourceAuto=false;
 }
 static const void* inputCaptureReviewedCalibrationRecipe() { return nullptr; }
-static const void* inputCaptureSourceQualifiedCalibrationRecipe() { return nullptr; }
+static bool allowReviewedTick=false;
+static int qualificationReads=0, reviewedTicks=0;
+static const void* inputCaptureSourceQualifiedCalibrationRecipe() { ++qualificationReads; return nullptr; }
 static void inputCaptureReviewedCalibrationObserve(const ymcc::windows_motion::Stamp*, const InputCaptureSensorMeta*, const InputCaptureSensorMeta&) { throw std::runtime_error("Legacy entered reviewed observation"); }
-static void inputCaptureReviewedCalibrationTick(const ymcc::windows_motion::Stamp*, const InputCaptureSensorMeta*, const InputCaptureSensorMeta&) { throw std::runtime_error("Legacy entered reviewed transaction"); }
+static void inputCaptureReviewedCalibrationTick(const ymcc::windows_motion::Stamp*, const InputCaptureSensorMeta*, const InputCaptureSensorMeta&) { ++reviewedTicks; if(!allowReviewedTick) throw std::runtime_error("Legacy entered reviewed transaction"); }
 __REFRESH__
 __TICK__
 static json tests = json::array();
@@ -224,6 +226,19 @@ static void collectAndFinish(float confidence) {
 int main(int argc, char** argv) {
  try {
     if (argc != 2) throw std::runtime_error("One output path is required");
+    reset(); qualificationReads=0;
+    inputCaptureGyroCalibrationTick(nullptr,nullptr,&meta,false);
+    check("default-negative-reuses-frame", qualificationReads==0);
+    inputCaptureGyroCalibrationTick(nullptr,nullptr,&meta,std::nullopt);
+    check("unpinned-rechecks-recipe", qualificationReads==1);
+    allowReviewedTick=true; g_realStickTest.autoCalibrate=false;
+    ymcc::windows_motion::Stamp rejectedFrame{};
+    inputCaptureGyroCalibrationTick(&rejectedFrame,&meta,&meta,true);
+    check("default-positive-keeps-rejected-frame-route", qualificationReads==1 && reviewedTicks==1);
+    allowReviewedTick=false;
+    g_gmSessionResetRequested=true;
+    inputCaptureGyroCalibrationTick(nullptr,nullptr,&meta,true);
+    check("session-reset-discards-frame", qualificationReads==2 && !g_gmSessionResetRequested);
     check("limits-unchanged-except-start-magnitude", kAutoCalibStillMagnitudeDps == 2.5f &&
         kAutoCalibStillMs == 3000 && kAutoCalibStillGraceMs == 250 && kAutoCalibWindowMs == 300000 &&
         kAutoCalibMaxAttempts == 3 && kCalibTrustedConfidence == .99f);

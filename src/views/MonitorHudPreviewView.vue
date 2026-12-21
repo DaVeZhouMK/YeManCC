@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import MonitorHudTemplate from '@/components/MonitorHudTemplate.vue';
-import { boundedHudData, hudFromUniformSnapshot, normalizeMonitorOutput } from '@/bridge/monitorHudModel';
+import { hudLayoutFields, boundedHudData, hudFromUniformSnapshot, normalizeMonitorOutput } from '@/bridge/monitorHudModel';
 import { HUD_PREVIEW_MAX_MS, type HudPreviewPacket } from '@/bridge/monitorHudPreview';
 import { createHudAgeLease } from '@/bridge/monitorHudFreshness';
 const route = useRoute(), prefs = ref(normalizeMonitorOutput()), data = shallowRef(hudFromUniformSnapshot(null));
@@ -43,7 +43,7 @@ onUnmounted(() => { ageLease.dispose(); if (deadline !== null) window.clearTimeo
   <div class="native-hud-preview">
     <header><div><strong>YMCC 真实窗口预览</strong><p>桌面子窗口 · 不代表 Steam 游戏叠加层</p></div><button type="button" :disabled="!nativeChild" @click="closePreview">关闭预览</button></header>
     <p class="native-preview-status" role="status">{{ status }}</p>
-    <main><MonitorHudTemplate v-if="nativeChild && prefs.enabled" :appearance="prefs.ymcc" :fields="prefs.ymcc.fields" :data="displayData" /><p v-else-if="nativeChild">监控显示已关闭</p><p v-else>请从 YMCC 监控页打开此窗口。</p></main>
+    <main><MonitorHudTemplate v-if="nativeChild && prefs.enabled" :appearance="prefs.ymcc" :fields="hudLayoutFields(prefs.ymcc)" :data="displayData" /><p v-else-if="nativeChild">监控显示已关闭</p><p v-else>请从 YMCC 监控页打开此窗口。</p></main>
     <footer>{{ connected ? '真实数据，不使用fixture' : '无数据时显示 —' }} · 5 分钟自动关闭 · 关闭不会退出 YMCC / RTSS</footer>
   </div>
 </template>

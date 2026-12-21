@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+export function priorityShell(){
+ return path.resolve(process.env.YMCC_SIM_PWSH||path.join(REPO,'../../../Environment/Toolchains/PowerShell/7.4.6/pwsh.exe'));
+}
 export const MODULE='tools/ymcc_sim/global/controller-priority';
 export const REPO=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..');
 const runtimeReceiptSources=Object.freeze([
@@ -33,5 +36,5 @@ export function getControllerPriorityAdapters(){return Object.entries(CASES).map
  id,domain:'controller',title:spec.title,kind:'node',path:MODULE+'/run.mjs',
  args:['--test',id,'--evidence-dir','{outDir}/priority'],timeoutMs:240000,profiles:['desktop','full'],scope:'behavioral-mock',
  resultFiles:['priority/result.json'],evidenceInputs:[...moduleSources(),...spec.sources,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/ymcc_sim/global/host-process.ps1','tools/ymcc_sim/global/runner.mjs'],
- artifactInputs:compilerArtifacts(),referenceInputs:['native/main.cpp'],referenceMeaning:'Existing production header integration provenance only; the native app and real device effects do not execute.',
+ artifactInputs:[priorityShell(),...compilerArtifacts()],referenceInputs:['native/main.cpp'],referenceMeaning:'Existing production header integration provenance only; the native app and real device effects do not execute.',
 }));}

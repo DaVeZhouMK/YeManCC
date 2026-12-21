@@ -20,10 +20,9 @@ const view=read('src/views/PowerView.vue');
 const {descriptor,errors}=parse(view,{filename:'PowerView.vue'});
 assert.deepEqual(errors,[]);
 compileScript(descriptor,{id:'network-maintenance-fixture',inlineTemplate:true});
-assert.match(descriptor.template.content,/@click="confirmNetworkMaintenance"/);
-assert.match(descriptor.template.content,/@click="requestNetworkMaintenance\('rollback'\)"/);
-assert.match(descriptor.template.content,/唤醒后和 GamingHome 自动启动网络加速时，只使用已迁移的启用任务/);
-assert.equal((descriptor.scriptSetup.content.match(/await maintainNetworkAccelerationStartup\(/g)||[]).length,1);
+assert.doesNotMatch(view,/network-task-maintenance|[nN]etworkMaintenance|maintainNetworkAccelerationStartup|迁移任务定义|回滚任务定义|Steamcommunity_302|Steamcommunity302 V15/);
+assert.equal((descriptor.template.content.match(/label="网络加速"/g)||[]).length,1);
+assert.match(descriptor.template.content,/:commit="startupSwitch.network"/);
 const defer=()=>{let resolve,reject;const promise=new Promise((r,j)=>{resolve=r;reject=j;});return {promise,resolve,reject};};
 const ready=(generation=4,publicationRevision=11)=>({phase:'ready',generation,suspendSerial:generation+3,
     observedNotificationSequence:generation+4,publicationRevision,known:true,hardwareWritesAllowed:true,notificationPending:false});
@@ -248,12 +247,12 @@ await scenario('scoped startup launch uses exact wire and rejects a late IPC suc
 await scenario('startup page rejects GPU result waiting behind unrelated reads across publication',async({bridge,power,publish})=>{
     const slow=defer(),started=defer();
     let sent=0,writes=0;
-    const {page,unmount}=createPage(bridge,power,{searchState:()=>slow.promise,writeHardwareGpuSchedule:async()=>{++writes;return true;},readHardwareGpuSchedule:async origin=>{
+    const {page,unmount}=createPage(bridge,power,{readBootRtssState:()=>slow.promise,writeHardwareGpuSchedule:async()=>{++writes;return true;},readHardwareGpuSchedule:async origin=>{
         assert.equal(origin.current(),true);++sent;started.resolve();return true;
     }});
     try{
         await started.promise;await Promise.resolve();
-        publish(ready(4,13));slow.resolve('full');
+        publish(ready(4,13));slow.resolve(false);
         for(let i=0;i<8;i++)await Promise.resolve();
         assert.equal(sent,1);assert.equal(page.gpuScheduleKnown.value,false);assert.equal(page.gpuScheduleReadFailed.value,false);
         assert.equal(page.hardwareGpuSchedule.value,false,'stale positive receipt must not replace displayed value');
@@ -284,14 +283,14 @@ await scenario('GPU schedule late write completion cannot confirm the prior gest
 });
 await scenario('startup page keeps Game Bar presentation and completion in their original publication',async({bridge,power,publish})=>{
     const slow=defer(),started=defer();let reads=0,writes=0,accepted=0,change=async()=>{};
-    const {page,unmount}=createPage(bridge,power,{searchState:()=>slow.promise,gameBar:{
+    const {page,unmount}=createPage(bridge,power,{readBootRtssState:()=>slow.promise,gameBar:{
         readGameBarControllerEnabled:async origin=>{assert(origin.current());++reads;started.resolve();return false;},
         setGameBarControllerEnabled:async()=>{++writes;await change();},
     }});
     const toggle=()=>page.startupSwitch.gameBar(true,()=>++accepted,null);
     try{
         await started.promise;await toggle();assert.equal(writes,0);
-        publish(ready(4,13));slow.resolve('full');for(let i=0;i<8;i++)await Promise.resolve();
+        publish(ready(4,13));slow.resolve(false);for(let i=0;i<8;i++)await Promise.resolve();
         assert.equal(page.gameBarControllerKnown.value,false);
         await page.refresh();assert.equal(page.gameBarControllerKnown.value,true);
         const before=reads;await toggle();assert.equal(writes,1);assert.equal(accepted,1);assert.equal(reads,before);
@@ -360,24 +359,15 @@ await scenario('startup batches refresh without adopting a retired count or erro
         assert.equal(page.taskToolsMsg.value,'');assert.equal(page.errMsg.value,'');assert.equal(rest.publicationRevision,12);
     }finally{unmount();}
 });
-await scenario('SearchHost state and maintenance action do not borrow a new Ready publication',async({bridge,power,publish})=>{
-    const search=defer(),other=defer(),started=defer();let launch=0,ack=0,reads=0;
-    let read=()=>search.promise;
-    const {page,unmount}=createPage(bridge,power,{searchState:async origin=>{assert(origin.current());++reads;started.resolve();return read();},
-        taskExists:()=>other.promise,keyFeedback:{captureKeyFeedbackControlChange:()=>()=>{++ack;}},
-        openSearchFolder:async isCurrent=>{++launch;assert(isCurrent());return true;}});
+await scenario('the startup page does not initialize retired manual tools while reading network state',async({bridge,power,sent})=>{
+    let searches=0;
+    const {page,unmount}=createPage(bridge,power,{searchState:async()=>{++searches;return 'full';}});
     try{
-        await started.promise;assert.equal(page.searchSt.value,null);await page.onSearch({});assert.equal(launch,0);
-        search.resolve('full');await Promise.resolve();publish(ready(4,13));other.resolve(false);
-        for(let i=0;i<8;i++)await Promise.resolve();
-        assert.equal(page.searchSt.value,null);await page.onSearch({});assert.equal(launch,0);assert.equal(reads,1);
-        read=async()=> 'trimmed';await page.refresh();assert.equal(page.searchSt.value,'trimmed');
-        publish(ready(4,14));await page.onSearch({});assert.equal(launch,0);
-        await page.refresh();await page.onSearch({});assert.equal(launch,1);assert.equal(ack,1);
-        read=async()=>{throw Error('filesystem unavailable');};await page.refresh();
-        assert.equal(page.searchSt.value,null);await page.onSearch({});assert.equal(launch,1);
-        read=async()=> 'hidden';await page.refresh();await page.onSearch({});assert.equal(launch,1);
-        assert.match(descriptor.template.content,/searchSt===null\?'状态未确认'/);
+        await page.refresh();
+        assert.equal(page.onSearch,undefined);
+        assert.equal(searches,0);
+        assert.equal(page.steamCommunityBoot.value,true);
+        assert.equal(sent.length,0);
     }finally{unmount();}
 });
 await scenario('the bridge rejects the original confirmation before preflight on a successor publication',async({bridge,current,publish,sent,commands})=>{
@@ -388,43 +378,18 @@ await scenario('the bridge rejects the original confirmation before preflight on
     assert.equal(commands.length,before,'stale confirmation must not start a preflight read');
     assert.equal(sent.length,0);
 });
-await scenario('unconfirmed maintenance intent cannot borrow a new Ready episode',async({bridge,power,publish,sent})=>{
-    const {page,unmount}=createPage(bridge,power);
-    try{
-        page.requestNetworkMaintenance('migrate');assert(page.networkMaintenancePending.value);
-        publish({...ready(4,12),phase:'suspended',hardwareWritesAllowed:false});
-        publish(ready(5,13));
-        await page.confirmNetworkMaintenance();
-        assert.equal(sent.length,0,'a pre-sleep confirmation sent on a successor Ready');
-        assert.equal(page.networkMaintenancePending.value,null);
-        page.requestNetworkMaintenance('migrate');await page.confirmNetworkMaintenance();
-        assert.equal(sent.length,1);assert.equal(sent[0].args.powerPublicationRevision,13);
-    }finally{unmount();}
-});
-await scenario('publication-only change retires the displayed maintenance confirmation',async({bridge,power,publish,sent})=>{
+await scenario('network acceleration is a single switch across power changes, without maintenance actions',async({bridge,power,publish,sent} )=>{
     const {page,unmount}=createPage(bridge,power,{mount:true});
     try{
-        page.requestNetworkMaintenance('rollback');assert(page.networkMaintenancePending.value);
-        publish(ready(4,12));
-        assert.equal(page.networkMaintenancePending.value,null,'displayed old confirmation was not cleared');
-        await page.confirmNetworkMaintenance();assert.equal(sent.length,0);
-    }finally{unmount();}
-});
-await scenario('collapse retires pending intent and preflight, not a submitted receipt',async({bridge,power,setRead,setSend,sent})=>{
-    const {page,unmount}=createPage(bridge,power);
-    const binding=descriptor.template.content.match(/<details class="network-task-maintenance"[^>]*@toggle="(\w+)"/);
-    const toggle=open=>{if(binding)page[binding[1]]({currentTarget:{open}});};
-    try{
-        toggle(true);page.requestNetworkMaintenance('migrate');assert(page.networkMaintenancePending.value);
-        toggle(false);toggle(true);
-        assert.equal(page.networkMaintenancePending.value,null,'collapsed panel retains its old confirmation');assert.equal(sent.length,0);
-        const read=defer(),reading=defer();setRead(opts=>{reading.resolve(opts.signal);return read.promise;});
-        page.requestNetworkMaintenance('rollback');const pending=page.confirmNetworkMaintenance();const signal=await reading.promise;
-        toggle(false);assert(signal.aborted);read.resolve(ready());await pending;assert.equal(sent.length,0);
-        setRead(()=>ready());const terminal=defer(),submitted=defer();setSend(receipt=>{submitted.resolve(receipt);return terminal.promise;});
-        toggle(true);page.requestNetworkMaintenance('migrate');const flight=page.confirmNetworkMaintenance();const receipt=await submitted.promise;
-        toggle(false);terminal.resolve(receipt);await flight;
-        assert.equal(sent.length,1);assert.match(page.networkMaintenanceOutcome.value.text,/任务定义已迁移/);
+        await page.refresh();
+        assert.equal(page.networkBootKnown.value,true);
+        assert.equal(page.requestNetworkMaintenance,undefined);
+        assert.equal(page.confirmNetworkMaintenance,undefined);
+        publish({...ready(4,12),phase:'suspended',hardwareWritesAllowed:false});
+        publish(ready(5,13));
+        await page.refresh();
+        assert.equal(page.networkBootKnown.value,true);
+        assert.equal(sent.length,0);
     }finally{unmount();}
 });
 await scenario('boot toggle cannot submit from a default, failed read, or unconfirmed write',async({bridge,power})=>{

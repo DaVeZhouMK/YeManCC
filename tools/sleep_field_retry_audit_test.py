@@ -199,6 +199,34 @@ class FieldAudit(unittest.TestCase):
         self.assertFalse(result["gameInputProven"])
         self.assertNotIn("neptuneUiSamples", result)
 
+    def test_neptune_read_needs_matching_commit_and_stable_window(self):
+        gate = dict(row(3, "shared-ready-gate-committed", dict(generation=8, suspendSerial=2, fanOnly=False)),
+                    writerPowerGeneration=8)
+        owner = dict(pid=20, writerProcessCreation100ns=str(BASE), powerGeneration=8, powerLifecycle="ready")
+        settled = dict(owner, event="power-input-recovery-settled", generation=8, suspendSerial=2,
+                       resumeCommitTickMs=100, clock="windows-boot-tick-ms", retainedWriter=True,
+                       inputReady=True, rawRegistrationSucceeded=False)
+        source = dict(powerGeneration=8, inputSource="neptune-hid", readContextStable=True,
+                      snapshotKnown=True, live=True, readStartedTick=110)
+        frame = dict(owner, event="input-host-frame-evidence", family="valve-steam-deck",
+                     observedTick=115, source=source)
+        def audit_rows(*events, gates=(gate,)):
+            return self.run_audit(*gates, receipts=[("native-lifecycle.log", list(events))])["neptuneReadySourceReads"]
+        record, = audit_rows(frame, settled)
+        self.assertEqual(record["earliestRecordedReadMs"], 10)
+        self.assertFalse(record["rawRegistrationSucceeded"])
+        self.assertFalse(record["gameInputProven"])
+        self.assertEqual(audit_rows(frame, settled, gates=()), [])
+        self.assertEqual(audit_rows(frame, settled, gates=(gate, dict(gate, writerSequence=4))), [])
+        self.assertEqual(audit_rows(frame, settled, dict(settled, resumeCommitTickMs=105)), [])
+        self.assertEqual(audit_rows(frame, dict(settled, suspendSerial=3)), [])
+        for change in (dict(pid=21), dict(writerProcessCreation100ns=str(BASE+1)), dict(powerGeneration=9),
+                       dict(observedTick=30101), dict(observedTick=109), dict(powerLifecycle="suspended")):
+            self.assertEqual(audit_rows(settled, frame | change), [])
+        for change in (dict(powerGeneration=9), dict(readStartedTick=100), dict(readContextStable=False),
+                       dict(snapshotKnown=False), dict(inputSource="xinput"), dict(live=1)):
+            self.assertEqual(audit_rows(settled, dict(frame, source=source | change)), [])
+
     def test_controller_visibility_same_writer_generation(self):
         report = dict(writerPid=20, writerProcessCreation100ns=str(BASE), generation=8,
                       observations=[dict(controllerCount=0, inputControllers=[], controllerListValid=True),
@@ -288,6 +316,26 @@ class FieldAudit(unittest.TestCase):
         absent = self.run_audit(arm(13, latestEntryFileTime=None))["steamWakeHandoffDiagnostics"]
         self.assertEqual(absent["counts"], {"kernel-armed-entry-unavailable": 1})
         self.assertEqual(absent["recent"][0]["source"], "kernel-power-507-reason-1")
+
+    def test_three_tracked_processes_do_not_imply_a_held_group_or_a_wake(self):
+        primary = dict(nativePrimaryVerified=True, originalAllowed=False, expectedPid=10888,
+                       nativePrimaryPid=8840, trackedMemberCount=3, status="different-instance", label="private")
+        def read(**changes):
+            selection = dict(reason="steam-capture-held-original-not-bound", jointBindingVerified=False,
+                             preferredPid=10888, preferredCreated=str(BASE+1), preferredTrackerStatus="tracked",
+                             preferredNativePrimary=primary) | changes
+            record = dict(row(1, "sleep-steam-boundary-preparation-rejected",
+                          dict(generation=8, originGeneration=7, boundaryFileTime100ns=BASE+3,
+                               reason="original-target-unavailable", identityAvailable=False,
+                               targetSelection=selection)), writerPowerGeneration=8)
+            return self.run_audit(record)["steamWakeHandoffDiagnostics"]["recent"][0]
+        first = read()["heldOriginal"]
+        self.assertEqual(first, dict(preferredPid=10888, preferredCreated=str(BASE+1),
+                                     nativePrimaryPid=8840, trackedMemberCount=3))
+        self.assertNotIn("heldOriginal", read(preferredCreated=str(BASE+4)))
+        self.assertNotIn("nativePrimaryPid", read(preferredNativePrimary=primary | dict(expectedPid=1))["heldOriginal"])
+        self.assertEqual(read(heldOriginalBlockerV1="group-size", heldGroupCount=3)["heldOriginal"]["heldGroupCount"], 3)
+        self.assertNotIn("private", json.dumps(read(heldOriginalBlockerV1="private")))
 
     def test_steam_handoff_retry_arm_requires_same_original_pair(self):
         def fact(seq, event, **details):
@@ -418,6 +466,9 @@ class FieldAudit(unittest.TestCase):
         self.assertEqual(summary["affected"], 768)
         self.assertFalse(summary["writeFailuresClaimed"])
         self.assertNotIn("firstAffectedKey", summary)
+        retained = read(scanErrors=[dict(failure, phase="scan-retained-software")])
+        self.assertEqual(retained["staticWakeOverrideJournal"]["phase"], "scan-retained-software")
+        self.assertIsNone(read(scanErrors=[dict(failure, phase="unused")])["staticWakeOverrideJournal"])
         safe = dict(section="DRIVER", reason="duplicate-caller", line=3, nonAscii=True,
                     registryNames=1, matchedRows=1)
         failure["nameMismatchV1"] = dict(safe, caller="private")
@@ -632,7 +683,8 @@ class FieldAudit(unittest.TestCase):
                 if previous:
                     zip.writestr("sleep-facts.log.previous", content(previous))
                 for member, report in receipts:
-                    zip.writestr(member, json.dumps(report))
+                    zip.writestr(member, content(report) if member == "native-lifecycle.log" and
+                                 isinstance(report, list) else json.dumps(report))
             if with_candidate:
                 make_candidate(candidate, identity_build_id=candidate_build_id)
             # Both streams start at the end, as left by ZipFile's writer.

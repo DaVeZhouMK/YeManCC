@@ -66,11 +66,17 @@ static struct Mapper {
     }
 } g_desktopMouseMapper;
 
-static void desktopMouseRecordRouteFact(RouteFact fact){if(fact==RouteFact::FirstMoveWakeSubmitted)++firstWakes;}
+static void desktopMouseRecordRouteFact(RouteFact fact){
+    if(fact==RouteFact::FirstMoveWakeSubmitted)++firstWakes;
+    if(g_domainLogEnabled[1])g_desktopMouseRouteFacts.record(fact);
+}
 static bool desktopMouseYmccForeground(){++ymccForegroundReads;return foreground==window(9);}
 static bool desktopMouseCurrent(){return gameClear&&!desktopMouseYmccForeground();}
 static bool desktopMouseSourceCurrent(const Frame&){return sourceCurrent;}
 static bool desktopMouseFocusCurrent(const Context&){++focusReads;return foregroundMatches;}
+// Direct gesture cases start after the activation edge (covered by the production pump fixture).
+static bool activationOnMove=false;
+static bool desktopMouseActivationCurrent(){return false;}
 static bool desktopMouseAuthorityCurrent(){return gameClear;}
 static bool nativeDesktopMouseSupported() noexcept {return win5Board;}
 static bool desktopMouseQueueTouchKeyboard(){return false;}
@@ -614,8 +620,8 @@ int main(int argc,char** argv){
     flags=CURSOR_SUPPRESSED;capture=window(1);
     unboundMove();
     for(unsigned i=0;i<512;++i){now+=8;unboundMove();}
-    check(!wakes&&guiReads==2&&reads==3,
-        "persistent Win5 GUI capture never increases the existing probe budget");
+    check(!wakes&&guiReads==3&&reads==3,
+        "Win5 uses three quick checks before the long capture backoff");
     const auto startWin5GuiHold=[&]{
         reset(1,"CabinetWClass");win5Board=true;g_desktopMouseContext.exclusiveDesktop=true;
         flags=CURSOR_SUPPRESSED;capture=window(1);unboundMove();
@@ -623,6 +629,50 @@ int main(int argc,char** argv){
     const auto stepWin5GuiHold=[&](unsigned frames,bool positionOnly=false){
         for(unsigned i=0;i<frames;++i){now+=8;unboundMove(positionOnly);}
     };
+    // No cursor event is guaranteed when moving off YMCC or when activation settles.
+    for(const bool lateRelight:{false,true})for(unsigned obstacle=0;obstacle<5;++obstacle){
+        reset(1,"CabinetWClass");win5Board=true;g_desktopMouseContext.exclusiveDesktop=true;
+        if(lateRelight){
+            desktopMouseNoteDisplayRelit(0,1);unboundMove();
+            cursorKnown=false;stepWin5GuiHold(16);
+            check(reads==2&&!guiReads&&!wakes,"visible relight followed by a failed confirmation cannot wake");
+            cursorKnown=true;
+        }
+        if(obstacle==0)originWindow=window(9);
+        if(obstacle==1)targetWindow=window(9);
+        if(obstacle==2)active=window(8);
+        if(obstacle==3)capture=window(1);
+        if(obstacle==4)guiFlags=GUI_INMENUMODE;
+        const auto reason=obstacle<2?"wakeBlockedYmcc":obstacle==2?"wakeBlockedActive":"wakeBlockedCapture";
+        const auto count=[&]{return g_desktopMouseRouteFacts.snapshot<nlohmann::json>().at(reason).get<unsigned>();};
+        const auto prior=count();
+        flags=CURSOR_SUPPRESSED;
+        stepWin5GuiHold(375);
+        check(count()==prior+guiReads&&guiReads,"Win5 blocked wake diagnostic matches the actual GUI obstacle");
+        check(!wakes&&positions>=375&&guiReads<=3,"a confirmed Win5 GUI obstacle permits only positioning and bounded checks");
+        originWindow=targetWindow=active=window(1);capture=nullptr;guiFlags=0;
+        const auto blockedReads=reads;
+        stepWin5GuiHold(800,true);
+        check(!wakes&&reads==blockedReads,"position-only movement cannot consume the deferred Win5 retry");
+        stepWin5GuiHold(1);
+        check(wakes==1&&reads==blockedReads+1,"continued movement off the GUI obstacle rechecks suppression before waking");
+        stepWin5GuiHold(1000);
+        check(wakes==1&&reads==blockedReads+1,"an accepted deferred wake ends Win5 GUI retries");
+    }
+    reset(1,"CabinetWClass");win5Board=true;g_desktopMouseContext.exclusiveDesktop=true;
+    active=nullptr;flags=CURSOR_SUPPRESSED;
+    const auto unavailable=[] {return g_desktopMouseRouteFacts.snapshot<nlohmann::json>().at("wakeGuiUnavailable").get<unsigned>();};
+    const auto oldUnavailable=unavailable();
+    stepWin5GuiHold(2000);
+    check(!wakes&&reads==3&&guiReads==3&&unavailable()==oldUnavailable+3,
+        "missing active window is diagnosed but cannot sustain Win5 GUI retries");
+    reset(1,"CabinetWClass");flags=CURSOR_SUPPRESSED;targetWindow=window(9);
+    g_domainLogEnabled[1]=false;
+    const auto prior=g_desktopMouseRouteFacts.snapshot<nlohmann::json>();
+    stepWin5GuiHold(2000);
+    check(!wakes&&reads==3&&guiReads==2&&prior==g_desktopMouseRouteFacts.snapshot<nlohmann::json>(),
+        "ordinary unbound YMCC hit has no Win5 backoff or disabled diagnostic writes");
+    g_domainLogEnabled[1]=true;
     for(const bool released:{false,true}){
         startWin5GuiHold();
         flags=CURSOR_SHOWING;
@@ -640,8 +690,53 @@ int main(int argc,char** argv){
             "Win5 uses one fresh observation and the remaining attempt after GUI settling");
         if(released)flags=CURSOR_SHOWING;
         stepWin5GuiHold(120);
-        check(reads==3&&guiReads==(released?3u:2u)&&wakes==(released?1u:0u),
-            "cursor notifications during a Win5 GUI hold cannot add another probe");
+        check(reads==3&&guiReads==3&&wakes==(released?1u:0u),
+            "cursor notifications during a Win5 GUI hold cannot add a fourth probe");
+    }
+    for(unsigned outcome=0;outcome<4;++outcome){
+        startWin5GuiHold();
+        stepWin5GuiHold(90);
+        check(!wakes&&reads==2&&guiReads==2,"two blocked probes reserve the final confirmation");
+        capture=nullptr;
+        if(outcome==1)flags=CURSOR_SHOWING;
+        if(outcome==2)cursorKnown=false;
+        if(outcome==3)flags=0;
+        stepWin5GuiHold(72);
+        check(!wakes&&reads==2,"no polling before late GUI settle");
+        stepWin5GuiHold(1);
+        check(wakes==(outcome==0?1u:0u)&&reads==3&&guiReads==(outcome==0?4u:2u),
+            "late GUI release only wakes freshly suppressed motion");
+        stepWin5GuiHold(512);
+        check(reads==3&&wakes==(outcome==0?1u:0u),"last GUI wake never rearms during held motion");
+    }
+    for(unsigned scenario=0;scenario<7;++scenario){
+        startWin5GuiHold();
+        stepWin5GuiHold(200); // Still captured at 1.3 seconds.
+        check(reads==3&&guiReads==3&&!wakes,"long capture blocks all quick wakes");
+        if(scenario!=1)capture=nullptr;
+        if(scenario==2)flags=CURSOR_SHOWING;
+        if(scenario==3)flags=0;
+        if(scenario==4)cursorKnown=false;
+        if(scenario==5)guiFlags=GUI_INMENUMODE;
+        ++g_desktopMouseCursorEpoch;
+        stepWin5GuiHold(337);
+        check(reads==3&&guiReads==3&&!wakes,"notification cannot accelerate the long capture check");
+        stepWin5GuiHold(1,scenario==6);
+        if(scenario==6){
+            check(reads==3&&!wakes,"drag does not spend the deferred check");
+            stepWin5GuiHold(1);
+        }
+        const bool held=scenario==1||scenario==5;
+        const bool ready=scenario==0||scenario==6;
+        check(reads==4&&wakes==(ready?1u:0u),"only freshly confirmed suppression after capture may wake");
+        capture=nullptr;guiFlags=0;
+        stepWin5GuiHold(749);
+        check(reads==4,"continued capture backs off six seconds");
+        stepWin5GuiHold(1);
+        check(reads==(held?5u:4u)&&wakes==((ready||held)?1u:0u),
+            "release without another cursor event recovers during continued motion");
+        stepWin5GuiHold(1000);
+        check(reads==(held?5u:4u),"success, hidden, visible and unknown all end capture checks");
     }
     startWin5GuiHold();
     stepWin5GuiHold(48,true);
@@ -808,6 +903,51 @@ int main(int argc,char** argv){
     const auto activeFrame=[&](unsigned ms=8,bool positionOnly=false){
         now+=ms;return atPower(power,positionOnly,pos.x<100?2:-2);
     };
+    const auto rapidFocusPair=[&]{
+        reset(1,"CabinetWClass");win5Board=true;g_desktopMouseContext.exclusiveDesktop=true;
+        activeFrame();
+        ++g_desktopMouseFocusEpoch;activeFrame(16);
+        ++g_desktopMouseFocusEpoch;activeFrame(78);
+        check(reads==3&&!wakes,"both sides of a short Win5 focus switch read immediately");
+    };
+    rapidFocusPair();
+    flags=CURSOR_SUPPRESSED;
+    for(unsigned i=0;i<31;++i){
+        ++g_desktopMouseFocusEpoch;++g_desktopMouseCursorEpoch;
+        activeFrame();
+    }
+    check(reads==3&&!wakes&&!guiReads&&positions==34,
+        "repeated foreground and cursor changes cannot probe or wake before the interval");
+    activeFrame(8,true);
+    check(reads==3&&!wakes,"drag cannot consume the latest deferred foreground");
+    check(activeFrame()&&reads==4&&wakes==1,"eligible movement recovers the last foreground without another event");
+    flags=CURSOR_SHOWING;
+    for(unsigned i=0;i<128;++i)activeFrame();
+    check(reads==5&&wakes==1,"deferred foreground recovery ends after confirmation");
+    for(unsigned scenario=0;scenario<4;++scenario){
+        rapidFocusPair();
+        flags=CURSOR_SUPPRESSED;
+        ++g_desktopMouseFocusEpoch;
+        activeFrame();
+        check(reads==3&&!wakes,"Win5 third rapid foreground waits without returning stale visibility");
+        if(scenario==0)desktopMouseNoteDisplayRelit(0,1);
+        if(scenario==1)++power;
+        if(scenario==2)desktopMouseSetCursorDemand(false);
+        check(activeFrame(scenario==3?130:8)&&reads==4&&wakes==1,
+            "relight, power, renewed demand and a new gesture bypass the foreground limit");
+    }
+    rapidFocusPair();
+    flags=CURSOR_SUPPRESSED;capture=window(1);
+    for(unsigned i=0;i<7500;++i){
+        ++g_desktopMouseFocusEpoch;
+        activeFrame();
+    }
+    check(reads<=243&&guiReads<=240&&!wakes&&positions==7503,
+        "continuous foreground invalidation cannot turn a Win5 capture into per-frame queries");
+    capture=nullptr;
+    for(unsigned i=0;i<33;++i)activeFrame();
+    check(wakes==1,"last deferred Win5 focus survives a long burst and wakes only after release");
+    flags=CURSOR_SHOWING;
     for(const bool relight:{false,true})for(const bool hooked:{false,true})for(const int outcome:{0,1,2}){
         reset(1,"CabinetWClass");win5Board=true;g_desktopMouseContext.exclusiveDesktop=true;
         g_desktopMouseCursorEvents=hooked;

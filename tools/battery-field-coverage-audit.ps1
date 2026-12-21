@@ -86,7 +86,7 @@ foreach ($archive in $archives) {
                     $lineNumber = 0
                     while ($null -ne ($line = $reader.ReadLine())) {
                         $lineNumber++
-                        if ($line -notmatch '"event"\s*:\s*"(host-start|in-process-start|host-stop|in-process-stop|identity|request-result|controller-read-error|msi-packet|firmware-admission-rejected)"') { continue }
+                        if ($line -notmatch '"event"\s*:\s*"(host-start|in-process-start|host-stop|in-process-stop|identity|request-result|controller-read-error|msi-packet|charge-compatibility|charge-compatibility-observation|charge-firmware-probe|charge-firmware-verified|charge-firmware-battery-absent|firmware-admission-rejected)"') { continue }
                         try { $event = ConvertFrom-Json -InputObject $line -AsHashtable -DateKind String } catch {
                             $errors.Add([ordered]@{archive=$relative; member=$entry.FullName; line=$lineNumber; type='invalid-event-json'})
                             continue
@@ -163,6 +163,11 @@ foreach ($archive in $archives) {
                             'request-result' { [ordered]@{operation=$detail.operation; ok=$detail.ok; supported=$detail.supported; batteryPresent=$detail.batteryPresent; kind=$detail.kind; verification=$detail.verification; currentLimit=$detail.currentLimit; requestedLimit=$detail.requestedLimit; reason=$detail.reason} }
                             'controller-read-error' { [ordered]@{type=$detail.type; message=$detail.message; wmiStatus=$detail.wmiStatus; hresult=$detail.hresult} }
                             'msi-packet' { [ordered]@{method=$detail.method; block=$detail.block; flag=$detail.flag; raw=$detail.raw; chargeRaw=$detail.chargeRaw; length=$detail.length; shape=$detail.shape} }
+                            'charge-compatibility' { Select-LoggedFields $detail @('route','decision','bios','ecMajor','ecMinor','address','providerOpened','writeAttempted') }
+                            'charge-compatibility-observation' { Select-LoggedFields $detail @('bios','ecMajor','ecMinor','threshold','matchingReads','writeAttempted') }
+                            'charge-firmware-probe' { Select-LoggedFields $detail @('route','bios','ecMajor','ecMinor','threshold','matchingReads','writeVerified','writeAttempted') }
+                            'charge-firmware-verified' { Select-LoggedFields $detail @('route','bios','ecMajor','ecMinor','before','target','after','manual','scope') }
+                            'charge-firmware-battery-absent' { Select-LoggedFields $detail @('route','bios','ecMajor','ecMinor','eligibility','batteryPresent') }
                             'firmware-admission-rejected' {
                                 $admission = Select-LoggedFields $detail @('route','deviceClass','allowed','providerOpened','scope')
                                 if ($detail.observed -is [Collections.IDictionary]) {

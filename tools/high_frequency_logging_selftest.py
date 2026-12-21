@@ -22,6 +22,7 @@ SIGNATURES = [
     'static int domainLogStreamIndex(const char* domain) {',
     'static void flushDomainLogs(bool closeStreams) {',
     'static void decorateDomainLogWriter(json& line) {',
+    'template<class Detail>\nstatic void appendDomainLogRecord(',
     'static void appendDomainLog(const char* domain, const char* event, const json& detail) {',
 ]
 HANDLERS = ['logs.domainSetEnabled', 'logs.domainClear', 'logs.domainExport', 'fanLog.setEnabled']
@@ -467,8 +468,8 @@ def main() -> int:
             for text in (source,current)),
         'native-domain-array-default-off':'g_domainLogEnabled[2] = { false, false }' in source,
         'frontend-detail-switch-default-off':'const detailLoggingEnabled = ref(false);' in (ROOT/'src/views/SettingsView.vue').read_text(encoding='utf-8-sig'),
-        'off-check-before-path-or-json':functions[-1].index('!domainLogEnabled(domain)')<functions[-1].index('domainLogPath(') and functions[-1].index('!domainLogEnabled(domain)')<functions[-1].index('json line'),
-        'writer-rechecks-gate-under-lock':functions[-1].index('std::lock_guard')<functions[-1].index('if (!domainLogEnabled(domain)) return;'),
+        'off-check-before-path-or-json':functions[-2].index('!domainLogEnabled(domain)')<functions[-2].index('domainLogPath(') and functions[-2].index('!domainLogEnabled(domain)')<functions[-2].index('json line'),
+        'writer-rechecks-gate-under-lock':functions[-2].index('std::lock_guard')<functions[-2].index('if (!domainLogEnabled(domain)) return;'),
         'export-all-flushes-before-collecting':export_all.index('flushNativeLifecycleLogs();')<export_all.index('std::vector<std::wstring> files'),
         'native-flush-includes-domain-flush':'flushDomainLogs(closeDetail);' in native_flush,
         'clear-closes-domain-stream-before-remove':handlers['logs.domainClear'].index('.close();')<handlers['logs.domainClear'].index('deleteCurrentDiagnosticLogFile('),

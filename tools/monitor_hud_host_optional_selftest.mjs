@@ -101,6 +101,7 @@ const request=status=>f.extension.request({...peer,request:{runId,command:'hud.s
 f.invoke=async(command,args={})=>{
  f.calls.push([command,args]);
  if(command==='diagnostics.frontendTrace')return {ok:true};
+ if(command==='sys.info')return {cpuName:'Fixture CPU'};
  if(command==='power.lifecycle')return structuredClone(f.power);
  if(command==='desktopHud.status'){if(f.powerScopeHold&&host?.inspect().restoring){f.powerScopeHold=false;f.powerScopeEntered=true;await f.powerScopeGate;}if(f.statusHolds>0){--f.statusHolds;await f.statusGate;}if(f.statusFailures>0){--f.statusFailures;throw Error('synthetic visibility status failure')}return {available:f.nativeAvailable&&f.nativeFaults<3,id:f.native?.id??0,nonce:f.native?.nonce,rendererFailures:f.nativeFaults,recoveryBlocked:f.nativeFaults>=3,ready:!!f.native,armed:!!f.native,visible:!!f.native,layoutReady:true,controllerVisible:true,presentationAllowed:true,...f.visibilityStatus}};
  if(command==='desktopHud.create'){if(f.createFailures>0){--f.createFailures;throw Error('synthetic one-shot native creation failure')}assert(f.nativeFaults<3,'native process-lifetime recovery budget must not be bypassed');assert.equal(args.scope,'global');assert.equal(args.pid,undefined);const v={id:f.nextId++,nonce:args.nonce};f.native=v;queueMicrotask(()=>f.emit('desktopHud.ready',v));return v}
@@ -131,6 +132,13 @@ f.invoke=async(command,args={})=>{
  throw Error('Unexpected test IO '+command);
 };
 const m=await loadModule(b.outputFiles[0].contents),flush=async(n=12)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r))},check=(name,fn)=>{fn();cases.push(name)};
+function assertClassicFrame(){
+ const last=f.calls.findLast(([cmd,args])=>cmd==='desktopHud.frame'&&args.hudId===f.native?.id);
+ assert(last,'the current desktop owner must paint');
+ assert.equal(last[1].frame.preferences.ymcc.layout,'rtssClassic');
+ assert.equal(f.demand,1);
+ assert.equal(f.steamShown,false);
+}
 f.settings.rtss.monitorOutput=m.normalizeMonitorOutput();
 try{
  const runStartup=async()=>{
@@ -1167,57 +1175,38 @@ try{
      else{const due=host.inspect().recovery.retryAt;assert.equal(due,currentNow+1000,'original obsolete-attempt settlement keeps its existing first retry delay');await advance(due-currentNow);assert.equal(creates(),1);assert(f.native);assert(powerScopeCurrents.length>=2);assert.equal(await powerScopeCurrents.at(-1)(),true);assert.equal(f.demand,1);}
     }finally{offPeer();release?.();f.powerScopeHold=false;await flush(48);}
    }else if(name==='power-scope-rtss-retirement'||name==='power-scope-rtss-retirement-second-hold'||name==='power-scope-rtss-retirement-new-publication'||name==='power-scope-rtss-retirement-active-publication'){
+    // A saved legacy template now belongs to the desktop. Even a live,
+    // unrelated RTSS OSD must survive every suspend/publication sequence.
     await start();
-    const selected=m.normalizeMonitorOutput({enabled:true,output:'rtss'});
-    assert((await m.monitorOutputCoordinator.apply(selected)).ok);
-    assert.equal(f.osd,true);
-    let release;
-    f.rtssOffGate=new Promise(resolve=>{release=resolve;});
-    const hides=()=>f.calls.slice(callStart).filter(([cmd])=>cmd==='fixture.rtssHideOnly');
+    const originalOsd=f.osd;
+    f.osd=true;
+    const loads=f.rtssLoads.length,starts=f.backendStarts;
     const publish=async patch=>{f.power={...f.power,...patch};f.emit('power.lifecycleChanged',f.power);await flush(96);};
+    const checkIndependent=()=>{
+     assert.equal(f.osd,true);assert.equal(f.rtssLoads.length,loads);assert.equal(f.backendStarts,starts);
+     assert(!f.calls.slice(callStart).some(([cmd])=>cmd==='fixture.rtssHideOnly'));
+    };
     try{
+     const selected=m.normalizeMonitorOutput({enabled:true,output:'rtss'});
+     await m.saveMonitorOutputPreferences(selected);
      const permit=m.captureSharedPowerPublicationPermit();assert(permit);
-     assert((await m.monitorOutputCoordinator.applyScoped(f.settings.rtss.monitorOutput,permit,()=>true)).ok);
-     await flush(96);
-     assert.equal(hides().length,1);
-     const visible=f.native;assert(visible);
-     const created=creates();
+     assert((await m.monitorOutputCoordinator.applyScoped(selected,permit,()=>true)).ok);
+     await flush(96);assertClassicFrame();checkIndependent();
+     const visible=f.native,created=creates();
      await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,publicationRevision:2,observedNotificationSequence:2});
-     assert.equal(hides().length,1,'no RTSS retirement dispatch during shared hold');
-     await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:3,observedNotificationSequence:3});
-     assert.equal(hides().length,1,'the replacement waits for the outstanding RTSS retirement');
-     let expectedScope=[1,2,3], expectedPublication=3;
-     if(name==='power-scope-rtss-retirement-new-publication'){
-      await publish({publicationRevision:4});
-      assert.equal(hides().length,1);
-      expectedPublication=4;
+     checkIndependent();
+     if(name.endsWith('-active-publication'))await publish({publicationRevision:3});
+     await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:4,observedNotificationSequence:3});
+     if(name.endsWith('-new-publication'))await publish({publicationRevision:5});
+     if(name.endsWith('-second-hold')){
+      await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:3,publicationRevision:5,observedNotificationSequence:4});
+      checkIndependent();
+      await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:6,observedNotificationSequence:5});
      }
-     if(name==='power-scope-rtss-retirement-second-hold'){
-      await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:3,publicationRevision:4,observedNotificationSequence:4});
-      release();await flush(96);
-      assert.equal(hides().length,1,'a queued resume is retired by the second hold');
-      assert.equal(f.osd,true);
-      await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:5,observedNotificationSequence:5});
-      expectedScope=[1,3,5];expectedPublication=5;
-     }else if(name==='power-scope-rtss-retirement-active-publication'){
-      const finishOld=release;
-      f.rtssOffGate=new Promise(resolve=>{release=resolve;});
-      finishOld();await flush(96);
-      assert.equal(hides().length,2,'the first successor is in flight');
-      await publish({publicationRevision:4});
-      assert.equal(hides().length,2,'only one hide may be in flight');
-      release();await flush(96);
-      expectedPublication=4;
-     }else{release();await flush(96);}
-     const expectedScopes=name==='power-scope-rtss-retirement-active-publication'?[[1,1,1],[1,2,3],expectedScope]:[[1,1,1],expectedScope];
-     assert.deepEqual(hides().map(([,wire])=>wire.powerScope),expectedScopes,'the next Ready must finish the RTSS hide');
-     assert.equal(hides().at(-1)[1].powerPublicationRevision,expectedPublication);
-     await publish({publicationRevision:expectedPublication+1});
-     assert.equal(hides().length,expectedScopes.length,'a completed hide is not replayed on later publications');
-     assert.equal(f.osd,false);
-     assert.deepEqual(f.native,visible);
-     assert.equal(creates(),created,'RTSS is retired without reopening the confirmed HUD');
-    }finally{release();f.rtssOffGate=null;}
+     await publish({publicationRevision:7});
+     checkIndependent();assertClassicFrame();
+     assert.deepEqual(f.native,visible);assert.equal(creates(),created);
+    }finally{f.osd=originalOsd;}
    }else if(name==='power-scope-native-notice-late'){
     const invoke=f.invoke;
     const original=m.getSharedPowerLifecycle;
@@ -1315,7 +1304,7 @@ try{
     scopeObservations.push({stage:'retained-carrier-new-scope',oldCurrent:await oldCurrent(),priorApplies,newApplies:powerScopeCurrents.length,creates:creates()});
     assert.equal(await oldCurrent(),false);assert.equal(powerScopeCurrents.length,priorApplies,'completed painted carrier needs no new apply');assert.deepEqual(f.native,carrier);assert.equal(creates(),1);assert.equal(f.demand,1);
     const applies=powerScopeCurrents.length,calls=f.calls.length;for(let i=3;i<1003;i++){f.power={...f.power,publicationRevision:i};f.emit('power.lifecycleChanged',f.power);}await flush(48);
-    assert.equal(powerScopeCurrents.length,applies,'publication-only observations do not reapply HUD');assert.equal(f.calls.length,calls);assert.equal(creates(),1);
+    assert.equal(powerScopeCurrents.length,applies,'publication-only observations do not reapply HUD');assert.equal(f.calls.length,calls,JSON.stringify([...new Set(f.calls.slice(calls).map(([cmd])=>cmd))]));assert.equal(creates(),1);
    }else if(name==='read-retry'){
     f.settingsReadFailures=1;await start();assert.equal(f.settingsReads,1);assert.equal(f.native,null);
     const retryAt=host.inspect().recovery.retryAt;
@@ -1387,7 +1376,9 @@ try{
    }else if(name==='off-cancels'||name==='output-switch'){
     f.createFailures=1;await start();const next=m.normalizeMonitorOutput({...f.settings.rtss.monitorOutput,...(name==='off-cancels'?{enabled:false}:{output:'rtss'})});
     await m.saveMonitorOutputPreferences(next);const result=await m.monitorOutputCoordinator.apply(next);await flush(48);assert(result.ok);
-    await advance(30000);assert.equal(creates(),1);assert.equal(f.native,null);assert.equal(f.demand,0);assert.equal(timers.size,0);
+    await advance(30000);assert.equal(timers.size,0);
+    if(name==='off-cancels'){assert.equal(creates(),1);assert.equal(f.native,null);assert.equal(f.demand,0);}
+    else{assert.equal(creates(),2);assert.equal(result.applied,'ymcc');assertClassicFrame();}
    }else if(name==='read-race-off'||name==='read-race-on'){
     let release;f.settingsReadGate=new Promise(resolve=>{release=resolve});
     f.settings.rtss.monitorOutput.enabled=name==='read-race-off';host=m.startMonitorHudHost();const pending=host.ready();await flush(12);
@@ -1461,12 +1452,14 @@ try{
      release();await flush(48);
      if(name==='settings-wake-new-hold')assert.equal(f.settingsReads,4,'late Ready cannot continue settings under a new hold');
      else {await advance(3000);await advance(60000);}
-     const continues=name==='settings-wake-confirm'||name==='settings-wake-stays-failed';
+     const restores=name==='settings-wake-confirm'||name==='settings-wake-output-switch';
+     const continues=restores||name==='settings-wake-stays-failed';
      assert.equal(f.settingsReads,continues?5:4,'only the current settings intent may use the final read');
-     assert.equal(creates(),name==='settings-wake-confirm'?1:0);
+     assert.equal(creates(),restores?1:0);
+     if(name==='settings-wake-output-switch')assertClassicFrame();
      const expectedChecks=[{generation:2,phase:'ready',settingsReads:4,created:0}];
      // A recovered carrier separately confirms its terminal receipt after creation.
-     if(name==='settings-wake-confirm')expectedChecks.push({generation:2,phase:'ready',settingsReads:5,created:1});
+     if(restores)expectedChecks.push({generation:2,phase:'ready',settingsReads:5,created:1});
      if(name==='settings-wake-new-hold')expectedChecks.push({generation:3,phase:'suspended',settingsReads:4,created:0});
      assert.deepEqual(checked,expectedChecks,'settings recovery and carrier confirmation must stay bounded and observe a new hold');
      if(name!=='settings-wake-new-hold')assert.equal(timers.size,0);
@@ -1795,27 +1788,35 @@ try{
   host=m.startMonitorHudHost();await host.ready();await flush(24);assert(f.native,'fresh explicit desktop must be available');
   f.emit('deckySidebar.updated',{steamKnown:true,steamRunning:false});await flush(12);
  }
- await scenario('Saving an RTSS target withdraws old recovery intent without migrating output before explicit apply',async()=>{
-  await freshHost();const existing=f.native,createdBefore=createCount(),start=f.rtssLoads.length;
-  const selected=m.normalizeMonitorOutput({output:'rtss',enabled:true,rtssTemplate:'W'});await m.saveMonitorOutputPreferences(selected);await flush(24);
-  assert.equal(f.native?.id,existing.id,'persistence alone cannot migrate the current live window');assert.equal(createCount(),createdBefore);assert.deepEqual(f.rtssLoads.slice(start),[]);
+ // A legacy RTSS preference now selects the YMCC desktop renderer. Test
+ // persistence, failures and delayed close notifications at that owner.
+ await scenario('Saved legacy RTSS style survives an unexpected desktop closure before explicit apply',async()=>{
+  await freshHost();const existing=f.native,createdBefore=createCount();
+  const selected=m.normalizeMonitorOutput({output:'rtss',enabled:true,rtssTemplate:'W'});
+  await m.saveMonitorOutputPreferences(selected);await flush(24);
+  assert.equal(f.native?.id,existing.id);assert.equal(createCount(),createdBefore);
   f.native=null;f.emit('desktopHud.closed',{...existing,reason:'synthetic-close-between-save-and-apply'});await flush(48);
-  switchTraces.push({name:'saved-target-before-explicit-apply',loads:f.rtssLoads.slice(start),customCreates:createCount()-createdBefore,ownedHud:f.native,demand:f.demand,host:host.inspect()});
-  assert.equal(f.native,null,'old custom recovery is obsolete as soon as a different output has been saved');assert.equal(createCount(),createdBefore);assert.deepEqual(f.rtssLoads.slice(start),[]);assert.equal(f.demand,0);
-  const applied=await m.monitorOutputCoordinator.apply(selected);await flush(24);assert(applied.ok);assert.equal(f.native,null);assert.equal(f.layout,'YeManOBS-W-1.ovl');assert.deepEqual(f.rtssLoads.slice(start),['W']);
+  assert.equal(createCount(),createdBefore+1);assertClassicFrame();
+  const applied=await m.monitorOutputCoordinator.apply(selected);await flush(24);
+  assert(applied.ok);assert.equal(applied.applied,'ymcc');assertClassicFrame();
+  assert.deepEqual(f.rtssLoads,[]);
  });
- await scenario('Failed RTSS selection cannot revive the previous custom HUD after a late close and Steam reconnect',async()=>{
-  await freshHost();const old=f.native;const createdBefore=createCount(),start=f.rtssLoads.length;
-  f.delayCloseEvent=true;f.failRtssLoad=true;
+ await scenario('Failed classic creation and late close cannot revive the prior layout after Steam reconnect',async()=>{
+  await freshHost();const old=f.native;
+  f.delayCloseEvent=true;f.createFailures=1;
   const selected=m.normalizeMonitorOutput({output:'rtss',enabled:true,rtssTemplate:'W'});await m.saveMonitorOutputPreferences(selected);
   const failed=await m.monitorOutputCoordinator.apply(selected);await flush(24);
-  assert(!failed.ok);assert.equal(failed.phase,'show-rtss');assert.equal(f.native,null);
+  assert(!failed.ok);assert.equal(failed.phase,'show-ymcc');
+  assertClassicFrame();
+  const recovered=f.native.id,created=createCount();
+  assert.notEqual(recovered,old.id);
   const late=f.closedEvents.splice(0);assert.equal(late.length,1);assert.equal(late[0].id,old.id);
   for(const event of late)f.emit('desktopHud.closed',event);f.extension.connected(peer);await flush(48);
-  switchTraces.push({name:'failed-target-with-late-close',result:failed,loads:f.rtssLoads.slice(start),customCreates:createCount()-createdBefore,ownedHud:f.native,host:host.inspect()});
-  assert.equal(f.native,null,'saved RTSS intent must not be replaced by a stale custom-output recovery');
-  assert.equal(createCount(),createdBefore);assert.deepEqual(f.rtssLoads.slice(start),['W']);
-  f.delayCloseEvent=false;f.failRtssLoad=false;const retry=await m.monitorOutputCoordinator.apply(selected);await flush(24);assert(retry.ok);assert.equal(f.native,null);assert.equal(f.layout,'YeManOBS-W-1.ovl');assert.deepEqual(f.rtssLoads.slice(start),['W','W'],'failed target followed by explicit retry has no automatic off or extra load');
+  assert.equal(f.native?.id,recovered);assert.equal(createCount(),created);assertClassicFrame();
+  switchTraces.push({name:'classic-recovery-after-create-failure',failed,old:old.id,recovered,created});
+  f.delayCloseEvent=false;
+  const retry=await m.monitorOutputCoordinator.apply(selected);await flush(24);
+  assert(retry.ok);assert.equal(retry.applied,'ymcc');assertClassicFrame();assert.deepEqual(f.rtssLoads,[]);
  });
  await scenario('Unconfirmed master OFF cannot auto-enable the previous custom output after its eventual native close',async()=>{
   await freshHost();const closing=f.native,createdBefore=createCount();f.failNativeClose=true;
@@ -1826,15 +1827,15 @@ try{
   assert.equal(f.native,null,'master OFF intent must remain off even when the initial close ACK failed');assert.equal(createCount(),createdBefore);assert.equal(f.demand,0);
   f.failNativeClose=false;const shown=await m.monitorOutputCoordinator.apply(m.normalizeMonitorOutput({output:'ymcc',enabled:true,ymccCarrier:'desktop'}));await flush(24);assert(shown.ok);assert(f.native);assert.equal(f.demand,1,'explicit re-enable remains usable');
  });
- await scenario('A pre-existing availability wait cannot reapply RTSS after an explicit RTSS switch already completed',async()=>{
+ await scenario('A late availability reply cannot recreate the explicit classic desktop',async()=>{
   await freshHost();f.delayCloseEvent=true;const renewed=await m.monitorOutputCoordinator.apply(m.normalizeMonitorOutput({output:'ymcc',enabled:true,ymccCarrier:'desktop'}));await flush(24);assert(renewed.ok);f.delayCloseEvent=false;const earlierClosed=f.closedEvents.splice(0);assert.equal(earlierClosed.length,1);
   const crashed=f.native;f.native=null;let release;f.statusGate=new Promise(resolve=>{release=resolve});f.statusHolds=2;
   f.emit('desktopHud.closed',{...crashed,reason:'synthetic-unexpected-close'});await flush(12);assert.equal(f.statusHolds,0,'availability and reconciliation must both reach the held native query');
   const selected=m.normalizeMonitorOutput({output:'rtss',enabled:true,rtssTemplate:'L'}),start=f.rtssLoads.length;
-  await m.saveMonitorOutputPreferences(selected);const applied=await m.monitorOutputCoordinator.apply(selected);await flush(24);assert(applied.ok);assert.deepEqual(f.rtssLoads.slice(start),['L']);
+  await m.saveMonitorOutputPreferences(selected);const applied=await m.monitorOutputCoordinator.apply(selected);await flush(24);assert(applied.ok);assertClassicFrame();const appliedId=f.native.id,created=createCount();
   for(const event of earlierClosed)f.emit('desktopHud.closed',event);release();await flush(48);
   switchTraces.push({name:'deferred-reconcile-after-successful-switch',result:applied,loads:f.rtssLoads.slice(start),ownedHud:f.native,host:host.inspect()});
-  assert.equal(f.native,null);assert.deepEqual(f.rtssLoads.slice(start),['L'],'stale reconciliation must not run another full RTSS load');
+  assert.equal(f.native?.id,appliedId);assert.equal(createCount(),created);assertClassicFrame();assert.deepEqual(f.rtssLoads.slice(start),[]);
  });
  await scenario('Appearance edits during a pending native availability query still restore the current custom output once',async()=>{
   await freshHost();const crashed=f.native,createdBefore=createCount();f.native=null;let release;f.statusGate=new Promise(resolve=>{release=resolve});f.statusHolds=2;
@@ -1845,31 +1846,36 @@ try{
   assert(f.native,'canceling stale output intent must not cancel current custom recovery after a harmless appearance edit');assert.equal(createCount(),createdBefore+1);assert.equal(f.demand,1);
  });
 
- for(const saved of [true,false])await scenario('OFF after failed backend start releases the owned desktop with '+(saved?'verified offline RTSS save':'unconfirmed RTSS save'),async()=>{
-  await freshHost();const old=f.native,createdBefore=createCount(),start=f.rtssLoads.length,starts=f.backendStarts;
-  f.rtss=false;f.failRtssStart=true;const selected=m.normalizeMonitorOutput({output:'rtss',enabled:true});await m.saveMonitorOutputPreferences(selected);
-  const failed=await m.monitorOutputCoordinator.apply(selected);await flush(24);assert(!failed.ok);assert.equal(failed.phase,'rtss-backend');assert(f.native,'failed preflight preserves current native window');
-  const disabled=m.normalizeMonitorOutput({...selected,enabled:false});await m.saveMonitorOutputPreferences(disabled);
-  let closed;f.failRtssOff=!saved;try{closed=await m.monitorOutputCoordinator.apply(disabled);await flush(24);}finally{f.failRtssOff=false;}
-  switchTraces.push({name:saved?'backend-failure-then-off':'backend-failure-then-off-unconfirmed',failed,closed,backendStarts:f.backendStarts-starts,loads:f.rtssLoads.slice(start),native:f.native,demand:f.demand,host:host.inspect()});
-  assert.equal(f.native,null,'OFF must release the known native owner even when RTSS is unavailable');assert.equal(f.demand,0);assert.equal(closed.ok,saved);
-  assert.equal(closed.applied,saved?'off':'unknown');assert.equal(closed.phase,saved?'done':'hide-rtss');
-  assert.equal(f.backendStarts-starts,1,'OFF cannot try to start the failed backend again');assert.equal(f.rtss,false);assert.deepEqual(f.rtssLoads.slice(start),['off']);
-  f.emit('desktopHud.closed',{...old,reason:'late-owned-close-after-off'});f.extension.connected(peer);await flush(48);assert.equal(f.native,null);assert.equal(f.demand,0);assert.equal(createCount(),createdBefore);
+ for(const running of [true,false])await scenario('Classic desktop ON/OFF is independent of an external RTSS backend running='+running,async()=>{
+  await freshHost();const starts=f.backendStarts;
+  f.rtss=running;f.failRtssStart=true;f.failRtssOff=true;
+  try{
+   const selected=m.normalizeMonitorOutput({output:'rtss',enabled:true});
+   await m.saveMonitorOutputPreferences(selected);
+   const on=await m.monitorOutputCoordinator.apply(selected);await flush(24);
+   assert(on.ok);assert.equal(on.applied,'ymcc');assertClassicFrame();
+   const old=f.native,created=createCount();
+   const disabled=m.normalizeMonitorOutput({...selected,enabled:false});await m.saveMonitorOutputPreferences(disabled);
+   const closed=await m.monitorOutputCoordinator.apply(disabled);await flush(24);
+   assert(closed.ok);assert.equal(closed.applied,'off');
+   f.emit('desktopHud.closed',{...old,reason:'late-owned-close-after-off'});f.extension.connected(peer);await flush(48);
+   assert.equal(f.native,null);assert.equal(f.demand,0);assert.equal(createCount(),created);
+   assert.equal(f.backendStarts,starts);assert.equal(f.rtss,running);assert.deepEqual(f.rtssLoads,[]);
+  }finally{f.failRtssOff=false;}
  });
-
- await scenario('RTSS OFF closes the registered HUD before awaiting RTSS acknowledgement',async()=>{
-  await freshHost();const closing=f.native,createdBefore=createCount(),loads=f.rtssLoads.length;let release;f.rtssOffGate=new Promise(resolve=>{release=resolve});
+ await scenario('Classic OFF waits for the native close acknowledgement and ignores an unrelated RTSS save',async()=>{
+  await freshHost();const closing=f.native,createdBefore=createCount(),invoke=f.invoke;
+  let release,entered=false;const gate=new Promise(resolve=>{release=resolve});
+  f.invoke=async(cmd,...rest)=>{if(cmd==='desktopHud.close'){entered=true;await gate;}return invoke(cmd,...rest)};
   try{
    const disabled=m.normalizeMonitorOutput({output:'rtss',enabled:false});await m.saveMonitorOutputPreferences(disabled);let settled=false;
    const pending=m.monitorOutputCoordinator.apply(disabled).then(result=>{settled=true;return result});await flush(24);
-   const immediate={native:f.native,demand:f.demand,settled,rtssLoads:f.rtssLoads.slice(loads)};
+   assert(entered);assert.equal(settled,false);assert.equal(f.native?.id,closing.id);
    release();const result=await pending;await flush(24);
-   switchTraces.push({name:'owned-close-before-capability-IO',immediate,result,ownedHud:f.native,demand:f.demand,host:host.inspect()});
-   assert.equal(immediate.native,null,'known owner must close before RTSS acknowledges OFF');assert.equal(immediate.demand,0);assert.equal(immediate.settled,false,'a closed native owner alone is not full output confirmation');assert.deepEqual(immediate.rtssLoads,['off']);
-   assert(result.ok);assert.equal(result.applied,'off');assert.equal(f.native,null);assert.equal(f.demand,0);assert.equal(createCount(),createdBefore);
-   f.emit('desktopHud.closed',{...closing,reason:'late-close-after-held-capability-query'});await flush(24);assert.equal(f.native,null);
-  }finally{release();f.rtssOffGate=null;}
+   assert(result.ok);assert.equal(result.applied,'off');assert.equal(f.native,null);assert.equal(f.demand,0);
+   f.emit('desktopHud.closed',closing);await flush(24);
+   assert.equal(f.native,null);assert.equal(createCount(),createdBefore);assert.deepEqual(f.rtssLoads,[]);
+  }finally{release();f.invoke=invoke;}
  });
  const report={ok:regressionFailures.length===0,passed:cases.length,failed:regressionFailures.length,failures:regressionFailures,switchTraces,cases,actualAppChanged:false,actualSteamWindow:false,scope:'Exact production host/coordinator/router/clock/relay/desktop owner with explicitly synthetic HWND, native cache and authenticated-plugin receipts. Not desktop/Steam pixel acceptance.'};emitArtifact('HOST-OPTIONAL-STEAM-SELFTEST.json',JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));if(regressionFailures.length)process.exitCode=2;
  }

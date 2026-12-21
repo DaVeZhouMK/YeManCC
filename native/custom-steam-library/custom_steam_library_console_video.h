@@ -40,7 +40,12 @@ inline constexpr Game letsGoEevee{"Pok\u00e9mon: Let's Go, Eevee!", "switch",
     {"Pokemon Lets Go Eevee", "Pok\u00e9mon Lets Go Eevee", "Pokemon: Let's Go, Eevee!",
      "Pok\u00e9mon\u2122: Let\u2019s Go, Eevee!", "Pokemon Lets Go Eevee PC", "精灵宝可梦 Let's Go! 伊布"},
     {"letsgorecomp"}, true};
-inline constexpr std::array games{&totk,&botw,&sentinels,&unicornOverlord,&animalCrossing,&granTurismo7,&pokopia,&origamiKing,&letsGoEevee};
+// PS Store UP0700-PPSA04215_00-GBOCFNAPS5000000. Never match Battle Operation 2 or a shared PS4 runtime.
+inline constexpr Game codeFairy{"Mobile Suit Gundam Battle Operation Code Fairy", "ps4-or-ps5",
+    {"机动战士高达：激战任务 代号妖精", "机动战士高达激战任务代号妖精", "机动战士高达 激战任务代号妖精",
+     "Mobile Suit Gundam Battle Operation Code Fairy Vol. 1", "機動戰士鋼彈 激戰任務 代號妖精",
+     "机动战士高达 激战任务 代号妖精 PC"}, {"msgbocf","gbocf"}, true};
+inline constexpr std::array games{&totk,&botw,&sentinels,&unicornOverlord,&animalCrossing,&granTurismo7,&pokopia,&origamiKing,&letsGoEevee,&codeFairy};
 struct Offer {
     const Game& game;
     std::string_view id, provider, url, poster, quality, sha256;
@@ -61,6 +66,9 @@ inline constexpr std::string_view acnhNintendoPreviewUrl =
     "https://assets.nintendo.com/video/upload/f_mp4,fps_30-30/store/software/switch/70010000027619/Video/61277935eaf84edf6f241126d0130dd3b0c0838bf83765bbba54aa09b3d3f9d2.mp4";
 // Verified public MP4s, official first. Do not bundle the videos or infer media from a franchise tag.
 inline constexpr std::array offers{
+    Offer{codeFairy, "gundam-code-fairy-playstation-vol1", "playstation-store",
+          "https://vulcan.dl.playstation.net/img/rnd/202111/0820/CaqVhIdKBUW17GEP4HhdiZyW.mp4", "", "720p / 30 FPS MP4",
+          "fed70ef253b619d6df1b712a52e102180b78befbaf1089b62ee582705c9f5c3d", 83955005, true},
     Offer{letsGoEevee, "pokemon-lets-go-eevee-nintendo-gallery-1", "nintendo",
           "https://assets.nintendo.com/video/upload/f_mp4,fps_30-30/store/software/switch/70010000000450/Video/e200cb031ae199c59b058f029a76402beeca85676e075a41621af682071ed9df.mp4", "", "720p / 30 FPS MP4",
           "0a3d54f89d3871c46c9dd41f9272ff18bed2242f0d19b1395b849e5808a48e6a", 6337450, true},

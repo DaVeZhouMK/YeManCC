@@ -1255,6 +1255,10 @@ static void nativeDesktopFunctionCases() {
         ++fixtureTick;KBDLLHOOKSTRUCT k{};k.vkCode=vk;k.scanCode=0x63;k.flags=flags|(up?LLKHF_UP:0);
         return oemBackHookProc(HC_ACTION,up?WM_KEYUP:WM_KEYDOWN,reinterpret_cast<LPARAM>(&k));
     };
+    setup("F18");key('A');fixtureTick+=500;
+    check(key(VK_F18)&&key(VK_F18,true)&&!key('A',true),"explicit function key recovers after missing unrelated UP");
+    nativeDesktopFunctionDrain();flushJobs();
+    check(fixtureOwnActions.size()==1&&fixtureReplayed.empty(),"recovered function key emits one action only");
     for(unsigned index=0;index<12;++index){
         const auto code="F"+std::to_string(13+index);const DWORD vk=VK_F13+index;setup(code.c_str());
         check(g_oemRawPathActive && g_oemHooksWanted && g_desktopFunctionHookActive,"explicit global keyboard can coexist with ROG device-qualified Raw OEM source: "+code);
@@ -1536,6 +1540,10 @@ static void recordedMouseSetup(const json& inputs,const char* trigger="press") {
     oemBackMappingRefreshGate(false,"disabled",false);oemBackMappingReconcileOnUi();sampledDesktopTick();
 }
 static void nativeRecordedMousePulseCases() {
+    recordedMouseSetup(recordedMouseInputs("MouseForward"));
+    recordedMouseKeyboard('Q');fixtureTick+=500;
+    check(recordedMouse(VK_XBUTTON2)&&recordedMouse(VK_XBUTTON2,true),"stale keyboard DOWN cannot veto an explicit mouse shortcut");
+    recordedMouseDrain();check(!recordedMouseKeyboard('Q',true)&&fixtureOwnActions.size()==1&&fixtureReplayed.empty(),"late physical UP passes after mouse dispatch");
     struct Item{const char* code;WORD vk;};
     for(const auto item:{Item{"MouseLeft",VK_LBUTTON},Item{"MouseRight",VK_RBUTTON},Item{"MouseMiddle",VK_MBUTTON},
                          Item{"MouseBack",VK_XBUTTON1},Item{"MouseForward",VK_XBUTTON2}}){
@@ -1974,6 +1982,11 @@ static void nativeRecordedKeyboardConsumeCases() {
     const auto key=[](DWORD vk,bool up=false,DWORD flags=0){++fixtureTick;KBDLLHOOKSTRUCT k{};k.vkCode=vk;k.scanCode=vk;
         k.flags=flags|(up?LLKHF_UP:0);return oemBackHookProc(HC_ACTION,up?WM_KEYUP:WM_KEYDOWN,reinterpret_cast<LPARAM>(&k));};
     const auto drain=[] {deliverPhysicalReceipts();fixturePhysicalReceipts.clear();fixtureReceiptTimes.clear();nativeDesktopFunctionDrain();flushJobs();};
+    setup();key(VK_TAB);fixtureTick+=500;
+    check(key(VK_F11)&&key('L')&&key('L',true)&&key(VK_F11,true),"stale unrelated Tab cannot expose a recorded chord");
+    drain();check(!key(VK_TAB,true)&&fixtureOwnActions.size()==1&&fixtureReplayed.empty(),"late Tab UP passes without an extra recorded action");
+    setup();key('Q');fixtureDesktopDown.insert('Q');fixtureTick+=500;
+    check(!key(VK_F11)&&!key(VK_F11,true)&&!key('Q',true),"real held keys still protect ordinary input after the grace period");
     setup();const auto a=key(VK_F11),b=key('L'),c=key('L',true),d=key(VK_F11,true);drain();
     check(fixtureOwnActions.size()==1,"retained recorded chord has one actual action before checking OS suppression");
     check(a==1&&b==1&&c==1&&d==1&&fixtureReplayed.empty()&&!oemKeyboardConsumeBusy(),"recorded keyboard chord consumes original DOWN and UP pairs without replay debt");
@@ -2556,6 +2569,15 @@ static void oneXConsumptionCases() {
         const auto profile=oemChordProfileFor(binding.profileId);
         for(int keyIndex=0;keyIndex<catalog.count;++keyIndex){
             const auto& key=catalog.keys[keyIndex];uint64_t bit=0;
+            // The embedded Guide uses its dedicated single-OEM-input route, not a keyboard chord.
+            if(std::string_view(key.keyId)==ymcc::win5Menu::oneXKey){
+                const auto guide=json::array({{{"source","oem"},{"code",key.keyId}}});
+                check(nativeKeyboardShortcutRequiredMask(guide,bit)&&bit==ymcc::win5Menu::shortcutBit,
+                    "OneX catalog Guide resolves to its dedicated bit: "+cls);
+                check(!nativeKeyboardShortcutRequiredMask(json::array({{{"source","controller"},{"code",key.keyId}}}),bit),
+                    "OneX catalog Guide rejects controller source: "+cls);
+                continue;
+            }
             check(nativeKeyboardShortcutMaskBit(key.keyId,bit),"OneX real catalog action ID resolves: "+cls+"/"+key.keyId);
             const OemChordRule* chord=nullptr;
             for(int i=0;i<profile.count;++i)if(profile.rules[i].bit==bit&&!profile.rules[i].mouseChord){chord=&profile.rules[i];break;}
@@ -2738,6 +2760,266 @@ static void nativeOemClickActionsCases() {
         fixtureTick=10300;rogOemKeyParse(report,sizeof(report),rg);nativeOemProducerDrain();
         rogOemKeyClose();flushJobs();check(fixtureOwnActions.size()==2,"retired native HID source cannot execute queued action");
     }
+#if defined(YMCC_ROG_FRONT_SOURCE)
+    const auto internal=reinterpret_cast<HANDLE>(19);
+    const auto external=reinterpret_cast<HANDLE>(77);
+#if defined(YMCC_ROG_TEST_VOLUME)
+    for(const char* mode : {"disabled","elite","steamdeck"}) for(unsigned slots : {1u,2u,3u}) {
+        const auto name=std::string(mode)+" volume "+std::to_string(slots)+" ";
+        auto shortcut=bound(slots==2?"lib":"cc");
+        shortcut["params"]["rogSourceKey"]=slots==3?"SharedVolumeDown":"VolumeDown";
+        resetRoute(json::array({shortcut}),baseInput(false,mode));
+        if(std::string_view(mode)=="disabled")noHost();
+        fixtureFrontendPersona=g_inputHostBoundPersona=mode;
+        g_machineIdentity.family=YmccFamily::AsusRogAllyX;
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";g_machineIdentity.resolved=true;
+        fixtureGuide="rog-xbox-guide";
+        tick(0,10000);
+        activateProducer(OemProducerId::RogClick);
+        rogVolume::slots=slots;
+        auto down=[&](){fixtureTick+=10;rogVolume::edge(internal,true);};
+        auto up=[&](){fixtureTick+=10;rogVolume::edge(internal,false);nativeOemProducerDrain();flushJobs();};
+        up();down();rogVolume::edge(external,false);up();
+        down();++g_keyboardModifierDeviceGeneration;up();
+        down();rogVolume::slots=0;up();rogVolume::slots=slots;
+        down();fixtureTick+=1600;up();
+        check(fixtureOwnActions.empty(),name+"orphan cross-device replug change hold rejected");
+        down();down();up();up();
+        check(fixtureOwnActions.size()==1,name+"repeat and release only once");
+        const bool visible=fixtureWindowVisible,fore=fixtureWindowForeground;
+        fixtureWindowVisible=fixtureWindowForeground=true;
+        fixtureRogRecording.clear();
+        g_shortcutRecordingActive=true;++g_oemShortcutEdgeEpoch;
+        g_shortcutRecordingOemMask=kOemBitCc|kOemBitLib;
+        down();up();
+        check(fixtureOwnActions.size()==1&&fixtureRogRecording.size()==1,name+"recording never fires");
+        check(fixtureRogRecording.front()["inputs"].size()==(slots==3?0:1)&&
+             fixtureRogRecording.front()["rogSourceKey"]==shortcut["params"]["rogSourceKey"],name+"shared never claims a physical key");
+        g_shortcutRecordingActive=false;++g_oemShortcutEdgeEpoch;
+        fixtureWindowVisible=visible;fixtureWindowForeground=fore;
+        rogOemKeyClose();fixtureGuide="";fixtureRogRecording.clear();
+    }
+#endif
+    for(const char* mode : {"disabled","elite","steamdeck"}) for(const auto& item:cases) {
+        if (item.code==56) continue;
+        const WORD vk=item.code==166 ? VK_F19 : VK_F20;
+        const char* key=item.code==166 ? "F19":"F20";
+        const BYTE report[]={0x5a,item.code};
+        for(bool mapped:{false,true}) {
+            auto shortcut=bound(item.key);
+            shortcut["actionId"]="window.summon";
+            if(mapped) shortcut["params"]["rogSourceKey"]=key;
+            resetRoute(json::array({shortcut}),baseInput(false,mode));
+            if(std::string_view(mode)=="disabled") noHost();
+            fixtureFrontendPersona=g_inputHostBoundPersona=mode;
+            g_machineIdentity.family=YmccFamily::AsusRogAllyX;
+            g_machineIdentity.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";g_machineIdentity.resolved=true;
+            g_rog.hasControl=true;fixtureRogReferenceReady=true;fixtureGuide="rog-xbox-guide";
+            oemBackMappingRefreshGate(g_realStickTest.virtualTargetEnabled,mode,false);
+            tick(0,10000);
+            check(g_oemRawPathActive,"ROG front key verified Raw path");
+            const bool virtualOn=std::string_view(mode)!="disabled";
+            check(g_realStickTest.enabled==virtualOn && g_realStickTest.virtualTargetEnabled==virtualOn &&
+                g_inputHostPrepared==virtualOn && (g_inputHostProcess!=nullptr)==virtualOn &&
+                g_inputHostBoundPersona==mode && fixtureInput.at("outputTarget").at("persona")==mode,
+                std::string("ROG active test host state ")+item.key+" "+mode+(mapped?" mapped":" original"));
+            if (mapped) {
+                const std::string id=std::string("ROG ")+item.key+" "+mode+" keyboard-only ";
+                rogOemKeySetEnabled(false);
+                ++g_keyboardModifierDeviceGeneration;
+                fixtureRogRecording.clear();
+                fixtureIoOpenOk=false;
+                const auto port=g_rog.controlPath;
+                g_rog.controlPath.clear();g_rog.hasControl=false;g_rog.inputPath=L"fixture-rog-input";
+                oemBackMappingRefreshGate(g_realStickTest.virtualTargetEnabled,mode,false);
+                check(g_oemRawPathActive,id+"qualified composite keyboard remains available");
+                rogOemKeySetEnabled(true);
+                auto pair=[&](HANDLE dev){nativeRogFrontRaw(dev,vk,false);nativeRogFrontRaw(dev,vk,true);};
+                const auto shown=fixtureWindowVisible,foreground=fixtureWindowForeground;
+                fixtureWindowVisible=fixtureWindowForeground=true;
+                g_shortcutRecordingOemMask=item.bit;g_shortcutRecordingActive=true;++g_oemShortcutEdgeEpoch;
+                pair(external);
+                check(fixtureRogRecording.empty(),id+"foreign keyboard cannot claim source");
+                pair(internal);
+                check(fixtureRogRecording.size()==1 && fixtureRogRecording[0].at("rogSourceKey")==key &&
+                    !g_rogOemKey.bound && !g_oemProducerEdgeCount,id+"records verified pair without HID interface");
+                g_shortcutRecordingOemMask=0;g_shortcutRecordingActive=false;++g_oemShortcutEdgeEpoch;
+                fixtureWindowVisible=shown;fixtureWindowForeground=foreground;
+                const auto owner=g_rogOemKey.actionGeneration;
+                check(owner && !oemHidReadCanBegin(g_rogOemKey),id+"cannot start phantom HID read");
+                g_rog.controlPath=port;g_rog.hasControl=true;
+                pair(internal);
+                check(!rogOemKeyBind() && owner==g_rogOemKey.actionGeneration,id+"failed shared open preserves queued pair");
+                nativeOemProducerDrain();flushJobs();
+                check(fixtureOwnActions==std::vector<std::string>{"window.summon"},id+"one summon with unavailable vendor reader");
+                fixtureTick+=1000;
+                pair(internal);fixtureIoOpenOk=true;
+                check(rogOemKeyBind() && owner==g_rogOemKey.actionGeneration && oemHidReadCanBegin(g_rogOemKey),
+                    id+"vendor reader reconnect preserves owner");
+                rogOemKeyParse(report,sizeof(report),owner);
+                nativeOemProducerDrain();flushJobs();
+                check(fixtureOwnActions.size()==2&&fixtureOwnActions.back()=="window.hideToTray",
+                    id+"no duplicate when vendor reader returns");
+                rogOemKeySetEnabled(false);fixtureTick+=1000;
+                fixtureIoOpenOk=false;rogOemKeySetEnabled(true);
+                pair(internal);
+                check(g_oemProducerEdgeCount==1&&g_rogOemKey.actionGeneration!=owner,id+"new owner after physical retirement");
+                rogOemKeySetEnabled(false);nativeOemProducerDrain();flushJobs();
+                check(!g_rogOemKey.actionGeneration && !g_oemProducerEdgeCount && fixtureOwnActions.size()==2,
+                    id+"disable cancels queued keyboard-only action");
+                fixtureGuide="";rogOemKeySetEnabled(true);pair(internal);
+                check(!g_rogOemKey.actionGeneration&&!g_oemProducerEdgeCount,id+"other boards cannot acquire a keyboard-only owner");
+                rogOemKeySetEnabled(false);fixtureGuide="rog-xbox-guide";fixtureIoOpenOk=true;
+                fixtureOwnActions.clear();fixtureRogRecording.clear();fixtureWindowVisible=shown;fixtureWindowForeground=foreground;
+                ++g_keyboardModifierDeviceGeneration;
+            }
+            // Choosing the mapped source in the editor requires a complete
+            // hardware observation. Seed it on this device before testing both orders.
+            if(mapped) g_rogFrontObservedRevision[vk-VK_F19]=g_keyboardModifierDeviceGeneration.load();
+            const auto rg=activateProducer(OemProducerId::RogClick);
+            const std::string name=std::string("ROG ")+item.key+" "+mode+(mapped?" mapped ":" original ");
+            auto raw=[&](HANDLE d,bool up){fixtureTick+=5;nativeRogFrontRaw(d,vk,up);nativeOemProducerDrain();flushJobs();};
+            auto hid=[&](){fixtureTick+=5;rogOemKeyParse(report,sizeof(report),rg);nativeOemProducerDrain();flushJobs();};
+            if(!mapped) {
+                const auto visible=fixtureWindowVisible,fore=fixtureWindowForeground;
+                fixtureWindowVisible=fixtureWindowForeground=true;
+                fixtureRogRecording.clear();
+                g_shortcutRecordingActive=true;++g_oemShortcutEdgeEpoch;
+                g_shortcutRecordingOemMask=item.bit;
+                auto capture=[&](){raw(internal,false);raw(internal,true);};
+                raw(external,false);raw(external,true);raw(internal,true);
+                g_shortcutRecordingAwaitNeutral=true;capture();g_shortcutRecordingAwaitNeutral=false;
+                g_shortcutRecordingOemMask=0;capture();g_shortcutRecordingOemMask=item.bit;
+                fixtureWindowForeground=false;capture();fixtureWindowForeground=true;
+                g_shortcutRecordingMask=1;capture();g_shortcutRecordingMask=0;
+                raw(internal,false);++g_oemShortcutEdgeEpoch;raw(internal,true);
+                raw(internal,false);++g_keyboardModifierDeviceGeneration;raw(internal,true);
+                check(fixtureRogRecording.empty(),name+"recording guards reject stale/foreign/held events");
+                raw(internal,false);raw(internal,false);raw(external,true);raw(internal,true);
+                check(fixtureRogRecording.size()==1,name+"mapped recording without a saved source or HID click");
+                const auto& packet=fixtureRogRecording.front();
+                check(packet.at("released")==true && packet.at("rogSourceKey")==key &&
+                    packet.at("inputs")==json::array({{{"source","oem"},{"code",item.key}}}),
+                    name+"mapped source receipt carries the matching dedicated button");
+                check(g_rogFrontObservedRevision[vk-VK_F19].load()==g_keyboardModifierDeviceGeneration.load() &&
+                    fixtureOwnActions.empty() && !g_oemProducerEdgeCount && fixtureJobs.empty(),
+                    name+"recording observes without dispatching");
+                raw(internal,false);g_shortcutRecordingActive=false;++g_oemShortcutEdgeEpoch;
+                g_shortcutRecordingOemMask=0;raw(internal,true);
+                check(fixtureRogRecording.size()==1&&fixtureOwnActions.empty(),name+"recorded down cannot fire after stop");
+                fixtureWindowVisible=visible;fixtureWindowForeground=fore;
+            }
+            raw(external,false);raw(external,true);raw(internal,true);
+            check(fixtureOwnActions.empty(),name+"external and orphan up ignored");
+            if(mapped)hid();else {raw(internal,false);raw(internal,true);}
+            check(fixtureOwnActions.empty(),name+"secondary channel cannot dispatch");
+            if(mapped){raw(internal,false);raw(internal,false);raw(external,true);raw(internal,true);}
+            else hid();
+            check(fixtureOwnActions.size()==1&&fixtureOwnActions[0]=="window.summon"&&!fixtureLegacyRog,name+"summon once");
+            const auto received = [&](std::string_view status, std::string_view stage) {
+                const auto& rows=fixtureLogs;
+                const auto it=std::find_if(rows.rbegin(),rows.rend(),[](const json& j){
+                    return j.value("source","")=="rog-hid-click" && j.contains("windowStage");
+                });
+                if (it==rows.rend() || it->value("windowStage","")!=stage || it->value("status","")!=status ||
+                    it->value("requestedVk",-1)!=(mapped?vk:0) || it->value("selectedVk",-1)!=(mapped?vk:0) ||
+                    it->value("inputRoute","")!=(mapped?"rog-keyboard":"vendor-hid")) return false;
+                return std::any_of(rows.begin(),rows.end(),[&](const json& queued) {
+                    return queued.value("source","")=="rog-hid-click" && queued.value("status","")=="queued" &&
+                        queued.at("sequence")==it->at("sequence") && queued.at("code")==it->at("code") &&
+                        queued.at("ruleEpoch")==it->at("ruleEpoch") && queued.at("deviceRevision")==it->at("deviceRevision");
+                });
+            };
+            check(received("accepted","main-presentable"),name+"source and window visibility on one receipt");
+            fixtureTick+=1000;
+            raw(internal,false);raw(internal,true);hid();
+            check(fixtureOwnActions.size()==2&&fixtureOwnActions.back()=="window.hideToTray"&&!fixtureLegacyRog,name+"reverse order toggles once");
+            check(g_rogFrontObservedRevision[vk-VK_F19].load()==g_keyboardModifierDeviceGeneration.load(),name+"device-scoped observation");
+            check(received("accepted","main-hidden"),name+"confirmed hide");
+            if(mapped) check(std::any_of(fixtureLogs.begin(),fixtureLogs.end(),[&](const json& j){
+                return j.value("reason","")=="secondary-input-route" && j.value("selectedVk",0)==vk &&
+                    j.value("code",0)==item.code;
+            }),name+"unselected vendor copy recorded");
+            const auto primary=[&]() {fixtureTick+=1000; if(mapped){raw(internal,false);raw(internal,true);}else hid();};
+            fixtureRenderBusy=true;primary();fixtureRenderBusy=false;
+            check(received("failed","render-wait-refused"),name+"recognizes render queue rejection");
+            fixtureOverlayRefused=true;primary();fixtureOverlayRefused=false;
+            check(received("failed","overlay-refused"),name+"recognizes overlay rejection");
+            fixtureSurfaceReady=false;primary();fixtureSurfaceReady=true;
+            check(received("failed","main-surface-not-ready"),name+"recognizes unavailable main surface");
+            check(fixtureOwnActions.size()==2,name+"no secondary action after failed summon");
+            raw(internal,false);++g_keyboardModifierDeviceGeneration;raw(internal,true);
+            raw(internal,false);++g_oemShortcutEdgeEpoch;raw(internal,true);
+            raw(internal,false);rogOemKeyClose();raw(internal,true);
+            check(fixtureOwnActions.size()==2,name+"device, rule and HID retirement");
+            if(mapped){
+                const auto next=activateProducer(OemProducerId::RogClick);
+                const auto retained=[&](){fixtureTick+=5;rogOemKeyParse(report,sizeof(report),next);nativeOemProducerDrain();flushJobs();};
+                ++g_keyboardModifierDeviceGeneration;
+                fixtureTick+=1000;retained();
+                check(fixtureOwnActions.size()==3&&!fixtureLegacyRog,name+"reconnected HID-only first tap");
+                raw(internal,false);raw(internal,true);
+                check(fixtureOwnActions.size()==3,name+"late keyboard copy cannot steal HID ownership");
+                fixtureTick+=1000;raw(internal,false);raw(internal,true);retained();
+                check(fixtureOwnActions.size()==4,name+"HID ownership survives reverse order");
+                ++g_keyboardModifierDeviceGeneration;
+                fixtureTick+=1000;raw(internal,false);raw(internal,true);
+                check(fixtureOwnActions.size()==5,name+"reconnected keyboard-only first tap");
+                retained();
+                check(fixtureOwnActions.size()==5,name+"late HID cannot duplicate keyboard");
+                fixtureTick+=1000;retained();raw(internal,false);raw(internal,true);
+                check(fixtureOwnActions.size()==6,name+"keyboard ownership survives reverse order");
+                ++g_keyboardModifierDeviceGeneration;
+                fixtureTick+=1000;raw(external,false);raw(external,true);
+                check(fixtureOwnActions.size()==6,name+"external key cannot claim new device");
+                rogOemKeyParse(report,sizeof(report),next);
+                ++g_keyboardModifierDeviceGeneration;
+                nativeOemProducerDrain();flushJobs();
+                check(fixtureOwnActions.size()==6,name+"old device receipt cannot claim reconnected source");
+                retained();
+                check(fixtureOwnActions.size()==7,name+"fresh receipt claims after retired queue");
+                for (bool vendorFirst : {true,false}) {
+                    ++g_keyboardModifierDeviceGeneration;
+                    fixtureTick+=1000;
+                    const auto count=fixtureOwnActions.size();
+                    if (vendorFirst) rogOemKeyParse(report,sizeof(report),next);
+                    nativeRogFrontRaw(internal,vk,false);
+                    nativeRogFrontRaw(internal,vk,true);
+                    if (!vendorFirst) rogOemKeyParse(report,sizeof(report),next);
+                    check(g_oemProducerEdgeCount==2,name+"both source receipts waiting");
+                    nativeOemProducerDrain();flushJobs();
+                    check(fixtureOwnActions.size()==count+1,name+"queued copies produce one action");
+                    fixtureTick+=1000;
+                    if(vendorFirst) retained(); else {raw(internal,false);raw(internal,true);}
+                    check(fixtureOwnActions.size()==count+2,name+"publication order pins owner");
+                }
+                rogOemKeyClose();
+                auto doubleRule=bound(item.key,"double");
+                doubleRule["params"]["rogSourceKey"]=key;
+                resetRoute(json::array({doubleRule}),baseInput(false,mode));
+                if(std::string_view(mode)=="disabled") noHost();
+                fixtureFrontendPersona=g_inputHostBoundPersona=mode;
+                g_machineIdentity.family=YmccFamily::AsusRogAllyX;
+                g_machineIdentity.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";
+                g_machineIdentity.resolved=true;g_rog.hasControl=true;fixtureRogReferenceReady=true;
+                oemBackMappingRefreshGate(g_realStickTest.virtualTargetEnabled,mode,false);
+                tick(0,10000);
+                activateProducer(OemProducerId::RogClick);
+                auto tap=[&](){fixtureTick+=100;nativeRogFrontRaw(internal,vk,false);nativeRogFrontRaw(internal,vk,true);nativeOemProducerDrain();};
+                tap();++g_keyboardModifierDeviceGeneration;tap();
+                check(fixtureOwnActions.empty()&&fixtureJobs.empty(),name+"no cross-device double");
+                tap();
+                check(fixtureJobs.size()==1,name+"same-device double queued exactly once");
+                ++g_keyboardModifierDeviceGeneration;flushJobs();
+                check(fixtureOwnActions.empty(),name+"replug cancels retired serial action");
+                tap();tap();flushJobs();
+                check(fixtureOwnActions.size()==1,name+"same-device serial action remains usable");
+                rogOemKeyClose();
+            }
+            g_oemRawPathActive=false;fixtureGuide="";fixtureRogReferenceReady=false;
+        }
+    }
+#endif
     resetRoute(json::array({bound("claw","hold")}));noHost();tick(0,10000);
     generation=activateWmi();msiWmiHandleEvent(41,generation);nativeMsiWmiShortcutDrain();flushJobs();
     check(fixtureOwnActions.empty()&&fixtureLegacyClaw==0,"click-only source reports unsupported hold without inventing action/default");
@@ -4306,6 +4588,34 @@ int main() {
             return oemBackHookProc(HC_ACTION, up ? WM_KEYUP : WM_KEYDOWN, reinterpret_cast<LPARAM>(&key));
         };
 #if defined(YMCC_WMI_CLICK_SOURCE) && defined(YMCC_SHORTCUT_EDGE_SOURCE) && defined(YMCC_MSI_NATIVE_ONLY_REAR_SOURCE)
+        for(bool menuEnabled:{false,true}) {
+            auto menu=rule("input.frontendButton","","press","oem","gpd-menu");
+            menu["params"]={{"button","steam"}};menu["enabled"]=menuEnabled;menu["id"]="menu";
+            auto keyboard=rule("input.frontendButton","","press","oem","keyboard");
+            keyboard["params"]={{"button","steamQuickAccess"}};
+            resetRoute(json::array({menu,keyboard}),baseInput(false,"steamdeck"));
+            fixtureGuide="gpd-menu";g_oemBackProfileId=int(OemChordProfileId::GpdWin5);
+            tick(0,10000);fixtureTick=10100;
+            check(g_win5MenuRuleDemand.load()==menuEnabled,"Win5 Menu demand follows its own enabled flag");
+            for(int press=0;press<3;++press){
+                const auto ctrl=keyEvent(VK_LCONTROL),win=keyEvent(VK_LWIN,false,LLKHF_EXTENDED),o=keyEvent('O');
+                if(!press)check(keyEvent(VK_DELETE,false,LLKHF_EXTENDED)==0,"Win5 passes interleaved Delete DOWN");
+                const auto repeat=keyEvent('O'),up=keyEvent('O',true),winUp=keyEvent(VK_LWIN,true,LLKHF_EXTENDED),ctrlUp=keyEvent(VK_LCONTROL,true);
+                deliverPhysicalReceipts();flushJobs();
+                check(fixtureSteamAttempts==press+1&&fixtureSteamRequests.size()==size_t(press+1)&&
+                    fixtureSteamRequests.back().value("menu","")=="quick-access"&&fixtureOwnActions.empty()&&fixtureSendInputs.empty(),"Win5 Keyboard sends one Steam action per click");
+                check(ctrl&&win&&o&&repeat&&up&&winUp&&ctrlUp&&fixtureReplayed.empty(),"Win5 Keyboard owns Ctrl+Win+O even after a missing Delete UP");
+                fixtureTick+=500;tick(0,fixtureTick);
+            }
+            check(!keyEvent(VK_DELETE,true,LLKHF_EXTENDED)&&!oemKeyboardConsumeBusy(),"Win5 late Delete UP stays with its original DOWN");
+            check(!keyEvent('Q')&&!keyEvent(VK_LCONTROL)&&!keyEvent(VK_LCONTROL,true)&&!keyEvent('Q',true),"ordinary passed input still fences Win5 prefixes");
+            fixtureGuide="";
+            keyboard["enabled"]=false;
+            resetRoute(json::array({keyboard}));g_oemBackProfileId=int(OemChordProfileId::GpdWin5);tick(0,10000);
+            keyEvent(VK_DELETE);fixtureTick+=500;
+            check(!keyEvent(VK_LCONTROL)&&!keyEvent(VK_LWIN)&&!keyEvent('O')&&!keyEvent('O',true)&&
+                !keyEvent(VK_LWIN,true)&&!keyEvent(VK_LCONTROL,true),"disabled keyboard mapping leaves the OS chord alone");
+        }
         // QS has two independent contracts: WMI owns the action; the known
         // MSI keyboard mirror must not leak the same configured key to OS.
         for(const DWORD alias:{DWORD('G'),DWORD(VK_TAB)})for(bool wmiFirst:{false,true}) {

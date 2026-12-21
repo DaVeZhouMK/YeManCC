@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import {ref,onMounted,onBeforeUnmount,computed} from 'vue'
 import Dropdown from './Dropdown.vue'
-import {menuChoice,menuScreen,menuBusy,menuError,dedicatedScreen,chooseDisplay,showDisplay} from '@/bridge/menuDisplay'
-const base=computed(()=>menuScreen.value?.options.find(o=>o.id===menuScreen.value?.current))
-const sizes=computed(()=>[{label:'保持当前',value:''},...Array.from(new Set(menuScreen.value?.options.filter(o=>o.hz===(menuChoice.value.hz||base.value?.hz)).map(o=>o.size)),value=>({value,label:value}))])
-const rates=computed(()=>[{label:'保持当前',value:0},...Array.from(new Set(menuScreen.value?.options.filter(o=>o.size===(menuChoice.value.size||base.value?.size)).map(o=>o.hz)),value=>({value,label:value+' Hz'}))])
+import {menuChoice,menuScreen,menuBusy,menuError,dedicatedScreen,chooseDisplay,showDisplay,displayFields} from '@/bridge/menuDisplay'
+const fields=computed(displayFields)
+const sizes=computed(()=>fields.value.sizes)
+const rates=computed(()=>fields.value.rates)
 const hide=showDisplay()
 onBeforeUnmount(hide)
 import {invoke} from '@/bridge/ipc'
@@ -32,26 +32,36 @@ async function transact(r:typeof volume.value,value?:number){
 }
 onMounted(()=>void transact(volume.value))
 onBeforeUnmount(()=>{alive=false})
+import MenuWireless from './MenuWireless.vue'
 </script>
 <template>
  <div data-gp-game-row="resolution" class="menu-display">
-  <div>{{dedicatedScreen?'专属':'全局'}}分辨率<Dropdown width="100%" aria-label="分辨率" :options="sizes" :model-value="menuChoice.size" :disabled="menuBusy||!menuScreen" :commit="(v,ok)=>chooseDisplay({...menuChoice,size:String(v)},ok)"/></div>
-  <div>刷新率<Dropdown width="100%" aria-label="刷新率" :options="rates" :model-value="menuChoice.hz" :disabled="menuBusy||!menuScreen" :commit="(v,ok)=>chooseDisplay({...menuChoice,hz:Number(v)},ok)"/></div>
+  <div class="display-cell">
+   <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>
+   <strong>{{dedicatedScreen?'专属分辨率':'全局分辨率'}}</strong>
+   <Dropdown width="100%" aria-label="分辨率" :options="sizes" :model-value="menuChoice.size" :disabled="menuBusy||!menuScreen" :commit="(v,ok)=>chooseDisplay({...menuChoice,size:String(v)},ok)"/>
+  </div>
+  <div class="display-cell">
+   <svg viewBox="0 0 24 24"><path d="M21 10a9 9 0 1 0-2 8M21 4v6h-6M12 7v5l3 2"/></svg>
+   <strong>刷新率</strong>
+   <Dropdown width="100%" aria-label="刷新率" :options="rates" :model-value="menuChoice.hz" :disabled="menuBusy||!menuScreen" :commit="(v,ok)=>chooseDisplay({...menuChoice,hz:Number(v)},ok)"/>
+  </div>
  </div>
+ <slot/>
  <small v-if="menuError" role="status">{{menuError}}</small>
- <div class="menu-level brightness" data-gp-game-row="brightness" data-gp-slider-draft @gp:slider-edit-cancel="cancelBrightnessEdit">
+<div class="paired" data-gp-game-row="brightness"> <div class="menu-level brightness" data-gp-game-row="brightness" data-gp-slider-draft @gp:slider-edit-cancel="cancelBrightnessEdit">
   <Slider v-if="brightnessView" :key="brightnessView.identity+brightnessView.dedicated+brightnessView.source" v-model="brightnessDraft"
     :label="brightnessView.dedicated?'专属亮度':'全局亮度'" :edit-scope="brightnessEditScope" :disabled="brightnessBusy" :min="0" :max="100" :step="1"
     :accelerate="true" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :repeat-rate-percent="PERFORMANCE_EDIT_REPEAT_RATE"
-    :repeat-large-step="EDIT_LARGE_STEP" :value-text="brightnessDraft+'%'" @commit="commitBrightness"/>
+    :repeat-large-step="EDIT_LARGE_STEP" :value-text="brightnessDraft+'%'" :commit-unchanged="!brightnessView.dedicated" @commit="commitBrightness"/>
   <button v-else type="button" :disabled="brightnessBusy" @click="refreshBrightness()">亮度 · {{brightnessBusy?'读取中':'重试'}}</button>
- </div>
- <div class="menu-level" data-gp-game-row="volume">
+ </div><MenuWireless kind="wifi"/></div>
+<div class="paired" data-gp-game-row="volume"> <div class="menu-level" data-gp-game-row="volume">
   <Slider v-if="volume.source" v-model="volume.draft" :label="volume.label" :disabled="volume.busy" :min="0" :max="100" :step="1"
     :accelerate="true" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :repeat-rate-percent="PERFORMANCE_EDIT_REPEAT_RATE"
     :repeat-large-step="EDIT_LARGE_STEP" :value-text="volume.draft+'%'" @commit="v=>transact(volume,v)"/>
   <button v-else type="button" :disabled="volume.busy" @click="transact(volume)">{{volume.label}} · {{volume.busy?'读取中':'重试'}}</button>
- </div>
+ </div><MenuWireless kind="bt"/></div>
 </template>
 <style scoped>
 .menu-display{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:10px;color:var(--text-dim);font-size:13px}
@@ -63,4 +73,24 @@ onBeforeUnmount(()=>{alive=false})
 .menu-level :deep(.slider-track-wrap){grid-column:2;grid-row:1}
 .menu-level button{background:var(--bg-input);border:1px solid var(--console-line);color:var(--text-dim);width:100%;border-radius:7px;padding:7px}
 .menu-level.brightness :deep(.slider){grid-template-columns:76px minmax(0,1fr) 52px}
+.paired{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:10px}
+.paired .menu-level{padding:3px 10px}
+.paired .menu-level :deep(.slider){grid-template-columns:60px minmax(0,1fr) 38px;gap:6px}
+.paired .menu-level :deep(.slider-val){text-align:right}
+.menu-display{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.menu-display .display-cell{position:relative;display:block;isolation:isolate}.display-cell :deep(.dd){position:relative;z-index:0}
+.display-cell>svg,.display-cell>strong{position:absolute;pointer-events:none;z-index:5;top:50%;transform:translateY(-50%)}
+.display-cell>svg{width:16px;height:16px;left:12px;stroke:var(--accent);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.display-cell>strong{left:35px;font-size:14px;color:var(--text);font-weight:650}
+.menu-display .display-cell :deep(.dd-trigger){min-height:48px;padding:6px 12px 6px 109px;background:var(--console-surface-alt);border-radius:9px;border:1px solid var(--console-line);gap:6px}
+.menu-display .display-cell:nth-child(2) :deep(.dd-trigger){padding-left:85px}
+.display-cell :deep(.dd-value){justify-content:end;text-align:right;color:var(--text-dim);font-size:12px}
+.display-cell :deep(.dd-caret){color:var(--accent)}
+.paired .menu-level :deep(.slider-label){display:flex;align-items:center;justify-content:center;text-align:center;width:100%;white-space:nowrap}
+.menu-display .display-cell:lang(en)>strong{top:5px;transform:none;font-size:13px;line-height:18px}
+.menu-display .display-cell:lang(en) :deep(.dd-trigger){padding:21px 8px 4px 35px}
+.menu-display .display-cell:lang(en) :deep(.dd-value){justify-content:start;text-align:left}
+.paired .menu-level:lang(en) :deep(.slider){grid-template-columns:80px minmax(0,1fr) 38px}
+.paired .menu-level:lang(en) :deep(.slider-label){font-size:12px;white-space:normal;line-height:1.1}
 </style>
+

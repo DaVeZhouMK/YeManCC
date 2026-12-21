@@ -46,6 +46,15 @@ struct MenuNativeHost {std::shared_ptr<MenuNativeLease> hostLease=std::make_shar
 static json menuNativeExercise(json request,MenuNativeState& state){
     menuNativeState=&state;DWORD account=42;std::optional<MenuNativeHost> host{MenuNativeHost{}};
     [[maybe_unused]] constexpr bool existingOnly=false;
+    const auto canHintWake=[] {return false;}; // No game identity in popup-only cases.
+    const auto hintWake=[]()->const char* {throw std::logic_error("unexpected wake hint");};
+    const auto stoppedShortcut=[] {return false;};
+    struct Process {struct Client {DWORD pid;ULONGLONG created;};Client steamWitness()const{return {};}} lease;
+    const auto* process=&lease;
+    const Process::Client game{};
+    const struct {DWORD appid=0;} tracker;
+    constexpr ULONGLONG power=0,recoveryEpoch=0;
+    const auto refreshCapturedShortcut=[](auto&&...)->const char* {throw std::logic_error("unexpected card refresh");};
     std::optional<ymcc::menupopup::GestureWindow> popupGestureWindow;
     if(state.gestureEnd>=state.tick)popupGestureWindow=ymcc::menupopup::GestureWindow{state.tick,state.gestureEnd-state.tick};
     const auto current=[&]{if(state.firstComplete&&state.onCurrent){const auto callback=std::move(state.onCurrent);state.onCurrent={};callback(state);}if(state.firstComplete&&state.throwCurrent)throw std::runtime_error("controlled-current-exception");return state.power&&state.process&&state.session&&state.foreground&&(!state.gestureEnd||state.tick<=state.gestureEnd);};

@@ -34,13 +34,19 @@ static std::string extra(const std::string& raw){auto s=baseAck().dump();s.inser
 static bool same(const InputHostFastReceipt&a,const InputHostFastReceipt&b){return a.used==b.used&&a.firstFrame==b.firstFrame&&a.submitElapsedUs==b.submitElapsedUs&&a.hostInstanceId==b.hostInstanceId;}
 static bool pair(const std::string& wire,int expected=-1){
  ++cases;InputHostFastReceipt oldOut,newOut;oldOut.used=newOut.used=true;oldOut.firstFrame=newOut.firstFrame=true;oldOut.submitElapsedUs=newOut.submitElapsedUs=777;oldOut.hostInstanceId=newOut.hostInstanceId="sentinel";const auto sentinel=newOut;
+#ifndef YMCC_CURRENT_ACK_ONLY
  bool old=baselineAck::scanSubmitFrameReceipt(wire.data(),wire.data()+wire.size(),"frame-accepted","r",5,oldOut);
+#endif
  bool now=candidateAck::scanSubmitFrameReceipt(wire.data(),wire.data()+wire.size(),"frame-accepted","r",5,newOut);
  auto dom=domGolden(wire,"frame-accepted","r",5);
- check(!now||old,"candidate expanded fast acceptance");check(!now||dom.accepted,"candidate accepted DOM-invalid ACK");
- if(now){check(newOut.firstFrame==dom.firstFrame&&newOut.submitElapsedUs==dom.submitUs&&newOut.hostInstanceId==dom.instance,"candidate/DOM result values differ");check(same(oldOut,newOut),"valid receipt values differ");}
- else check(same(newOut,sentinel),"failed fast path mutated out receipt");
+#ifndef YMCC_CURRENT_ACK_ONLY
+ check(!now||old,"candidate expanded fast acceptance");
+ if(now)check(same(oldOut,newOut),"valid receipt values differ");
  if(old&&!dom.accepted)++oldFalseAccepts;if(old&&dom.accepted&&!now)++newConservativeFallbacks;
+#endif
+ check(!now||dom.accepted,"candidate accepted DOM-invalid ACK");
+ if(now){check(newOut.firstFrame==dom.firstFrame&&newOut.submitElapsedUs==dom.submitUs&&newOut.hostInstanceId==dom.instance,"candidate/DOM result values differ");}
+ else check(same(newOut,sentinel),"failed fast path mutated out receipt");
  if(expected>=0)check(now==(expected!=0),"unexpected fast eligibility");return now;
 }
 static std::string uescape(unsigned value){char out[7];std::snprintf(out,sizeof(out),"\\u%04X",value);return out;}
@@ -66,7 +72,57 @@ static void correctness(){
  std::mt19937_64 rng(20261015);
  for(unsigned n=0;n<4000;++n){auto j=baseAck();switch(n%4){case 0:j["detail"]=rng();break;case 1:j["detail"]=static_cast<int64_t>(rng());break;case 2:j["detail"]="valid-微星-fixture-"+std::to_string(rng());break;default:j["detail"]={{"nested",json::array({rng(),true,nullptr,"😀"})}};break;}pair(j.dump());}
  // Every required or optional known field mutation still delegates to the original rules.
+#ifdef YMCC_CURRENT_ACK_ONLY
+ unsigned compactCases=0;
+ const char* expectedFields[]={
+  "protocolVersion","command","requestId","sequence","runId","epoch","powerGeneration","targetId",
+  "ownerIdentity","persona","profileIdentity","startupNonce","configRevision","configHash","assetVerified",
+  "lockedCoreSha256","lockedCoreMvid","hostInstanceId","ok","status","submitElapsedUs","firstFrame",
+  "gameFeedbackGeneration","gameFeedbackRevision","gameFeedbackLeft","gameFeedbackRight",
+  "gameFeedbackCompatibility","gameFeedbackSdkSequence","compactFrameReplyVersion","frameReplyBinding"};
+ static_assert(std::size(expectedFields)==candidateAck::kFieldCount);
+ static_assert(std::size(expectedFields)==std::size(candidateAck::kFieldNames));
+ for(int id=0;id<candidateAck::kFieldCount;++id){
+  const std::string key=expectedFields[id];
+  auto lookup=[](const std::string& s){return candidateAck::lookupField(s.data(),s.data()+s.size());};
+  check(lookup(key)==id,"ACK field lookup identity");
+  check(lookup(key.substr(0,key.size()-1))==-1,"truncated ACK field");
+  check(lookup(key+char(0))==-1,"NUL suffix ACK field");
+  for(size_t i=0;i<key.size();++i){
+   auto changed=key;changed[i]='!';
+   check(lookup(changed)==-1,"single byte ACK field mutation");
+  }
+ }
+ const std::string token(64,'a'),other(64,'b');
+ auto compact=baseAck();
+ for(const char* name:{"runId","epoch","powerGeneration","targetId","ownerIdentity","persona","profileIdentity","startupNonce","configRevision","configHash","assetVerified","lockedCoreSha256","lockedCoreMvid","hostInstanceId"})compact.erase(name);
+ compact["compactFrameReplyVersion"]=1;compact["frameReplyBinding"]=token;
+ auto bound=[&](const std::string& wire,const std::string* binding,bool expected){
+  ++compactCases;
+  InputHostFastReceipt value{};value.hostInstanceId="unchanged";value.submitElapsedUs=777;
+  const auto sentinel=value;
+  const bool ok=candidateAck::scanSubmitFrameReceiptBound(wire.data(),wire.data()+wire.size(),"frame-accepted","r",5,value,binding);
+  check(ok==expected,"compact binding eligibility");
+  if(ok)check(value.hostInstanceId==g_inputHostHostInstanceId&&value.submitElapsedUs==27&&!value.firstFrame,"compact values");
+  else check(same(value,sentinel),"compact rejection mutated receipt");
+ };
+ bound(compact.dump(),&token,true);bound(compact.dump(),nullptr,false);bound(compact.dump(),&other,false);
+ for(const char* name:{"compactFrameReplyVersion","frameReplyBinding","firstFrame","submitElapsedUs","requestId","sequence"}){
+  auto missing=compact;missing.erase(name);bound(missing.dump(),&token,false);
+ }
+ const auto legacy=baseAck();
+ for(const auto& [name,value]:legacy.items())if(!compact.contains(name)){
+  auto mixed=compact;mixed[name]=value;bound(mixed.dump(),&token,false);
+ }
+ auto invalid=compact;invalid["compactFrameReplyVersion"]=2;bound(invalid.dump(),&token,false);
+ const std::string upper(64,'A');invalid=compact;invalid["frameReplyBinding"]=upper;bound(invalid.dump(),&upper,false);
+ const auto wire=compact.dump();
+ bound(wire+std::string(16384-wire.size(),' '),&token,true);
+ bound(wire+std::string(16385-wire.size(),' '),&token,false);
+ check(compactCases==27,"compact coverage changed");
+#else
  check(oldFalseAccepts>=2048,"original malformed-string defect not reproduced");check(newConservativeFallbacks>0,"valid nonuint fallback not exercised");
+#endif
 }
 using Scan=bool(*)(const char*,const char*,const char*,const std::string&,unsigned long long,InputHostFastReceipt&);
 static double measure(const std::string& wire,bool after,unsigned n){Scan fn=after?candidateAck::scanSubmitFrameReceipt:baselineAck::scanSubmitFrameReceipt;InputHostFastReceipt result;

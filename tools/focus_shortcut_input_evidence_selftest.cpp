@@ -434,6 +434,7 @@ int main(int argc,char**argv){
 #include <vector>
 #include "input_idle_diagnostics.h"
 #include "monitor_identity.h"
+#include "game_application_catalog.h"
 #include "json.hpp"
 using json=nlohmann::json;
 namespace fake {
@@ -789,7 +790,7 @@ static struct FixtureSteamObserver {FixtureSteamSession sessionSnapshot()const{r
 static bool deckLightFixture=false;
 static bool deckLightSteamSessionReady(){return deckLightFixture && fake::steamInstanceAvailable;}
 static bool sleepSteamLiveProcessMatches(const json&,const std::wstring&){return fake::steamInstanceAvailable;}
-static json steamLiveRequest(DWORD,const json& request,const std::function<bool()>& current){fake::steamLeaseRequests.push_back(request);if(fake::onSteamLeaseRequest){auto action=std::exchange(fake::onSteamLeaseRequest,{});action();}if(!current())return {{"ok",false},{"reason","request-cancelled"}};if(!fake::steamLeaseOverride.is_null())return fake::steamLeaseOverride;return {{"ok",true},{"enabled",request.at("enabled")},{"serial",request.at("serial")},{"remainingMs",2500},{"scope","steam-gamepad-navigation"}};}
+static json steamLiveRequest(DWORD,const json& request,const std::function<bool()>& current){fake::steamLeaseRequests.push_back(request);if(fake::onSteamLeaseRequest){auto action=std::exchange(fake::onSteamLeaseRequest,{});action();}if(!current())return {{"ok",false},{"reason","request-cancelled"}};if(!fake::steamLeaseOverride.is_null())return fake::steamLeaseOverride;return {{"ok",true},{"enabled",request.at("enabled")},{"serial",request.at("serial")},{"releasing",false},{"pendingReleaseCount",0},{"remainingMs",2500},{"scope","steam-gamepad-navigation"}};}
 static std::wstring focusWindowClass(HWND){return fake::identityClass;}
 static FocusTargetSnapshot focusCaptureTarget(HWND hwnd){FocusTargetSnapshot target;if(fake::returnTargetRejected)return target;target.hwnd=fake::returnTargetRootOwner?fake::window(99):hwnd;target.pid=fake::identityPid;target.processCreated=fake::created;target.path=fake::identityPath;target.className=fake::identityClass;target.valid=hwnd!=nullptr;return target;}
 static void focusReflowMainWindow(){}

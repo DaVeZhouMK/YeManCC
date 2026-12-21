@@ -1380,7 +1380,7 @@ template<class... T>void traceLog(const char* format,T...){
  }
 }''',1)
         cpp=cpp.replace('int passed=0;',r'''
-struct PowerResumeBoundary { std::uint64_t sequence,suspendSerial; };
+'''+source[source.index('struct PowerResumeBoundary {'):source.index('struct PowerResumeReadyReceipt {')]+r'''
 struct PowerResumeReadyReceipt { enum class Origin { Automatic, Interactive }; };
 unsigned fixtureInteractiveReady=0;
 void publishPowerResumeReady(ULONGLONG,PowerResumeBoundary,PowerResumeReadyReceipt::Origin origin){
@@ -1793,12 +1793,16 @@ int passed=0;''')
                 queue_helpers+=queue_definition(returned,r'\bstatic bool '+name+r'\([^;{}]*\)\s*\{')+'\n'
             queue_helpers+=r"""
 static std::atomic<ULONGLONG> g_sgManualPauseSerial{0};
+// This handoff only dispatches wake work. A pause selection must not be requested.
+static ULONGLONG sgPublishedPauseIdentity() noexcept {assert(false);return 0;}
+static struct {std::string processor;} g_machineIdentity;
 static SgWorkItem g_sgLastQueuedGameWake{};
 static void sleepRecoveryAutoCaptureSuspend(ULONGLONG,ULONGLONG){assert(false);}
 """
             for pattern in (r'\bstruct PowerResumeBoundary\s*\{',
                             r'\bstatic PowerResumeBoundary capturePowerResumeBoundary\([^;{}]*\)\s*noexcept\s*\{',
                             r'\bstatic bool powerResumeBoundaryCurrent\([^;{}]*\)\s*noexcept\s*\{',
+                            r'\bstatic ULONGLONG sgContinuingSleepWake\([^;{}]*\)\s*noexcept\s*\{',
                             r'\bstatic void sgQueueWork\([^;{}]*\)\s*\{'):
                 queue_helpers+=queue_definition(source,pattern)+(';\n' if pattern.startswith(r'\bstruct') else '\n')
         cpp=cpp.replace('int passed=0;',queue_helpers+'\nint passed=0;')
@@ -1890,6 +1894,9 @@ entry_check=re.search(r'^static bool sgKernelPowerWakePredatesLatestEntry\([^;{}
 assert entry_check, 'production kernel entry guard missing'
 current_headers=['#include "sleep_kernel_cycle.h"']
 current_wake_ports=['static ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;',entry_check[0]]
+# The production queue also notifies Bluetooth. Keep device I/O outside this fixture.
+if 'sgBluetoothWake(' in cpp:
+    current_wake_ports.append('static void sgBluetoothWake(bool) noexcept {}')
 if 'sgS4WakeEntryConflict(' in source:
     conflict=re.search(r'^static const char\* sgS4WakeEntryConflict\([^;{}]*\) \{.*?^\}',source,re.M|re.S)
     assert conflict, 'production S4 wake conflict check missing'

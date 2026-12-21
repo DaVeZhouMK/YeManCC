@@ -9,6 +9,7 @@ import { createControllerPreviewTrace } from '@/robust/controllerPreviewTrace';
 import ControllerDeviceDiagram from '@/components/ControllerDeviceDiagram.vue';
 import { CONTROLLER_DIAGRAMS, controllerDiagramPersona, diagramOemKey, type DiagramPersona } from '@/bridge/controllerDeviceDiagram';
 import { controllerOemDisplayCatalog, controllerOemPhysicalKeys, controllerOemPhysicalPressedKeys } from '@/bridge/controllerOemPresentation';
+import ControllerOemKeyIcon from './ControllerOemKeyIcon.vue';
 import { oemObservationCurrent, oneXOemObservationKeys } from '@/bridge/controllerFeatureStatus';
 
 import Toggle from '@/components/Toggle.vue';
@@ -441,10 +442,12 @@ function oemLabel(key: OemSpecialKey): string {
     <div class="pad-wrap">
       <div v-if="exteriorSpecialKeys.length" class="oem-special-exterior" aria-label="专用按键">
         <div class="oem-caption">专用按键</div>
-        <div class="oem-capsules">
+        <div class="oem-capsules" :class="{ 'named-keys': exteriorSpecialKeys.some(key => key.icon) }">
           <span v-for="key in exteriorSpecialKeys" :key="key.keyId" class="oem-capsule" :class="oemClass(key)"
             :data-oem-key="key.keyId" role="img" :aria-label="oemLabel(key)" :aria-disabled="key.captureImplemented === false || undefined" :title="key.captureImplemented === false ? oemLabel(key) : key.label">
-            <span class="oem-indicator" aria-hidden="true"></span><span class="oem-name">{{ key.label }}</span>
+            <ControllerOemKeyIcon v-if="key.icon" :icon="key.icon" />
+            <span v-else class="oem-indicator" aria-hidden="true"></span>
+            <span class="oem-name">{{ key.label }}</span>
           </span>
         </div>
       </div>
@@ -816,7 +819,8 @@ function oemLabel(key: OemSpecialKey): string {
   fill: var(--accent) !important;
   stroke: #7fb4ff !important;
   filter: drop-shadow(0 0 5px rgba(80, 150, 255, 0.75)) !important;
-  animation: gpBlink 0.85s ease-in-out infinite !important;
+  /* Keep gpBlink from the mapped rules above. An !important shorthand
+     also forces running and defeats the hidden-window pause in App.vue. */
 }
 
 .test-banner {
@@ -837,6 +841,8 @@ function oemLabel(key: OemSpecialKey): string {
 .oem-capsules { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; width: 100%; min-width: 0; }
 .oem-capsule { display: inline-flex; align-items: center; justify-content: center; gap: 8px; box-sizing: border-box; min-height: 32px; max-width: 100%; padding: 6px 15px; border: 1px solid #526579; border-radius: 999px; background: var(--bg-input); color: var(--text); font-size: 11px; font-weight: 600; line-height: 1.35; }
 .oem-name { overflow-wrap: anywhere; min-width: 0; }
+.named-keys { gap: 6px; }
+.named-keys .oem-capsule { gap: 5px; padding: 5px 10px; font-size: 12px; }
 .oem-indicator { width: 5px; height: 5px; flex: 0 0 auto; border: 1px solid #92a6ba; border-radius: 50%; }
 .oem-back-paddle { fill: #192634; fill-opacity: .92; stroke: #8d9fb2; stroke-width: 1.5; stroke-dasharray: 3 2; }
 .oem-back-code { fill: #d7e1ed; font-size: 11px; font-weight: 750; text-anchor: middle; }

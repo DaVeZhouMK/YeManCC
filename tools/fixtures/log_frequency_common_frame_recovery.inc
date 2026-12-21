@@ -6,7 +6,8 @@ struct CommonFrameSample {
  unsigned primarySlot=0,connectedMask=1,physicalReaderPid=0,physicalReaderPacket=0,physicalReaderActualSlot=0;
  unsigned long long commonHidReportSequence=0,commonHidObservedTick=0;
  bool commonHidIndependentTriggers=false,commonHidCompleteBasic=false,commonHidIsolationSharedRead=false;
- unsigned commonHidCombinedTriggerRaw=0;
+ unsigned commonHidCombinedTriggerRaw=0,commonHidNativeStickMask=0;
+ ymcc::commonhid::CombinedTriggerFallback commonHidCombinedTriggerFallback;
  XINPUT_GAMEPAD pad{};
  XINPUT_GAMEPAD physicalReaderRawPad{};
 };
@@ -64,6 +65,14 @@ int wmain(int argc,wchar_t** argv){try{
  check(rows.size()==reenabled+1&&rows.back()["diagnosticRecoveryReoffer"]==true,"original-virtual-gate-ON-can-offer-current-state-after-confirmed-recovery");
  const auto errors=g_commonFrameEvidenceFailures;const json malformed={{"frameProof",false}};inputCaptureCommonFrameEvidence(malformed,false);inputCaptureCommonFrameEvidence(json::array(),false);
  check(g_commonFrameEvidenceFailures==errors+2&&readRecoveryRows(root).size()==rows.size(),"malformed-original-frame-is-counted-without-claiming-a-file-failure");
+ // Present fields of the wrong type must not silently become "missing".
+ for(const auto* name:{"epoch","hostInstanceId","runId","hostSubmission"}){
+    auto invalid=frame;
+    if(std::string_view(name)=="hostSubmission")invalid[name]=false;
+    else invalid["frameProof"]["hostReceipt"][name]=nullptr;
+    inputCaptureCommonFrameEvidence(invalid,false);
+ }
+ check(g_commonFrameEvidenceFailures==errors+6&&readRecoveryRows(root).size()==rows.size(),"malformed-host-fields-stay-failures-without-false-transitions");
  sample.inputSource="msi-dinput";sample.readMsiSourceRevision=8;sample.readMsiModeGeneration=9;inputCaptureCommonFrameEvidence(frame,false);rows=readRecoveryRows(root);
  check(rows.back()["source"]["msiProducerReadProofVersion"]==1&&rows.back()["source"]["producerSourceRevision"]==8&&rows.back()["source"]["producerModeGeneration"]==9,"original-MSI-source-proof-fields-retained");
  sample.physicalReaderPid=37;sample.physicalReaderSequence=123;sample.physicalReaderRawPad.wButtons=19;++sample.readTopologyGeneration;inputCaptureCommonFrameEvidence(frame,false);rows=readRecoveryRows(root);

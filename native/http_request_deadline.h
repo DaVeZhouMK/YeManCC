@@ -141,7 +141,8 @@ public:
     std::string readAll(size_t limit) {
         std::string result;
         for (;;) {
-            auto chunk = readChunk();
+            // Consume the borrowed bytes before the next read reuses the buffer.
+            const auto chunk = readChunkView();
             if (chunk.empty()) return result;
             if (chunk.size() > limit - result.size()) throw std::runtime_error("HTTP response exceeded 8 MiB limit");
             result += chunk;

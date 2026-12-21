@@ -219,7 +219,7 @@ export interface ContinuousFloatState {
 export interface ContinuousFloatSample {
   now: number; fps: number | null; low: number | null; target: number; minimum: number;
   cpuBusy: number | null; gpuBusy?: number | null; observedAt?: number; gpuObservedAt?: number;
-  lowObservedAt?: number; cpuClockMHz?: number | null;
+  lowObservedAt?: number; cpuClockMHz?: number | null; losslessActive?: boolean;
 }
 const percent = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100;
 /** Fresh observations and acknowledged trials. Unknown sensors never become idle. */
@@ -297,6 +297,9 @@ export function stepContinuousFloat(bank: ContinuousSideControls, state: Continu
     if (state.aggressiveness > 30) return probe(axis, { ...values, aggressiveness: state.aggressiveness - 5 }, needsGain);
     return watts === undefined ? next : probe('tdp', { watts });
   };
+  // LS may cap the game's base rate below the output target. Do not chase
+  // generated frames or authorize savings below target. Trial safety stays above.
+  if (sample.losslessActive && fps < sample.target) return { ...next, stable: 0 };
   if (bad) {
     next.stable = 0;
     // Recover reduced total budget before testing a different CPU/GPU allocation.

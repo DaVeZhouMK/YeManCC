@@ -85,6 +85,36 @@ int wmain(int argc,wchar_t** argv){try{
  check(first.size()==7&&first["writerEnvelopeSchema"]==1&&first["writerPid"]==ymcc::sleepfactlog::writerIdentity().pid&&first["writerProcessCreation100ns"]==ymcc::sleepfactlog::writerCreation100nsJson()&&first["details"]==payload,"versioned-coordinator-writer-is-cached-native-not-payload-subject");
  std::string many;for(unsigned i=0;i<350;++i)many+="line-"+std::to_string(i)+"\r\n";put(path,many);writeCoordinatorDiagnosticLog("api.retention-lines",payload);const auto retained=read(path);size_t lineCount=0;for(char ch:retained)lineCount+=ch=='\n';check(lineCount==300&&retained.starts_with("line-51\n")&&retained.find('\r')==std::string::npos,"original-300-line-retention-and-crlf-normalization-preserved");
  std::string large;for(unsigned i=0;i<290;++i)large+=std::string(1024,'a')+"\n";put(path,large);writeCoordinatorDiagnosticLog("api.retention-bytes",payload);const auto bounded=read(path);check(!bounded.empty()&&bounded.size()<=COORDINATOR_LOG_MAX_BYTES&&bounded.ends_with("\n")&&bounded.find("api.retention-bytes")!=std::string::npos,"original-256-kib-whole-line-retention-preserved");
+ // Use the measured serialized row length so the timestamp, PID and writer
+ // metadata stay real. The newest line's LF counts against the byte limit.
+ put(path,"");
+ writeCoordinatorDiagnosticLog("api.suffix",payload);
+ const auto currentLine=read(path);
+ if(currentLine.empty()||currentLine.size()+8>=COORDINATOR_LOG_MAX_BYTES)throw std::runtime_error("unexpected coordinator row size");
+ const auto room=COORDINATOR_LOG_MAX_BYTES-currentLine.size();
+ const std::string exact(room-1,'x');
+ put(path,"older\n"+exact+"\r\n");
+ writeCoordinatorDiagnosticLog("api.suffix",payload);
+ const auto atLimit=read(path);
+ check(atLimit.size()==COORDINATOR_LOG_MAX_BYTES&&atLimit.starts_with(exact+"\n"),"exactly-full-tail-keeps-last-whole-row-including-normalized-lf");
+ put(path,"older\n"+exact+"x\n");
+ writeCoordinatorDiagnosticLog("api.suffix",payload);
+ const auto overLimit=read(path);
+ check(overLimit.size()==currentLine.size()&&json::parse(overLimit).at("event")=="api.suffix","one-byte-too-large-stops-before-older-short-row");
+ put(path,"older\n"+exact+"\n\nx\r\ny");
+ writeCoordinatorDiagnosticLog("api.suffix",payload);
+ const auto tail=read(path);
+ check(tail.size()==currentLine.size()+5&&tail.starts_with("\nx\ny\n"),"contiguous-tail-preserves-empty-crlf-and-unterminated-final-row");
+ const std::string split(16383,'s');
+ put(path,split+"\r\n"+std::string("a\0b\n",4)+std::string(16384-5,'t')+"\n");
+ writeCoordinatorDiagnosticLog("api.suffix",payload);
+ const auto across=read(path);
+ const auto blockPrefix=split+"\n"+std::string("a\0b\n",4)+std::string(16384-5,'t')+"\n";
+ check(across.size()==blockPrefix.size()+currentLine.size()&&across.starts_with(blockPrefix),"cross-block-crlf-and-embedded-nul-preserved");
+ put(path,std::string(16383,'r')+"\n");
+ writeCoordinatorDiagnosticLog("api.suffix",payload);
+ const auto wholeBlock=read(path);
+ check(wholeBlock.size()==16384+currentLine.size()&&wholeBlock[16383]=='\n',"aligned-read-does-not-append-a-phantom-empty-line");
  put(path,original);readFault=ReadFault::failure;writeCoordinatorDiagnosticLog("api.read-false",payload);readFault=ReadFault::none;check(read(path)==original&&count(Evidence::Stage::sourceReadFailure)==1,"partial-source-read-false-preserves-all-original-bytes");
  readFault=ReadFault::exception;writeCoordinatorDiagnosticLog("api.read-exception",payload);readFault=ReadFault::none;check(read(path)==original&&count(Evidence::Stage::sourceReadException)==1,"partial-source-read-exception-preserves-all-original-bytes");
  held=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(held==INVALID_HANDLE_VALUE)throw std::runtime_error("owned write-sharing blocker failed");writeCoordinatorDiagnosticLog("api.output-open-false",payload);CloseHandle(held);held=nullptr;

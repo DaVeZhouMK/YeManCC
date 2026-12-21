@@ -21,6 +21,10 @@ const powerEnd=publicationStart<0?-1:native.indexOf('\n}',publicationStart)+2;
 if(powerStart<0||publicationStart<0||powerEnd<=publicationStart)throw Error('missing actual power permit helpers');
 const powerHelpers=native.slice(powerStart,powerEnd);
 const defaults=fs.readFileSync(path.join(root,'PowerControl/settings-defaults-v1.json'),'utf8');
+// The two IPC branches are the only writers. Diagnostics and workers have no OFF authority.
+if((native.match(/\bdeckySidebarSetEnabled\(/g)||[]).length!==3||!ipc.includes('deckySidebarSetEnabled(false,origin')||
+   !ipc.includes('deckySidebarSetEnabled(true,origin')||/deckySidebar\.safetyStop|deckySidebarAcceptSafetyStop/.test(native)||
+   native.slice(begin,end).includes('disabledReason'))throw Error('Unexpected Decky preference writer');
 const source=String.raw`
 #include "decky_sidebar_health.h"
 #include "boot_mode_preferences.h"
@@ -60,7 +64,7 @@ static void ipc_on(const char*,const std::function<json(const json&)>& handler){
 struct RuntimeFixture {
  json state={{"enabled",true},{"phase","loader-started"},{"reason",""},{"revision",7},{"pid",123}};
  json snapshot(){return state;}
- bool acceptsSafetyStop(const json& event,const std::string& run){return ymcc::deckyhealth::matches(event,state,run);}
+
  void observeSteam(int){trace.push_back("observe");}
  void setEnabled(bool enabled,const std::string& reason={},const std::function<void(const std::function<void()>&)>& withOwner={},const std::function<void()>& requireEnableCurrent={}){if(beforeRuntimeIntent){auto action=beforeRuntimeIntent;beforeRuntimeIntent={};action();}const auto publish=[&]{if(enabled&&requireEnableCurrent)requireEnableCurrent();++runtimePublications;trace.push_back(enabled?"enable":"close");state["enabled"]=enabled;state["phase"]=enabled?"loader-started":"disabled";state["reason"]=reason;state["pid"]=enabled?123:0;state["revision"]=state["revision"].get<int>()+1;};if(withOwner)withOwner(publish);else publish();if(settingsLockDepth)throw std::runtime_error("settings lock held across Runtime stop/join");if(afterRuntimeIntent)afterRuntimeIntent();}
 }g_deckySidebarRuntime;
@@ -88,47 +92,29 @@ int main(){unsigned checks=0;const auto check=[&](bool yes,const char* label){if
 json ownerRows=json::array();
 `+ipc+String.raw`
 try{
- for(int fault=0;fault<4;++fault){reset();if(fault==1)saveOk=false;if(fault==2)readThrows=true;if(fault==3)saveThrows=true;logThrows=fault!=0;
-  const auto s=deckySidebarSetEnabled(false,"decky-render-failed");check(!s.value("enabled",true)&&s.value("pid",1)==0,"settings/log failure cannot keep runtime running");check(trace.front()=="close","safety closes before any possibly failing settings/log IO");check(s.value("reason",std::string{})=="decky-render-failed","typed reason remains in state despite settings failure");
+ for(int fault=1;fault<=3;++fault){
+  reset();if(fault==1)saveOk=false;if(fault==2)readThrows=true;if(fault==3)saveThrows=true;logThrows=true;
+  const auto before=settings;bool rejected=false;
+  try{deckySidebarSetEnabled(false);}catch(...){rejected=true;}
+  check(rejected&&settings==before&&g_deckySidebarRuntime.state.value("enabled",false),"failed OFF cannot mutate consent");
  }
- reset();deckySidebarSetEnabled(false,"decky-render-failed");check(written["unrelatedExtension"]==42,"preserve other extension members");check(written["deckySidebar"]["disabledReason"]=="decky-render-failed","successful save persists disabled reason");
  reset();saveOk=false;bool threw=false;try{deckySidebarSetEnabled(false);}catch(...){threw=true;}check(threw&&g_deckySidebarRuntime.state.value("enabled",false),"manual switch retains old state if save rejected");
  reset();deckySidebarSetEnabled(false);check(trace.front()=="read"&&written["deckySidebar"].size()==1,"normal user off follows existing save-first behavior without false safety reason");
- reset();environmentReady=false;threw=false;try{deckySidebarSetEnabled(true,{},ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});}catch(...){threw=true;}check(threw&&trace.size()==1&&trace.front()=="environment","bad environment cannot save or start");
- reset();logThrows=true;try{deckySidebarAcceptSafetyStop({{"reason","decky-render-failed"},{"runId",std::string(32,'a')}});}catch(...){}check(!g_deckySidebarRuntime.state.value("enabled",true),"post-close logging exception cannot defeat accepted fault close");
- reset();deckySidebarAcceptSafetyStop({{"reason","decky-render-failed"},{"runId",std::string(32,'b')}});check(trace.empty()&&g_deckySidebarRuntime.state.value("enabled",false),"stale queued run never writes or closes");
- reset();deckySidebarSetEnabled(false,"arbitrary-secret-text");check(!written["deckySidebar"].contains("disabledReason"),"unknown reasons cannot be persisted as faults");
- const auto faultEvent=[](const char* reason){return json{{"reason",reason},{"runId",std::string(32,'a')},{"revision",g_deckySidebarRuntime.state.at("revision")}};};
- for(const auto* reason:{"decky-render-failed","decky-frontend-incompatible","loader-crash-loop"}){
-  reset();if(std::string_view(reason)=="loader-crash-loop"){g_deckySidebarRuntime.state["phase"]="failed";g_deckySidebarRuntime.state["reason"]=reason;}
-  const auto event=faultEvent(reason);deckySidebarAcceptSafetyStop(event);deckySidebarAcceptSafetyStop(event);
-  check(notices.size()==1&&notices[0].first==L"Decky 已关闭"&&notices[0].second==deckySafetyNotificationBody(reason),"accepted fault must notify once without a renderer");
-  check(trace.front()=="close"&&trace.back()=="diagnostic","notice belongs after Runtime close and before optional diagnostics");
- }
- reset();for(const auto* reason:{"plugin-error","HTTP-429","unknown"})deckySidebarAcceptSafetyStop(faultEvent(reason));
- check(notices.empty()&&trace.empty(),"non-terminal reasons must remain silent");
- reset();deckySidebarSetEnabled(false);check(notices.empty(),"ordinary off stays silent");
- reset();g_deckySidebarRuntime.setEnabled(false,"decky-render-failed");check(notices.empty(),"restoring a saved disabled reason does not replay an alert");
- reset();saveThrows=true;logThrows=true;try{deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));}catch(const std::runtime_error&){}
- check(notices.size()==1&&!g_deckySidebarRuntime.state.value("enabled",true),"disk and log failures cannot conceal an accepted fault");
- reset();deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));deckySidebarSetEnabled(true,{},ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));
- check(notices.size()==2,"a later accepted fault after re-enable gets its own alert");
- reset();g_exitRequested=true;deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));
- check(notices.empty()&&!g_deckySidebarRuntime.state.value("enabled",true),"exit suppresses only presentation and preserves protection");
+ reset();environmentReady=false;threw=false;try{deckySidebarSetEnabled(true,ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});}catch(...){threw=true;}check(threw&&trace.size()==1&&trace.front()=="environment","bad environment cannot save or start");
+ reset();g_deckySidebarRuntime.setEnabled(false,"decky-render-failed");check(notices.empty(),"historical OFF does not replay an alert");
  for(const char* mode:{"global","xbox","steam","xbox-steam"}){
   reset();auto& boot=settings["extensions"]["bootModes"];boot={{"schema",1},{"revision",2},{"current",mode},{"global",{{"steamDecky",{{"enabled",true}}}}},{"scenes",{{"steam",{{"enabled",true}}}}}};
   const auto scenes=boot["scenes"];
   beforeWrite=[](){settings["extensions"]["peerCommittedUnderLock"]="keep";};
-  deckySidebarSetEnabled(false,{},ymcc::bootPreferences::WriteOrigin::Ordinary);
+  deckySidebarSetEnabled(false,ymcc::bootPreferences::WriteOrigin::Ordinary);
   check(written["peerCommittedUnderLock"]=="keep","ordinary switch overwrote concurrent extension member");
   check(written["bootModes"]["global"]["steamDecky"]["enabled"]==false&&written["bootModes"]["revision"]==3,"ordinary switch lost same-transaction global preference");
   check(written["bootModes"]["scenes"]==scenes,"ordinary switch changed independent scenes");
-  deckySidebarSetEnabled(true,{},ymcc::bootPreferences::WriteOrigin::BootMode,{},nullptr,[]{return true;});
+  deckySidebarSetEnabled(true,ymcc::bootPreferences::WriteOrigin::BootMode,{},nullptr,[]{return true;});
   check(written["deckySidebar"]["enabled"]==true&&written["bootModes"]["global"]["steamDecky"]["enabled"]==false&&written["bootModes"]["revision"]==3,"boot restoration contaminated ordinary global preference");
   settings["extensions"]["bootModes"]["global"]["steamDecky"]["enabled"]=true;
-  deckySidebarSetEnabled(false,"decky-render-failed");
-  check(written["bootModes"]["global"]["steamDecky"]["enabled"]==true&&written["bootModes"]["revision"]==3,"safety stop changed ordinary global preference");
-  deckySidebarSetEnabled(false,{},ymcc::bootPreferences::WriteOrigin::Ordinary);
+  check(settings["extensions"]["deckySidebar"]["enabled"]==true&&written["bootModes"]["revision"]==3,"restored ON is still the player preference");
+  deckySidebarSetEnabled(false,ymcc::bootPreferences::WriteOrigin::Ordinary);
   check(written["bootModes"]["global"]["steamDecky"]["enabled"]==false&&written["bootModes"]["revision"]==4,"explicit same-state ordinary OFF was not remembered");
  }
  reset();bool invalidOrigin=false;try{ymcc::bootPreferences::readOrigin({{"origin","unknown"}});}catch(const std::invalid_argument&){invalidOrigin=true;}

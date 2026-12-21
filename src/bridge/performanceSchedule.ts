@@ -9,7 +9,7 @@ import { getPolicyGame, gamePolicyKey } from './gamePolicyTarget';
 import { fs, powerLifecycle } from './api';
 import { loadGlobalFrameRates, ensureGlobalFrameRates, applyIndependentFrameRates, publishFrameRatesChanged, frameRatePair, dedicatedFrameRatePair, dedicatedFrameRateRecord, frameRateSetting, type FrameRatePair } from './frameRateLimits';
 import { readPerformanceScheduleSettings, validateSettingsRead, getSettingsGeneration, getSettingsSectionRevision, assertSettingsGeneration, updateSettings, rememberOrdinaryPerformancePreferences, mergeSettings, readSettingsSection, replaceSettingsSection, saveSettingsSection, type UnifiedSettings } from './settingsRepository';
-import {bootStartupReceiptOwner,captureBootPreferenceWrite,type BootPreferenceWrite} from './bootModeGlobalPreferences';
+import {bootStartupReceiptOwner,captureBootPreferenceWrite,type BootPreferenceWrite,type PerformancePreferenceWrite} from './bootModeGlobalPreferences';
 import { detectPolicyGame, isPolicyTargetCurrent } from './gamePolicyTarget';
 import { validateGameTarget, isCurrentGameTarget, isGameStatusCurrent } from './gamedetect';
 import {
@@ -410,7 +410,7 @@ function performancePreferenceSnapshot(config: PerformanceScheduleConfig, frames
   return { schedule: { ...structuredClone(config), controls: structuredClone(controls) }, controls,
     powerSchemes: normalizeControlPowerSchemes(config.powerSchemes), frames: frameRatePair(frames) };
 }
-function rememberGlobalPerformance(settings: any, before: ReturnType<typeof performancePreferenceSnapshot>, config: PerformanceScheduleConfig, options: BootPreferenceWrite = {}): void {
+function rememberGlobalPerformance(settings: any, before: ReturnType<typeof performancePreferenceSnapshot>, config: PerformanceScheduleConfig, options: PerformancePreferenceWrite = {}): void {
   if (settings.extensions?.bootModes === undefined) return;
   const frames = settings.rtss.templateDefaults === true ? before.frames : settings.rtss.frameRates;
   rememberOrdinaryPerformancePreferences(settings, before, performancePreferenceSnapshot(config, frames), options);
@@ -933,6 +933,9 @@ export async function restorePerformanceScheduleAfterWake(expectedSide: PowerSid
       }, (owner, ownership, receipt) => { scope = owner; mode = ownership; application = receipt; }, undefined, wake);
       if (!current()) return beganActions ? 'unconfirmed' : 'retry-on-ready';
       accepted = true;
+      // Keep the resident CPU policy after a partial restore. Do not replay
+      // commands that already ran or report unverified TDP as settled.
+      if ((application?.tdp ?? tdp)?.ok === false || application?.cpu === 'unconfirmed') return 'unconfirmed';
       return 'settled';
     }, false);
     return report(outcome);
@@ -2563,7 +2566,9 @@ export async function getContinuousPerformanceSnapshot(scope: 'effective' | 'glo
       read: work => wake.read(work), check: () => wake.check(), admitted: wake.admitted,
     }));
   wake?.check();
-  if(display)assertSettingsGeneration(display.generation);
+  // Frame rates are read after the other banks. A reset during that final
+  // await must not combine controls and FPS from different documents.
+  assertSettingsGeneration(generation);
   const frameRates = owner === 'dedicated' ? dedicatedFrameRatePair(custom.rtss[exe], globalFrameRates) : globalFrameRates;
   const hyperThreadMode = scope === 'dedicated'
     ? normalizeHyperThreadMode(entry?.hyperThreadPolicyEnabled ? entry.hyperThreadPolicy : 'default')
@@ -2583,7 +2588,8 @@ export async function getContinuousPerformanceSnapshot(scope: 'effective' | 'glo
 export async function updateContinuousPerformanceControls(expected: ContinuousPerformanceIdentity, patch: ContinuousSidePatch, admit?: () => boolean,
   edit?: ScopedPerformanceEdit, submitted?: ScheduleWriteOwner): Promise<ContinuousPerformanceSnapshot> {
   expected = { ...expected };
-  const admitsEdit = () => (!submitted || submitted.current()) && (!admit || admit());
+  const admitsEdit = () => getSettingsGeneration() === expected.generation &&
+    (!submitted || submitted.current()) && (!admit || admit());
   const read = <T>(work: () => Promise<T>) => edit ? edit.read(work) : work();
   const profileAccess = edit || submitted ? 'read-only' : 'ensure';
   const snapshot = () => getContinuousPerformanceSnapshot(expected.followEffective ? 'effective' : expected.scope, expected.side ?? undefined,
@@ -2633,6 +2639,7 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
       }, undefined, scopedSettings);
       assertScheduleOpCurrent(); verifyContext();
       const latest = await loadPerformanceSchedule();
+      verifyContext();
       emitPerformanceSchedule(latest);
       const effective = await getContinuousPerformanceSnapshot('effective');
       if (effective.side === expected.side && effective.bank?.mode === 'manual' && !latest.suspended && !scheduleSuspended) {
@@ -2649,7 +2656,10 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
         }, undefined, submitted && { operationKey: submitted.key, current: submitted.current,
           wire: { powerScope: submitted.scope, powerPublicationRevision: submitted.publication } });
       }
-      return getContinuousPerformanceSnapshot(expected.followEffective ? 'effective' : expected.scope, expected.side);
+      assertSettingsGeneration(expected.generation);
+      const updated = await getContinuousPerformanceSnapshot(expected.followEffective ? 'effective' : expected.scope, expected.side);
+      assertSettingsGeneration(expected.generation);
+      return updated;
     }
     const performanceRequested = Object.keys(patch).some(key => key !== 'hyperThreadMode' && key !== 'frameRate');
     if (patch.tdp !== undefined && patch.tdp < current.hardwareMinimum ||
@@ -2677,6 +2687,7 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
     }
     const performanceChanged = performanceRequested && (resumeRequested || !current.configured || JSON.stringify(bank) !== JSON.stringify(current.controls[side]));
     // Focusing/releasing a slider or selecting the already active mode is not a new setting.
+    assertSettingsGeneration(expected.generation);
     if (!performanceChanged && patch.hyperThreadMode === undefined && !patch.frameRate) return current;
     const onlyTdp = !resumeRequested && current.configured && Object.keys(patch).every(key => key === 'tdp') &&
       JSON.stringify({ ...bank, tdp: 0 }) === JSON.stringify({ ...current.controls[side], tdp: 0 });
@@ -2729,7 +2740,10 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
           if (JSON.stringify(pair[side]) !== JSON.stringify(current.frameRates[side])) throw new Error('帧率参数已变化，请重新调整');
           pair[side] = frameRateSetting(patch.frameRate, pair[side]); settings.rtss.frameRates = pair as any; settings.rtss.templateDefaults = false;
         }
-        rememberGlobalPerformance(settings, before, latest);
+        rememberGlobalPerformance(settings, before, latest, {
+          tdpChoice: patch.tdp !== undefined && patch.tdp === patch.tdpCeiling ? side : undefined,
+          cpuTarget: (bank.mode === 'auto' ? patch.auto?.bias : patch.manual?.frequencyMHz) !== undefined ? side : undefined,
+        });
       }, undefined, scopedSettings);
       if (performanceChanged) await publishSavedSchedule();
     }
@@ -2782,7 +2796,9 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
       }
     }
     assertScheduleOpCurrent();
+    assertSettingsGeneration(expected.generation);
     const latestCustom = await read(() => loadGameCustomConfig(profileAccess, { requireReady: true })), activeEntry = expected.exe ? latestCustom.entries[expected.exe] : undefined;
+    assertSettingsGeneration(expected.generation);
     if (expected.scope === 'dedicated' && !activeEntry) throw new SkipApplyError();
     let tdpWriteReceipt: ContinuousPerformanceSnapshot['tdpWriteReceipt'];
     const owns = expected.scope === 'dedicated' ? !!activeEntry && activeEntry.enabled !== false : !activeEntry || activeEntry.enabled === false;
@@ -2858,9 +2874,12 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
         frameRateDispatchError = (error instanceof Error ? error.message : String(error)) || '未知错误';
       }
     }
+    // A successful dispatch does not authorize returning the replacement
+    // document as the receipt for this edit (including SMT and core rules).
+    assertSettingsGeneration(expected.generation);
     const updated = await read(snapshot);
+    assertSettingsGeneration(expected.generation);
     if (requestedFrame) {
-      assertSettingsGeneration(expected.generation);
       // The readback can outlive the dispatched owner, even at the same FPS.
       // Keep the save result but never transfer the SDK receipt to that readback.
       if (frameRateApplied && (!frameReceiptCurrent?.() || !currentPerformanceTarget(updated.identity) ||

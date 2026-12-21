@@ -2,10 +2,11 @@
   "schema": "ymcc.monitor-test-review.v1",
   "reviewDate": "2026-10-20",
   "tests": {
-    "tools/monitor_consumer_lifecycle_selftest.mjs": "6cad5f6e0f7c82f5bd8e98765c136348aa81e9c908020cf5c0326824130c8351",
-    "tools/monitor_clock_demand_selftest.mjs": "cac5fc83736f92344e7ee5d767d00bd26da20c66f0428dc8c4785e23dee2cd6f",
-    "tools/monitor_bounded_identity_selftest.mjs": "d77c643beff8ce8c54abd08ff150e6cd263a1490fba93683bd7676ae6a0e600d"
+    "tools/monitor_consumer_lifecycle_selftest.mjs": "3d6dae8816a5f2e7a956d6d52cf894e17010e5d5a81d998384988ba7535fc635",
+    "tools/monitor_clock_demand_selftest.mjs": "dcaf81d9e312a2a5ec031e76537255bfca20d7c23a5930f28a7547865da906f1",
+    "tools/monitor_bounded_identity_selftest.mjs": "68a037affd0fc3b82f238571cbfc535f3b62d8ce2ba4eb13f502cc2a940b531f"
   },
   "consumerLifecycleReview": "2026-12-08: supply served HWiNFO proof for positive YMCC HUD cases, retain a dedicated RTSS-only exclusion case, hold the original FPS receipt during outage, and verify stale read identity. Keep prior lifecycle and cadence assertions; default report uses stdout and explicit receipts stay inside the workspace.",
+  "currentReview": "2026-12-19. The current clock cases verify seconds formatting, RTSS migration, hardware session, FPS provenance, thermal status and GPU expiry. The legacy comparison remains a separate standalone mode. Both modes use the same 15 pinned baseline files. Lifecycle injects an unavailable power port. Bounded identity and clock use in-memory bundles.",
   "review": "Only real source compilation and synthetic ports. Defaults redirected to owned evidence; original assertion calls retained. Clock new external dependencies explicitly stubbed; TS imports allowlisted. Reviewed FPS placeholder contract: a selected FPS shell stays visible without renewing real zero/unknown readings; dependent statistics still hide. Clock test explicitly injects the static CPU identity label port as an empty string, preserving acquisition/timer assertions and forbidding hardware IO. Template persistence is a throwing injected port in the clock-only replay. Retained clock baseline normalizes only absent CPU/GPU identity labels to empty strings, matching the additive current snapshot shape; sensor fields remain exact. The 2000 projection pairs assert current CPU identity is empty and GPU identity exactly matches the supplied snapshot, then compare all sensor/lifetime/deadline fields against the retained baseline with those additive labels."
 }

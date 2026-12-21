@@ -7,9 +7,15 @@ Run from the YeManCC source directory:
 
     node tools/neptune_input_protocol_selftest.mjs
 
-Requires local MSVC C++17 and a .NET SDK (8+); restore uses an empty NuGet source list.
-The runner creates a fresh direct child of
-G:/YeManCC-Work/Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/NeptuneProtocol.
+For a separate local regression using only hand-authored packets, run
+`node tools/neptune_protocol_pins_selftest.mjs`. It exercises the same C++
+harness at nine lengths under optimized and runtime-checked builds. It does
+not establish agreement with either historical C# implementation.
+
+Requires local MSVC C++17 and the workspace .NET SDK 10.0.400. Restore uses an empty NuGet source list.
+Default scratch in Sim/Temp is removed on success and failure. Only explicit
+--out with a fresh managed evidence directory retains the proof.
+Missing historical acquisition metadata stops the run before output allocation.
 Use --recovery <ProtocolRecovery> or --vcvars <vcvars64.bat> if needed.
 
 Authoritative inputs are the three **actual shipped DLL byte copies** and their

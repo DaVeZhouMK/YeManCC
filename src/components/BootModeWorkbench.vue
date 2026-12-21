@@ -3,10 +3,13 @@ import { captureSharedPowerPublicationPermit, onSharedPowerLifecycle } from '@/b
 import { createSimulationEditorWidth } from '@/bridge/simulationEditorWidth';
 import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { equalSettingsDocuments } from '../bridge/settingsBaseline';
-import BootModePreview from './BootModePreview.vue';
+import { BOOT_MODE_PREVIEWS } from '@/bridge/bootModePreview';
+import { useVirtualTargetPolicy } from '@/bridge/virtualTargetPolicyState';
+import { STEAM_DECK_SELF_OUTPUT_MESSAGE } from '@/bridge/virtualTargetPolicy';
+import { isSteamControlledGyro } from '@/bridge/gyroPresetModel';
 import '@/styles/bootModeGlow.css';
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
-import InlineIcon from './InlineIcon.vue';
+import AppIcon from './AppIcon.vue';
 import BootModeFields from './BootModeFields.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
@@ -17,7 +20,7 @@ import type { BootDeviceCapabilities } from '@/bridge/bootModeModel';
 
 const props = withDefaults(defineProps<{
   document: BootModeDocument; initialMode: BootModeId; baseline?: BootModeSnapshot;
-  support: BootDeviceCapabilities; apps: Array<{ name: string; path: string }>;
+  support: BootDeviceCapabilities;
   active?: boolean; saving?: boolean; saveReceipt?: number; error?: string; externalModal?: boolean; returnFocus?: HTMLElement | null;
   openFeedback?: KeyFeedbackScope | null;
 }>(), { active: true, saving: false, saveReceipt: 0, error: '', externalModal: false });
@@ -26,7 +29,6 @@ const emit = defineEmits<{
   (event: 'category-change', category: BootModeCategory): void;
   (event: 'close'): void;
   (event: 'minimize'): void;
-  (event: 'shared-apps', activation: MouseEvent): void;
 }>();
 const draft = ref(cloneBootValue(props.document));
 const selected = ref(props.initialMode), category = ref<BootModeCategory>('performance');
@@ -45,12 +47,39 @@ const localModal = computed(() => !!supportDialog.value || !!confirmation.value)
 const workbenchFeedback = createPopupKeyFeedback(), dialogFeedback = createPopupKeyFeedback();
 let dialogOrigin: KeyFeedbackScope | null = null;
 let dialogOpener: HTMLElement | null = null;
-const own = (module: BootModeModule) => selected.value === 'global' || !!draft.value.scenes[selected.value].overrides[module];
-const readOnly = (module: BootModeModule) => !own(module) || selected.value === 'global' && bootGlobalModuleUnresolved(draft.value, module);
+function own(module: BootModeModule) {
+  const id = selected.value;
+  return id === 'global' || !!draft.value.scenes[id].overrides[module];
+}
+function missing(module: BootModeModule) {
+  return bootGlobalModuleUnresolved(draft.value,module) ? [module] : [];
+}
+const physicalDeck = computed(() => policy.value?.steamDeckSelfOutputBlocked === true);
+const policy = useVirtualTargetPolicy();
+const readOnly = (module: BootModeModule) => selected.value === 'global' && bootGlobalModuleUnresolved(draft.value, module);
 const presetOptions = computed(() => Object.keys(draft.value.presets[selected.value] || {}).map(value => ({ value, label: value })));
-const names: Record<BootModeModule, string> = { performance: '性能调度', charge: '充电限制', input: '手柄与鼠标', gyro: '陀螺仪', touch: '触摸板与屏幕按键', audioOptimization: '掌机音质优化 · FxSound', frameGeneration: '小黄鸭 · 缩放插帧', softwareLaunch: '自定义软件联动', steamAppearance: 'Steam 大屏美化', steamWallpaper: 'Steam 动态壁纸', steamDecky: 'Decky', monitor: '性能监控', display: '屏幕与显示', background: 'YMCC 界面外观' };
+const names: Record<BootModeModule, string> = { output: '声音', wireless: '无线连接', performance: '性能调度', charge: '充电限制', input: '手柄与鼠标', gyro: '陀螺仪', touch: '触摸板与屏幕按键', audioOptimization: '掌机音质优化 · FxSound', frameGeneration: '小黄鸭 · 缩放插帧', softwareLaunch: '一起打开的应用', steamAppearance: 'Steam 大屏美化', steamWallpaper: 'Steam 动态壁纸', steamDecky: 'Decky', monitor: '性能监控', display: '屏幕与显示', background: 'YMCC 界面外观' };
 const supportKeys: Partial<Record<BootModeModule, keyof BootDeviceCapabilities>> = { performance: 'performance', charge: 'charge', gyro: 'gyro' };
 function warning(module: BootModeModule) {
+  const { input, gyro } = snapshot.value;
+  if (module === 'input' && physicalDeck.value)
+    return { label: '本机使用原生 Steam Deck', reason: STEAM_DECK_SELF_OUTPUT_MESSAGE };
+  if (module === 'gyro') {
+    const steam = isSteamControlledGyro(gyro.motion as Record<string, unknown> || {});
+    if (physicalDeck.value && input.persona === 'disabled' && steam) return null;
+    if (input.persona === 'disabled' || !input.persona)
+      return { label: '体感输出条件', reason: physicalDeck.value
+        ? '使用内置陀螺仪时，选择 Steam 预设即可直连。其他预设需要启用虚拟手柄。'
+        : '摇杆映射需要虚拟手柄。使用 Steam 预设时，真机可通过 Steam Deck 内置陀螺仪直连。' };
+    if (physicalDeck.value && input.persona === 'steamdeck')
+      return { label: '虚拟输出不可用', reason: STEAM_DECK_SELF_OUTPUT_MESSAGE };
+    if (steam && input.persona === 'elite')
+      return { label: 'Xbox 无体感通道', reason: 'Xbox 仅支持映射到摇杆。使用 Steam 体感输出时请选择支持体感的虚拟手柄。' };
+    if (props.support.gyro?.state !== 'unsupported') return null;
+  }
+  if (module === 'performance' && props.support.hybridCores?.state !== 'supported')
+    return { label: '核心调度限制', reason: props.support.hybridCores?.state === 'unsupported'
+      ? '本机没有大小核，已隐藏大小核调度。' : '尚未确认处理器架构，暂不显示大小核调度。' };
   const key = supportKeys[module];
   if (!key) return null;
   const info = props.support[key];
@@ -61,7 +90,14 @@ function warning(module: BootModeModule) {
 }
 function update(module: BootModeModule, value: BootConfig) {
   if (blocked.value || readOnly(module)) return;
+  if (!own(module)) scope(module, true);
   editableModules.value[module] = cloneBootValue(value);
+}
+function rollback(module: BootModeModule, before: BootConfig | undefined) {
+  if (blocked.value || readOnly(module)) return;
+  // Switching scope off would remember the cancelled edit as a future override.
+  if (before !== undefined) editableModules.value[module] = before;
+  else if (selected.value !== 'global') delete draft.value.scenes[selected.value].overrides[module];
 }
 function scope(module: BootModeModule, value: boolean) {
   if (!blocked.value) setBootModeModuleScope(draft.value, selected.value, module, value, props.baseline);
@@ -90,7 +126,9 @@ function changeCategory(value: BootModeCategory) {
   category.value = value;
   void nextTick(() => { if (scroll.value) scroll.value.scrollTop = 0; });
 }
-watch(category, value => emit('category-change', value), { immediate: true });
+watch([category, () => props.active], ([value, active]) => {
+  if (active) emit('category-change', value);
+}, { immediate: true });
 watch(selected, () => { scenePreset.value = ''; sceneName.value = ''; notice.value = ''; if (scroll.value) scroll.value.scrollTop = 0; });
 // A successful save supplies the normalized document and its new revision.
 // Replacing the draft here makes the next save use that revision as well.
@@ -228,7 +266,7 @@ const reconcileWidth = createSimulationEditorWidth(
   () => widthWanted() ? captureSharedPowerPublicationPermit() : null,
   async permit => {
     try {
-      const result = await windowApi.controllerEditorWidth(widthOwner, true, 2, permit);
+      const result = await windowApi.controllerEditorWidth(widthOwner, true, 1.5, permit);
       if (!result.ok && widthWanted() && permit.current()) notice.value = '窗口未能加宽，仍可编辑。';
       return result;
     } catch {
@@ -260,7 +298,10 @@ watch(() => props.active, async value => {
     await nextTick();
     if (!props.active || disposed) return;
     workbenchFeedback.show(root.value, origin);
-    focusGamepadElement(root.value?.querySelector('[data-boot-close]') || null);
+    // Enter on the selected category. Right goes to its fields, B still closes.
+    const host = root.value;
+    const selectedCategory = host?.querySelector<HTMLElement>('[data-boot-category][aria-pressed="true"]:not(:disabled)');
+    focusGamepadElement(selectedCategory ?? host?.querySelector<HTMLElement>('[data-boot-close]') ?? null);
   } else {
     workbenchFeedback.close(false); dialogFeedback.close(false);
     restoreFocus(originalFocus);
@@ -336,6 +377,7 @@ function ownsCategoryNavigation(host: HTMLElement): boolean {
   return !disposed && props.active && !blocked.value && !localModal.value && root.value === host &&
     topGamepadModal(document) === host && !openGamepadDropdown(host);
 }
+let footerReturn: HTMLElement | null = null;
 function categoryNavigation(event: Event) {
   if (event.defaultPrevented) return;
   const action = (event as CustomEvent<{ action?: string }>).detail?.action;
@@ -343,11 +385,26 @@ function categoryNavigation(event: Event) {
   const host = root.value, active = document.activeElement;
   if (!host || !(active instanceof HTMLElement) || !host.contains(active) || !admittedControl(active) || !ownsCategoryNavigation(host)) return;
   if (active.matches('input[type="range"][data-boot-slider-editing]')) return;
+  if (active.closest('footer') && action === 'nav-up') {
+    event.preventDefault();
+    if (footerReturn && host.contains(footerReturn) && admittedControl(footerReturn)) focusGamepadElement(footerReturn);
+    else enterCategoryFields();
+    return;
+  }
+  function moveToFooter() {
+    const buttons = Array.from(host!.querySelectorAll<HTMLElement>('footer button')).filter(admittedControl);
+    if (!buttons.length || !(active instanceof HTMLElement)) return;
+    const distance = (button:HTMLElement) => Math.abs(button.getBoundingClientRect().right-active.getBoundingClientRect().right);
+    event.preventDefault();
+    footerReturn=active;
+    focusGamepadElement(buttons.sort((a,b)=>distance(a)-distance(b))[0]);
+  }
   const rail = active.closest<HTMLElement>('[data-boot-category]');
   if (rail) {
     const buttons = Array.from(host.querySelectorAll<HTMLElement>('[data-boot-category]')).filter(admittedControl);
     const index = buttons.indexOf(rail);
     if (index < 0) return;
+    if (action === 'nav-down' && index === buttons.length - 1) return moveToFooter();
     if (action === 'nav-up' && index === 0) return; // Keep the header reachable.
     event.preventDefault();
     if (action === 'nav-right') {
@@ -384,7 +441,8 @@ function categoryNavigation(event: Event) {
   } else {
     const next = rows[rowIndex + (action === 'nav-up' ? -1 : 1)];
     if (next) target = [...next].sort((a, b) => Math.abs(a.x - row[column].x) - Math.abs(b.x - row[column].x))[0]?.el;
-    else if (action === 'nav-up') return; // The first row may return to the header.
+    else if (action === 'nav-down') return moveToFooter();
+    else return; // Let the shared engine reach the header.
   }
   event.preventDefault(); // A row edge stays put instead of taking a diagonal fallback.
   if (target) focusGamepadElement(target);
@@ -403,108 +461,121 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <div v-if="active" ref="root" class="boot-workbench-overlay" :data-gp-modal="externalModal ? undefined : 'boot-mode-workbench'" data-gp-scope="boot-mode-workbench" data-gp-spatial="nearest" data-performance-editor-scale="1" :inert="externalModal || undefined">
       <section class="boot-workbench" role="dialog" aria-modal="true" aria-label="开机模式配置工作台" :inert="localModal || undefined">
-<header class="boot-workbench-top preview-editor-header">
-    <div class="preview-editor-title"><small>开机模式</small><h2>编辑配置</h2></div>
-    <div role="group" class="boot-mode-strip preview-editor-modes preview-modes-inline" aria-label="编辑模式选择">
-  <button v-for="id in BOOT_MODE_IDS" :key="id" :data-preview-mode="id" :aria-label="'编辑' + BOOT_MODE_LABELS[id]" :aria-pressed="selected === id" :disabled="blocked" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', id, () => selected, () => { selected = id; })">
-    <span class="preview-mode-icon" aria-hidden="true"><img v-if="id === 'xbox'" class="boot-xbox-icon" src="/boot-modes/xbox.svg" alt=""><span v-else-if="id === 'global'" class="inline-icon boot-windows-icon"><svg viewBox="0 0 24 24" width="1em" height="1em"><path fill="currentColor" d="M2 2h9v9H2zm11 0h9v9h-9zM2 13h9v9H2zm11 0h9v9h-9z"/></svg></span><InlineIcon v-else name="steam"/></span>
-    <strong><span>{{ ({global:'全局',xbox:'Xbox',steam:'Steam','xbox-steam':'Steam'})[id] }}</span><em v-if="id === 'steam'">Windows</em><em v-else-if="id === 'xbox-steam'">Xbox全屏</em></strong>
-  </button>
-</div>
-    <div class="preview-editor-actions"><button v-if="selected === 'global'" :disabled="blocked" data-key-feedback-own-cue @click="showLocal($event, 'baseline')">恢复预设</button><button :disabled="blocked" data-key-feedback-own-cue @click="minimize">收回</button><button data-boot-close :disabled="blocked" data-key-feedback-own-cue @click="clickClose">返回</button><button class="primary" :disabled="blocked || !dirty" data-key-feedback-own-cue @click="save">保存预设</button></div>
-  </header>
+        <header class="boot-workbench-top">
+          <h2>开机配置</h2>
+          <div role="group" class="boot-mode-strip" aria-label="编辑模式选择">
+            <button v-for="id in BOOT_MODE_IDS" :key="id" :data-preview-mode="id" :aria-label="'编辑' + BOOT_MODE_LABELS[id]"
+              :aria-pressed="selected === id" :disabled="blocked" data-key-feedback-own-cue
+              @click="feedbackOnChange($event, 'InnerTabs', id, () => selected, () => { selected = id; })">
+              {{ ({global:'全局',xbox:'Xbox',steam:'Steam 大屏','xbox-steam':'Steam · Xbox全屏'})[id] }}
+            </button>
+          </div>
+          <button :disabled="blocked" aria-label="收起" data-key-feedback-own-cue @click="minimize">─　收起</button>
+        </header>
   
         <div class="boot-workbench-columns">
           <aside>
-            <div class="boot-workbench-image"><BootModePreview :mode="selected" :active="active && !externalModal && !localModal"/></div>
+            <img class="boot-workbench-image" :src="BOOT_MODE_PREVIEWS[selected].fallback" :alt="BOOT_MODE_LABELS[selected]"/>
 
-            <nav aria-label="开机模式设置分类"><button v-for="item in BOOT_MODE_CATEGORIES" :key="item.id" :data-boot-category="item.id" :aria-pressed="category === item.id" :disabled="blocked" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', item.id, () => category, () => changeCategory(item.id))"><InlineIcon :name="item.icon"/><span>{{ item.label }}</span><small>{{ item.modules.filter(id => own(id)).length }}/{{ item.modules.length }}</small></button></nav>
+            <nav aria-label="开机模式设置分类"><button v-for="item in BOOT_MODE_CATEGORIES" :key="item.id" :data-boot-category="item.id" :aria-pressed="category === item.id" :disabled="blocked" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', item.id, () => category, () => changeCategory(item.id))"><AppIcon :name="item.icon"/><span>{{ item.label }}</span></button></nav>
           </aside>
           <main class="boot-workbench-main">
-            <div class="boot-category-heading"><h3>{{ currentCategory.label }}</h3><p>跟随全局；只有单独设置的栏目在此模式优先。</p></div>
-            <div ref="scroll" class="boot-config-scroll" :class="{ 'optimization-grid': category === 'optimization' }" data-gp-pane="boot-mode-fields" @focusin="rememberField">
-              <article v-for="module in currentCategory.modules" :key="selected + module" class="boot-module" :data-boot-module="module">
-                <header><h3>{{ names[module] }}</h3><button v-if="warning(module)" class="boot-support" :disabled="blocked" data-key-feedback-own-cue @click="showLocal($event, 'support', warning(module)!.reason)"><i>!</i>{{ warning(module)!.label }}</button><small>{{ selected === 'global' ? '全局配置' : own(module) ? '当前模式优先' : '共用全局' }}</small></header>
-                <div v-if="selected !== 'global'" class="boot-scope"><button :aria-pressed="!own(module)" :disabled="blocked" data-key-feedback-own-cue @click="changeScope($event, module, false)">跟随全局</button><button :aria-pressed="own(module)" :disabled="blocked" data-key-feedback-own-cue @click="changeScope($event, module, true)">模式单独设置</button></div>
-                <p v-if="module === 'touch'" class="boot-touch-note">此处为屏幕触摸按钮；实体按键与校准请在全局「控制器」页面设置。</p>
-                <div v-if="module === 'performance' && support.hybridCores?.state !== 'supported'" class="boot-core-notice"><span>大小核调度</span><button class="boot-support" :disabled="blocked" data-key-feedback-own-cue @click="showLocal($event, 'support', support.hybridCores?.reason || 'CPU 架构尚未确认')"><i>!</i>{{ support.hybridCores?.state === 'unsupported' ? '不支持' : '支持待确认' }}</button></div>
-                <div v-if="bootGlobalModuleUnresolved(draft, module)" class="boot-origin-warning" :data-boot-unresolved="module">
+            <div ref="scroll" class="boot-config-scroll" :data-category="category" data-gp-pane="boot-mode-fields" @focusin="rememberField">
+              <article v-for="module in currentCategory.modules" :key="selected + module" class="boot-module" :class="{single:currentCategory.modules.length===1}" :data-boot-module="module">
+                <header>
+                  <h3>{{ currentCategory.modules.length===1 ? currentCategory.label : names[module] }}</h3>
+                  <button v-if="warning(module)" class="boot-support" :disabled="blocked" data-key-feedback-own-cue
+                    :aria-label="warning(module)!.label" :title="warning(module)!.reason"
+                    @click="showLocal($event, 'support', warning(module)!.reason)"><i>!</i></button>
+                  <div v-if="selected !== 'global'" class="boot-scope">
+                    <button :aria-pressed="!own(module)" :disabled="blocked" data-key-feedback-own-cue @click="changeScope($event, module, false)">跟随全局</button>
+                    <button :aria-pressed="own(module)" :disabled="blocked" data-key-feedback-own-cue @click="changeScope($event, module, true)">单独设置</button>
+                  </div>
+                </header>
+                <div v-for="unresolved in missing(module)" :key="unresolved" class="boot-origin-warning" :data-boot-unresolved="unresolved">
                   <span>{{ selected === 'global' ? '旧配置缺少此栏目的全局数据。当前显示值仅供参考，尚未保存为全局。' : '全局数据待确认；单独设置以当前显示值为起点，不会改写全局。' }}</span>
-                  <button v-if="selected === 'global'" type="button" :data-boot-adopt-global="module" data-key-feedback-own-cue :disabled="blocked" @click="adoptGlobal(module, $event)">采用当前显示值</button>
+                  <button v-if="selected === 'global'" type="button" :data-boot-adopt-global="unresolved" data-key-feedback-own-cue :disabled="blocked" @click="adoptGlobal(unresolved, $event)">采用{{names[unresolved]}}显示值</button>
                 </div>
                 <BootModeFields :scene="selected !== 'global'" :module="module" :value="snapshot[module]"
-                  :performance-intent="module === 'performance' ? editableModules.performance : undefined"
-                  :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" :apps="apps" @change="update(module, $event)" @shared-apps="emit('shared-apps', $event)"/>
+                  :stored-value="editableModules[module]" @rollback="rollback(module, $event)"
+                  :physical-deck="physicalDeck" :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" @change="update(module, $event)"/>
               </article>
             </div>
           </main>
         </div>
-        <footer><p v-if="error" class="boot-editor-error" role="alert">{{ error }}</p><p v-else role="status">{{ notice || '编辑只修改预设草稿；保存后需重启生效。' }}</p><span>游戏专属配置优先</span></footer>
+        <footer>
+          <p v-if="error" class="boot-editor-error" role="alert">{{ error }}</p>
+          <p v-else role="status">{{ notice || (dirty ? '有未保存的修改' : selected==='global' ? '其他模式默认沿用全局设置' : '改动后，这一组只对当前模式生效') }}</p>
+          <button data-boot-close :disabled="blocked" data-key-feedback-own-cue @click="clickClose"><b>B</b> 返回</button>
+          <button class="primary" :disabled="blocked || !dirty" data-key-feedback-own-cue @click="save"><AppIcon name="check"/>保存配置</button>
+        </footer>
       </section>
       <div v-if="localModal" ref="dialog" class="boot-support-overlay" role="dialog" aria-modal="true" :aria-label="supportDialog ? '设备兼容性' : '确认更改'" data-gp-modal="boot-mode-confirm" data-gp-scope="boot-mode-confirm" data-gp-spatial="nearest">
-        <div v-if="supportDialog"><h3><i>!</i>设备兼容性</h3><p>{{ supportDialog }}</p><p>仍可编辑此项目。实际应用结果以设备接口回执为准。</p><button data-key-feedback-own-cue @click="clickCancel">继续设置</button></div>
-        <div v-else><h3>{{ confirmation === 'discard' ? '放弃未保存的修改？' : confirmation === 'baseline' ? '恢复本次载入的全局配置？' : confirmation === 'replace' ? '覆盖同名场景预设？' : '恢复选中的场景预设？' }}</h3><p>{{ confirmation === 'discard' ? '返回会丢弃草稿；使用「收回」可保留修改。' : confirmation === 'baseline' ? '使用打开此面板时捕获的全局配置，修改先写入草稿。' : '此操作修改所选开机预设，保存后重启生效。' }}</p><div class="boot-dialog-actions"><button data-key-feedback-own-cue @click="clickCancel">继续编辑</button><button class="primary" data-key-feedback-own-cue @click="confirmLocal">{{ confirmation === 'discard' ? '放弃并返回' : '确认' }}</button></div></div>
+        <div v-if="supportDialog"><h3><i>!</i>设备兼容性</h3><p>{{ supportDialog }}</p><p>开机时会按设备实际能力应用。</p><button data-key-feedback-own-cue @click="clickCancel">继续设置</button></div>
+        <div v-else><h3>{{ confirmation === 'discard' ? '放弃未保存的修改？' : confirmation === 'baseline' ? '恢复本次载入的全局配置？' : confirmation === 'replace' ? '覆盖同名场景预设？' : '恢复选中的场景预设？' }}</h3><p>{{ confirmation === 'discard' ? '返回会丢弃草稿；使用「收起」可保留修改。' : confirmation === 'baseline' ? '使用打开此面板时捕获的全局配置，修改先写入草稿。' : '此操作修改所选开机预设，保存后重启生效。' }}</p><div class="boot-dialog-actions"><button data-key-feedback-own-cue @click="clickCancel">继续编辑</button><button class="primary" data-key-feedback-own-cue @click="confirmLocal">{{ confirmation === 'discard' ? '放弃并返回' : '确认' }}</button></div></div>
       </div>
     </div>
   </Teleport>
 </template>
 
 <style scoped>
-.boot-workbench-overlay{position:fixed;inset:0;z-index:1200;display:grid;place-items:center;padding:12px;background:#000a;color:var(--text);font-size:14px}
-.boot-workbench{width:min(1220px,100%);height:100%;max-height:850px;min-height:0;display:grid;grid-template-rows:auto auto auto minmax(0,1fr) auto;border:1px solid var(--border);border-radius:12px;background:var(--bg-panel);overflow:hidden;box-shadow:0 16px 60px #0008}
-button,input{font:inherit;color:var(--text);border:1px solid var(--border);background:var(--bg-input);border-radius:6px;padding:7px 10px;min-height:34px;min-width:0}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.primary,button[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 25%,var(--bg-input));border-color:var(--accent)}
-.boot-workbench-top{display:flex;align-items:center;gap:8px;padding:9px 14px;border-bottom:1px solid var(--border)}.boot-workbench-top>div{flex:1;min-width:0}.boot-workbench-top h2{font-size:18px;margin:2px 0 0}.boot-workbench-top small{font-size:14px;color:var(--accent)}.boot-workbench-top>span{color:var(--text-dim)}
-.boot-mode-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;padding:8px 14px}.boot-mode-strip button{min-height:58px;display:flex;align-items:center;gap:8px;text-align:left;position:relative;padding:18px 9px 8px}.boot-mode-strip strong{font-size:14px;font-weight:500}.boot-mode-strip small{position:absolute;right:6px;top:2px;font-size:14px;color:var(--text-dim)}.boot-mode-strip .inline-icon{font-size:23px;flex-shrink:0}.boot-xbox-icon{width:24px;height:24px;flex-shrink:0}
-.boot-scene-presets{display:flex;align-items:flex-end;gap:8px;padding:0 14px 9px}.boot-scene-presets label{display:grid;gap:3px;flex:1;min-width:140px;color:var(--text-dim)}.boot-scene-presets>input{width:150px}.boot-scene-presets button{white-space:nowrap}.boot-scene-presets :deep(.dd-trigger){font-size:14px}
-.boot-workbench-columns{display:grid;grid-template-columns:220px minmax(0,1fr);gap:14px;padding:0 14px 8px;min-height:0}.boot-workbench-columns>aside{display:flex;flex-direction:column;gap:8px;min-height:0}.boot-workbench-image{height:clamp(62px,11vh,110px);flex-shrink:0;overflow:hidden;border:1px solid var(--border);border-radius:7px}.boot-workbench-image>img{width:100%;height:100%;object-fit:cover}.boot-global-image{display:flex;height:100%;align-items:center;justify-content:center;gap:12px;background:radial-gradient(ellipse at 30% 40%,#145f9b,#0d2030);color:#d8efff}.boot-global-image>.inline-icon{font-size:30px}.boot-global-image>span{font-size:18px;display:grid;gap:3px}.boot-global-image small{font-size:14px;color:#a3c1d8}
-.boot-workbench-columns nav{display:grid;grid-template-rows:repeat(8,minmax(34px,1fr));gap:5px;flex:1;min-height:0;overflow:auto;padding:2px}.boot-workbench-columns nav button{display:flex;align-items:center;gap:7px;text-align:left;padding:5px 8px;font-size:14px;background:color-mix(in srgb,var(--accent) 6%,var(--bg-input));border-color:transparent}.boot-workbench-columns nav button[aria-pressed=true]{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 24%,var(--bg-input));box-shadow:inset 3px 0 var(--accent)}nav button>span:not(.inline-icon){flex:1;white-space:nowrap}nav button small{font-size:14px;color:var(--text-dim)}
-.boot-workbench-main{display:flex;flex-direction:column;min-width:0;min-height:0}.boot-category-heading{padding:0 3px 8px}.boot-category-heading h3{font-size:17px;margin:0}.boot-category-heading p{font-size:14px;color:var(--text-dim);margin:3px 0 0}.boot-config-scroll{min-height:0;overflow-y:auto;padding:2px 5px 5px 2px;scrollbar-width:thin;scroll-padding:8px}.boot-module{background:color-mix(in srgb,var(--accent) 5%,var(--bg-card));padding:12px;border:1px solid var(--border);border-radius:8px;margin-bottom:10px;min-width:0}.boot-module>header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:11px}.boot-module>header h3{font-size:16px;margin:0}.boot-module>header>small{margin-left:auto;font-size:14px;color:var(--text-dim)}.boot-support{display:flex;align-items:center;gap:5px;font-size:14px;color:#ffb5c1;background:#62304255;border-color:#b35b6d;min-height:30px;padding:3px 7px}.boot-support i,.boot-support-overlay i{font-style:normal;border-radius:50%;background:#dc5770;color:white;font-weight:bold;width:16px;height:16px;display:inline-grid;place-items:center}
-.boot-scope{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:3px;border:1px solid var(--border);border-radius:6px;margin-bottom:12px}.boot-scope button{border-color:transparent}.boot-touch-note{font-size:14px;color:var(--text-dim);margin:0 0 12px}.boot-core-notice{display:flex;justify-content:space-between;align-items:center;color:var(--text-dim);margin-bottom:10px}.boot-template-row{display:flex;align-items:flex-end;flex-wrap:wrap;gap:8px;margin-bottom:15px}.boot-template-row label{flex:1;min-width:160px;display:grid;gap:5px;color:var(--text-dim)}.boot-template-row input{width:140px}.boot-template-row button{white-space:nowrap}.boot-template-row :deep(.dd-trigger){font-size:14px}
-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 14px;border-top:1px solid var(--border);color:var(--text-dim);min-width:0}footer p{margin:0;overflow-wrap:anywhere;max-height:78px;overflow:auto}footer>span{white-space:nowrap}.boot-editor-error{color:#ffb5c1}.optimization-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;align-content:start}.optimization-grid .boot-module{margin:0}.optimization-grid .boot-module:last-child{grid-column:1/-1}.optimization-grid :deep(.boot-fields){grid-template-columns:1fr}
+.boot-workbench-overlay{position:fixed;inset:0;z-index:1200;background:#03070dd9;display:grid;place-items:center;padding:12px;color:var(--text);font-size:15px}
+.boot-workbench{width:100%;max-width:1200px;height:100%;min-height:0;min-width:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto;border:1px solid #314258;border-radius:11px;background:#0c131d;overflow:hidden;box-shadow:0 16px 60px #0008}
+button{font:inherit;min-width:0;color:var(--text);background:#151f2d;border:1px solid #2d3949;border-radius:8px;min-height:39px;display:flex;align-items:center;justify-content:center;gap:9px;padding:0 13px;cursor:pointer;white-space:nowrap}
+button:enabled:hover{background:#20394f}
+button[aria-pressed=true]{background:#183950;color:#70c9ff;border-color:var(--accent)}
+button:disabled{opacity:.45;cursor:default}
+button.primary{background:var(--accent);color:#061828;font-weight:650;border-color:transparent}
+button.primary:enabled:hover{background:#6cc3ff}
+header,footer,.boot-mode-strip,.boot-scope,.boot-origin-warning,.boot-dialog-actions{display:flex;align-items:center;gap:6px}
+h2,h3,p{margin:0}
+.boot-workbench-top{display:grid;grid-template-columns:96px 1fr auto;padding:10px 14px;gap:10px;border-bottom:1px solid #293441}
+h2{font-size:19px;text-align:center}
+.boot-mode-strip{justify-content:center}
+.boot-workbench-columns{display:grid;grid-template-columns:108px minmax(0,1fr);min-height:0}
+aside{display:flex;flex-direction:column;gap:8px;padding:7px 6px;min-height:0;background:#101924;border-right:1px solid #293644;overflow:auto;scrollbar-width:none}
+.boot-workbench-image{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:6px}
+nav{display:grid;grid-template-rows:repeat(9,minmax(42px,1fr));gap:3px;flex:1}
+nav button{background:transparent;border-color:transparent;font-size:14px;line-height:1.15;color:var(--text-dim);flex-direction:column;gap:4px;padding:2px;border-radius:5px}
+nav button .app-icon{width:18px;height:18px}
+nav button[aria-pressed=true]{box-shadow:inset 4px 0 var(--accent);border-color:transparent;color:var(--text)}
+.boot-workbench-main{min-width:0;min-height:0;display:flex}
+.boot-config-scroll{flex:1;min-width:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:10px 14px 9px;scroll-padding:12px}
+.boot-module{background:#141e2b;border:1px solid #293644;padding:0 12px 12px;border-radius:10px}
+.boot-module+.boot-module{margin-top:9px}
+.boot-module header{min-height:44px;border-bottom:1px solid #ffffff16;margin-bottom:10px}
+.boot-module header h3{font-size:17px}
+.boot-module.single{padding:0;background:none;border:0}
+.single header{border:0;min-height:36px;margin-bottom:8px}
+.single h3{font-size:19px}
+.boot-scope{margin-left:auto}
+.boot-scope button,.boot-origin-warning button{font-size:14px;min-height:33px}
+.boot-origin-warning{margin-bottom:9px;justify-content:space-between;color:#f6c878;font-size:14px}
+button.boot-support{background:transparent;border:0;min-height:32px;padding:0 4px}
+.boot-support i,.boot-support-overlay i{display:inline-grid;place-items:center;width:20px;height:20px;font-weight:700;font-style:normal;background:#ffcc70;border-radius:50%;color:#28201a}
+footer{border-top:1px solid #293441;padding:9px 16px;gap:10px}
+footer p{color:var(--text-dim);font-size:13px;flex:1;max-height:64px;overflow:auto}
+footer .boot-editor-error{color:#ff9984}
+footer button{min-height:40px;padding:0 17px}
+footer b{font-size:14px;color:#101924;background:#f55756;border-radius:50%;width:21px;line-height:21px}
+footer .primary{min-width:140px}
 .boot-support-overlay{position:fixed;inset:0;z-index:1300;display:grid;place-items:center;background:#0009;padding:20px}.boot-support-overlay>div{width:min(500px,100%);max-height:calc(100vh - 40px);overflow:auto;background:var(--bg-panel);border:1px solid var(--border);border-radius:12px;padding:22px}.boot-support-overlay h3{font-size:18px;display:flex;gap:8px;margin:0 0 14px}.boot-support-overlay p{font-size:14px;color:var(--text-dim);line-height:1.6}.boot-dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
-@media(max-width:950px){.boot-workbench-columns{grid-template-columns:205px minmax(0,1fr);gap:10px}.boot-scene-presets{flex-wrap:wrap}.boot-mode-strip button{gap:5px}.boot-mode-strip strong{font-size:14px}.boot-scene-presets>input{width:120px}}
-@media(max-height:740px){.boot-workbench-image{height:62px}.boot-workbench-top{padding-top:6px;padding-bottom:6px}.boot-mode-strip button{min-height:54px}.boot-mode-strip{padding-top:6px;padding-bottom:6px}.boot-scene-presets label{gap:2px}}
-.boot-workbench-overlay :deep(.editor-dialog){font-size:14px}.boot-workbench-overlay :deep(.editor-dialog button),.boot-workbench-overlay :deep(.editor-dialog label),.boot-workbench-overlay :deep(.editor-dialog .slider-label),.boot-workbench-overlay :deep(.editor-dialog .dd-trigger){font-size:14px}
-.boot-workbench-overlay :deep(.editor-dialog :is(button,input,label,small,p,b,.eyebrow,.state-chip,.field-label,.field-hint,.route-note,.status-bubble,.recorded-inputs,.rule-pagination,.rule-state,.rule-context-title,.action-management-hint,.editor-save-state,.output-help,.preview-selector,.io-flow,.mirror-selection,.mirror-legend,.parameter-toggle-field,.parameter-toggle-action,.keyboard-key-action,.rule-enabled-action)){font-size:14px}
-.inline-icon.boot-windows-icon{display:inline-flex;align-items:center;justify-content:center;vertical-align:-0.18em;width:1.1em;height:1.1em;line-height:1;flex-shrink:0}
-
-/* Candidate editor headers. Preserve the accepted main page. */
-.boot-workbench-overlay{padding:12px;background:#03070dd9}
-.boot-workbench{grid-template-rows:auto minmax(0,1fr) auto;background:linear-gradient(150deg,color-mix(in srgb,var(--accent) 6%,var(--bg-panel)) 0,var(--bg-panel) 44%);border-color:var(--border)}
-.preview-editor-header{min-height:66px;padding:8px 14px;gap:14px;background:linear-gradient(100deg,color-mix(in srgb,var(--accent) 8%,transparent),transparent);border-bottom:1px solid #ffffff0d}
-.preview-editor-title{flex:0 0 96px!important;min-width:0}
-.preview-editor-title>small{font-size:13px;color:#91aac1;line-height:1.2}
-.preview-editor-title h2{font-size:19px;font-weight:650;line-height:1.25;margin:3px 0 0;white-space:nowrap}
-.preview-editor-actions{display:flex;align-items:center;gap:6px;flex:0 0 auto!important;min-width:0;margin-left:auto}
-.preview-editor-actions>button{font-size:14px;min-height:36px;padding:7px 11px;white-space:nowrap;border-radius:7px}
-.preview-editor-actions>.primary{border-color:var(--accent);background:linear-gradient(130deg,color-mix(in srgb,var(--accent) 28%,var(--bg-input)),color-mix(in srgb,var(--accent) 16%,var(--bg-input)));color:var(--text)}
-.preview-editor-modes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;padding:0!important;background:var(--bg-input);border:1px solid var(--border);border-radius:9px;overflow:visible}
-.preview-editor-modes button{position:relative;isolation:isolate;display:flex;align-items:center;justify-content:center;gap:9px;min-width:0;min-height:48px;padding:5px 9px!important;border:0!important;border-right:1px solid #ffffff09!important;border-radius:0;background:transparent!important;box-shadow:none;white-space:nowrap;color:#9eafbf}
-.preview-editor-modes button:first-child{border-radius:8px 0 0 8px}
-.preview-editor-modes button:last-child{border-right:0!important;border-radius:0 8px 8px 0}
-.preview-editor-modes strong{display:grid;gap:2px;font-weight:500;font-size:15px;line-height:1.15;text-align:left}
-.preview-editor-modes strong em{font-size:13px;line-height:1.1;font-weight:400;font-style:normal;color:#9eb1c4}
-.preview-mode-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 21px!important;width:21px;height:22px}
-.preview-mode-icon .inline-icon,.preview-mode-icon .boot-xbox-icon{font-size:20px;width:20px;height:20px}
-
-
-.preview-editor-modes button:focus-visible{outline:2px solid color-mix(in srgb,var(--accent) 60%,white);outline-offset:2px;z-index:2}
-
-
-.boot-workbench-columns{padding-top:13px;gap:14px}
-.boot-workbench-columns>aside{gap:9px}
-.boot-workbench-image{height:102px;aspect-ratio:16/9;border-radius:9px;border-color:#304556}
-.boot-workbench-image>img{object-position:center}
-.boot-workbench-columns nav[aria-label="开机模式设置分类"] button[aria-pressed=true]{background:linear-gradient(100deg,color-mix(in srgb,var(--accent) 22%,transparent),color-mix(in srgb,var(--accent) 10%,transparent))!important;border-color:var(--accent);box-shadow:inset 3px 0 var(--accent),0 0 10px color-mix(in srgb,var(--accent) 8%,transparent)}
-.boot-category-heading p{color:#8da3b7;margin-top:4px}
-.boot-workbench>footer{background:var(--bg-panel);border-top:1px solid #ffffff0b}
-.preview-modes-inline{flex:1;max-width:588px;min-width:440px;margin:0}
-.boot-workbench-image{height:100px}
-
-@media(max-width:1100px){.preview-editor-header{gap:9px}.preview-editor-title{flex-basis:82px!important}.preview-modes-inline{min-width:370px}}
-
-</style>
-
-<style scoped>
-.boot-origin-warning{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0 12px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--accent) 50%,var(--border));border-radius:7px;background:color-mix(in srgb,var(--accent) 8%,var(--bg-input));font-size:14px;line-height:1.5;color:var(--text-dim)}.boot-origin-warning span{min-width:0}.boot-origin-warning button{flex:0 0 auto;min-height:34px;padding:6px 10px;border:1px solid var(--accent);border-radius:6px;background:var(--bg-input);color:var(--text);font:inherit;cursor:pointer}
+@media(max-width:850px){
+.boot-workbench-top{grid-template-columns:88px 1fr auto;gap:5px;padding:9px 11px}
+.boot-workbench-columns{grid-template-columns:104px minmax(0,1fr)}
+.boot-config-scroll{padding:10px 12px 7px}
+.boot-workbench-top button{padding-inline:10px}
+nav button{font-size:13px}
+}
+@media(max-width:690px){
+.boot-workbench-overlay{padding:5px}
+.boot-workbench-top{grid-template-columns:1fr auto;padding:7px}
+h2{display:none}
+.boot-workbench-top button,.boot-scope button{padding-inline:6px;font-size:13px}
+.boot-workbench-columns{grid-template-columns:82px minmax(0,1fr)}
+.boot-config-scroll{padding:7px}
+nav button{font-size:12px}
+footer{padding:7px;gap:6px}
+footer button{padding:0 9px}
+}
 </style>

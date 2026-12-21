@@ -31,6 +31,13 @@ const entryHost={requestAnimationFrame(fn){const id=++nextEntryFrame;entryFrames
 const entryDoc={defaultView:entryHost,addEventListener(name,fn){const listeners=entryListeners.get(name)??new Set();listeners.add(fn);entryListeners.set(name,listeners);},removeEventListener(name,fn){entryListeners.get(name)?.delete(fn);}};
 const entryDom={ownerDocument:entryDoc,isConnected:true,displayed:true,visibility:'visible',getClientRects(){return this.displayed?[{}]:[];},getBoundingClientRect(){return {width:250,height:50};}};
 const entryNav={TakeFocus(){entryCalls.push('tdp-row');}};
+if(teardown?.hiddenFocus){
+ const body={},tab={getAttribute:()=>teardown.hiddenFocus==='other-tab'?'false':'true'};
+ Object.assign(entryDoc,{body,activeElement:teardown.hiddenFocus==='other-control'?{}:body,
+   visibilityState:'hidden',getElementById:()=>tab});
+ Object.assign(entryDom,{contains:node=>node===entryDom,querySelector:()=>({focus:()=>entryCalls.push('fallback')})});
+ fixtureHost.setTimeout=entryHost.requestAnimationFrame;fixtureHost.clearTimeout=entryHost.cancelAnimationFrame;
+}
 const attachEntryRefs=(type,props)=>{if(!withEntryFocus)return;if(type==='PerformanceControls'){if(props.entryElementRef)props.entryElementRef.current=entryDom;if(props.entryNavRef)props.entryNavRef.current=entryNav;}if(type==='div'&&props?.className?.startsWith('ymcc-decky-sidebar')&&props.ref)props.ref.current=entryDom;};
 const react={Fragment:'Fragment',createElement:(type,props,...children)=>{attachEntryRefs(type,props);return {type,props:props||{},children};},useState(initial){const i=cursor++;if(!(i in hooks))hooks[i]=typeof initial==='function'?initial():initial;const ownerHooks=hooks;return[ownerHooks[i],v=>{ownerHooks[i]=typeof v==='function'?v(ownerHooks[i]):v;}];},useRef(initial){const i=cursor++;return hooks[i]??={current:initial};},useEffect(fn,deps){const i=cursor++,old=hooks[i];if(!old||!deps||deps.some((v,i)=>v!==old[i])){hooks[i]=deps;effects.push(()=>{cleanups.get(i)?.();const cleanup=fn();if(typeof cleanup==='function')cleanups.set(i,cleanup);else cleanups.delete(i);});}}};
 const schedule=function(fn,ms){if(this!==undefined)throw TypeError('Illegal invocation');timers.set(++id,{fn,at:now+ms});return id;},cancel=function(i){if(this!==undefined)throw TypeError('Illegal invocation');timers.delete(i);};
@@ -42,16 +49,24 @@ const fanQueues=[];const observedFan={...fan,FanChoiceDebounce:class extends fan
 const sockets=[];class Socket{constructor(){this.listeners=new Map();this.opened=false;this.closed=false;sockets.push(this);}addEventListener(name,fn){const a=this.listeners.get(name)||[];a.push(fn);this.listeners.set(name,a);}emit(name,data){if(name==='open')this.opened=true;for(const fn of this.listeners.get(name)||[])fn(name==='message'?{data:JSON.stringify(data)}:{});}send(raw){const v=JSON.parse(raw);requests.push(v);if(v.command!=='snapshot')mutations.push({command:v.command,args:v.args,revision:v.revision,id:v.id});}close(){this.closed=true;this.emit('close');}}
 const steamModel=real?load(path.join(root,'decky-plugin/src/steamRunningContext.ts')):null;const nativeClient=real?load(process.env.YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/mirrorClient.ts'),{'./performanceModel':model,'./steamRunningContext':steamModel,'../../src/bridge/gameSteamContextModel':load(path.join(root,'src/bridge/gameSteamContextModel.ts'))}):null;
 let realClient;const FixtureClient=real?class extends nativeClient.MirrorClient{constructor(deps){super(deps);realClient=this;}dispose(){if(teardown)teardownCalls.push('client');super.dispose();}}:Client;
-const widgets=Object.fromEntries(['PanelSection','PanelSectionRow','SliderField','DropdownItem','ToggleField','ButtonItem','Focusable'].map(k=>[k,k]));
-const modules={'../../src/bridge/losslessProgramState':load(path.join(root,'src/bridge/losslessProgramState.ts')),'./mirrorClient':{MirrorClient:FixtureClient},'../../src/bridge/frameRateModel':{FRAME_RATE_CEILINGS:[0,60,120]},'../../src/bridge/deckyInputOptions':{DECKY_GYRO_CHOICES:[{data:'fps',label:'FPS射击'},{data:'racing',label:'赛车'},{data:'custom',label:'自定义'},{data:'steam',label:'Steam'}]},'./AnchoredDropdown':{AnchoredDropdown:'AnchoredDropdown'},'./fanChoiceDebounce':observedFan,'./performanceIntentQueue':queue,'./performanceModel':model,'./PerformanceControls':{PerformanceControls:'PerformanceControls'},'./GameProfileControls':{GameProfileControls:'GameProfileControls'},'./steamRunningContext':{observeSteamRunning:()=>({availability:'unavailable'})},'./qamPlacement':{installConsoleTab:()=>({active:false,dispose(){if(teardown)teardownStop('placement')();}})},'@decky/api':{useQuickAccessVisible:()=>visible},'./steamHudProbe':{installSteamHudProbe:()=>teardown?teardownStop('hud-probe'):null},'./steamMonitorHud':{installSteamMonitorHud:()=>teardown?teardownStop('monitor-hud'):null},'./steamWallpaper':{installSteamWallpaper:()=>teardown?teardownStop('wallpaper'):null},'./deckyStore':{installDeckyStoreCompatibility:()=>null},'./deckyLoaderUpdate':{installLoaderUpdateRow:()=>teardown?teardownStop('loader-update'):null}};
+const widgets=Object.fromEntries(['PanelSection','PanelSectionRow','SliderField','DropdownItem','ToggleField','ButtonItem','DialogButton','Focusable'].map(k=>[k,k]));
+const modules={'../../src/bridge/losslessProgramState':load(path.join(root,'src/bridge/losslessProgramState.ts')),'./mirrorClient':{MirrorClient:FixtureClient},'../../src/bridge/frameRateModel':{FRAME_RATE_CEILINGS:[0,60,120]},'../../src/bridge/deckyInputOptions':load(path.join(root,'src/bridge/deckyInputOptions.ts'),{'./controllerPersona':load(path.join(root,'src/bridge/controllerPersona.ts'))}),'./AnchoredDropdown':{AnchoredDropdown:'AnchoredDropdown'},'./fanChoiceDebounce':observedFan,'./performanceIntentQueue':queue,'./performanceModel':model,'./PerformanceControls':{PerformanceControls:'PerformanceControls'},'./GameProfileControls':{GameProfileControls:'GameProfileControls'},'./steamRunningContext':{observeSteamRunning:()=>({availability:'unavailable'})},'./qamPlacement':{installConsoleTab:()=>({active:false,dispose(){if(teardown)teardownStop('placement')();}})},'@decky/api':{useQuickAccessVisible:()=>visible},'./steamHudProbe':{installSteamHudProbe:()=>teardown?teardownStop('hud-probe'):null},'./steamMonitorHud':{installSteamMonitorHud:()=>teardown?teardownStop('monitor-hud'):null},'./steamWallpaper':{installSteamWallpaper:()=>teardown?teardownStop('wallpaper'):null},'./deckyStore':{installDeckyStoreCompatibility:()=>null},'./deckyLoaderUpdate':{MenuPage:'MenuPage',MenuSettings:'MenuSettings',installLoaderUpdateRow:()=>teardown?teardownStop('loader-update'):null}};
 const plugin=load(process.env.YMCC_SLIDER_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/index.tsx'),modules,{SP_REACT:react,DFL:widgets,__YMCC_DECKY_BUILD_ID__:'b'.repeat(64),__YMCC_HUD_PROBE_BUILD__:teardown?.stage==='hud-probe',window:fixtureHost,WebSocket:Socket,Event:class{},crypto:{randomUUID:()=> 'test'},setTimeout:schedule,clearTimeout:cancel}).default();
 function flatten(n,out=[]){if(Array.isArray(n))n.forEach(x=>flatten(x,out));else if(n&&typeof n==='object'){out.push(n);flatten(n.children,out);}return out;}
 const text=n=>Array.isArray(n)?n.map(text).join(''):n&&typeof n==='object'?text(n.children):n==null||n===false?'':String(n);
-function render(){cursor=0;const tree=plugin.content.type();while(effects.length)effects.shift()();return flatten(tree);}
+let gear=false,controller=false;
+function render(useGear=gear){
+ cursor=0;
+ const tree=plugin.content.type(controller?{controller:true}:useGear?{gear:true,qamVisibility:{read:()=>visible,reconcile(){}}}:undefined);
+ while(effects.length)effects.shift()();
+ const nodes=flatten(tree),page=nodes.find(n=>n.type==='MenuPage');
+ if(page?.props.slots)flatten(Object.values(page.props.slots),nodes);
+ return nodes;
+}
 function unmount(){for(const cleanup of [...cleanups.values()].reverse())cleanup();cleanups=new Map();hooks=[];effects=[];cursor=0;}
 function show(){visible=true;render();if(real){if(!sockets.at(-1).opened)sockets.at(-1).emit('open');sockets.at(-1).emit('message',{type:'snapshot',runId:state.snapshot.runId,snapshot:state.snapshot});render();}}
 if(real){render();sockets.at(-1).emit('open');sockets.at(-1).emit('message',{type:'snapshot',runId:state.snapshot.runId,snapshot:state.snapshot});render();}
-const api={state,mutations,requests,timers,fanQueues,teardownState:{calls:teardownCalls,warnings:teardownWarnings,events:windowEvents,sockets,unload:()=>plugin.onDismount(),pagehide:()=>{for(const fn of [...(windowEvents.get('pagehide')??[])])fn();}},entry:{dom:entryDom,nav:entryNav,calls:entryCalls,frames:entryFrames,listeners:()=>[...entryListeners.values()].reduce((n,set)=>n+set.size,0),input(name){for(const fn of entryListeners.get(name)??[])fn({type:name});},flush(){for(const [id,fn]of [...entryFrames]){entryFrames.delete(id);fn();}}},clientState:()=>real?realClient.snapshot():structuredClone(state),disconnect(){sockets.at(-1).emit('close');},nodes:render,reply(ok=true,request=mutations.at(-1),fields={}){sockets.at(-1).emit('message',{type:'reply',runId:state.snapshot.runId,id:request.id,ok,result:{saved:true,applied:true},notice:'性能调度已记忆并提交 YMCC',...fields});},find(type,label=''){return render().find(n=>n.type===type&&text(n.props.label).startsWith(label));},publish(){if(real)sockets.at(-1).emit('message',{type:'snapshot',runId:state.snapshot.runId,snapshot:state.snapshot});else for(const f of listeners)f(state);},hide(){visible=false;render();},show,unmount,advance(ms){now+=ms;for(const[i,t]of [...timers])if(t.at<=now){timers.delete(i);t.fn();}},close(){for(const key of views.keys())withView(key,unmount);unmount();plugin.onDismount();}};
+const api={controller(){controller=true;return render()},gear(){gear=true;return render()},gearProjection:()=>render(true),state,mutations,requests,timers,fanQueues,teardownState:{calls:teardownCalls,warnings:teardownWarnings,events:windowEvents,sockets,unload:()=>plugin.onDismount(),pagehide:()=>{for(const fn of [...(windowEvents.get('pagehide')??[])])fn();}},entry:{dom:entryDom,nav:entryNav,calls:entryCalls,frames:entryFrames,listeners:()=>[...entryListeners.values()].reduce((n,set)=>n+set.size,0),input(name){for(const fn of entryListeners.get(name)??[])fn({type:name});},flush(){for(const [id,fn]of [...entryFrames]){entryFrames.delete(id);fn();}}},legacyToggle:(key,value)=>realClient.mutate(key+'.setEnabled',{enabled:value},realClient.snapshot().snapshot),clientState:()=>real?realClient.snapshot():structuredClone(state),disconnect(){sockets.at(-1).emit('close');},nodes:render,reply(ok=true,request=mutations.at(-1),fields={}){sockets.at(-1).emit('message',{type:'reply',runId:state.snapshot.runId,id:request.id,ok,result:{saved:true,applied:true},notice:'性能调度已记忆并提交 YMCC',...fields});},find(type,label=''){return render().find(n=>n.type===type&&text(n.props.label).startsWith(label));},publish(){if(real)sockets.at(-1).emit('message',{type:'snapshot',runId:state.snapshot.runId,snapshot:state.snapshot});else for(const f of listeners)f(state);},hide(){visible=false;render();},show,unmount,advance(ms){now+=ms;for(const[i,t]of [...timers])if(t.at<=now){timers.delete(i);t.fn();}},close(){for(const key of views.keys())withView(key,unmount);unmount();plugin.onDismount();}};
 function withView(key,fn){if(key===activeView)return fn();const prior={key:activeView,hooks,effects,cleanups,cursor,visible},next=views.get(key)??{hooks:[],effects:[],cleanups:new Map(),cursor:0,visible:false};activeView=key;({hooks,effects,cleanups,cursor,visible}=next);try{return fn();}finally{views.set(key,{hooks,effects,cleanups,cursor,visible});activeView=prior.key;({hooks,effects,cleanups,cursor,visible}=prior);}}
 api.showCached=()=>{visible=true;render();};
 api.view=key=>new Proxy(api,{get(target,prop){const value=Reflect.get(target,prop);return typeof value==='function'?(...args)=>withView(key,()=>value(...args)):value;}});return api;
@@ -76,7 +91,7 @@ await check('fan observer: choosing isolates a failed display subscriber',async(
    try{for(let i=0;i<updates;i++){
     display.state.snapshot.losslessProgram={known:true,running:i%2===1};
     socket.emit('message',{type:'snapshot',runId:display.state.snapshot.runId,displayOnly:true,snapshot:display.state.snapshot});
-    assert(display.find('ButtonItem',i%2?'小黄鸭已运行':'小黄鸭未运行'),'lamp must repaint while a slider is held');
+    assert(display.gearProjection().some(n=>n.props.title===(i%2?'小黄鸭已运行':'小黄鸭未运行')),'lamp must repaint while a slider is held');
    }}finally{activeCloneObservation=undefined;}
    activeCloneObservation=repeated;
    try{for(let i=0;i<updates;i++)socket.emit('message',{type:'snapshot',runId:display.state.snapshot.runId,displayOnly:true,snapshot:display.state.snapshot});}
@@ -160,8 +175,8 @@ await check('menu actions: unchanged target does not duplicate full snapshots on
 });
 function allMenusHarness(){const h=controllerMenuHarness(true),s=h.state.snapshot;s.actions.touchpads=true;s.touchpads={persona:'steamdeck',fields:{layout:{value:'single',supported:true,choices:[{data:'off',label:'关闭'},{data:'single',label:'单触摸板'},{data:'dual',label:'双触摸板'}]},singleMode:{value:'mouse',supported:true,choices:[{data:'mouse',label:'鼠标'},{data:'wasd',label:'WASD'}]},specialMask:{value:'1',supported:true,choices:[{data:'1',label:'只开启Steam'},{data:'0',label:'关闭'}]},rearMask:{value:'10',supported:true,choices:[{data:'10',label:'L5/R5'},{data:'0',label:'关闭'}]}}};s.game.fields.speedFactor={value:'1',supported:true,choices:[{data:'1',label:'1×'},{data:'2',label:'2×'}]};s.performance.controls.push({key:'hyperThreadMode',label:'超线程',kind:'choice',value:'default',enabled:true,choices:[{data:'default',label:'默认'},{data:'on',label:'开启'},{data:'off',label:'关闭'}]});h.publish();return h;}
 const panelMenus=[['触摸板','touchpad.setField','layout','dual'],['触摸板映射','touchpad.setField','singleMode','wasd'],['专用按键','touchpad.setField','specialMask','0'],['背部按键','touchpad.setField','rearMask','0'],['游戏变速','game.setField','speedFactor','2'],['虚拟手柄','game.setField','padPersona','elite'],['陀螺仪预设','game.setField','gyroPreset','racing'],['锁帧上限','frame.setField','acCeiling','60']];
-for(const [label,command,field,value]of panelMenus)await check('menu actions: '+label+' stays open during unrelated snapshots and sends the current intended choice once',async()=>{const h=allMenusHarness();h.find('AnchoredDropdown',label).props.onMenuWillOpen(()=>{});const owned=h.find('AnchoredDropdown',label).props;assert.equal(owned.opened,true);for(let i=0;i<12;i++){h.state.snapshot.revision++;h.state.snapshot.monitor.enabled=!h.state.snapshot.monitor.enabled;h.state.snapshot.performance.sourceRevision='telemetry-'+i;h.publish();assert.equal(h.find('AnchoredDropdown',label).props.opened,true,'Unrelated publication must not retract '+label);}h.find('AnchoredDropdown',label).props.onChange({data:value});assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].command,command);assert.equal(h.mutations[0].args.field,field);assert.equal(h.mutations[0].args.value,value);assert.equal(h.mutations[0].revision,h.state.snapshot.revision);owned.onChange({data:value});assert.equal(h.mutations.length,1);h.reply();await new Promise(r=>setImmediate(r));h.close();assert.equal(h.timers.size,0);});
-for(const [label,,field,value]of panelMenus)await check('menu actions: '+label+' old option and cancel callbacks cannot target a reopened menu',async()=>{const h=allMenusHarness();h.find('AnchoredDropdown',label).props.onMenuWillOpen(()=>{});const old=h.find('AnchoredDropdown',label).props;old.onCancel();h.find('AnchoredDropdown',label).props.onMenuWillOpen(()=>{});assert.equal(h.find('AnchoredDropdown',label).props.opened,true);old.onChange({data:value});old.onCancel();assert.equal(h.mutations.length,0,'Stale menu must not submit '+field);assert.equal(h.find('AnchoredDropdown',label).props.opened,true);h.close();assert.equal(h.timers.size,0);});
+for(const [label,command,field,value]of panelMenus)await check('menu actions: '+label+' stays open during unrelated snapshots and sends the current intended choice once',async()=>{const h=allMenusHarness();if(label==='游戏变速')h.gear();h.find('AnchoredDropdown',label).props.onMenuWillOpen(()=>{});const owned=h.find('AnchoredDropdown',label).props;assert.equal(owned.opened,true);for(let i=0;i<12;i++){h.state.snapshot.revision++;h.state.snapshot.monitor.enabled=!h.state.snapshot.monitor.enabled;h.state.snapshot.performance.sourceRevision='telemetry-'+i;h.publish();assert.equal(h.find('AnchoredDropdown',label).props.opened,true,'Unrelated publication must not retract '+label);}h.find('AnchoredDropdown',label).props.onChange({data:value});assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].command,command);assert.equal(h.mutations[0].args.field,field);assert.equal(h.mutations[0].args.value,value);assert.equal(h.mutations[0].revision,h.state.snapshot.revision);owned.onChange({data:value});assert.equal(h.mutations.length,1);h.reply();await new Promise(r=>setImmediate(r));h.close();assert.equal(h.timers.size,0);});
+for(const [label,,field,value]of panelMenus)await check('menu actions: '+label+' old option and cancel callbacks cannot target a reopened menu',async()=>{const h=allMenusHarness();if(label==='游戏变速')h.gear();h.find('AnchoredDropdown',label).props.onMenuWillOpen(()=>{});const old=h.find('AnchoredDropdown',label).props;old.onCancel();h.find('AnchoredDropdown',label).props.onMenuWillOpen(()=>{});assert.equal(h.find('AnchoredDropdown',label).props.opened,true);old.onChange({data:value});old.onCancel();assert.equal(h.mutations.length,0,'Stale menu must not submit '+field);assert.equal(h.find('AnchoredDropdown',label).props.opened,true);h.close();assert.equal(h.timers.size,0);});
 for(const [boundary,mutate]of [['touchpad value',s=>s.touchpads.fields.layout.value='off'],['touchpad choices',s=>s.touchpads.fields.layout.choices[2].disabled=true],['touchpad persona',s=>s.touchpads.persona='dualsense-edge'],['touchpad permission',s=>s.actions.touchpads=false],['power',s=>s.powerSource='dc'],['generation',s=>s.generation++],['game',s=>s.game.identity='new-game'],['not ready',s=>s.ready=false]])await check('menu actions: real '+boundary+' change revokes touchpad options without a write',()=>{const h=allMenusHarness();h.find('AnchoredDropdown','触摸板').props.onMenuWillOpen(()=>{});const old=h.find('AnchoredDropdown','触摸板').props;mutate(h.state.snapshot);h.state.snapshot.revision++;h.publish();assert.equal(h.find('AnchoredDropdown','触摸板').props.opened,false);old.onChange({data:'dual'});assert.equal(h.mutations.length,0);h.close();assert.equal(h.timers.size,0);});
 await check('menu actions: simply opening a dropdown never cancels an accepted TDP draft',()=>{const h=allMenusHarness();h.find('PerformanceControls').props.change('tdp',25);h.find('AnchoredDropdown','触摸板').props.onMenuWillOpen(()=>{});h.find('AnchoredDropdown','触摸板').props.onCancel();h.advance(2000);assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.patch.tdp,25);h.close();});
 function actualPerformanceMenu(h){const props=h.find('PerformanceControls').props,react={Fragment:'Fragment',createElement:(type,props,...children)=>({type,props:props??{},children})};const component=load(path.join(root,'decky-plugin/src/PerformanceControls.tsx'),{'./performanceModel':model,'./AnchoredDropdown':{AnchoredDropdown:'AnchoredDropdown'}},{SP_REACT:react,DFL:{SliderField:'SliderField',PanelSectionRow:'Row',ToggleField:'Toggle',Focusable:'Focusable'}});const flat=n=>Array.isArray(n)?n.flatMap(flat):n&&typeof n==='object'?[n,...flat(n.children)]:[];return flat(component.PerformanceControls(props));}
@@ -170,9 +185,9 @@ function performanceMenuHarness(key,label,value,next,mode){const h=allMenusHarne
 for(const input of performanceMenuCases)await check('menu actions: performance '+input[0]+' '+input[4]+' keeps inline options through unrelated refresh and reaches YMCC once',async()=>{const [key,label,value,next,mode]=input,h=performanceMenuHarness(...input),find=()=>actualPerformanceMenu(h).find(n=>n.type==='AnchoredDropdown'&&n.props.label===label);find().props.onMenuWillOpen();assert.equal(find().props.opened,true);assert.equal(find().props.disabled,false);for(let i=0;i<8;i++){h.state.snapshot.revision++;h.state.snapshot.performance.sourceRevision='noise-'+i;h.state.snapshot.monitor.enabled=!h.state.snapshot.monitor.enabled;h.publish();assert.equal(find().props.opened,true);assert.equal(find().props.disabled,false);}const old=find().props;old.onChange({data:next});old.onChange({data:next});if(key!=='powerScheme')h.advance(2000);assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].command,'performance.setControls');assert.equal(h.mutations[0].args.patch[key],next);assert.equal(h.mutations[0].revision,h.state.snapshot.revision);h.reply();await new Promise(r=>setImmediate(r));h.close();assert.equal(h.timers.size,0);});
 for(const input of performanceMenuCases)await check('menu actions: performance '+input[0]+' '+input[4]+' rejects an old same-field option after cancel and reopen',()=>{const [key,label,value,next]=input,h=performanceMenuHarness(...input),find=()=>actualPerformanceMenu(h).find(n=>n.type==='AnchoredDropdown'&&n.props.label===label);find().props.onMenuWillOpen();const old=find().props;old.onCancel();find().props.onMenuWillOpen();old.onChange({data:next});old.onCancel();assert.equal(find().props.opened,true);h.advance(5000);assert.equal(h.mutations.length,0);h.close();});
 for(const change of ['value','choices','enabled','permission','mode','scope','powerScheme'])await check('menu actions: performance selection is revoked by a real '+change+' change',()=>{const h=performanceMenuHarness('coreMode','大小核心','bigFirst','littleOnly','manual'),find=()=>actualPerformanceMenu(h).find(n=>n.type==='AnchoredDropdown'&&n.props.label==='大小核心');find().props.onMenuWillOpen();const old=find().props,s=h.state.snapshot,c=s.performance.controls.find(c=>c.key==='coreMode');if(change==='value')c.value='littleOnly';if(change==='choices')c.choices[1].disabled=true;if(change==='enabled')c.enabled=false;if(change==='permission')s.actions.performance=false;if(change==='mode')s.performance.mode='auto';if(change==='scope')s.performance.scope='game';if(change==='powerScheme')s.performance.controls.find(c=>c.key==='powerScheme').value='bal';s.revision++;h.publish();assert.notEqual(find()?.props.opened,true);old.onChange({data:'littleOnly'});h.advance(5000);assert.equal(h.mutations.length,0);h.close();});
-await check('menu actions: each choice menu has a single 45-second deadline and B cancellation never writes',()=>{for(const [label]of panelMenus){const h=allMenusHarness();h.find('AnchoredDropdown',label).props.onMenuWillOpen(()=>{});h.advance(44000);h.state.snapshot.revision++;h.publish();assert.equal(h.find('AnchoredDropdown',label).props.opened,true);h.advance(1000);assert.equal(h.find('AnchoredDropdown',label).props.opened,false);assert.equal(h.mutations.length,0);h.close();}const h=performanceMenuHarness('coreLow','低功耗核心','bigFirst','littleOnly','auto');h.find('PerformanceControls').props.menus.open('coreLow');h.advance(45000);assert.equal(h.find('PerformanceControls').props.menus.field,null);assert.equal(h.mutations.length,0);h.close();});
+await check('menu actions: each choice menu has a single 45-second deadline and B cancellation never writes',()=>{for(const [label]of panelMenus){const h=allMenusHarness();if(label==='游戏变速')h.gear();h.find('AnchoredDropdown',label).props.onMenuWillOpen(()=>{});h.advance(44000);h.state.snapshot.revision++;h.publish();assert.equal(h.find('AnchoredDropdown',label).props.opened,true);h.advance(1000);assert.equal(h.find('AnchoredDropdown',label).props.opened,false);assert.equal(h.mutations.length,0);h.close();}const h=performanceMenuHarness('coreLow','低功耗核心','bigFirst','littleOnly','auto');h.find('PerformanceControls').props.menus.open('coreLow');h.advance(45000);assert.equal(h.find('PerformanceControls').props.menus.field,null);assert.equal(h.mutations.length,0);h.close();});
 await check('menu actions: native independent-key standalone menu remains usable and sends only original IDs',async()=>{const h=allMenusHarness();h.state.snapshot.touchpads.persona='disabled';delete h.state.snapshot.touchpads.fields.specialMask;h.state.snapshot.touchpads.fields.standaloneSpecialMode={value:'off',supported:true,choices:[{data:'off',label:'关闭'},{data:'win',label:'Windows'}]};h.publish();h.find('AnchoredDropdown','专用按键').props.onMenuWillOpen(()=>{});h.state.snapshot.revision++;h.publish();assert.equal(h.find('AnchoredDropdown','专用按键').props.opened,true);h.find('AnchoredDropdown','专用按键').props.onChange({data:'win'});assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.field,'standaloneSpecialMode');assert.equal(h.mutations[0].args.value,'win');h.reply();await new Promise(r=>setImmediate(r));h.close();});
-await check('menu actions: panel one-shot buttons cannot silently discard an accepted TDP draft',()=>{const h=allMenusHarness();h.find('PerformanceControls').props.change('tdp',25);h.find('ToggleField','监控总开关').props.onChange(false);h.find('AnchoredDropdown','虚拟手柄').props.onMenuWillOpen(()=>{});h.advance(2000);assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.patch.tdp,25);h.close();});
+await check('menu actions: panel one-shot buttons cannot silently discard an accepted TDP draft',()=>{const h=allMenusHarness();h.find('PerformanceControls').props.change('tdp',25);h.find('ToggleField','陀螺仪').props.onChange(false);h.find('AnchoredDropdown','虚拟手柄').props.onMenuWillOpen(()=>{});h.advance(2000);assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.patch.tdp,25);h.close();});
 await check('menu actions: restoring a queued performance choice to its saved value cancels that intent',()=>{const h=performanceMenuHarness('coreLow','低功耗核心','bigFirst','littleOnly','auto'),find=()=>actualPerformanceMenu(h).find(n=>n.type==='AnchoredDropdown'&&n.props.label==='低功耗核心');find().props.onMenuWillOpen();find().props.onChange({data:'littleOnly'});assert.equal(h.find('PerformanceControls').props.draft.coreLow,'littleOnly');find().props.onMenuWillOpen();find().props.onChange({data:'bigFirst'});h.advance(5000);assert.equal(h.mutations.length,0);assert.equal(h.find('PerformanceControls').props.draft.coreLow,undefined);h.close();});
 await check('menu actions: power-scheme transaction waits for pending TDP and never mixes or erases intents',async()=>{
  const h=performanceMenuHarness('powerScheme','电源方案','yeman','bal','manual'),find=()=>actualPerformanceMenu(h).find(n=>n.type==='AnchoredDropdown'&&n.props.label==='电源方案');
@@ -181,6 +196,39 @@ await check('menu actions: power-scheme transaction waits for pending TDP and ne
  find().props.onMenuWillOpen();assert.equal(find().props.opened,true);find().props.onChange({data:'bal'});assert.equal(h.mutations.length,2);assert.deepEqual(h.mutations[1].args,{patch:{powerScheme:'bal'}});h.reply();await new Promise(r=>setImmediate(r));h.close();assert.equal(h.timers.size,0);
 });
 // Exact product entry effect; native TakeFocus/DOM/RAF endpoints are memory-only.
+await check('entry focus: retained Y tab explains disconnection and clears the notice on native data',()=>{
+ const h=harness(false,true);
+ try{
+  const snapshot=h.state.snapshot;
+  const header=()=>h.nodes().find(n=>n.props.className==='ymcc-profile-header'&&n.props.role==='status');
+  Object.assign(h.state,{connected:false,snapshot:null});
+  for(const connected of [false,true]){
+   h.state.connected=connected;h.publish();
+   const row=header();
+   assert.ok(row);
+   assert.ok(JSON.stringify(row.children).includes(connected?'正在读取控制状态':'未连接 YMCC'));
+   assert.equal(h.find('SliderField','风扇控制').props.disabled,true);
+   assert.deepEqual([h.entry.frames.size,h.timers.size,h.mutations.length],[0,0,0]);
+  }
+  for(const notice of ['YMCC 正在初始化，等待当前状态就绪','已连接 YMCC · 等待唤醒完成，控制暂不可用']){
+   h.state.snapshot={...snapshot,ready:false,notice};h.publish();
+   assert.ok(JSON.stringify(header()?.children??[]).includes(notice));
+   assert.equal(h.nodes().filter(n=>n.props.role==='status'&&JSON.stringify(n.children).includes(notice)).length,1);
+   assert.equal(h.entry.frames.size,0);
+  }
+  h.state.snapshot=snapshot;h.publish();
+  assert.equal(header(),undefined);
+  h.entry.flush();
+  assert.equal(h.mutations.length,0);
+ }finally{h.close();}
+});
+for(const hiddenFocus of ['body','input','other-tab','other-control'])await check('entry focus: hidden Steam popup '+hiddenFocus,()=>{
+ const h=harness(true,true,{hiddenFocus});
+ if(hiddenFocus==='input')h.entry.input('vgp_onbuttondown');
+ h.entry.flush();h.entry.flush();
+ assert.deepEqual(h.entry.calls,hiddenFocus==='body'?['tdp-row','fallback']:[]);
+ assert.equal(h.mutations.length,0);h.close();
+});
 await check('entry focus: opening focuses the editable TDP row once without a write',()=>{const h=harness(true,true);assert.equal(h.entry.frames.size,1);h.entry.flush();assert.deepEqual(h.entry.calls,['tdp-row']);assert.equal(h.mutations.length,0);for(let i=0;i<10;i++){h.state.snapshot.revision++;h.state.snapshot.performance.sourceRevision='refresh-'+i;h.publish();h.nodes();h.entry.flush();}assert.equal(h.entry.calls.length,1);assert.equal(h.mutations.length,0);h.close();assert.equal(h.entry.listeners(),0);assert.equal(h.entry.frames.size,0);});
 await check('entry focus: close and reopen grants exactly one fresh TDP focus',()=>{const h=harness(true,true);h.entry.flush();h.hide();assert.equal(h.entry.listeners(),0);h.show();h.entry.flush();assert.equal(h.entry.calls.length,2);h.entry.flush();assert.equal(h.entry.calls.length,2);h.close();assert.equal(h.mutations.length,0);});
 for(const event of ['pointerdown','keydown','vgp_onbuttondown'])await check('entry focus: '+event+' before first frame preserves the user focus',()=>{const h=harness(true,true);h.entry.input(event);h.entry.flush();assert.equal(h.entry.calls.length,0);h.state.snapshot.revision++;h.state.snapshot.performance.sourceRevision='after-input';h.publish();h.nodes();h.entry.flush();assert.equal(h.entry.calls.length,0);h.close();assert.equal(h.entry.listeners(),0);});
@@ -325,14 +373,16 @@ for(const boundary of ['hide','unmount'])await check('background intent: '+bound
 for(const kind of ['frame','monitor','power','input','lossless','audio','trainer','profile','touchpad','performanceToggle'])await check('background intent: accepted '+kind+' command receives its native result after unmount',async()=>{
  const h=harness(true);
  if(kind==='frame'){const p=h.find('SliderField','锁帧率').props;p.onChangeStart();p.onChange(55);h.find('SliderField','锁帧率').props.onChangeComplete(55);}
- if(kind==='monitor')h.find('ToggleField','监控总开关').props.onChange(false);
+ // Native monitor and music panels no longer render legacy Y toggles.
+ if(kind==='monitor')void h.legacyToggle('monitor',false);
  if(kind==='power'){h.state.snapshot.performance.mode='manual';h.state.snapshot.performance.controls.push({key:'powerScheme',label:'电源',kind:'choice',value:'balanced',enabled:true,choices:[{data:'balanced',label:'平衡'},{data:'ymcc',label:'野蛮'}]});h.publish();h.find('PerformanceControls').props.change('powerScheme','ymcc');}
  if(kind==='input'){h.state.snapshot.global.fields.gyroEnabled={value:'off',supported:true,choices:[{data:'on',label:'开'},{data:'off',label:'关'}]};h.publish();h.find('ToggleField','陀螺仪').props.onChange(true);}
- if(kind==='audio'){h.state.snapshot.actions.audioOptimization=true;h.state.snapshot.audioOptimization={known:true,installed:true,running:true,enabled:false,selected:true,preset:'test',output:'test',reason:''};h.publish();h.find('ToggleField','掌机专用低音强化').props.onChange(true);}
+ if(kind==='audio'){h.state.snapshot.actions.audioOptimization=true;h.state.snapshot.audioOptimization={known:true,installed:true,running:true,enabled:false,selected:true,preset:'test',output:'test',reason:''};h.publish();void h.legacyToggle('audioOptimization',true);}
+ if(kind==='trainer'||kind==='lossless')h.gear();
  if(kind==='trainer'||kind==='profile'){h.state.snapshot.game={label:'A',identity:'app:480:pid101:birthA',fields:{profile:{value:'global',sourceRevision:'profile-source',supported:true,choices:[{data:'global',label:'全局'},{data:'dedicated',label:'专属'}]}}};h.state.snapshot.actions.game=true;h.state.snapshot.trainer={available:true,pending:false,notice:''};h.publish();if(kind==='trainer')h.find('ButtonItem','修改器').props.onClick();else h.find('GameProfileControls').props.change('dedicated',h.clientState().snapshot);}
  if(kind==='touchpad'){h.state.snapshot.actions.touchpads=true;h.state.snapshot.touchpads={persona:'steamdeck',fields:{layout:{value:'dual',supported:true,choices:[{data:'dual',label:'双'},{data:'single',label:'单'}]}}};h.publish();h.find('AnchoredDropdown','触摸板').props.onMenuWillOpen(()=>{});h.find('AnchoredDropdown','触摸板').props.onChange({data:'single'});}
  if(kind==='performanceToggle'){h.state.snapshot.performance.controls.push({key:'smt',label:'超线程',kind:'toggle',value:true,enabled:true});h.publish();h.find('PerformanceControls').props.change('smt',false);h.advance(2000);}
- if(kind==='lossless'){h.state.snapshot.game={label:'A',identity:'app:480:pid101:birthA',fields:{losslessScaling:{value:'off',nextValue:'on',supported:true,choices:[{data:'on',label:'开启'},{data:'off',label:'关闭'}]}}};h.state.snapshot.actions.game=true;h.publish();h.find('ButtonItem','小黄鸭').props.onClick();}
+ if(kind==='lossless'){h.state.snapshot.game={label:'A',identity:'app:480:pid101:birthA',fields:{losslessScaling:{value:'off',nextValue:'on',supported:true,choices:[{data:'on',label:'开启'},{data:'off',label:'关闭'}]}}};h.state.snapshot.actions.game=true;h.publish();h.nodes().find(n=>n.type==='DialogButton'&&n.props['aria-label']==='一键开启小黄鸭').props.onClick();}
  assert.equal(h.mutations.length,1);h.unmount();assert.equal(h.clientState().busy,true);h.reply();await new Promise(r=>setImmediate(r));assert.equal(h.clientState().busy,false);h.advance(60000);assert.equal(h.mutations.length,1);h.close();assert.equal(h.timers.size,0);
 });
 await check('background intent: idle hidden view keeps no business stream or timer',()=>{
@@ -383,7 +433,16 @@ await check('a frame source change while held never writes the old AC target',()
 await check('closing the sidebar completes the accepted held value once without replay',()=>{const h=harness(),p=h.find('PerformanceControls').props;p.begin();p.change('tdp',25);h.hide();p.end();h.advance(2000);assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.patch.tdp,25);h.close();});
 await check('float normalization handles integral, stepped, clamped, zero-range and invalid inputs',()=>{const n=model.normalizeSliderValue;assert.equal(n(24.999999999999996,5,30,1),25);assert.equal(n(54.99999999999999,15,120,5),55);assert.equal(n(0.30000000000000004,0,1,.1),.3);assert.equal(n(500,15,119,5),115);assert.equal(n(-20,5,30,1),5);assert.equal(n(5,5,5,1),5);for(const x of [NaN,Infinity,'25',null])assert.equal(n(x,5,30,1),null);});
 await check('the latest native completion handler also rejects a source changed during the original drag',()=>{const h=harness(),p=h.find('SliderField','锁帧率').props;p.onChangeStart();p.onChange(55);h.state.snapshot.powerSource='dc';h.state.snapshot.revision++;h.publish();h.find('SliderField','锁帧率').props.onChangeComplete(55);assert.equal(h.mutations.length,0);h.close();});
-await check('stable gyro and speed enum values display correct text with an older corrupted host',()=>{const h=harness();assert.equal(h.find('AnchoredDropdown','陀螺仪预设').props.rgOptions[0].label,'FPS射击');assert.equal(h.find('AnchoredDropdown','游戏变速').props.rgOptions[0].label,'1×');h.close();});
+await check('stable gyro and speed enum values display correct text with an older corrupted host',()=>{
+ const h=harness(),s=h.state.snapshot;
+ assert.equal(h.find('AnchoredDropdown','陀螺仪预设').props.rgOptions[0].label,'FPS射击');
+ assert.equal(h.find('AnchoredDropdown','游戏变速'),undefined);h.gear();
+ const dropdown=()=>h.find('AnchoredDropdown','游戏变速').props;
+ assert.equal(dropdown().selectedOption,'off');assert.equal(dropdown().disabled,true,'no global speed action');
+ s.game={identity:'old-host',label:'Game',fields:{speedFactor:s.global.fields.speedFactor}};s.revision++;h.publish();
+ assert.equal(dropdown().rgOptions[0].label,'1×');assert.equal(dropdown().selectedLabel,'状态待确认');
+ assert.equal(h.mutations.length,0);h.close();
+});
 await check('five visual ticks preserve one-FPS and one-watt steps and the four actual fan presets',()=>{const h=harness();assert.equal(h.find('SliderField','锁帧率').props.notchCount,5);assert.equal(h.find('SliderField','锁帧率').props.step,1);assert.equal(h.find('SliderField','风扇控制').props.notchCount,4);const react={Fragment:'Fragment',createElement:(type,props,...children)=>({type,props:props||{},children}),useState:()=>[null,()=>{}],useEffect(){}};const ui=load(process.env.YMCC_PERFORMANCE_CONTROL_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/PerformanceControls.tsx'),{'./performanceModel':model,'./AnchoredDropdown':{AnchoredDropdown:'Dropdown'}},{SP_REACT:react,DFL:{SliderField:'SliderField',PanelSectionRow:'Row',ToggleField:'Toggle'}});let changed;const tree=ui.PerformanceControls({view:h.state.snapshot.performance,disabled:false,draft:{},change:(k,v)=>changed=[k,v]});const visit=n=>Array.isArray(n)?n.flatMap(visit):n&&typeof n==='object'?[n,...visit(n.children)]:[];const slider=visit(tree).find(n=>n.type==='SliderField');assert.equal(slider.props.notchCount,5);assert.equal(slider.props.step,1);assert.equal(slider.props.min,5);assert.equal(slider.props.max,30);slider.props.onChange(24.999999999999996);assert.deepEqual(changed,['tdp',25]);h.close();});
 
 await check('TDP editing and applying preserve the actual product row count and optimistic value',async()=>{const h=harness(),before=h.nodes().filter(n=>n.type==='PanelSectionRow').length,p=h.find('PerformanceControls').props;p.begin();p.change('tdp',25);assert.equal(h.nodes().filter(n=>n.type==='PanelSectionRow').length,before);assert.equal(h.find('PerformanceControls').props.draft.tdp,25);p.end();h.advance(2000);assert.equal(h.find('PerformanceControls').props.draft.tdp,25);assert.equal(h.find('PerformanceControls').props.status,'正在应用…');assert.equal(h.nodes().filter(n=>n.type==='PanelSectionRow').length,before);h.state.snapshot.performance.controls[0].value=25;h.state.snapshot.performance.sourceRevision='2';h.publish();await new Promise(r=>setImmediate(r));assert.equal(h.find('PerformanceControls').props.view.controls[0].value,25);assert.equal(h.nodes().filter(n=>n.type==='PanelSectionRow').length,before);h.close();});
@@ -521,6 +580,7 @@ const settleSpeed=()=>new Promise(resolve=>setImmediate(resolve));
 async function speedCheck(name,fn){await check('speed ack: '+name,async()=>{
  const h=harness(true);
  try{
+  h.gear();
   h.state.snapshot.game={identity:'speed-ack-game',label:'Speed acknowledgment game',fields:{speedFactor:{value:'1',supported:true,choices:['1','2','4'].map(data=>({data,label:data+'×'}))}}};
   h.state.snapshot.actions.game=true;h.state.snapshot.revision++;h.publish();
   assert.equal(h.clientState().connected,true);assert.equal(h.find('AnchoredDropdown','游戏变速').props.disabled,false);
@@ -548,6 +608,59 @@ function speedWaiting(h,value='1'){
  assert.match(state.notice,/游戏变速正在处理.*等待执行结果.*2 秒/);
  assert(h.nodes().some(n=>n.props.role==='status'&&n.children.includes(state.notice)),'actual TSX must display the speed busy notice');
 }
+await check('speed ack: original owner through relay and gear distinguishes idle, applied and restored 1x',async()=>{
+ const {createMirrorHostFixture,createMirrorSpeedMemoryOwner}=await import('./fixtures/decky_mirror_host_fixture.mjs');
+ const {createLosslessTopActions,createOriginalLosslessMemoryOwner}=await import('./fixtures/decky_lossless_memory_owner.mjs');
+ const h=harness(true),peer={connection:'1',runId:h.state.snapshot.runId,active:true,connected:true,connectionRevision:1};
+ let f,ui;
+ const speed=createMirrorSpeedMemoryOwner({game:()=>f?.state.game??null,power:()=>f?.state.power??{generation:1,phase:'ready',hardwareWritesAllowed:true},peer:()=>peer});
+ try{
+  f=await createMirrorHostFixture({scopedAudioPower:true,speedOwner:speed.owner,invoke:async command=>{
+   if(command==='deckySidebar.mirrorAttach')return speed.nativeState();
+   if(command==='deckySidebar.mirrorReply')return true;
+   throw Error('Unexpected speed fixture IPC '+command);
+  }});
+  ui=createLosslessTopActions(createOriginalLosslessMemoryOwner(),f.state.game,speed.owner);
+  h.gear();f.ready();f.emit('deckySidebar.mirrorPeer',peer);
+  const dropdown=()=>h.find('AnchoredDropdown','游戏变速').props;
+  const request=async req=>{
+   const offset=f.replies.length;
+   f.emit('deckySidebar.mirrorRequest',{...peer,request:req});await settleSpeed();
+   const message=f.replies.slice(offset).findLast(r=>req.id?r.message.id===req.id:r.message.type==='snapshot')?.message;
+   assert(message,'missing host reply for '+req.command);
+   if(!req.id)h.state.snapshot=message.snapshot;
+   h.teardownState.sockets.at(-1).emit('message',message);await settleSpeed();return message;
+  };
+  const read=()=>request({command:'snapshot',runId:peer.runId});
+  await read();await read();
+  assert.equal(dropdown().selectedOption,'off');assert.equal(dropdown().selectedLabel,'未启用加速');
+  dropdown().onMenuWillOpen(()=>{});
+  assert.equal(dropdown().rgOptions.find(o=>o.data==='1').disabled,true);
+  for(const data of ['1','off','unknown'])dropdown().onChange({data});
+  dropdown().onCancel();assert.equal(h.mutations.length,0);assert.equal(speed.stats().dispatches,0);
+  for(const [value,previous,label] of [['1.5','off','1.5× 已变速'],['1','1.5','1× 正常速度']]){
+   const intent=chooseSpeed(h,value);speedWaiting(h,previous);
+   const reply=await request(h.requests.find(r=>r.id===intent.id));
+   assert.equal(reply.result.applied,true);assert.equal(reply.result.saved,false);
+   assert.equal(ui.raw.speedLabel.value,label,'the already open YMCC menu follows the original owner event');
+   await read();assert.equal(dropdown().selectedOption,value);assert.equal(dropdown().selectedLabel,label);
+   assert.equal(speed.owner.getGameSpeedState().enabled,true);assert.equal(speed.owner.getGameSpeedState().factor,Number(value));
+  }
+  dropdown().onMenuWillOpen(()=>{});dropdown().onChange({data:'1'});await read();
+  assert.equal(h.mutations.length,2);assert.equal(speed.stats().dispatches,2);
+  assert.equal(f.counts.speedClear,1);assert.equal(f.counts.speedApply,1);assert.equal(f.counts.saves,0);
+  assert.equal(speed.stats().realShellExecutions,0);
+ }finally{h.close();ui?.stop();f?.stop();speed.disposeExternalPorts();assert.equal(h.timers.size,0);}
+});
+await speedCheck('missing state, stale menu and pending cleanup never manufacture a live normal-speed session',async h=>{
+ const s=h.state.snapshot,dropdown=()=>h.find('AnchoredDropdown','游戏变速').props;
+ dropdown().onMenuWillOpen(()=>{});const stale=dropdown();
+ s.game.fields.speedFactor.value='unknown';s.game.fields.speedFactor.displayLabel='状态待确认';s.revision++;h.publish();
+ stale.onChange({data:'2'});assert.equal(dropdown().opened,false);assert.equal(dropdown().selectedLabel,'状态待确认');
+ delete s.game.fields.speedFactor;s.revision++;h.publish();
+ assert.equal(dropdown().selectedOption,'unknown');assert.equal(dropdown().disabled,true);
+ assert.equal(h.mutations.length,0);
+});
 await speedCheck('selection closes and disables immediately; only its matching reply releases the dropdown',async h=>{
  const request=chooseSpeed(h),reads=h.requests.length;speedWaiting(h);
  h.find('AnchoredDropdown','游戏变速').props.onChange({data:'4'});
@@ -572,6 +685,7 @@ await speedCheck('1999 ms remains locked; exactly 2000 ms becomes unconfirmed an
  h.advance(1);await settleSpeed();
  assert.equal(h.clientState().busy,false,'speed must leave busy at exactly 2000 ms without a reply');
  assert.equal(h.clientState().snapshot,null,'unconfirmed speed must demand a fresh snapshot');
+ assert.equal(h.find('AnchoredDropdown','游戏变速').props.selectedOption,'unknown');
  assert.match(h.clientState().notice,/游戏变速结果未确认（等待已达 2 秒）.*重新读取状态.*不自动重试/);
  assert.equal(h.find('AnchoredDropdown','游戏变速').props.disabled,true);
  assert.equal(h.find('AnchoredDropdown','游戏变速 · 等待确认'),undefined);
@@ -644,6 +758,68 @@ function controllerMenuHarness(withGame=false){
  if(withGame){s.game={identity:'game-A',label:'游戏',fields:{...structuredClone(s.global.fields),profile:{value:'global',supported:true,sourceRevision:'profile-A',choices:[{data:'global',label:'全局配置'},{data:'dedicated',label:'游戏专属'}]}}};s.actions.game=true;}
  s.revision++;h.publish();return h;
 }
+function tuningHarness(withGame=false){
+ const h=controllerMenuHarness(withGame),s=h.state.snapshot;
+ s.global.tuning={revision:12,preset:'fps',values:{motionMode:'off',motionTrigger:'LT',aimingSightsTrigger:'',aimingSightsMultiplier:'0.3',
+  motionInput:'local-space',velocityMode:'default',velocityScale:'1',outputStick:'right',gyroWeight:'1.3',
+  steeringDeadzone:'0.5',steeringMaxAngle:'30',steeringPower:'1'}};
+ h.controller();s.revision++;h.publish();return h;
+}
+for(const withGame of [true,false])await check('controller tuning: draft, single commit and scoped command '+withGame,async()=>{
+ const h=tuningHarness(withGame);
+ try{
+  const weight=h.find('SliderField','陀螺仪权重').props;
+  assert.equal(weight.value,13);assert.equal(weight.min,10);assert.equal(weight.max,30);
+  assert.equal(h.find('SliderField','变速触发键倍率').props.disabled,true);
+  assert.equal(h.find('AnchoredDropdown','触发方式').props.selectedOption,'off');
+  assert.equal(h.find('AnchoredDropdown','变速触发键').props.selectedOption,'');
+  for(let tick=14;tick<=26;tick++)weight.onChange(tick);
+  assert.equal(h.mutations.length,0);
+  h.state.snapshot.revision++;h.state.snapshot.monitor.enabled=false;h.publish();
+  assert.equal(h.find('SliderField','陀螺仪权重').props.value,26);
+  weight.onChangeComplete(26);weight.onChangeComplete(26);
+  assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].command,withGame?'game.setField':'global.setField');
+  assert.equal(h.mutations[0].args.field,'gyro.gyroWeight');assert.equal(h.mutations[0].args.value,'2.6');
+  h.reply();await new Promise(r=>setImmediate(r));
+ }finally{h.close()}
+});
+await check('controller tuning: acceleration and steering controls follow input, Steam delegates and disabled switches retire',()=>{
+ const h=tuningHarness();
+ try{
+  const s=h.state.snapshot;
+  assert.equal(h.find('SliderField','变速倍率'),undefined);assert.equal(h.find('SliderField','最大倾角'),undefined);
+  Object.assign(s.global.tuning.values,{motionMode:'on',velocityMode:'velocity',motionInput:'joystick-steering',aimingSightsTrigger:'RB'});
+  s.revision++;h.publish();
+  assert.equal(h.find('AnchoredDropdown','触发键'),undefined);
+  for(const name of ['变速触发键倍率','变速倍率','最大倾角','转向曲线','倾斜死区'])assert.equal(h.find('SliderField',name).props.disabled,false,name);
+  delete s.global.tuning;s.global.fields.gyroPreset.value='steam';s.revision++;h.publish();
+  assert.equal(h.find('SliderField','陀螺仪权重'),undefined);assert.equal(h.find('AnchoredDropdown','触发方式'),undefined);
+  assert.equal(h.mutations.length,0);
+ }finally{h.close()}
+});
+await check('controller tuning: choose trigger and release a slider after controller page is hidden',()=>{
+ const h=tuningHarness(true);
+ try{
+  const slider=h.find('SliderField','陀螺仪权重').props;slider.onChange(27);
+  h.hide();h.show();slider.onChangeComplete(27);assert.equal(h.mutations.length,0);
+  h.find('AnchoredDropdown','变速触发键').props.onMenuWillOpen(()=>{});
+  h.find('AnchoredDropdown','变速触发键').props.onChange({data:'RT'});
+  assert.equal(h.mutations.length,1);assert.equal(h.mutations[0].args.field,'gyro.aimingSightsTrigger');assert.equal(h.mutations[0].args.value,'RT');
+ }finally{h.close()}
+});
+for(const [reason,change] of [
+ ['input',s=>s.global.tuning.revision++],['game',s=>s.game.identity='game-B'],
+ ['sleep',s=>s.generation++],['controller lock',s=>s.virtualController.locked=true]
+])await check('controller tuning: stale slider and menu after '+reason+' cannot write',()=>{
+ const h=tuningHarness(true);
+ try{
+  const slider=h.find('SliderField','陀螺仪权重').props;slider.onChange(28);
+  h.find('AnchoredDropdown','输出到').props.onMenuWillOpen(()=>{});
+  const dropdown=h.find('AnchoredDropdown','输出到').props;
+  change(h.state.snapshot);h.state.snapshot.revision++;h.publish();h.nodes();
+  slider.onChangeComplete(28);dropdown.onChange({data:'left'});assert.equal(h.mutations.length,0);
+ }finally{h.close()}
+});
 for(const [field,label,value]of [['padPersona','虚拟手柄','elite'],['gyroPreset','陀螺仪预设','racing']]){
  for(const withGame of [false,true])await check(label+' stays open across unrelated snapshots and submits once using the newest real MirrorClient receipt '+withGame,async()=>{
   const h=controllerMenuHarness(withGame);h.find('AnchoredDropdown',label).props.onMenuWillOpen(()=>{});

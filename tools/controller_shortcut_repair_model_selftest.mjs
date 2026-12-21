@@ -42,6 +42,9 @@ if(selection==='definitions'){
  check(p.controllerShortcutInputDefinition({source:'oem',code:'home'},catalog).includes('完整专用状态'),'Home explanation retains exact configured-state distinction');
  save('RESULT.json',{pass:!failures.length,checks,failures,selection,hardwareInput:false});console.log('DEFINITION MODEL '+checks.length+' CHECKS '+failures.length+' FAILURES');if(failures.length)process.exitCode=1;return;
 }
+const master=p.CONTROLLER_SHORTCUT_ACTIONS.filter(a=>a.id==='monitor.toggle'||a.label==='监控总开关')
+check(master.length===1&&master[0].id==='monitor.toggle'&&master[0].label==='监控总开关'&&master[0].available,'one monitor master action keeps the original ID')
+check(same(master[0].parameters[0].options.map(o=>o.value),['toggle','show','hide'])&&p.newControllerShortcutRule('master','monitor.toggle').params.operation==='toggle','existing bindings retain explicit on, off, and default toggle')
 const base={...p.newControllerShortcutRule('repair','monitor.toggle'),id:'repair',trigger:'press',inputs:[{source:'controller',code:'a'}],params:{operation:'toggle',future:{keep:7}},metadata:{keep:true}};
 for(const opaque of [{id:'repair',inputs:[],params:{}},{id:'repair',actionId:null,metadata:{opaque:1}},{id:'repair',actionId:123,metadata:{opaque:2}}]){
  const container={shortcutRules:[base,opaque]},before=p.readControllerShortcutRules(container);

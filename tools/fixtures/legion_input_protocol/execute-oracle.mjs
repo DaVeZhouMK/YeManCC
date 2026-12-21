@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sha, csharpOracle, makeVectors, oracleHeader } from './oracle.mjs';
 
-export function executeCSharpOracle(primary, out, sourceDir, run, success) {
+export function executeCSharpOracle(primary, out, sourceDir, run, success, workspaceSdk) {
   // Installed SDK/compiler/reference packs only. Direct csc has no package restore.
   const oracleDir = path.join(out, 'csharp-oracle'); fs.mkdirSync(oracleDir);
-  const dotnetRoot = path.join(process.env.ProgramFiles || 'C:/Program Files', 'dotnet');
+  const dotnetRoot = workspaceSdk ?? path.join(process.env.ProgramFiles || 'C:/Program Files', 'dotnet');
   const dotnetExe = path.join(dotnetRoot, 'dotnet.exe');
   success(run(dotnetExe, ['--list-sdks'], 'csharp-oracle/installed-sdks.log'), 'installed SDK listing');
   success(run(dotnetExe, ['--list-runtimes'], 'csharp-oracle/installed-runtimes.log'), 'installed runtime listing');

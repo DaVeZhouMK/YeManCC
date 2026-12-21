@@ -31,12 +31,12 @@ function emitReceipt(name,receipt){
 const requested=[],argv=process.argv.slice(2);
 for(let i=0;i<argv.length;i+=2){assert.equal(argv[i],'--case','Expected exact original health case selector');assert.ok(argv[i+1]&&!argv[i+1].startsWith('--'));assert(!requested.includes(argv[i+1]),'Duplicate health case');requested.push(argv[i+1]);}
 const watchSource=fs.readFileSync(path.join(root,'native/decky_sidebar_bootstrap_watch.h'),'utf8');
-const expressionLine=/const std::string teardownExpression=([^\r\n]+);/.exec(watchSource)?.[1];assert.ok(expressionLine,'Original teardown expression boundary missing');
+const expressionLine=/const std::string verifyExpression=([^\r\n]+);/.exec(watchSource)?.[1];assert.ok(expressionLine,'Original verification expression boundary missing');
 // Decode only actual C++ string literals + the two JSON-quoted native slots.
 // This is the production expression, not a reimplementation of its conditions.
-function teardown(runId,fatal){let rest=expressionLine.trim(),term=true,result='';while(rest){rest=rest.trimStart();if(!term){assert.equal(rest[0],'+','Unknown C++ expression operation');rest=rest.slice(1);term=true;continue;}const literal=/^"(?:\\.|[^"\\])*"/.exec(rest);if(literal){result+=JSON.parse(literal[0]);rest=rest.slice(literal[0].length);}else{const slot=/^Json\((runId|fatal)\)\.dump\(\)/.exec(rest);assert.ok(slot,'Unknown C++ expression operand');result+=JSON.stringify(slot[1]==='runId'?runId:fatal);rest=rest.slice(slot[0].length);}term=false;}assert.equal(term,false);return result;}
+function verifyFault(runId,fatal){let rest=expressionLine.trim(),term=true,result='';while(rest){rest=rest.trimStart();if(!term){assert.equal(rest[0],'+','Unknown C++ expression operation');rest=rest.slice(1);term=true;continue;}const literal=/^"(?:\\.|[^"\\])*"/.exec(rest);if(literal){result+=JSON.parse(literal[0]);rest=rest.slice(literal[0].length);}else{const slot=/^Json\((runId|fatal)\)\.dump\(\)/.exec(rest);assert.ok(slot,'Unknown C++ expression operand');result+=JSON.stringify(slot[1]==='runId'?runId:fatal);rest=rest.slice(slot[0].length);}term=false;}assert.equal(term,false);return result;}
 const actualCapture=process.env.YMCC_HEALTH_NATIVE_CAPTURE?JSON.parse(fs.readFileSync(process.env.YMCC_HEALTH_NATIVE_CAPTURE,'utf8')):null;
-if(actualCapture){assert.ok(Array.isArray(actualCapture)&&actualCapture.every(x=>typeof x==='string'));for(const fatal of ['decky-frontend-incompatible','decky-render-failed'])assert.ok(actualCapture.includes(teardown('b'.repeat(32),fatal)),'Decoded source must equal actual C++ expression sent over the real fixture WebSocket');}
+if(actualCapture){assert.ok(Array.isArray(actualCapture)&&actualCapture.every(x=>typeof x==='string'));for(const fatal of ['decky-frontend-incompatible','decky-render-failed'])assert.ok(actualCapture.includes(verifyFault('b'.repeat(32),fatal)),'Decoded source must equal actual C++ expression sent over the real fixture WebSocket');}
 
 const executablePath=process.env.YMCC_UI_BROWSER_EXE;
 const browser=await chromium.launch(executablePath?{executablePath,headless:true}:{channel:'msedge',headless:true});
@@ -309,6 +309,7 @@ try{
     const original=window.__YMCC_DECKY_FRONTEND__,loader=window.DeckyPluginLoader,hook=window.__TABS_HOOK_INSTANCE;
     let raw=4,readCount=0,state;
     const tabsHook={tabs:[{id:999}],qamBrowserViewPatch:{hasUnpatched:false}};
+    if(loaderVersion==='v4.0.0')tabsHook.qamState={publicState:()=>({tabs:[{id:999}]})};
     window.DeckyPluginLoader={tabsHook,deckyState:{publicState:()=>({versionInfo:{current:loaderVersion}})}};
     window.__TABS_HOOK_INSTANCE=tabsHook;
     window.__YMCC_DECKY_FRONTEND__={active:true,qamReady:true,connectionReady:true,get qamPanelState(){
@@ -321,7 +322,17 @@ try{
         state=value;raw=value==='desktop'?7:4;
         if(value==='desktop')state='native-ready-commit';
         const before=readCount,result=await(0,eval)(script)({operation:'ui.mode.get'});
-        output.push({value:value??'legacy',mode:result.mode,state:result.deckyQamPanelState??null,readCount:readCount-before,hooks:result.deckyHooksInstalled,client:result.deckyClientConnected,mutated:result.mutated});
+        const reads=readCount-before;
+        if(loaderVersion==='v4.0.0'&&value==='unobserved'){
+          const frontend=window.__YMCC_DECKY_FRONTEND__;
+          for(const fault of [{homeMountMissing:true},{qamReady:false}]){
+            Object.assign(frontend,fault);
+            const degraded=await(0,eval)(script)({operation:'ui.mode.get'});
+            if(degraded.deckyHooksInstalled!==false||degraded.deckyClientConnected!==true)throw Error('missed mount fault');
+            Object.assign(frontend,{homeMountMissing:false,qamReady:true});
+          }
+        }
+        output.push({value:value??'legacy',mode:result.mode,state:result.deckyQamPanelState??null,readCount:reads,hooks:result.deckyHooksInstalled,client:result.deckyClientConnected,mutated:result.mutated});
       }
       return output;
     }finally{
@@ -578,7 +589,7 @@ try{
   assert.equal(result.before,0);assert.deepEqual(result.signals,[{runId:run,code:'decky-render-failed'}]);
  });
 
- await check('native teardown rechecks recovered health before any lifecycle action',async()=>{
+ await check('native verification is read-only even on current faults',async()=>{
   for(const kind of ['loader-recovered','loader-still-missing','boundary-recovered','boundary-still-fatal','boundary-read-throws','revoked-run']){
    const fatal=kind.startsWith('loader-')?'decky-frontend-incompatible':'decky-render-failed';
    await setup({hidden:fatal==='decky-frontend-incompatible'});
@@ -591,10 +602,10 @@ try{
      if(kind==='revoked-run')window.__YMCC_DECKY_MIRROR__.revoked=true;
      return {value:(0,eval)(script),stopped,dismount,deinit};
     }finally{window.removeEventListener('ymcc-decky-health-stop',listener);}
-   },{kind,script:teardown(run,fatal)});
+   },{kind,script:verifyFault(run,fatal)});
    const accepted=kind==='loader-still-missing'||kind==='boundary-still-fatal';
-   assert.equal(result.value,accepted,kind+' must use current fault evidence');assert.equal(result.stopped,accepted?1:0,kind+' stop event');
-   assert.equal(result.dismount,kind==='boundary-still-fatal'?1:0,kind+' dismount');assert.equal(result.deinit,kind==='boundary-still-fatal'?1:0,kind+' deinit');
+   assert.equal(result.value,accepted,kind+' must use current fault evidence');assert.equal(result.stopped,0,kind+' stop event');
+   assert.equal(result.dismount,0,kind+' dismount');assert.equal(result.deinit,0,kind+' deinit');
   }
  });
  await check('healthy native readback rearms a later fatal in the same document',async()=>{
@@ -605,7 +616,7 @@ try{
    const afterNewFatal=window.signals.length;
    for(let i=0;i<20;i++)boundary.style.borderWidth=(i%2)+'px';await Promise.resolve();await Promise.resolve();
    return {declined,afterHealthy,afterNewFatal,afterNoise:window.signals.length};
-  },teardown(run,'decky-render-failed'));
+  },verifyFault(run,'decky-render-failed'));
   assert.deepEqual(result,{declined:false,afterHealthy:1,afterNewFatal:2,afterNoise:2});
  });
  for(const name of requested)assert.ok(registered.some(c=>c.name===name),'Unknown exact health case: '+name);

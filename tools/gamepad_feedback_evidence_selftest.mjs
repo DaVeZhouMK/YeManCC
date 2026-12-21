@@ -7,6 +7,10 @@ const s=fs.readFileSync(sourceFile,'utf8'),st=s.indexOf('ipc_on("gamepad.feedbac
 if(st<0||en<=st)throw Error('Missing capabilities production lambda');const body=s.slice(st,en);
 let cpp='#include '+JSON.stringify(path.join(root,'native/oem_lighting_operations.h').replaceAll('\\','/'))+'\n'+String.raw`
 #include <algorithm>
+#include <atomic>
+// This fixture targets lighting, with the physical Deck feedback source absent.
+namespace ymcc::neptune_source { bool chassis(){return false;} bool online(){return false;} }
+static std::atomic<bool> g_externalPriorityVirtualSuspended{false};
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -23,6 +27,8 @@ constexpr HANDLE INVALID_HANDLE_VALUE=-1;constexpr DWORD INVALID_FILE_ATTRIBUTES
 enum class YmccFamily{Unknown,MsiClaw,AsusRogAllyX,Gpd,Ayanero};
 struct{YmccFamily family=YmccFamily::Unknown;std::string deviceClass="fake";}g_machineIdentity;
 struct{HANDLE control=-1,auraControl=-1;int auraFeatureLen=64,featureLen=64,productId=0;bool identityMatched=false,suppressed=false;}g_rog;
+static std::mutex g_rogAuraMx;
+`+s.slice(s.indexOf('static std::pair<bool, int> rogAuraSnapshot()'),s.indexOf('\n}',s.indexOf('static std::pair<bool, int> rogAuraSnapshot()'))+2)+String.raw`
 struct HidHideMsiMainSourceRecord{uint64_t generation=0;std::string interfacePath;};
 std::wstring kLightSetterExe=L"fixture.exe";std::mutex g_gamepadReadMx;
 unsigned g_xinputPrimarySlot=0,g_xinputConnectedMask=0,g_xinputAdmittedMask=0,g_xinputPhysicalSourceMask=0xf;

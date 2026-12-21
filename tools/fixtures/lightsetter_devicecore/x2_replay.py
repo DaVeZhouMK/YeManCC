@@ -24,13 +24,13 @@ ROOT = HERE.parents[2]
 FROZEN = {
     'FanLab/LightSetter/Oxp3OwnerLease.cs': '14db73d31916a015cee42e6a65f42cb55696fbb762044aa1c1586e9456b6e452',
     'native/oxp3_lighting_owner.h': '6fb2e7b6b408c89c784077c057212fe321a79079878f963e549b74ea4ff9434e',
-    'FanLab/LightSetter/DeviceCore/PinnedX2MiniProProtocol.cs': '49257929a8d670c6c823be78e7695410b9606909d4419100bd92287f580cd330',
-    'FanLab/LightSetter/DeviceCore/X2MiniProDeviceCore.cs': '602d14ce95f00a6f85972dbdfcb2816b7bfb3a2750a989be46b960fd3619ebb5',
+    'FanLab/LightSetter/DeviceCore/PinnedX2MiniProProtocol.cs': '1414f049510c485a81be635d4b20c00da5a4e16efcfbddb40afc02c299c51314',
+    'FanLab/LightSetter/DeviceCore/X2MiniProDeviceCore.cs': '44f0f71f692ca1e66db76e238eb99e550442252857552a85658d3058c9397c55',
     'FanLab/LightSetter/DeviceCore/WindowsHidTransport.cs': 'a6acaacca7d18ff57788d77c2379555d153ac2dffca322772cf0326f468c89bf',
     'FanLab/LightSetter/DeviceCore/LightingDeviceCore.cs': '1a369735af086c140bbea47ab378a31b6a7d82ca9139e0b89fe6d28f8736f9af',
     'FanLab/LightSetter/DeviceCoreConsumer.cs': '09949446e599c3e53f9d528276cb77366e9e14b861067caadaeb4af9353ac9e6',
-    'FanLab/LightSetter/Program.cs': '37dc79a495179a07feef24ab79f4172b8979e5131cea004548efd9144ff1306b',
-    'FanLab/LightSetter/DeviceCore/SOURCE-NOTICE.md': '58fb0a275dc3f979c5a3388d6a4086d492e4d6798c45716564fd8ed1c550ec44',
+    'FanLab/LightSetter/Program.cs': '519fc79b99662da1d5dd55b737c555bcbe5a71ef557264893f3ec3868e30dfaa',
+    'FanLab/LightSetter/DeviceCore/SOURCE-NOTICE.md': 'a4b41fb001c8b584730d7e28b29085fb9e77b86d324f5421afa3142f71a12db7',
 }
 SELECTORS = ('x2mini', 'x2mini-wire', 'x2mini-admission', 'x2mini-terminal', 'x2mini-negative-controls')
 

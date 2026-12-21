@@ -36,6 +36,7 @@ export function retireBootControllerSnapshots(document: RecordValue): void {
         delete object(input.ownership).fseWakeReconnect;
         for (const key of ['controller', 'buttonMapping', 'axisCalibration', 'controllerCalibration', 'calibration', 'bootModeShortcuts', 'shortcutRules']) delete input[key];
         const target = object(input.outputTarget);
+        delete target.oemRearMap;
         for (const key of ['controller', 'buttonMapping', 'axisCalibration', 'controllerCalibration', 'calibration', 'shortcutRules']) delete target[key];
     };
     strip(document); strip(object(document.global)); strip(object(document.activeSnapshot));

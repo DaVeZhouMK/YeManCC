@@ -185,6 +185,8 @@ static bool inputHostReturnExpiredPreTargetVisibilityLocked(const char* reason,
     return hidHideRestorePhysicalTransaction(reason,&current);
 }
 
+static bool msiCrashStartupOwnsUnboundOffLocked();
+
 static void inputHostStopLocked(const char* reason) {
     ymcc::inputHost::diagnostics::Scope criticalDiagnosticScope;
     // A queued partial-Start fault owns its original tuple, never a successor.
@@ -600,9 +602,16 @@ static void inputHostStopLocked(const char* reason) {
             (visibilityRestored && inputHostTargetReturnAfterRuntimeQuarantineLocked(g_inputHostRunId,g_inputHostEpoch,runtimeReturnPower) &&
              runtimeReturnPower.current());
         if (!visibilityRestored || !knownRuntimeSettled) {
-            g_inputHostReleaseQuarantined = true;
-            g_inputHostStartBlocked = true;
-            if(visibilityRestored)visibilityDecision="restored-target-settlement-pending";
+            // No runtime tuple exists to prove a release against. The MSI startup
+            // owner still has to verify every path and the physical mode return.
+            if (knownRuntimeSettled && !hadProcess && !targetMayExist &&
+                std::strcmp(stopReason,"virtual-target-disabled")==0 && msiCrashStartupOwnsUnboundOffLocked()) {
+                visibilityDecision="msi-startup-return-pending";
+            } else {
+                g_inputHostReleaseQuarantined = true;
+                g_inputHostStartBlocked = true;
+                if(visibilityRestored)visibilityDecision="restored-target-settlement-pending";
+            }
         }
         else g_inputHostReleaseQuarantined = false;
     } else {

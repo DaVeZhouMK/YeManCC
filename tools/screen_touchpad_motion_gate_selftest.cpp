@@ -149,6 +149,46 @@ static void budget(){
     expect("original-24ms-budget-preserved",kCursorActiveFallbackMs==24&&cursorDeckNextPositionTick>=deadline+24);
     save("hidden-slot-budget");
 }
+#if defined(YMCC_SYNTHETIC_MOTION_ONLY)
+static void directMousePolicy(){
+    for(const auto mode:{Mode::Deck,Mode::DualSense})for(int side:{0,1}){
+        clean();
+        core.modes[side]=mode;
+        core.pads[side].down=true;
+        const auto label=std::string(mode==Mode::Deck?"Deck":"DualSense")+(side?"-right":"-left");
+        auto verify=[&](const char* suffix,bool ok){expect((label+suffix).c_str(),ok,"direct-Mouse-only");};
+        auto idle=[](){return !shown()&&!cursorVisible&&!cursorTracking&&!cursorRetained&&
+            !cursorDeckOnlyTracking&&!cursorvisibility::hook&&!cursorSyncPending;};
+        cursorContactChanged(sim::dispatchWindow);drain();
+        verify("-DOWN-stays-idle",idle()&&!sim::reads&&!sim::uploads);
+        for(int i=0;i<100;++i){
+            setRaw(1024+24*i,i%3==0?CURSOR_SHOWING:i%3==1?CURSOR_SUPPRESSED:0,201+i,151+i,i%2);
+            cursorContactChanged(sim::dispatchWindow,false,true,sim::now);
+            cursorRequestBeforeReport();cursorRequestSync(true,sim::now);drain();
+        }
+        verify("-MOVE-and-BUS-do-no-cursor-work",idle()&&!sim::reads&&!sim::hookInstalls&&
+            !sim::shows&&!sim::uploads&&!sim::moves&&!sim::positions);
+        up();verify("-UP-no-retained-owner",idle()&&!sim::reads);
+        setRaw(sim::now+1000,CURSOR_SUPPRESSED,500,500);
+        core.modes[side]=Mode::Mouse;core.pads[side].down=true;
+        cursorContactChanged(sim::dispatchWindow);drain();
+        verify("-direct-Mouse-can-show",shown()&&atRaw()&&cursorTracking);
+        const auto queries=sim::reads;
+        cursorRequestSync(true,sim::now+500);drain();
+        verify("-virtual-frame-cannot-schedule-Mouse",queries==sim::reads);
+        core.modes[side]=mode;
+        cursorContactChanged(sim::dispatchWindow);drain();
+        verify("-switch-removes-Mouse-bitmap",idle()&&sim::reads==queries);
+        core.modes[1-side]=Mode::Mouse;core.pads[1-side].down=true;
+        cursorContactChanged(sim::dispatchWindow);drain();
+        verify("-mixed-uses-Mouse",shown()&&cursorTracking);
+        core.pads[1-side].down=false;
+        cursorContactChanged(sim::dispatchWindow,true);drain();
+        verify("-remaining-native-contact-never-retains-Mouse",idle());
+        up();save(label.c_str());
+    }
+}
+#endif
 static void mouseAndMixed(){
     for(int flavor:{1,2}){
         const char* prefix=flavor==1?"Mouse":"mixed";clean();startRaw(1000,CURSOR_SUPPRESSED,200,150,1,flavor);
@@ -162,6 +202,7 @@ static void mouseAndMixed(){
         expect(flavor==1?"Mouse-grace-completes":"mixed-grace-completes",!shown());
         save(prefix);
     }
+#if !defined(YMCC_SYNTHETIC_MOTION_ONLY)
     clean();startRaw();due(CURSOR_SUPPRESSED,220,160);notify(0,220,160,0);
     core.modes[1]=Mode::Mouse;core.pads[1].down=true;setRaw(sim::now+1,0,220,160,0);cursorContactChanged(sim::dispatchWindow);drain();
     core.pads[1].down=false;setRaw(sim::now+1,CURSOR_SUPPRESSED,220,160,0);cursorContactChanged(sim::dispatchWindow);drain();
@@ -169,6 +210,7 @@ static void mouseAndMixed(){
     due(CURSOR_SUPPRESSED,221,160);expect("mixed-to-Deck-motion-can-rearm",shown());
     cursorStop();core.pads={};drain();expect("cancel-stops-display-and-owner",!shown()&&!cursorTracking&&!cursorRetained&&!cursorvisibility::hook);
     save("mode-switch-and-cancel");
+#endif
 }
 static Json load(const std::filesystem::path& path){std::ifstream in(path,std::ios::binary);if(!in)throw std::runtime_error("Replay input unavailable");return Json::parse(in);}
 static Json replay(const Json& trace,const Json& segments,Json& replayInput){
@@ -226,13 +268,23 @@ static Json replay(const Json& trace,const Json& segments,Json& replayInput){
 int wmain(int argc,wchar_t** argv){
     if(argc!=5){std::cerr<<"Usage: motion-gate.exe trace.json segments.json report.json verify|baseline\n";return 2;}
     using namespace motion_test;Json field,replayInput;std::string error;const auto output=std::filesystem::path(argv[3]);
+#if defined(YMCC_SYNTHETIC_MOTION_ONLY)
+    if(std::wstring(argv[4])!=L"synthetic")return 2;
+    try{directMousePolicy();mouseAndMixed();clean();}
+#else
+    if(std::wstring(argv[4])==L"synthetic")return 2;
     try{const auto trace=load(argv[1]),segments=load(argv[2]);stationary();moving();fallbackAndRecontact();failureRetries();budget();mouseAndMixed();field=replay(trace,segments,replayInput);clean();}
+#endif
     catch(const std::exception& e){error=e.what();expect("fixture-exception",false);}
     Json result={{"schemaVersion",1},{"ok",failed==0},{"failures",failed},{"baseline",std::wstring(argv[4])==L"baseline"},{"motionGateFeatureCompiled",YMCC_TEST_MOTION_GATE!=0},
         {"scope","actual selected production cursor headers; API substitutes only; compressed field endpoint replay plus independent synthetic assertions"},
         {"realWindowsCreated",0},{"realHooksRegistered",0},{"realUser32Calls",0},{"realGdiCalls",0},{"realInputInjected",0},{"hardwareCalls",0},
         {"fieldFlickerVerified",false},{"physicalInputCoverageVerified",false},{"processCpuMeasured",false},{"cases",assertions},{"scenarios",scenarios},{"fieldReplay",field},{"error",error}};
+#if defined(YMCC_SYNTHETIC_MOTION_ONLY)
+    result["syntheticOnly"]=true;result["policy"]="direct-Mouse-only";
+    result["scope"]="actual selected production cursor headers with offline API substitutes and synthetic motion cases";
+#endif
     std::ofstream out(output,std::ios::binary);out<<result.dump(2)<<'\n';if(!out)return 2;
     if(!replayInput.is_null()){std::ofstream plan(output.parent_path()/L"replay-input.json",std::ios::binary);plan<<replayInput.dump(2)<<'\n';if(!plan)return 2;}
-    std::cout<<"Motion gate: "<<assertions.size()<<" assertions, "<<failed<<" failures; field replay is compressed endpoint evidence, not a physical run.\n";return failed?1:0;
+    std::cout<<"Motion gate: "<<assertions.size()<<" assertions, "<<failed<<" failures; offline test only.\n";return failed?1:0;
 }

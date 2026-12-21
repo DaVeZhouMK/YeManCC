@@ -1037,7 +1037,7 @@ class Queue {
     // The optional status was validated under this same root lock. Resource
     // publication does not yield or invoke callbacks before this save; guards
     // still validate both files immediately before their atomic replacements.
-    checkpoint::QueueValidation localStatusProof;
+    checkpoint::QueueValidation localStatusProof, localDurableProof;
     auto* statusProof = validatedStatusProof ? validatedStatusProof : &localStatusProof;
     auto previous = validatedPrevious ? *validatedPrevious : readStatus(statusProof);
     if(!validatedPrevious){
@@ -1050,7 +1050,13 @@ class Queue {
         }catch(const checkpoint::UpgradeRequired&){throw;}
         catch(const std::exception&){}
       }
-      const bool matched=same?statusMatches(previous,*unchangedDurable):statusMatches(previous,load());
+      // The status comparison already validates the durable bytes. Retain
+      // that proof only until guardQueue reopens the file below. Never reuse
+      // the normalized state or skip the final check for a changed schema.
+      const bool matched = same ? statusMatches(previous, *unchangedDurable)
+          : statusMatches(previous, durableProof ? load()
+              : normalizedDocument(storedQueue(nullptr, &localDurableProof)));
+      if (!durableProof) durableProof = &localDurableProof;
       if(!matched)previous=Json::object();
     }
     if (!previous.empty() &&

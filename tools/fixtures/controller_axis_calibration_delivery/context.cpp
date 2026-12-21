@@ -250,7 +250,10 @@ static std::uint64_t lastWatchAt=0;
 static InputCaptureGamepadSnapshot latest;
 static json axes(const Pad& p){return{{"left",{{"x",axis(p.sThumbLX)},{"y",axis(p.sThumbLY)}}},{"right",{{"x",axis(p.sThumbRX)},{"y",axis(p.sThumbRY)}}},{"lt",p.bLeftTrigger/255.0},{"rt",p.bRightTrigger/255.0}};}
 static json snapshot(){const auto b=binding(latest,GetTickCount64());return{{"protocol","ymcc.axis-calibration.v1"},{"inputRevision",4},{"inputConfigHash","native-delivery-controlled-4"},{"config",defaults()},{"source",bindingJson(b)},{"capabilities",{{"sticks","standard-independent"},{"lt","independent-analog"},{"rt","independent-analog"},{"virtualWrite","available"},{"localWrite","unsupported"}}},{"routes",{{"virtual",{{"state","bypass"},{"reason","master-disabled"},{"appliedInputRevision",nullptr},{"appliedConfigHash",nullptr},{"source",nullptr}}},{"local",{{"state","bypass"},{"reason","master-disabled"},{"appliedInputRevision",nullptr},{"appliedConfigHash",nullptr},{"source",nullptr}}}}},{"axes",{{"raw",axes(latest.pad)},{"virtual",nullptr},{"local",nullptr}}},{"sample",{{"source",bindingJson(b)},{"readSequence",std::to_string(latest.readAttemptSequence)},{"readStartedTick",std::to_string(latest.readStartedTick)},{"readCompletedTick",std::to_string(latest.readCompletedTick)}}},{"centerSession",{{"sessionId",center.id},{"active",center.active}}}};}
+static ULONGLONG centerClock=0;
+#define GetTickCount64() (centerClock?centerClock:(::GetTickCount64)())
 /*PRODUCTION_OBSERVE_AND_TICK*/
+#undef GetTickCount64
 /*PRODUCTION_WATCH_DELIVERY*/
 static void applySavedNotification(){const auto result=snapshot();/*PRODUCTION_APPLY_EMIT*/if(result.is_null())throw std::runtime_error("apply ACK moved away");}
 }
@@ -547,7 +550,41 @@ int main(int argc,char** argv){if(argc!=2)return 2;uiThread=GetCurrentThreadId()
  observe(requestWatch("watch-B"));workerTick(3000,0,0);pump();check("fresh watch delivers after revocation",delivered.size()==count+1);
  count=delivered.size();observe({{"active",false},{"watchId","watch-B"}});workerTick(4000,0,0);pump();check("stopped observer sends no frames",delivered.size()==count);
  auto armCenter=[&](const char* id){auto& s=latest;s.pad={};s.readStartedTick=s.readCompletedTick=GetTickCount64();center={};center.active=true;center.id=id;center.source=binding(s,GetTickCount64());center.revision=4;center.started=GetTickCount64();center.power.emplace(json{{"powerScope",{fixturePower.generation,fixturePower.suspendSerial,fixturePower.observedNotificationSequence}},{"powerPublicationRevision",fixturePower.publicationRevision}});centerActive.store(true);};
- std::thread centerWorker([&]{auto& s=latest;armCenter("center-test");for(int i=0;i<32;++i){while(center.lastStored&&GetTickCount64()-center.lastStored<5)Sleep(1);s.readAttemptSequence++;s.readStartedTick=s.readCompletedTick=GetTickCount64();tick(s);}center.started=GetTickCount64()-2201;s.readAttemptSequence++;s.readStartedTick=s.readCompletedTick=GetTickCount64();tick(s);});centerWorker.join();pump();check("center terminal crosses UI thread",delivered.size()==count+1&&delivered.back()["data"].value("ok",false)&&delivered.back()["data"]["sampleCount"]>=30&&!centerActive.load());
+ // Exercise production tick with physical read timestamps, including release
+ // during the grace period, time gaps, final deflection and a replaced source.
+ const auto centerRun=[&](const char* id,bool right,int mode){
+  const auto previous=delivered.size();
+  std::thread worker([&]{
+   armCenter(id);center.right=right;const auto first=center.started;
+   auto& s=latest;
+   for(unsigned elapsed=0;elapsed<=2200;elapsed+=10){
+    centerClock=first+elapsed+(mode==6&&elapsed==2190?9:0);
+    if(mode==1&&elapsed>1100&&elapsed<2100)continue;
+    if(mode!=3||elapsed<800)++s.readAttemptSequence;
+    s.readStartedTick=s.readCompletedTick=centerClock;
+    const auto x=static_cast<short>(elapsed<350||mode==4||((mode==2||mode==6)&&elapsed==2200)?12000:mode==5?0:1500);
+    const auto y=static_cast<short>(mode==5?0:-750);
+    s.pad.sThumbLX=right?32000:x;s.pad.sThumbLY=right?32000:y;
+    s.pad.sThumbRX=right?x:32000;s.pad.sThumbRY=right?y:32000;
+    tick(s);
+   }
+   centerClock=0;
+  });worker.join();pump();
+  if(delivered.size()!=previous+1||centerActive.load())return false;
+  const auto& data=delivered.back()["data"];
+  if(data.at("sessionId")!=id)return false;
+  if((mode>=1&&mode<=4)||mode==6)return !data.value("ok",false)&&data.contains("reason");
+  return data.value("ok",false)&&data.at("side")== (right?"right":"left")&&data.at("sampleCount")==186&&
+    data.at("spanMs")==1850&&data.at("centerX")==axis(mode==5?0:1500)&&data.at("centerY")==axis(mode==5?0:-750);
+ };
+ check("center terminal crosses UI thread",centerRun("center-test",false,0));
+ check("independent right center ignores other stick",centerRun("right",true,0));
+ check("zero center remains exactly zero",centerRun("zero",false,5));
+ check("reject interrupted acquisition",centerRun("gap",false,1));
+ check("reject late deflection even below P99",centerRun("late",true,2));
+ check("reject final deflection inside the 5ms sample window",centerRun("late-fast",false,6));
+ check("reject stale repeated sample",centerRun("stale",true,3));
+ check("reject held stick outside allowed radius",centerRun("held",false,4));
  for(bool notification:{false,true}){
   const char* id=notification?"old-notification":"old-suspend";count=delivered.size();armCenter(id);
   if(notification)++fixturePower.observedNotificationSequence;else ++fixturePower.suspendSerial;
@@ -556,6 +593,7 @@ int main(int argc,char** argv){if(argc!=2)return 2;uiThread=GetCurrentThreadId()
  }
  const auto queueCenterResult=[&](const char* id){
   armCenter(id);center.count=32;center.started=GetTickCount64()-2201;
+  center.firstStored=center.started+400;center.lastStored=center.started+2190;
   latest.readStartedTick=latest.readCompletedTick=GetTickCount64();tick(latest);
  };
  const auto canceledCenter=[&](const char* id){return delivered.size()==count+1&&

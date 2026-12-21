@@ -534,11 +534,13 @@ await check('future or malformed baseline cannot read, CAS, rewrite or fall back
 });
 await check('failed first migration preserves originals and retries without a false completion marker', async () => {
   const legacy = old();
+  legacy.cpu = { ccdMode: 2 };
   legacy.performanceSchedule = { configured: true, enabled: false, suspended: false,
     profiles: { ac: { balanced: { coreMode: 'only-big' } }, dc: { balanced: { coreMode: 'only-small' } } } };
   const f = createFixture(code, legacy), before = f.text();
   f.state.writeFailure = true;
   const fallback = await f.repo.loadSettings(); inactive(fallback);
+  assert.equal(fallback.cpu.ccdMode, undefined, 'uncommitted migration must not expose a CCD startup selection');
   assert.equal(fallback.performanceSchedule.configured, true);
   assert.deepEqual(detached(fallback.performanceSchedule.profiles), legacy.performanceSchedule.profiles);
   const recovery = f.repo.getSettingsRecoveryState();
@@ -547,6 +549,8 @@ await check('failed first migration preserves originals and retries without a fa
   assert.equal(f.text(), before); assert.equal(f.state.writes.length, 0);
   assert.equal(Object.hasOwn(f.document(), 'configurationBaseline'), false);
   f.state.writeFailure = false; const loaded = await f.repo.loadSettings();
+  assert.equal(loaded.cpu.ccdMode, 2);
+  assert.equal(f.document().cpu.ccdMode, 2, 'temporary fallback must not erase the saved CCD preference');
   assert.equal(loaded.performanceSchedule.suspended, false, 'temporary fallback must not persist a pause over the saved schedule');
   assert.equal(loaded.configurationBaseline.legacyImported, true); assert.equal(f.state.writes.length, 1);
   assert.equal(f.repo.getSettingsRecoveryState().status, 'ready');
@@ -612,7 +616,17 @@ await check('first monitor toggle after backup recovery preserves global timing,
     backup.performanceSchedule.hyperThreadPolicy = 'off';
     delete backup.rtss.monitorOutput;
     const f = createFixture(code, '{broken-main', backup);
+    f.state.writeFailure = true;
+    const fallback = await f.repo.loadSettings();
+    inactive(fallback);
+    assert.equal(fallback.cpu.ccdMode, undefined, mode + ': uncommitted backup must not expose a CCD startup selection');
+    assert.equal(f.repo.getSettingsRecoveryState().persisted, false);
+    assert.equal(f.text(f.state.file + '.bak'), JSON.stringify(backup));
+    assert.equal(f.state.writes.length, 0);
+    f.state.writeFailure = false;
     const recovered = await f.repo.loadSettings({requireReady: true});
+    assert.equal(recovered.cpu.ccdMode, 2);
+    assert.equal(recovered.performanceSchedule.hyperThreadPolicy, 'off');
     assert.equal(f.repo.getSettingsRecoveryState().source, 'backup');
     assert.deepEqual(detached(recovered.extensions.bootModes), saved);
     assert.equal(f.text(f.state.file + '.bak'), JSON.stringify(backup));
@@ -692,7 +706,7 @@ assert(scheduled.length, 'empty baseline selection');
 if(options.nativeFilesDir){
   assert(!options.createFixture&&!options.nativeStorage,'Native file mode cannot silently mix an injected/memory backend');
   const {prepareBaselineNative}=await import('./fixtures/settings_baseline_native.mjs');
-  nativeScope=prepareBaselineNative(root,options.nativeFilesDir);
+  nativeScope=prepareBaselineNative(root,options.nativeFilesDir,{individual:options.individualReports});
 }
 const businessStarted=performance.now();
 let finalResult;
@@ -715,7 +729,9 @@ finalResult=result;return result;
 }
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   const selectedNames = [];let nativeFilesDir;
-  for (let i = 2; i < process.argv.length; i += 2) {
+  const temporary=process.argv[2]==='--native-temporary';
+  const individualReports=process.argv[2]==='--individual-reports';
+  for (let i = temporary||individualReports?3:2; i < process.argv.length; i += 2) {
     assert(['--case','--native-files'].includes(process.argv[i]),'expected --case <exact name> or --native-files <new owned directory>');
     assert(process.argv[i + 1] && !process.argv[i + 1].startsWith('--'), 'missing exact baseline case');
     if(process.argv[i]==='--case')selectedNames.push(process.argv[i+1]);
@@ -729,7 +745,15 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
     reportFile=bootFixtureOutputFile(parent,path.basename(requested));
     assert(!fs.existsSync(reportFile),'Baseline report requires fresh output');
   }
-  const result = await runSettingsBaselineChecks({ selectedNames,nativeFilesDir });
+  assert(!temporary||!nativeFilesDir,'Choose --native-temporary or --native-files');
+  assert(!individualReports||nativeFilesDir,'Use --individual-reports with --native-files');
+  const result = temporary
+    ? await (await import('./fixtures/hc_reviewed_calibration/toolchain.mjs')).withMotionOutput(
+        path.resolve(import.meta.dirname,'../../../..'),undefined,
+        out=>runSettingsBaselineChecks({selectedNames,nativeFilesDir:path.join(out,'baseline')}))
+    : await runSettingsBaselineChecks({selectedNames,nativeFilesDir,individualReports});
+  if(result.nativeClosing?.caseIndex)console.log(JSON.stringify(result.nativeClosing.caseIndex));
+  if(temporary)console.log(JSON.stringify(result.nativeClosing?.nativeProcess));
   if (reportFile) fs.writeFileSync(reportFile, JSON.stringify(result,null,2)+'\n', { flag: 'wx' });
   console.log(JSON.stringify({status:result.status,passed:result.passed,failed:result.failed})); if (result.failed||result.status!=='PASS') process.exitCode = 1;
 }

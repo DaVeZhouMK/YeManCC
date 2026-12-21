@@ -1,4 +1,5 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import {fileURLToPath} from 'node:url';
+import {priorityShell} from '../controller-priority/adapter.mjs';
 import {MODULE,REPO,PRODUCT,SHARED,INPUTS,getControllerPortCycleAdapters} from './adapter.mjs';
 import {runProcess,sourcePath} from '../runner.mjs';
 const sha=data=>crypto.createHash('sha256').update(data).digest('hex'),hash=file=>sha(fs.readFileSync(file));
@@ -30,7 +31,7 @@ export async function runPortCycle(evidenceDir,{repoRoot=REPO}={}){
  const root=path.resolve(evidenceDir);need(!fs.existsSync(root),'EVIDENCE_DIRECTORY_ALREADY_EXISTS');fs.mkdirSync(root,{recursive:true});
  const snapshots=INPUTS.map(relative=>{const file=sourcePath(repoRoot,relative),copy=path.join(root,'input-sources',relative);fs.mkdirSync(path.dirname(copy),{recursive:true});fs.copyFileSync(file,copy);return{path:relative,sha256:hash(file),copy};});
  const artifacts=getControllerPortCycleAdapters(repoRoot)[0].artifactInputs.map(file=>({path:file,sha256:hash(file)}));
- const pwsh=process.env.YMCC_SIM_PWSH||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe';
+ const pwsh=priorityShell();
  const steps=[];
  async function execute(label,sourceRoot){
   const dir=path.join(root,label);fs.mkdirSync(dir);const temp=path.join(dir,'private-temp');fs.mkdirSync(temp);

@@ -1,10 +1,16 @@
 // Display transport projection only. Saved preferences and the shared unified
 // snapshot retain their images; each output frame carries its active raster.
+import { hudLayoutFields } from './monitorHudModel';
 import type { HudData, HudDisplayPreferences, MonitorOutputPreferences } from './monitorHudModel';
 export function hudWirePreferences(preferences: MonitorOutputPreferences): MonitorOutputPreferences {
   const {ymccTemplates: _banks, ymccTemplateResets: _resets, ...wire}=preferences;
+  if (wire.ymcc.alternateStyle || wire.ymcc.thirdStyle) {
+    const {alternateStyle: _inactive, thirdStyle: _third, ...active}=wire.ymcc;
+    wire.ymcc=active;
+  }
+  if (wire.ymcc.layout==='rtssClassic'||wire.ymcc.layout==='steamOs') return {...wire,ymcc:{...wire.ymcc,fields:hudLayoutFields(wire.ymcc),underlayImage:''}};
   if (preferences.ymcc.underlay === 'custom' || !preferences.ymcc.underlayImage) return wire;
-  return { ...wire, ymcc: { ...preferences.ymcc, underlayImage: '' } };
+  return { ...wire, ymcc: { ...wire.ymcc, underlayImage: '' } };
 }
 export function hudDisplayWirePreferences(preferences: MonitorOutputPreferences): HudDisplayPreferences {
   const wire = hudWirePreferences(preferences);
@@ -16,6 +22,6 @@ export function hudDisplayWirePreferences(preferences: MonitorOutputPreferences)
   return { ...wire, ymcc: appearance };
 }
 export function hudWireData(data: HudData, preferences: MonitorOutputPreferences): HudData {
-  if (preferences.ymcc.underlay === 'game-logo' || !data.gameLogo) return data;
+  if (!data.gameLogo || (preferences.ymcc.layout!=='rtssClassic' && preferences.ymcc.layout!=='steamOs' && preferences.ymcc.underlay === 'game-logo')) return data;
   return { ...data, gameLogo: '' };
 }

@@ -437,6 +437,76 @@ internal static class InProcessFixture
             Check(h.Stop().GetProperty("cleanupCompleted").GetBoolean());
             Check(h.Domains==0&&h.Owners==0);
         });
+        Test("X2 Mini Pro firmware probes through the power reader and serialized request router",()=>
+        {
+            var baseline=Rig.X2MiniProFieldIdentity();
+            foreach(var identity in new[]{baseline with{Bios="0.20",EcMajor=3,EcMinor=15},
+                baseline with{Bios="0.25",EcMinor=13},baseline with{Bios="0.26",EcMinor=14},
+                baseline with{Bios="0.23"},baseline})
+            {
+                var rawPower=0xff17UL; // Known AC, no pack, percent unavailable.
+                NativePowerReader.Callback reader=()=>rawPower;
+                var pointer=((ulong)Marshal.GetFunctionPointerForDelegate(reader)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var clock=new Clock();var store=new MemoryStore();var ports=new Ports(0x04e5,90);
+                int opens=0;
+                var runtime=new InProcessRuntime(createPowerDomains:(_,_,ready,power)=>new HostDomainRouter(
+                    ()=>new Controller(identity,store,r=>new EcProvider(r,direct=>{
+                        Check(direct);opens++;return ports;
+                    }),power,ready),_=>throw new Exception("unexpected display open"),ready),
+                    schedule:clock.Schedule,acquireOwner:()=>new Token(),subscribe:(_,_)=>new Token());
+                JsonElement Send(string op,string? fence=null,int? target=null,bool manual=false,bool settings=false)
+                {
+                    var request=Element(Request(op,fence,target)).Deserialize<Dictionary<string,JsonElement>>()!;
+                    if(manual)request["settingsApply"]=Element(true);
+                    if(settings)request["settingsObservation"]=Element(true);
+                    var envelope=new {powerRoot=@"C:\fixture\PowerControl",stateRoot=@"C:\fixture\State",nativePowerReader=pointer,request};
+                    using var reply=JsonDocument.Parse(runtime.Invoke(JsonSerializer.SerializeToUtf8Bytes(envelope,Policy.Json)));
+                    return reply.RootElement.Clone();
+                }
+                try
+                {
+                    var absent=Send("get");
+                    Check(!Ok(absent)&&!absent.GetProperty("batteryPresent").GetBoolean()&&opens==0);
+                    rawPower=0x4b1f; // Present at 75%, still on AC.
+                    bool adjacent=identity.Bios=="0.26";
+                    void ObserveChange()
+                    {
+                        var candidate=Send("get",settings:true);
+                        Check(!candidate.GetProperty("supported").GetBoolean()&&candidate.GetProperty("verification").GetString()=="probe-observe");
+                        ports.Value=95;
+                        var poll=Send("get");
+                        Check(!poll.GetProperty("supported").GetBoolean()&&!Ok(Send("set",Fence(poll),80,true))&&ports.Writes==0);
+                        var activated=Send("get",settings:true);
+                        Check(activated.GetProperty("supported").GetBoolean()&&activated.GetProperty("verification").GetString()=="probe-readback");
+                    }
+                    if(adjacent)ObserveChange();
+                    int priorOpens=opens;
+                    var first=Send("get");
+                    Check(Ok(first)&&first.GetProperty("currentLimit").GetInt32()==ports.Value,first.ToString());
+                    bool probe=identity!=baseline;
+                    Check(first.GetProperty("verification").GetString()==(probe?"probe-readback":"readback"));
+                    Check(opens-priorOpens==(probe?2:1)&&ports.Writes==0);
+                    if(probe)
+                        Check(!Ok(Send("set",Fence(first),80))&&ports.Writes==0,"unverified boot request applied");
+                    rawPower=0xff17;
+                    Check(!Ok(Send("set",Fence(first),80,true))&&ports.Writes==0,"absent battery admitted");
+                    rawPower=0x4b1f;
+                    if(adjacent){ports.Value=90;ObserveChange();}
+                    var fresh=Send("get");
+                    var applied=Send("set",Fence(fresh),80,true);
+                    Check(Ok(applied)&&applied.GetProperty("verification").GetString()=="readback"&&
+                        applied.GetProperty("currentLimit").GetInt32()==80&&ports.Writes==1,applied.ToString());
+                    int after=opens;
+                    clock.Advance(120000);Check(opens==after,"unexpected idle EC access");
+                    rawPower=0xff17;
+                    Check(!Ok(Send("restore"))&&opens==after&&ports.Writes==1);
+                    rawPower=0x4b1f;ports.Value=100;
+                    Check(Ok(Send("restore"))&&ports.Writes==2&&ports.Value==80,"verified threshold not restored");
+                    Console.WriteLine($"X2 {identity.Bios} / {identity.EcMajor}.{identity.EcMinor} absent, present, manual, restore passed");
+                }
+                finally{runtime.Shutdown();GC.KeepAlive(reader);}
+            }
+        });
         Test("user get/set, exact 60s boundary, inactive ticks, release/refresh/restore and roots",()=>
         {
             using var h=new Harness();h.Battery.Percent=90;

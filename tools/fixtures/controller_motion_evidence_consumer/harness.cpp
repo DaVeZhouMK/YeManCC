@@ -76,7 +76,17 @@ namespace ymcc::neptune_source {
         uint64_t revision;
         struct {bool observed;unsigned sequence;std::vector<double> gyro,accel;} motion;
     };
-    static DeckSnapshot read(uint64_t,uint64_t,uint64_t,uint64_t) {
+    struct MotionEvidence {
+        uint64_t nonzero{},zero{},zeroRun{},lastNonzeroTick{},lastNonzeroRevision{};
+        struct {uint64_t batches{},earlierValid{},earlierInvalid{},earlierMotion{},motionBeforeZeroTail{};} batch{};
+    };
+    static std::atomic<uint64_t> processedMotion{},emptyMotionResult{};
+    static DeckSnapshot read(uint64_t,uint64_t,uint64_t,uint64_t,MotionEvidence* evidence) {
+        if(evidence && g_machineIdentity.family==YmccFamily::Valve) {
+            evidence->nonzero=1;evidence->zero=1;evidence->zeroRun=1;
+            evidence->lastNonzeroTick=100;evidence->lastNonzeroRevision=5;
+            return {7,{false,0,{},{}}};
+        }
         throw std::logic_error("unexpected Deck read in Legion fixture");
     }
     static bool chassis() {return g_machineIdentity.family==YmccFamily::Valve;}
@@ -236,17 +246,27 @@ void nonConsumingRealLeaseAndSnapshot() {
     g_legionMotion.revoke();verdict(status(),false,false,"no-admitted-sample");EXPECT(!current());
     ++g_legionMotionCaptureEpoch;publish();verdict(status(),true,true,"fresh-current-sample");EXPECT(current().has_value());
 }
+const json testOperation={{"schema",1},{"id","37-300-2"},{"writerPid",37},{"writerProcessCreation100ns","999"},{"startedTickMs","300"},{"ordinal","2"},{"scope","admitted-ordinary-log-export;diagnostic-correlation-only"}};
 void successfulExport() {
     reset();publish();const auto before=current();const auto config=configuration.dump();SetLastError(1234);
-    const auto path=exportControllerMotionEvidence();EXPECT(path==file);EXPECT(GetLastError()==1234);EXPECT(boundary::writeCalls==1);
+    const auto path=exportControllerMotionEvidence(testOperation);EXPECT(path==file);EXPECT(GetLastError()==1234);EXPECT(boundary::writeCalls==1);
     EXPECT(boundary::writes.size()==1&&boundary::writes[0]==file);const auto saved=json::parse(boundary::files.at(file));
     EXPECT(saved.at("nativeEvidenceVersion")==3);
+    EXPECT(saved.at("exportOperation")==testOperation);
     EXPECT(saved.at("activation").at("contextCurrent")==false);
     EXPECT(saved.at("activation").at("firmwareAcceptanceProven")==false);
     EXPECT(saved.at("activation").at("pending")==false);
     EXPECT(saved.at("exportEntry")=="logs.exportAll");EXPECT(saved.at("observedAt")=="2026-10-17T00:00:00Z-controlled");
     verdict(saved,true,true,"fresh-current-sample");EXPECT(same(before,current()));EXPECT(configuration.dump()==config);
-    reset("HandheldCompanion.Devices.ROGAlly");SetLastError(42);EXPECT(!exportControllerMotionEvidence().empty());EXPECT(GetLastError()==42);
+    reset();g_machineIdentity.family=YmccFamily::Valve;
+    EXPECT(exportControllerMotionEvidence(testOperation)==file);
+    const auto deck=json::parse(boundary::files.at(file));
+    EXPECT(deck.at("exportOperation")==testOperation);
+    EXPECT(deck.at("sampleObserved")==true && deck.at("sampleCurrent")==false);
+    EXPECT(deck.at("neptuneDiagnosticsV1").at("rawCurrent")==true);
+    EXPECT(deck.at("captureEpoch")==7 && deck.at("neptuneDiagnosticsV1").at("lastNonzeroRevision")==5);
+    EXPECT(deck.at("neptuneDiagnosticsV1").at("currentZeroRun")==1);
+    reset("HandheldCompanion.Devices.ROGAlly");SetLastError(42);EXPECT(!exportControllerMotionEvidence(testOperation).empty());EXPECT(GetLastError()==42);
     verdict(json::parse(boundary::files.at(file)),nullptr,false,"controller-adapter-not-implemented-for-model");
 }
 void exportFailuresNeverReturnOldPath() {
@@ -254,7 +274,7 @@ void exportFailuresNeverReturnOldPath() {
         boundary::Failure::Timestamp,boundary::Failure::Directory,boundary::Failure::Writer}) {
         reset();publish();boundary::files[file]="previous-export-must-not-be-reused";
         boundary::failure=failure;boundary::writeSucceeds=false;const auto before=current();const auto config=configuration.dump();SetLastError(818);
-        const auto returned=exportControllerMotionEvidence();EXPECT(returned.empty());EXPECT(GetLastError()==818);
+        const auto returned=exportControllerMotionEvidence(testOperation);EXPECT(returned.empty());EXPECT(GetLastError()==818);
         EXPECT(boundary::files.at(file)=="previous-export-must-not-be-reused");EXPECT(same(before,current()));EXPECT(configuration.dump()==config);
         EXPECT(boundary::writeCalls==(failure==boundary::Failure::None||failure==boundary::Failure::Writer?1u:0u));
     }

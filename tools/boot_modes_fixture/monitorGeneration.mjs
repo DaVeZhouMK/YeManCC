@@ -26,6 +26,7 @@ for(const file of [receipt,moduleDirectory,...selected.map(scenarioDir)].filter(
 fs.mkdirSync(root,{recursive:true});
 if(moduleDirectory)fs.mkdirSync(moduleDirectory);
 const instances=new WeakSet();
+const pending=[];
 let runtime=null,completed=0,complete=false;
 const filePair=file=>({main:digest(file),backup:fs.existsSync(file+'.bak')?digest(file+'.bak'):null});
 async function verifyWriteRace(s,disk,actualTarget){
@@ -152,11 +153,55 @@ try{
  assert.equal(completed,selected.length);
  assert.deepEqual(rows.map(row=>row.key),selected.map(s=>s.key));
  if(lockRaces)assert(rows.every(row=>row.pass));
+ if(!args.includes('--keep-copies')){
+  // Do not retire any case until the entire matrix and every archive pass.
+  const {createDiskEvidence,readDiskEvidence}=await import('./diskSettings.mjs');
+
+  for(const row of rows){
+   const dir=scenarioDir(row),store=path.join(dir,'PowerControl'),copies=path.join(dir,'persisted');
+   const names=fs.readdirSync(store).sort();
+   assert.deepEqual(names,fs.readdirSync(copies).sort());
+   assert(names.includes('yeman-settings.json')&&names.every(n=>/^yeman-settings\.json(?:\.bak)?$/.test(n)));
+   const evidence=createDiskEvidence(dir,true);
+   const trace=bootFixtureOutputFile(dir,'file-trace.json');
+   evidence.save('file-trace.json',fs.readFileSync(trace));
+   for(const name of names){
+    const bytes=fs.readFileSync(bootFixtureOutputFile(store,name));
+    assert(bytes.equals(fs.readFileSync(bootFixtureOutputFile(copies,name))));
+    evidence.save('persisted/'+name,bytes);
+   }
+   row.fileEvidence=evidence.receipt();
+   const verify=()=>{
+    const records=readDiskEvidence(dir,row.fileEvidence);
+    const files=[bootFixtureOutputFile(dir,'file-trace.json')];
+    assert(fs.readFileSync(files[0]).equals(records.get('file-trace.json')));
+    for(const folder of [store,copies]){
+     assert.deepEqual(fs.readdirSync(folder).sort(),names);
+     for(const name of names){
+      const file=bootFixtureOutputFile(folder,name);
+      assert(fs.readFileSync(file).equals(records.get('persisted/'+name)));
+      files.push(file);
+     }
+    }
+    return files;
+   };
+   verify();
+   pending.push({verify,store,copies});
+  }
+
+ }
  complete=true;
 }finally{
- fs.writeFileSync(receipt,JSON.stringify({rows,actualRows:rows.length,selectedNames:selected.map(v=>v.key),complete,
+ const {publishFreshFixtureReport}=await import('../fixtures/single_fixture_file.mjs');
+ publishFreshFixtureReport(root,path.basename(receipt),JSON.stringify({rows,actualRows:rows.length,selectedNames:selected.map(v=>v.key),complete,
   sharedRuntime:runtime,source:source??path.join(M,'src/bridge/bootModes.ts'),sourceSha256:digest(source??path.join(M,'src/bridge/bootModes.ts')),
-  scope:lockRaces?'Real repository and production native transaction with private files; deterministic interleaving before native submit, monitor event and cross-process mutex isolated':'Original repository/native transaction and actual files; monitor event is an isolated original port'},null,2),{flag:'wx'});
+  scope:lockRaces?'Real repository and production native transaction with private files; deterministic interleaving before native submit, monitor event and cross-process mutex isolated':'Original repository/native transaction and actual files; monitor event is an isolated original port'},null,2));
 }
+ // Only a complete, independently readable report permits retiring raw pairs.
+ for(const {verify} of pending)verify();
+  for(const {verify,store,copies} of pending){
+   for(const file of verify())fs.unlinkSync(file);
+   fs.rmdirSync(store);fs.rmdirSync(copies);
+  }
 
 }

@@ -6,11 +6,11 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
-import {calibrationToolchainPreamble,calibrationFixtureChildEnvironment,makeFreshCalibrationFixtureOutput}
+import {calibrationToolchainPreamble,calibrationFixtureChildEnvironment,withMotionOutput}
   from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-assert(process.argv.length===4 && process.argv[2]==='--out','Usage: node tools/neptune_source_runtime_selftest.mjs --out FRESH_DIRECTORY');
-const out=makeFreshCalibrationFixtureOutput(path.resolve(repo,'../../..'),process.argv[3]);
+assert(process.argv.length===2 || (process.argv.length===4 && process.argv[2]==='--out'),'Usage: node tools/neptune_source_runtime_selftest.mjs [--out FRESH_DIRECTORY]');
+await withMotionOutput(path.resolve(repo,'../../..'),process.argv[3],async out=>{
 const sources={};
 const sha=b=>createHash('sha256').update(b).digest('hex');
 function load(file){
@@ -35,7 +35,8 @@ const spans={
   STOP:fragment('    if(target.deckMotor){','    if(target.msi) {'),
   MOTOR:fragment('    const bool deckManual=!game','else if(source){\n        const auto& record=*source;')
 };
-for(const file of ['native/neptune_source_runtime.h','native/neptune_shortcut_source.h','native/neptune_gamepad.h','native/neptune_input_protocol.h',
+for(const file of ['native/sleep_power_state.h','native/sleep_power_observation.h','native/legion_motion_message_clock.h',
+  'native/neptune_source_runtime.h','native/neptune_shortcut_source.h','native/neptune_gamepad.h','native/neptune_input_protocol.h',
   'native/touch_haptic_dispatch.h','native/virtual_output_status.h','capabilities/SteamDeckCapability.h',
   'capabilities/HcControllerFeedbackCapabilityCatalog.h','capabilities/HcControllerFeedbackCapabilityCatalog.generated.h']){
   fs.writeFileSync(path.join(out,path.basename(file)),load(file));
@@ -63,3 +64,4 @@ assert(result.checks>0&&result.passed);
 for(const [file,digest] of Object.entries(sources))assert.equal(sha(fs.readFileSync(path.join(repo,file))),digest,file+' changed during run');
 fs.writeFileSync(path.join(out,'result.json'),JSON.stringify({...result,sources,spans:Object.fromEntries(Object.entries(spans).map(([k,v])=>[k,sha(v)])),hardwareIo:false,scope:'production fragments and headers, synthetic raw HID input, simulated device APIs, no full process'},null,2));
 console.log(JSON.stringify(result));
+});

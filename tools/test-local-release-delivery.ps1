@@ -24,6 +24,12 @@ try {
         @{name=$item.Name;state='uploaded';id=(++$sequence);size=$item.Length;digest=('sha256:'+(Get-FileHash -LiteralPath $item.FullName).Hash)}
     }
     $localView = @{tag_name="v$Version";id=15;draft=$false;prerelease=$false;published_at='offline';assets=$publicFiles}
+    $zipResult = & node (Join-Path $source 'tools/test-release-zip-download.mjs') $Version $localAssets (Join-Path $stage 'zip-acceleration')
+    if ($LASTEXITCODE -ne 0) { throw 'ZIP acceleration check failed.' }
+    $receipt.zipAcceleration = $zipResult | ConvertFrom-Json
+    if ($receipt.zipAcceleration.status -cne 'ZIP_ACCELERATION_VERIFIED' -or $receipt.zipAcceleration.network -ne $false) {
+        throw 'Missing offline ZIP acceleration evidence.'
+    }
     $fetchCopy = {
         param($assetName,$folder)
         [IO.File]::Copy((Join-Path $localAssets $assetName),(Join-Path $folder $assetName))

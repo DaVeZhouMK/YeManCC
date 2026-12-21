@@ -94,13 +94,18 @@ inline void compactIdleWindowCounterMetadata(nlohmann::json& row) noexcept {
     } catch (...) {} // Optional encoding must not suppress the observation.
 }
 
-inline nlohmann::json toJson(const Observation& row, bool includeScope = true) {
+// Append CPU and available memory counters to a fresh row. Decky has its own process identity
+// fields and does not collect memory counters.
+inline void writeProcessCounters(nlohmann::json& result, const Observation& row) {
     const auto& c = row.current;
-    nlohmann::json result = {{"schemaVersion",1},{"pid",c.processId},{"sampleTick",c.tick},
-        {"cpuCounterSource",CounterSource},{"cpuCounterUnit",CounterUnit},
-        {"cpuCounterAvailable",c.cpuKnown},{"cpuRateAvailable",row.rateKnown},{"cpuStatus",row.status},
-        {"memorySource",MemorySource},{"memoryAvailable",c.memoryKnown}};
-    if (includeScope) result["scope"] = ProcessScope;
+    result["schemaVersion"] = 1;
+    result["pid"] = c.processId;
+    result["sampleTick"] = c.tick;
+    result["cpuCounterSource"] = CounterSource;
+    result["cpuCounterUnit"] = CounterUnit;
+    result["cpuCounterAvailable"] = c.cpuKnown;
+    result["cpuRateAvailable"] = row.rateKnown;
+    result["cpuStatus"] = row.status;
     if (c.cpuKnown) {
         result["processCreation100ns"] = c.creation100ns;
         result["kernelTotal100ns"] = c.kernel100ns;
@@ -121,7 +126,16 @@ inline nlohmann::json toJson(const Observation& row, bool includeScope = true) {
     if (c.memoryKnown) {
         result["workingSetBytes"] = c.workingSetBytes;
         result["privateCommitBytes"] = c.privateCommitBytes;
-    } else result["memoryError"] = c.memoryError;
+    }
+}
+inline nlohmann::json toJson(const Observation& row, bool includeScope = true) {
+    const auto& c = row.current;
+    auto result = nlohmann::json::object();
+    writeProcessCounters(result, row);
+    result["memorySource"] = MemorySource;
+    result["memoryAvailable"] = c.memoryKnown;
+    if (includeScope) result["scope"] = ProcessScope;
+    if (!c.memoryKnown) result["memoryError"] = c.memoryError;
     return result;
 }
 } // namespace ymcc::nativeCost

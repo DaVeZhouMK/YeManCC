@@ -549,6 +549,22 @@ try{using ymcc::monitorrecovery::RetryBudget;using ymcc::monitorrecovery::Stalle
   clock.sample(0,true,tick/1000,3000);
   check("a genuine current publication clears the future-clock outage",
         clock.g_monitorLastFreshMs==tick/1000*1000&&!clock.hwProducerStall.tracking&&jobs.empty());
+  // SD 2026-12-17. Retry logged 125 ms after timeout, first healthy row at +1168 ms.
+  Collector recovered;
+  recovered.sample(0,true,tick/1000,3000);
+  recovered.hwRecoveryBudget.started();
+  g_nativeHWiNFORecoveryArmed=false;
+  publish(7,powerGeneration,g_monitorHWiNFODemandGeneration.load());
+  recovered.sample(0,false,0,3000);
+  const auto dueAt=tick+30000;
+  check("SD timeout schedules a single delayed retry",recovered.hwRecoveryBudget.waiting&&
+        recovered.hwRecoveryBudget.retryAt==dueAt&&jobs.empty());
+  recovered.sample(1043,true,(tick+1043)/1000,3000);
+  check("SD readable producer retires the scheduled retry",!recovered.hwRecoveryBudget.waiting&&
+        recovered.hwRecoveryBudget.retryAt==0&&recovered.hwRecoveryBudget.attempts==0&&jobs.empty());
+  recovered.sample(dueAt-tick,true,dueAt/1000,3000);
+  check("SD original deadline does not restart the recovered producer",
+        !recovered.hwRecoveryBudget.waiting&&jobs.empty()&&!g_monitorHWiNFOManagementPending);
  }
  for(unsigned period:{500u,1000u,3000u}){
   Collector ordered;

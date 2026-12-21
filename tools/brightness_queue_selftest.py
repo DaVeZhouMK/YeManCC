@@ -53,20 +53,38 @@ bool g_hwnd=true,g_fpsShortcut=true;
 bool nativeShortcutLegacyDefaultAllowed(const char*,bool b){return b;}
 bool hardwareWriteAllowed(){return true;}
 struct HardwareWriteLease{explicit HardwareWriteLease(const char*){}};
-namespace ymcc::powerSource {bool read(SYSTEM_POWER_STATUS& s){s.ACLineStatus=1;return true;}}
+BYTE supply=1;
+bool activePlan=true;
+int activations=0,levelReads=0,cues=0;
+std::string fault;
+namespace ymcc::powerSource {bool read(SYSTEM_POWER_STATUS& s){s.ACLineStatus=supply;return true;}}
 ULONG level=10;
 int writes=0,preferences=0,visible=0;
 DWORD PowerGetActiveScheme(void*,GUID** a){
- *a=(GUID*)LocalAlloc(LPTR,sizeof(GUID));**a=YM_GUID_YEMAN_SCHEME;return 0;
+ *a=(GUID*)LocalAlloc(LPTR,sizeof(GUID));**a=activePlan?YM_GUID_YEMAN_SCHEME:GUID{};return 0;
 }
-DWORD readLevel(void*,const GUID*,const GUID*,const GUID*,ULONG* v){*v=level;return 0;}
+DWORD readLevel(void*,const GUID*,const GUID*,const GUID*,ULONG* v){
+ *v=level;
+ ++levelReads;
+ if(levelReads==1 && fault=="initial-source")supply^=1;
+ if(levelReads==1 && fault=="initial-plan")activePlan=false;
+ if(levelReads==2 && fault=="written-source")supply^=1;
+ if(levelReads==2 && fault=="written-plan")activePlan=false;
+ if(levelReads==3 && fault=="final-source")supply^=1;
+ if(levelReads==3 && fault=="final-plan")activePlan=false;
+ return levelReads==3 && fault=="final-read"?ERROR_READ_FAULT:0;
+}
 DWORD writeLevel(void*,const GUID*,const GUID*,const GUID*,ULONG v){level=v;++writes;return 0;}
 #define PowerReadACValueIndex readLevel
 #define PowerReadDCValueIndex readLevel
 #define PowerWriteACValueIndex writeLevel
 #define PowerWriteDCValueIndex writeLevel
-DWORD PowerSetActiveScheme(void*,const GUID*){return 0;}
-void keyFeedbackRequest(std::wstring_view,const Power&){}
+DWORD PowerSetActiveScheme(void*,const GUID*){
+ ++activations;
+ if(fault=="replaced")level=73;
+ return fault=="activation"?ERROR_ACCESS_DENIED:0;
+}
+void keyFeedbackRequest(std::wstring_view,const Power&){++cues;}
 bool nativeRememberDisplayPreference(const json&,const std::function<bool()>&){++preferences;return true;}
 std::vector<GamepadSerialEvent> receipts;
 void gamepadSerialPostEvent(const std::string& name,const json& data){
@@ -112,6 +130,25 @@ int main(){
  assert(level==95 && receipts.back().currentBrightness());
  assert(!GamepadSerialEvent::BoundBrightness && !GamepadSerialEvent::BoundRevision);
  std::cout<<"PASS saturation, reverse, queue barrier, power and revision retirement"<<std::endl;
+ int failures=0,cases=0;
+ for(int side:{0,1})for(const std::string name:{"valid","invalid","initial-source","initial-plan","written-source",
+      "written-plan","final-source","final-plan","final-read","replaced","activation"}){
+  ++cases;
+  fault=name;supply=static_cast<BYTE>(side);activePlan=true;level=name=="invalid"?101:40;
+  writes=preferences=cues=activations=levelReads=0;receipts.clear();
+  nativeAdjustBrightness(1);drain();
+  const bool write=name!="invalid" && !name.starts_with("initial");
+  const bool activate=write && !name.starts_with("written");
+  const bool confirmed=name=="valid";
+  if(writes!=int(write)||activations!=int(activate)||preferences!=int(confirmed||name=="activation")||
+     cues!=int(confirmed)||receipts.size()!=1||receipts.front().data.at("ok")!=confirmed){
+   ++failures;
+   std::cout<<side<<" "<<name<<" writes="<<writes<<" activations="<<activations<<" prefs="<<preferences
+            <<" cues="<<cues<<" receipts="<<receipts.size()<<std::endl;
+  }
+ }
+ std::cout<<"cases="<<cases<<" failures="<<failures<<std::endl;
+ return failures?1:0;
 }
 '''
 (Path(sys.argv[1])/'brightness.cpp').write_text(code,encoding='utf-8')

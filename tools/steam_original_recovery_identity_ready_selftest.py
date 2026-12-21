@@ -5,6 +5,7 @@ from pathlib import Path
 import argparse,hashlib,importlib.util,json,os,subprocess
 CPP=r'''
 #include <algorithm>
+#include <optional>
 #include <atomic>
 #include <climits>
 #include <condition_variable>
@@ -26,6 +27,7 @@ using json=nlohmann::json;using DWORD=std::uint32_t;using ULONGLONG=unsigned lon
 // Ready-only dependency port: no issuer, friend, factory or constructible proof.
 // The public proof stays owned by its real issuer; old cases use a local null.
 namespace ymcc::steamgamefacts {
+using StartupRemovalWatch=std::shared_ptr<void>; // No log-removal producer in the ready fixture.
 class RunningLinkNativeRoleObservation final {
  RunningLinkNativeRoleObservation()=delete;
 public:
@@ -42,6 +44,10 @@ enum class PowerLifecycle{Ready,Resuming,Suspending,Suspended};
 std::atomic<bool> g_exitRequested{false},g_sleepRecoveryAutoEnabled{true};
 std::atomic<ULONGLONG> g_sleepRecoveryAutoConfigEpoch{5},g_gameRulesEpoch{9};
 std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+ULONGLONG power=7;
+bool classified=true;
+ULONGLONG currentPowerGeneration(){return power;}
+bool sharedSleepWakeClassified(ULONGLONG g){return g==power&&classified&&g!=0;}
 unsigned eventSignals=0;bool SetEvent(void*){++eventSignals;return true;}
 ULONGLONG GetTickCount64(){return 1;} // Deterministic fixture clock; no Windows API.
 namespace SteamOriginalRecovery{
@@ -52,17 +58,20 @@ using Trigger=ymcc::steamOriginal::Trigger;using Identity=ymcc::steamOriginal::I
 struct StartupFreshWait;
 struct StartupCommandWait;
 @@PENDING@@
+@@FIRST_BINDING@@
 struct Control {
  std::mutex mx;std::condition_variable cv;
  bool stop=false;std::atomic<bool> startupPending{true};std::deque<Pending> pending;
  std::shared_ptr<void> observationEvent;
- unsigned long long sequence=0,observationSequence=0;std::uint64_t latestPower=0;
+ unsigned long long sequence=0,observationSequence=0;std::uint64_t latestPower=0,deferredWake=0,capacityDeferredWake=0,lastQamWakeEdge=0,runningLossWakeRelay=0;
+ FirstBindingHint firstBindingHint{};
+ std::shared_ptr<void> boundSleepRequest;
  Identity observedTarget{},observedSteam{};unsigned long long observedRules=0;
  bool targetObserved=false,steamObserved=false,bindingQualified=false;
  unsigned long long bindingSerial=0;Identity boundGame{},boundSteam{};
  std::string boundGameId;std::uint32_t boundAppId=0;
  std::atomic<bool> active{false},ownsRunning{false},enabled{false};
- ymcc::steamOriginal::Admission admission;
+ ymcc::steamOriginal::Admission admission,legacyAdmission;
  bool fixtureStartupContinuation=false; // External lifecycle port, absent in old cases.
 };
 struct CommandRetirement {};
@@ -76,6 +85,7 @@ std::mutex lifecycleMx;std::shared_ptr<Control> control;
 @@CURRENT@@
 @@ENQUEUE@@
 }
+@@POWER_READY@@
 @@OWNER_READY@@
 namespace SteamGameLink{using namespace ymcc::steamlink;
 @@GROUP_ROLE_READY@@
@@ -88,6 +98,7 @@ struct Round{
  struct Client{DWORD pid=200,account=17;ULONGLONG created=2234;}client;
  struct Game{DWORD pid=100;ULONGLONG created=1234;}game;
  State state;std::uint32_t appid=originalApp;std::string gameId=originalId;std::uint64_t currentRecordRulesEpoch=9;
+ ULONGLONG nativeRecordReadGeneration=7,capturePower=7;
  json detail=json::object();
  Round(){state.begin(1,5,1);e.enabled=e.transportAvailable=true;e.configEpoch=5;e.game=e.steam=IdentityStatus::Same;e.account=AccountStatus::Same;e.tracker=TrackerStatus::Exact;e.primary=PrimaryStatus::Exact;e.validator=ValidatorStatus::Accepted;e.ui=UiStatus::RunningAndListed;privateRecordIdentity={76561197960265745ULL,10260559608980439040ULL,originalApp,true,"observed"};}
  void forward(){using SteamGameLink::originalRecoveryIdentityReady;
@@ -101,6 +112,76 @@ void reset(){control=std::make_shared<Control>();auto c=control;g_exitRequested=
 void direct(DWORD gamePid=100,ULONGLONG born=1234,DWORD steamPid=200,ULONGLONG steamBorn=2234,const std::string&id=originalId,std::uint32_t appid=originalApp,ULONGLONG epoch=5,ULONGLONG rules=9){steamOriginalRecoveryIdentityReady(gamePid,born,steamPid,steamBorn,id,appid,epoch,rules);}
 int main(){try{
  reset();Round round;round.privateRecordIdentity.available=false;round.forward();check(control->pending.empty(),"early unavailable identity queues nothing");round.privateRecordIdentity.available=true;round.forward();check(control->pending.size()==1,"ready ordinary read queues qualification");check(control->pending.front().kind==Trigger::TargetChanged&&control->pending.front().generation==0,"ready hint is TargetChanged observation only");check(control->bindingSerial==11&&control->boundGame==scope().game&&control->boundSteam==scope().steam,"ready hint does not replace binding");check(control->startupPending,"ready hint never clears startup pending");for(int i=0;i<20;i++)round.forward();check(control->pending.size()==1&&control->sequence==1&&control->observationSequence==1,"existing queue coalesces repeated ready reads");
+ // ROG 195227: the first tracker read lost its owner before binding.
+ auto unbound=[]{
+   reset();power=7;classified=true;
+   auto c=control;c->bindingQualified=false;c->bindingSerial=0;c->boundGame={};c->boundSteam={};
+   c->boundGameId.clear();c->boundAppId=0;c->latestPower=7;
+ };
+ unbound();Round{}.forward();
+ check(control->pending.size()==1,"ROG exact linked read must wake first binding");
+ check(control->pending.front().kind==Trigger::TargetChanged&&!control->pending.front().generation&&
+       !control->bindingQualified&&!control->boundGame.pid&&!control->boundSteam.pid&&control->boundGameId.empty(),
+       "ROG hint has no target election or wake authority");
+ control->pending.clear();
+ for(int i=0;i<100;++i)Round{}.forward();
+ check(control->pending.empty()&&control->sequence==1,"no repeated failed startup work for one pair");
+ unbound();control->startupPending=false;Round{}.forward();check(control->pending.empty(),"spent startup");
+ unbound();++control->observedTarget.birth;Round{}.forward();check(control->pending.empty(),"reused game PID");
+ unbound();++control->observedSteam.birth;Round{}.forward();check(control->pending.empty(),"reused Steam PID");
+ unbound();control->boundSleepRequest=std::make_shared<int>(1);Round{}.forward();check(control->pending.empty(),"sleep target retained");
+ unbound();classified=false;Round{}.forward();check(control->pending.empty(),"classification pending");
+ classified=true;Round{}.forward();check(control->pending.size()==1,"read after classification");
+ // ROG: exact linked at tick 22132500, classification completed at
+ // 22133265. The deferred Wake lacks a capture, and no second UI read
+ // arrives before Steam logs back in. Preserve order and the two budgets.
+ auto early=[&]{unbound();control->deferredWake=7;classified=false;Round{}.forward();};
+ early();steamOriginalRecoveryPowerReady(7);check(control->pending.empty(),"no work before classification");
+ classified=true;steamOriginalRecoveryPowerReady(7);
+ check(control->pending.size()==2&&control->pending[0].kind==Trigger::Wake&&control->pending[0].generation==7&&
+       control->pending[1].kind==Trigger::TargetChanged&&!control->pending[1].generation,
+       "ROG classification must relay the early read behind the deferred wake");
+ control->pending.clear();steamOriginalRecoveryPowerReady(7);Round{}.forward();
+ check(control->pending.size()==1&&control->pending.front().kind==Trigger::Wake,
+       "repeated ready never replays the first binding hint");
+ for(unsigned change=0;change<8;++change){
+   early();
+   switch(change){
+     case 0:++control->observedTarget.birth;break;
+     case 1:++control->observedSteam.birth;break;
+     case 2:++g_gameRulesEpoch;break;
+     case 3:++g_sleepRecoveryAutoConfigEpoch;break;
+     case 4:control->boundSleepRequest=std::make_shared<int>(1);break;
+     case 5:control->startupPending=false;break;
+     case 6:control->bindingQualified=true;break;
+     case 7:control->enabled=false;break;
+   }
+   classified=true;steamOriginalRecoveryPowerReady(7);
+   check(control->pending.size()==1&&control->pending.front().kind==Trigger::Wake,"stale first binding must stay inert");
+ }
+ unbound();power=8;Round{}.forward();check(control->pending.empty(),"stale generation");
+ unbound();Round crossed;crossed.capturePower=6;crossed.forward();check(control->pending.empty(),"crossed read");
+ unbound();control->fixtureStartupContinuation=true;Round{}.forward();check(control->pending.empty(),"do not disturb continuation");
+ unbound();control->fixtureStartupContinuation=false;Round stopped;stopped.e.ui=UiStatus::NotRunning;stopped.forward();
+ check(control->pending.empty(),"stopped overview cannot elect a target");
+ // Win5 201544: after both ordinary routes finish, later healthy
+ // samples must not repeatedly wake the worker just to rediscover that.
+ reset();
+ auto mark=[](auto& ledger,Trigger what){
+   check(ledger.admit(scope(),{what,0,1},true).accepted,"setup available receipt");
+ };
+ mark(control->admission,Trigger::Startup);mark(control->legacyAdmission,Trigger::Startup);
+ mark(control->admission,Trigger::TargetChanged);Round{}.forward();
+ check(control->pending.size()==1,"second route still has a target check");
+ control->pending.clear();mark(control->legacyAdmission,Trigger::TargetChanged);
+ for(int i=0;i<196;++i){Round{}.forward();control->pending.clear();}
+ check(control->sequence==1,"Win5 replayed exhausted ordinary observations");
+ for(const auto* ledger:{&control->admission,&control->legacyAdmission}){
+   check(ledger->preview(scope(),{Trigger::Wake,8,99},true).accepted,"wake still available");
+   check(ledger->preview(scope(),{Trigger::RunningLost,0,99},true).accepted,"loss still available");
+ }
+ reset();mark(control->admission,Trigger::TargetChanged);mark(control->legacyAdmission,Trigger::TargetChanged);
+ Round{}.forward();check(control->pending.size()==1,"startup not consumed");
  reset();control->active=true;Round{}.forward();check(control->pending.size()==1,"ready signal during finishing qualification is queued not lost");
  reset();control->ownsRunning=true;Round{}.forward();check(control->pending.empty(),"healthy owned instance queues nothing");
  using Bad=std::pair<const char*,std::function<void(Round&)>>;const std::vector<Bad> bad={
@@ -122,7 +203,7 @@ def run(output):
  spec=importlib.util.spec_from_file_location('ready_source_extractor',repo/'tools/steam_original_recovery_authority_selftest.py');ex=importlib.util.module_from_spec(spec);spec.loader.exec_module(ex)
  paths=['native/steam_original_recovery_runtime.h','native/steam_game_link_runtime.h','native/steam_original_recovery_policy.h','native/steam_game_link_state.h','native/steam_native_record_identity.h','deps/json/json.hpp']
  sources={n:(repo/n).read_bytes() for n in paths};runtime=sources[paths[0]].decode('utf-8-sig');link=sources[paths[1]].decode('utf-8-sig')
- extracted={'PENDING':ex.extract(runtime,r'\bstruct\s+Pending\s*\{',True),'CURRENT':ex.function(runtime,'current'),'ENQUEUE':ex.function(runtime,'enqueue'),'OWNER_READY':ex.function(runtime,'steamOriginalRecoveryIdentityReady'),'GROUP_ROLE_READY':ex.function(link,'originalGroupRoleReady'),'READY_PREDICATE':ex.function(link,'originalRecoveryIdentityReady')}
+ extracted={'FIRST_BINDING':ex.extract(runtime,r'\bstruct\s+FirstBindingHint\s*\{',True),'PENDING':ex.extract(runtime,r'\bstruct\s+Pending\s*\{',True),'CURRENT':ex.function(runtime,'current'),'ENQUEUE':ex.function(runtime,'enqueue'),'POWER_READY':ex.function(runtime,'steamOriginalRecoveryPowerReady'),'OWNER_READY':ex.function(runtime,'steamOriginalRecoveryIdentityReady'),'GROUP_ROLE_READY':ex.function(link,'originalGroupRoleReady'),'READY_PREDICATE':ex.function(link,'originalRecoveryIdentityReady')}
  body=ex.function(link,'run');extracted['READY_FORWARD']=ex.extract(body,r'\bif\s*\(originalRecoveryIdentityReady\s*\([^;{}]*\)\)\s*\{\s*steamOriginalRecoveryIdentityReady\s*\(')
  location=body.index(extracted['READY_FORWARD']);bracket=body.index('const bool originalIdentityBracketMatched=')
  wiring={'afterFinalIdentityBracket':location>bracket,'afterExistingReadIdentityChecks':body.rfind('finishReadIdentity();',0,location)>0,'beforePublishingEvidence':body.index('publish(c,std::move(detail)')>location}
@@ -146,7 +227,7 @@ set "PATH=%SystemRoot%\System32;%VCTOOLS%\bin\Hostx64\x64;%PATH%"
  # Use the exact extracted callback statement, including its original EOL bytes.
  ready_forward=extracted['READY_FORWARD'];ready_call_start=ready_forward.index('steamOriginalRecoveryIdentityReady(')
  ready_call=ready_forward[ready_call_start:ready_forward.index(';',ready_call_start)+1]
- variants=[('positive',None),('old-missing-forward',(ready_call,'(void)game;')),('ignore-account',('&&std::uint32_t(privateIdentity.account64)==account','')),('ignore-full-id',('&&gameId==std::to_string(fullId)','')),('owner-ignore-epoch',('g_sleepRecoveryAutoConfigEpoch.load()!=configEpoch','false')),('owner-ignore-owned',('||c->ownsRunning.load()','')),('refund-consumed',('SteamOriginalRecovery::enqueue(c,ymcc::steamOriginal::Trigger::TargetChanged);','c->admission=ymcc::steamOriginal::Admission{};SteamOriginalRecovery::enqueue(c,ymcc::steamOriginal::Trigger::TargetChanged);'))]
+ variants=[('positive',None),('old-missing-forward',(ready_call,'(void)game;')),('ignore-account',('&&std::uint32_t(privateIdentity.account64)==account','')),('ignore-full-id',('&&gameId==std::to_string(fullId)','')),('owner-ignore-epoch',('g_sleepRecoveryAutoConfigEpoch.load()!=configEpoch','false')),('owner-ignore-owned',('||c->ownsRunning.load()','')),('refund-consumed',('    // consumer re-reads the unique valve, Steam session and private identity.','    c->admission=ymcc::steamOriginal::Admission{};'))]
  results=[]
  for name,mutation in variants:
   code=cpp

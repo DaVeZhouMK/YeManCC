@@ -18,13 +18,26 @@ static void shortcutFrontendRecordedKey(const json& keyboard) {
 
 // Original frontend consumer, extended for the common touch/shortcut transport.
 static void shortcutSteamMenuCases() {
+    // The serial worker can retire the whole job before the Steam sender runs.
+    {
+        resetRoute(json::array());
+        const auto sequence=fixtureNotificationSequence;
+        const auto scope=json::array({fixturePowerGeneration,fixtureSuspendSerial,sequence});
+        check(nativeYmccShortcutEmit("input.frontendButton",5),"QAM queued before power change");
+        ++fixtureNotificationSequence;flushJobs();
+        check(!fixtureSteamAttempts&&fixtureSteamRequests.empty()&&std::any_of(fixtureLogs.begin(),fixtureLogs.end(),[&](const json& row){
+            return row.value("event","")=="oem-shortcut-edge-delivery" && row.value("reason","")=="queued-power-scope-retired" &&
+                row.value("actionPowerScope",json())==scope;
+        }),"serial retirement retains original QAM scope without entering Steam");
+        fixtureNotificationSequence=sequence;
+    }
     for(bool afterSend:{false,true}) {
         resetRoute(json::array());
         const auto sequence=fixtureNotificationSequence;
         const auto scope=json::array({fixturePowerGeneration,fixtureSuspendSerial,sequence});
         check(nativeYmccShortcutEmit("input.frontendButton",5),"QAM captures the original shared scope before queueing");
         if(afterSend) fixtureSteamAfterSend=[] {++fixtureNotificationSequence;};
-        else ++fixtureNotificationSequence;
+        else fixtureSteamBeforeSend=[] {++fixtureNotificationSequence;};
         flushJobs();
         check(fixtureSteamRequests.size()==(afterSend?1u:0u),"same-generation notification advance blocks only undispatched QAM");
         check(std::any_of(fixtureLogs.begin(),fixtureLogs.end(),[&](const json& row){
@@ -111,7 +124,39 @@ static void shortcutSteamMenuCases() {
         fixtureSteamRequests.clear();nativeSteamMenuButton(quick,[]{return false;},ticket);
         check(fixtureSteamRequests.empty(),"shared sender rejects invalid touch lifecycle before entering transport");
     }
-    for(int boundary=0;boundary<6;++boundary) {
+    for(bool quick:{false,true})for(int scenario=0;scenario<8;++scenario){
+        resetRoute(json::array());
+        fixtureTick=10100;fixtureMenuRetryAt=0;
+        const int target=quick?2:1;
+        fixtureSteamResult["before"]=scenario==2||scenario==3?target:0;
+        fixtureSteamResult["menu"]=scenario==0||scenario==3?target:0;
+        fixtureSteamResult["runtimeAccepted"]=scenario==0||scenario==2;
+        if(scenario==4)fixtureSteamResult["keyDelivered"]=false;
+        if(scenario==5)fixtureSteamResult["ok"]=false;
+        if(scenario==6)fixtureSteamResult["before"]=nullptr;
+        if(scenario==7)fixtureSteamResult["before"]=quick?1:2;
+        const auto reply=nativeSteamMenuButton(quick,[]{return true;});
+#if defined(YMCC_SCREEN_MENU_RECEIPT_SOURCE)
+        enum class StandaloneStatus { Accepted, SteamUncertain, SteamUnavailable };
+        json signal=json::object();
+        unsigned finishes=0;
+        StandaloneStatus outcome{};
+        const auto finish=[&](StandaloneStatus status){++finishes;outcome=status;};
+        const auto& result=reply;
+        [&]{
+            /* production screen receipt */
+        }();
+        check(finishes==1&&outcome==((scenario==0||scenario==2)?StandaloneStatus::Accepted:StandaloneStatus::SteamUncertain)&&
+            signal.at("keyDelivered")==result.at("keyDelivered")&&signal.at("menuStateVerified")==result.at("runtimeAccepted")&&
+            signal.at("menuBefore")==result.at("before")&&signal.at("menuAfter")==result.at("menu"),
+            "touch status consumes delivery and confirmation from the same single button receipt");
+#endif
+        const bool read=scenario<4||scenario>=6;
+        check(reply==fixtureSteamResult&&fixtureSteamRequests.size()==1&&
+            fixtureDeckyRefreshes==unsigned(read)&&fixtureDeckyChecks==unsigned(read&&!(quick&&scenario==2))&&
+            (fixtureMenuRetryAt!=0)==(scenario<2||scenario==7),"only a delivered opening gesture may nudge exhausted recovery once");
+    }
+    for(bool quick:{false,true})for(int boundary=0;boundary<6;++boundary) {
         resetRoute(json::array());
         fixtureSteamAfterSend=[boundary]{
             if(boundary==0)++fixtureSteamSession.created; // PID reuse after dispatch.
@@ -121,7 +166,7 @@ static void shortcutSteamMenuCases() {
             if(boundary==4)fixtureDeckyModeDemand=false;
             if(boundary==5)g_aiFanMockSession.isolated=true;
         };
-        const auto result=nativeSteamMenuButton(true,[]{return true;});
+        const auto result=nativeSteamMenuButton(quick,[]{return true;});
         check(result==fixtureSteamResult&&fixtureSteamRequests.size()==1&&!fixtureDeckyRefreshes&&!fixtureDeckyChecks,
             "stale or disabled health demand cannot change a delivered QAM receipt or repeat the key");
     }
@@ -221,6 +266,73 @@ static void shortcutSummonFrontendCases() {
     fixtureTick+=20;rogOemKeyParse(lib,2,oemGeneration);nativeOemProducerDrain();flushJobs();
     check(fixtureOwnActions==std::vector<std::string>{"window.hideToTray"},"dedicated OEM LIB summon uses actual unified hide branch");
 #endif
+    {
+        const auto gamepad = rule("window.summon","","press","oem","gamepad");
+        const auto f13 = rule("window.summon","","press","keyboard","F13");
+        const auto setup = [&](const json& rules, const char* model="HandheldCompanion.Devices.GPDWin5"){
+            resetRoute(rules);
+            g_machineIdentity.family=YmccFamily::Gpd;
+            g_machineIdentity.deviceClass=model;
+            g_machineIdentity.resolved=true;
+            tick(0,10000);
+        };
+        const auto sendF13=[](bool up,ULONGLONG time){
+            fixtureTick=time;
+            KBDLLHOOKSTRUCT key{};key.vkCode=VK_F13;key.scanCode=0x64;key.flags=up?LLKHF_UP:0;
+            oemBackHookProc(HC_ACTION,up?WM_KEYUP:WM_KEYDOWN,reinterpret_cast<LPARAM>(&key));
+            nativeDesktopFunctionDrain();
+        };
+        for(bool keyboardFirst:{false,true}){
+            setup(json::array({keyboardFirst?f13:gamepad}));
+            check(g_nativeKeyboardShortcuts.size()==2 && g_nativeShortcutNeedsLiveOem,"GPD registers both summon sources");
+            if(keyboardFirst)sendF13(false,10100);else fixtureOemMask=kOemBitGamepad;
+            tick(0,10100);flushJobs();
+            check(fixtureOwnActions.size()==1,"GPD original press summons");
+            if(!keyboardFirst)sendF13(false,10130);
+            fixtureOemMask=kOemBitGamepad;
+            tick(0,10130);flushJobs();
+            check(fixtureOwnActions.size()==1,"GPD mirrored press cannot toggle twice");
+            sendF13(true,10200);fixtureOemMask=0;tick(0,10200);
+            if(!keyboardFirst)sendF13(false,11000);else fixtureOemMask=kOemBitGamepad;
+            fixtureTick=11000;tick(0,11000);flushJobs();
+            check(fixtureOwnActions.size()==2,"GPD alternate route summons after release");
+        }
+        setup(json::array({f13}));
+        const auto hidGen=activateProducer(OemProducerId::Gpd);
+        const auto hid=[&](bool pressed, uint64_t generation){
+            ymcc::sleeppower::SharedPowerV1 power{};
+            captureSharedPowerLifecycle(power);
+            BYTE report[64]{};report[8]=pressed?kGpdBackMask:0;
+            gpdBackParse(report,sizeof(report),generation,&power);
+            nativeOemProducerDrain();flushJobs();
+        };
+        hid(false,hidGen);tick(0,10020);fixtureTick=10200;hid(true,hidGen);
+        check(fixtureOwnActions.size()==1,"GPD F13 binding accepts actual parsed HID Gamepad byte");
+        sendF13(false,10210);sendF13(true,10230);flushJobs();
+        check(fixtureOwnActions.size()==1,"GPD HID plus F13 hook mirror emits once");
+        hid(false,hidGen);
+        oemProducerCancel(OemProducerId::Gpd,hidGen);
+        ++fixturePowerGeneration;
+        ++g_oemShortcutEdgeEpoch;
+        const auto resumed=activateProducer(OemProducerId::Gpd);
+        hid(false,resumed);tick(0,10250);hid(true,hidGen);
+        check(fixtureOwnActions.size()==1,"GPD old HID report rejected after resume");
+        sendF13(false,10280);sendF13(true,10300);flushJobs();
+        check(fixtureOwnActions.size()==2,"GPD new epoch F13 recovers without stale debounce");
+        setup(json::array({gamepad,f13}));
+        sendF13(false,10100);fixtureOemMask=kOemBitGamepad;tick(0,10100);flushJobs();
+        check(fixtureOwnActions.size()==1,"GPD explicit aliases collapse simultaneous press");
+        setup(json::array({f13}),"YeManCC.SourceDevices.GPDWinMax3");
+        check(g_nativeKeyboardShortcuts.size()==2,"Max3 shares Win5 F13 profile");
+        setup(json::array({f13}),"HandheldCompanion.Devices.GPDWin4");
+        check(g_nativeKeyboardShortcuts.size()==1,"legacy GPD does not inherit Win5 alias");
+        setup(json::array({gamepad,rule("window.hideToTray","","press","keyboard","F13")}));
+        check(g_nativeKeyboardShortcuts.size()==2 && g_nativeKeyboardShortcuts.front().gpdSummonPeer==SIZE_MAX,"GPD preserves explicit different action");
+        setup(json::array({rule("window.summon","","hold","keyboard","F13")}));
+        check(g_nativeKeyboardShortcuts.size()==1,"GPD does not expand hold bindings");
+        g_machineIdentity.resolved=false;
+        resetRoute(json::array());
+    }
     int delta=0;
     for (const auto& name : {"steam","steamQuickAccess","ps","xbox","gamebar"}) {
         check(nativeYmccShortcutAction("input.frontendButton") && nativeYmccShortcutDelta("input.frontendButton",{{"button",name}},delta),"frontend action parses all five buttons");
@@ -264,6 +376,18 @@ static void shortcutSummonFrontendCases() {
     resetRoute(json::array());fixtureFrontendPersona=g_inputHostBoundPersona="dualsense-edge";fixtureWindowForeground=true;
     nativeYmccShortcutEmit("input.frontendButton",2);flushJobs();
     check(fixtureOwnActions==std::vector<std::string>{"window.hideToTray"},"PS retains existing focus-return primitive before virtual output");
+    for(const char* action:{"os.gameRecord","os.gameScreenshot"}){
+        auto capture=rule(action,"");
+        capture["params"]=json::object();
+        resetRoute(json::array({capture}));tick(0,10000);
+        tick(XINPUT_GAMEPAD_A,10100);tick(XINPUT_GAMEPAD_A,11000);flushJobs();
+        check(fixtureOwnActions==std::vector<std::string>{action},"held capture button dispatches once");
+        tick(0,11100);tick(XINPUT_GAMEPAD_A,11200);flushJobs();
+        check(fixtureOwnActions==std::vector<std::string>{action,action},"next press uses the same capture route");
+        capture["trigger"]="repeat";
+        resetRoute(json::array({capture}));tick(0,10000);tick(XINPUT_GAMEPAD_A,10100);tick(XINPUT_GAMEPAD_A,12000);flushJobs();
+        check(fixtureOwnActions.empty(),"never auto-repeat a capture action");
+    }
     shortcutSteamMenuCases();
     resetRoute(json::array());
     check(nativeYmccShortcutEmit("input.frontendButton",4),"Gamebar works without virtual target");flushJobs();

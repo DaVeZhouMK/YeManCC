@@ -493,7 +493,123 @@ static bool importCoverageMatchesLinearScan() {
     return true;
 }
 
+// Binary input includes zero bytes. Count overlaps and the final complete
+// occurrence, and retain the existing ambiguity cutoff after the ninth hit.
+bool checkShortRangeSearch() {
+    for (std::size_t length : {8u, 17u, 32u}) {
+        for (std::size_t padding : {0u, 1u, 7u, 8u, 9u}) {
+            Bytes pattern(length, 0), bytes(length + padding, 0);
+            const std::array<compat::SectionSpec,1> sections{{{0x100,0x100,0x100,0x60000020u,{}}}};
+            const std::array<compat::GraphRange,1> ranges{{{0x100,pattern.data(),length,compat::RangeKind::Code}}};
+            const compat::GraphSpec spec{ranges,{},sections,0};
+            const compat::Image image{[&](std::uint64_t at,void* target,std::size_t size) {
+                if (at<0x100 || at-0x100>bytes.size() || size>bytes.size()-(at-0x100)) return false;
+                std::memcpy(target,bytes.data()+(at-0x100),size);
+                return true;
+            },0,0x2000,sections};
+            compat::graph_detail::Resolver resolver(image,spec);
+            resolver.executable.push_back({sections[0],bytes});
+            const auto hits=resolver.scan(0);
+            const auto count=(std::min)(padding+1,std::size_t{9});
+            if (resolver.failure || hits.size()!=count || resolver.result.candidatesExamined!=count) return false;
+            for (std::size_t i=0;i<count;++i) if (hits[i]!=0x100+i) return false;
+        }
+    }
+    return true;
+}
+
+// Only byte occurrences can be shared. Each qualification must still read
+// and check its own candidates, including an earlier negative or ambiguous one.
+void fileSearchReuseCases() {
+    using compat::graph_detail::FileSearchMemo;
+    const Bytes pattern{0x89,0,0x12,0x34,0xff,0x56,0,0x78};
+    const std::string_view key(reinterpret_cast<const char*>(pattern.data()),pattern.size());
+    Bytes original(128,0);
+    std::copy(pattern.begin(),pattern.end(),original.begin()+16);
+    std::copy(pattern.begin(),pattern.end(),original.end()-pattern.size());
+    FileSearchMemo memo(original);
+    auto probe=[&](const Bytes& data,FileSearchMemo& cache,bool failCandidate,bool loaded=false,
+                   std::uint64_t prior=0) {
+        const std::array<compat::SectionSpec,1> sections{{{0x100,data.size(),data.size(),0x60000020u,{}}}};
+        const std::array<compat::GraphRange,1> ranges{{{0x110,pattern.data(),pattern.size(),compat::RangeKind::Code}}};
+        const compat::GraphSpec spec{ranges,{},sections,0x180000000ULL};
+        const compat::Image image{[&](std::uint64_t at,void* target,std::size_t size) {
+            if (at<0x100 || at-0x100>data.size() || size>data.size()-(at-0x100)) return false;
+            if (failCandidate && size==pattern.size()) return false;
+            std::memcpy(target,data.data()+(at-0x100),size);
+            return true;
+        },spec.preferredBase,0x2000,sections,{},loaded};
+        compat::graph_detail::Resolver resolver(image,spec);
+        resolver.result.candidatesExamined=prior;
+        return resolver.run(false,&cache);
+    };
+    const auto cold=probe(original,memo,false);
+    const auto* positions=memo.find(key);
+    check("search/complete-ordered-positions",positions&&*positions==std::vector<std::uint32_t>{16,120}&&
+          !cold.evidence.matched&&cold.candidatesExamined==2);
+    const auto warm=probe(original,memo,false);
+    check("search/ambiguous-stays-ambiguous",!warm.evidence.matched&&warm.candidatesExamined==2&&
+          std::string_view(warm.evidence.reason)==cold.evidence.reason);
+    const auto budget=probe(original,memo,false,false,65535);
+    check("search/warm-candidate-budget",!budget.evidence.matched&&budget.candidatesExamined==65537&&
+          std::string_view(budget.evidence.reason)=="graph-candidate-budget");
+    Bytes changed=original;
+    changed.back()^=1;
+    const auto one=probe(changed,memo,false);
+    check("search/same-size-replacement",one.evidence.matched&&one.candidatesExamined==1);
+    FileSearchMemo fresh(changed);
+    const auto first=probe(changed,fresh,false);
+    const auto failed=probe(changed,fresh,true);
+    check("search/recheck-candidate-read",first.evidence.matched&&!failed.evidence.matched&&failed.candidatesExamined==1);
+    FileSearchMemo loaded(changed);
+    (void)probe(changed,loaded,false,true);
+    check("search/loaded-images-uncached",!loaded.find(key));
+    Bytes repeated;
+    for(int i=0;i<10;++i)repeated.insert(repeated.end(),pattern.begin(),pattern.end());
+    FileSearchMemo partial(repeated);
+    const auto many=probe(repeated,partial,false);
+    check("search/ninth-hit-not-published",!many.evidence.matched&&many.candidatesExamined==9&&!partial.find(key));
+    const auto all=probe(repeated,partial,true);
+    check("search/retry-after-partial",all.candidatesExamined==10&&partial.find(key)&&partial.find(key)->size()==10);
+    Bytes excess;
+    for(std::size_t i=0;i<=FileSearchMemo::maxHits;++i)excess.insert(excess.end(),pattern.begin(),pattern.end());
+    FileSearchMemo bounded(excess);
+    const auto large=probe(excess,bounded,true);
+    check("search/excess-hits-complete-without-reuse",large.candidatesExamined==FileSearchMemo::maxHits+1&&!bounded.find(key));
+    const Bytes empty(128,0);
+    FileSearchMemo absent(empty);
+    const auto none=probe(empty,absent,false);
+    check("search/empty-result-bound-to-bytes",!none.evidence.matched&&absent.find(key)&&absent.find(key)->empty()&&
+          probe(changed,absent,false).evidence.matched);
+    // Same 32-byte search but different range origins. A hit at zero
+    // cannot authorize the preceding byte, and a mismatching prefix fails.
+    Bytes block(96,0x19), longPattern(33,0x77);
+    longPattern[0]=0x11;
+    std::copy(longPattern.begin()+1,longPattern.end(),block.begin());
+    std::copy(longPattern.begin(),longPattern.end(),block.begin()+48);
+    const std::array<compat::SectionSpec,1> section{{{0x100,96,96,0x60000020u,{}}}};
+    const compat::Image image{[&](std::uint64_t at,void* target,std::size_t size){
+        if(at<0x100 || at-0x100>block.size() || size>block.size()-(at-0x100))return false;
+        std::memcpy(target,block.data()+(at-0x100),size);
+        return true;
+    },0x180000000ULL,0x2000,section};
+    FileSearchMemo shared(block);
+    auto qualify=[&](std::size_t skip) {
+        const std::array<compat::GraphRange,1> ranges{{{0x130,longPattern.data()+skip,longPattern.size()-skip,compat::RangeKind::Code}}};
+        const compat::GraphSpec spec{ranges,{},section,image.preferredBase};
+        const auto proof=compat::resolveGraph(image,spec,&shared);
+        return std::pair{proof.evidence.matched,proof.candidatesExamined};
+    };
+    const auto suffix=qualify(1), shifted=qualify(0);
+    longPattern[0]^=1;
+    const auto wrong=qualify(0);
+    check("search/shared-bytes-separate-range-and-prefix",!suffix.first&&suffix.second==2&&
+          shifted.first&&shifted.second==1&&!wrong.first&&wrong.second==1);
+}
+
 void coreCases() {
+    fileSearchReuseCases();
+    check("core/short-binary-search-overlaps-and-cutoff",checkShortRangeSearch());
     check("core/import-coverage-prefixes-overlaps-and-gaps",importCoverageMatchesLinearScan());
     unsigned char expected[]{1,2,3,4};
     const compat::Range good{0x20, expected, sizeof(expected)};

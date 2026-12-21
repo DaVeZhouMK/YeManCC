@@ -15,6 +15,20 @@ def main():
  raw=(ROOT/'native/main.cpp').read_bytes();text=raw.decode('utf-8-sig').replace('\r\n','\n')
  markers=['static inline unsigned long long tickCostEpochUs(std::chrono::steady_clock::time_point point)','static inline callbackCost::CycleSample tickCostThreadCycleSample() {','static inline void tickCostRecordPreamble(','static json tickCostCallbackWindowJson()']
  parts=[block(text,m) for m in markers]
+ # Compile the production UI diagnostics only in the injected namespace.
+ ui=[block(text,'static inline unsigned long long tickCostEpochUs()'),
+     block(text,'enum UiCostStage {')+';']
+ for field in ('g_uiCostSumUs','g_uiCostMaxUs','g_uiCostCount'):
+  begin=text.index('static std::atomic<unsigned long long> '+field+'[')
+  ui.append(text[begin:text.index(';',begin)+1])
+ ui.extend(block(text,m) for m in ('static inline void uiCostBump(', 'static inline void uiCostStageAdd('))
+ ui.append(text[text.index('struct UiCostGamepadCycles {'):text.index('struct UiCostWndProcScope {')])
+ for outer,inner in [('evaluationCost(kUiCostGamepadEval,uiStageCostOn)','focusCost(kUiCostGamepadFocus,evaluationCost)'),
+                     ('shortcutCost(kUiCostGamepadShortcuts,uiStageCostOn)','evaluateCost(kUiCostGamepadShortcutEval,shortcutCost)')]:
+  # Any intervening work needs its own start again.
+  adjacent='UiCostGamepadSpan '+outer+'; { UiCostGamepadSpan '+inner+';'
+  assert ' '.join(text.split()).count(adjacent)==1,adjacent
+ (run/'ui_spans.hpp').write_text('\n'.join(ui),encoding='utf-8')
  before=a.before.read_text(encoding='utf-8-sig').replace('\r\n','\n')
  accumulate=block(text,'static inline void tickCostAccumulate(')
  globals=text[text.index('namespace callbackCost ='):text.index('// 跳过原因计数',text.index('namespace callbackCost ='))]

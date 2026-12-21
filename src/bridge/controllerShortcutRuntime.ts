@@ -172,9 +172,9 @@ export function startControllerShortcutRuntime() {
           });
           await confirm();
           if (!commit?.current()) throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
-          return {state:result.ok?'applied':'saved',title:'监控显示',
-            message:result.ok?(selected.enabled?'已显示监控。':'已隐藏监控。'):'监控显示选择已保存，输出尚未确认。',
-            value:{text:selected.enabled?'显示':'隐藏'}};
+          return {state:result.ok?'applied':'saved',title:'监控总开关',
+            message:result.ok?(selected.enabled?'监控总开关已开启。':'监控总开关已关闭。'):'监控总开关已保存，输出尚未确认。',
+            value:{text:selected.enabled?'开启':'关闭'}};
         } catch (error) {
           if (committed && !permit.current()) commit?.continueSaved(committed);
           throw error;

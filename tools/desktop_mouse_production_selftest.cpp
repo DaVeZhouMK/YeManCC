@@ -1,4 +1,5 @@
 #include "../native/mouse_mode_policy.h"
+#include "../native/game_application_catalog.h"
 #include "../native/game_original_rules_lease.h"
 #include "../native/game_rule_literal.h"
 #include "../native/monitor_identity.h"
@@ -175,7 +176,9 @@ static int modelClass(HWND window,wchar_t* out,int capacity){
     if(static_cast<int>(name.size())>=capacity)return 0;
     name.copy(out,name.size());out[name.size()]=0;return static_cast<int>(name.size());
 }
+static unsigned guiReads=0;
 static BOOL modelGui(DWORD,GUITHREADINFO* info){
+    ++guiReads;
     info->hwndActive=activePopup?activePopup:modelForeground();info->hwndCapture=capture;info->hwndFocus=focus;
     info->hwndMenuOwner=menuOwner;info->flags=guiFlags;
     return guiReady&&info->cbSize==sizeof(*info);
@@ -186,21 +189,34 @@ static BOOL modelCursorInfo(CURSORINFO* out){
     out->hCursor=(cursorFlags&CURSOR_SHOWING)?reinterpret_cast<HCURSOR>(1):nullptr;
     return out->cbSize==sizeof(*out);
 }
-static BOOL modelClip(RECT* out){*out=modeledClip;return TRUE;}
+static void (*onClip)()=nullptr;
+static BOOL modelClip(RECT* out){
+    if(onClip)std::exchange(onClip,nullptr)();
+    *out=modeledClip;return TRUE;
+}
 static HMONITOR modelMonitor(POINT,DWORD){return hasMonitor?reinterpret_cast<HMONITOR>(1):nullptr;}
 static HWND modelHit(POINT point){hitPoint=point;if(revokeAtHit)observedWindow=11;if(remapAtHit)++g_xinputSlotIdentityEpoch;return hit;}
 static BOOL modelSetCursor(int x,int y){cursor={x,y};++moves;return TRUE;}
-static unsigned cursorWakePackets=0;
+static unsigned cursorWakePackets=0,activationPackets=0;
+static bool rejectActivation=false;
 static int modelMetrics(int field){return field==SM_XVIRTUALSCREEN?-500:field==SM_CXVIRTUALSCREEN?601:field==SM_CYVIRTUALSCREEN?101:0;}
 static UINT modelWake(UINT n,INPUT* input,int size){
-    if(n!=1||size!=sizeof(INPUT)||input->type!=INPUT_MOUSE||
-       input->mi.dwFlags!=(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK))return 0;
+    if(n!=1||size!=sizeof(INPUT)||input->type!=INPUT_MOUSE)return 0;
+    constexpr DWORD motion=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;
+    if(input->mi.dwFlags==(motion|MOUSEEVENTF_MOVE_NOCOALESCE)){
+        ++activationPackets;
+        if(rejectActivation)return 0;
+    }else if(input->mi.dwFlags!=motion)return 0;
     ++cursorWakePackets;
     cursor={-500+input->mi.dx*601/65536,input->mi.dy*101/65536};
     return 1;
 }
 static std::vector<ymcc::desktopMouse::Event> injected;
-static int desktopMouseSend(const ymcc::desktopMouse::Event& event){injected.push_back(event);return 1;}
+static unsigned rejectUps=0;
+static int desktopMouseSend(const ymcc::desktopMouse::Event& event){
+    if(rejectUps&&event.kind==ymcc::desktopMouse::Event::Up){--rejectUps;return 0;}
+    injected.push_back(event);return 1;
+}
 static bool poolTrySubmitExisting(std::function<void()> work){
     ++offers;if(!poolReady)return false;queued=std::move(work);return true;
 }
@@ -341,6 +357,10 @@ static std::atomic<ymcc::desktopMouse::RepeatInterest> g_desktopMouseRepeatInter
 static std::mutex g_mouseModeMx;
 struct NativeDesktopMouseRequest {
     static constexpr int kOutputClaimed=2;
+    // Only accessed by the canonical sampler under g_gamepadReadMx.
+    // The selected route is immutable after this request is published.
+    struct RouteCheck { std::uint64_t episode=0; bool matches=false; };
+    mutable std::array<RouteCheck,4> routeChecks{};
     std::wstring route,reader;
     std::uint64_t power=0;
     mutable std::atomic<int> input{0};
@@ -417,6 +437,76 @@ static int sampleCost(bool routes=false){
     return 0;
 }
 
+// The cache edge itself is covered by the identity fixture. Here the edge
+// crosses an already queued physical frame and an outstanding mouse down.
+static void checkFsePumpBoundary(const auto& arm,const auto& sample,const auto& verify){
+    using namespace ymcc::desktopMouse;
+    enum class Entry { Manual, Queued, DuringMove, FastExit, ReleaseFailure, PowerRevoked };
+    for(const auto entry:{Entry::Manual,Entry::Queued,Entry::DuringMove,Entry::FastExit,
+                          Entry::ReleaseFailure,Entry::PowerRevoked}){
+        const bool manual=entry==Entry::Manual;
+        g_mousePolicyMode=manual?2:1;
+        ++modeledTick;
+        arm();
+        const auto session=g_desktopMouseFeedSession.load();
+        const auto start=injected.size();
+        sample(session,0);sample(session,XINPUT_GAMEPAD_A);
+        verify(injected.size()==start+1&&injected.back().kind==Event::Down,"FSE fixture needs a held button");
+        const auto boundary=g_desktopMouseBoundary.load();
+        const auto beforeMoves=moves,beforeWake=cursorWakePackets;
+        XINPUT_GAMEPAD pad{};pad.wButtons=XINPUT_GAMEPAD_A;pad.sThumbLX=31000;
+        ++modeledTick;
+        desktopMousePhysicalFrame(pad,{71,1,Xbox,81,modeledPower,1},true,modeledTick,session);
+        if(entry==Entry::DuringMove){
+            onClip=[]{desktopMouseFseChanged(true);};
+            desktopMousePump();
+            verify(!onClip&&!desktopMouseCurrent(),"FSE must invalidate a movement being prepared");
+        }else{
+            if(entry==Entry::PowerRevoked)revokeSharedPowerMirrors();
+            desktopMouseFseChanged(true);
+        }
+        if(entry==Entry::FastExit)desktopMouseFseChanged(false);
+        if(entry==Entry::ReleaseFailure)rejectUps=3;
+        desktopMousePump();
+        if(manual){
+            verify(g_desktopMouseFeeding&&g_desktopMouseBoundary==boundary&&moves>beforeMoves,
+                "manual On keeps the queued movement during FSE");
+            desktopMouseFseChanged(false);
+            verify(desktopMouseDisarm(),"manual control must release its button");
+            continue;
+        }
+        verify(!g_desktopMouseFeeding&&moves==beforeMoves&&cursorWakePackets==beforeWake,
+            "FSE must retire Auto without sending queued motion or a cursor wake");
+        if(entry==Entry::ReleaseFailure){
+            for(unsigned remaining=3;remaining;--remaining){
+                verify(g_desktopMouseReleaseOwed&&rejectUps==remaining-1&&injected.size()==start+1,
+                    "failed release must remain pending for the next pump");
+                verify(desktopMouseDeadline()==std::chrono::steady_clock::time_point::max(),
+                    "release debt must not start a high frequency deadline");
+                modeledTick+=1000;
+                desktopMousePump();
+            }
+        }
+        sample(session,XINPUT_GAMEPAD_A);
+        verify(!g_desktopMouseReleaseOwed&&injected.size()==start+2&&injected.back().kind==Event::Up&&
+               injected.back().action==injected[start].action,"FSE must release the held button exactly once");
+        if(entry!=Entry::FastExit)desktopMouseFseChanged(false);
+        verify(!g_desktopMouseFeeding,"FSE exit cannot arm input by itself");
+        if(entry==Entry::PowerRevoked){
+            ++publishedPower.generation;++publishedPower.publicationRevision;
+            modeledPower=publishedPower.generation;
+        }
+        ++modeledTick;arm();
+        const auto fresh=g_desktopMouseFeedSession.load();
+        sample(session,0);sample(fresh,XINPUT_GAMEPAD_A);
+        verify(injected.size()==start+2,"a stale neutral after FSE cannot arm a held press");
+        sample(fresh,0);sample(fresh,XINPUT_GAMEPAD_A);
+        verify(injected.size()==start+3&&injected.back().kind==Event::Down,"fresh press must work after FSE");
+        verify(desktopMouseDisarm()&&injected.size()==start+4&&injected.back().kind==Event::Up,
+            "desktop rearm must leave no button held");
+    }
+}
+
 static int sharedPowerBoundaryTest(){
     using namespace ymcc::desktopMouse;
     using namespace ymcc::sleeppower;
@@ -481,6 +571,91 @@ static int sharedPowerBoundaryTest(){
     sample(session,0);sample(session,XINPUT_GAMEPAD_A);
     verify(injected.size()==3&&injected.back().kind==Event::Down,"fresh neutral arms the fresh press");
     verify(desktopMouseDisarm()&&injected.size()==4&&injected.back().kind==Event::Up,"fixture ends with every held button released");
+    // Production cadence, pump, power, mapper and dispatch; only the Win32
+    // input/desktop leaves are modeled. No real cursor movement or clicks.
+    const auto beginFeed=[&](bool exclusive=false){
+        ++modeledTick;arm();
+        auto& c=g_desktopMouseContext;
+        c.desktopOnly=true;c.pointerOnly=false;c.exclusiveDesktop=exclusive;
+        return g_desktopMouseFeedSession.load();
+    };
+    const auto moveStick=[](std::uint64_t id){
+        modeledTick+=20;
+        XINPUT_GAMEPAD pad{};pad.sThumbLX=31000;
+        desktopMousePhysicalFrame(pad,{71,1,Xbox,81,modeledPower,1},true,modeledTick,id);
+        desktopMousePump();
+    };
+    g_domainLogEnabled[1]=true;
+    const auto priorKeys=injected.size();
+    for(bool exclusive:{false,true})for(int mode:{1,2})for(DWORD flags:{DWORD(CURSOR_SHOWING),DWORD(CURSOR_SUPPRESSED),DWORD(0)}){
+        g_mousePolicyMode=mode;cursorFlags=flags;
+        const auto start=cursor;
+        const auto before=activationPackets,reads=cursorInfoReads,positions=moves;
+        const auto id=beginFeed(exclusive);
+        desktopMousePump();sample(id-2,0);
+        verify(activationPackets==before,"no activation without a current frame");
+        sample(id,0);
+        verify(activationPackets==before+1&&cursor.x==start.x&&cursor.y==start.y&&moves==positions&&
+            !g_desktopMouseCursorDemand&&cursorInfoReads==reads,"one exact-pixel activation independent of cursor flags");
+        const auto gui=guiReads;
+        g_desktopMouseFeedSession.fetch_xor(1);
+        sample(id^1,0);
+        ++g_desktopMouseFocusEpoch;g_desktopMouseContext.desktopFocusEpoch=g_desktopMouseFocusEpoch;
+        for(unsigned i=0;i<1000;++i)desktopMousePump();
+        verify(activationPackets==before+1&&cursorInfoReads==reads&&guiReads==gui&&
+            desktopMouseDeadline()==std::chrono::steady_clock::time_point::max(),"idle, cadence retry and focus cannot repeat activation");
+        moveStick(id^1);moveStick(id^1);
+        verify(activationPackets==before+1&&cursor.x!=start.x&&injected.size()==priorKeys,"real motion remains independent of activation");
+        verify(desktopMouseDisarm(),"release activation fixture");
+        cursor=start;
+    }
+    cursorFlags=CURSOR_SHOWING;g_mousePolicyMode=1;
+    for(int obstacle=0;obstacle<12;++obstacle){
+        const auto id=beginFeed();
+        auto& c=g_desktopMouseContext;
+        const auto before=activationPackets;
+        switch(obstacle){
+            case 0:capture=hit;break;
+            case 1:menuOwner=hit;break;
+            case 2:guiFlags=GUI_INMOVESIZE;break;
+            case 3:hit=hwnd(99);break;
+            case 4:c.xboxFseActive=true;break;
+            case 5:c.customRule=-1;break;
+            case 6:c.pointerOnly=true;break;
+            case 7:c.foregroundPending=true;break;
+            case 8:revokeAtHit=true;break;
+            case 9:advancingCursor=true;cursorReads=0;break;
+            case 10:c.virtualController=true;break;
+            case 11:c.gameLibrary=true;break;
+        }
+        sample(id,0);
+        verify(activationPackets==before,"unsettled or excluded desktop cannot receive an activation");
+        capture=menuOwner=nullptr;guiFlags=0;hit=hwnd(30);revokeAtHit=advancingCursor=false;observedWindow=10;
+        if(obstacle==0){
+            moveStick(id);moveStick(id);
+            verify(activationPackets==before+1&&injected.size()==priorKeys,"first eligible motion carries exactly one deferred wake");
+        }
+        verify(desktopMouseDisarm(),"deferred wake retires with its feed");
+    }
+    const auto before=activationPackets;
+    const auto id=beginFeed();
+    rejectActivation=true;sample(id,0);rejectActivation=false;
+    moveStick(id);moveStick(id);
+    verify(activationPackets==before+1&&injected.size()==priorKeys,"rejected activation cannot loop or inject a click");
+    verify(desktopMouseDisarm(),"rejection releases normally");
+    const auto counts=g_desktopMouseRouteFacts.snapshot<nlohmann::json>();
+    verify(counts.at("activationWakeRejected")==1&&counts.at("activationWakeDeferred")==12&&
+        counts.at("activationWakeSubmitted")==13,"activation receipts distinguish deferral, rejection and submission");
+    g_domainLogEnabled[1]=false;
+    // Exercise both the ordinary Win5 desktop and the bound Start menu route.
+    for(const bool bound:{false,true}){
+        const auto armRoute=[&]{
+            arm();
+            g_desktopMouseContext.exclusiveDesktop=true;
+            g_desktopMouseContext.pointerOnly=bound;
+        };
+        checkFsePumpBoundary(armRoute,sample,verify);
+    }
     std::cout<<"{\"status\":\"PASS\",\"checks\":"<<checks<<",\"realWin32Events\":true,\"simulatedPowerPublication\":true,\"realInputInjected\":false}\n";
     return 0;
 }
@@ -492,6 +667,37 @@ int main(int argc,char** argv){
     if(argc!=1&&(argc!=2||std::string_view(argv[1])!="--virtual-handoff"))return 2;
     unsigned checks=0;
     auto verify=[&](bool value,const char* what){++checks;if(!value){std::cerr<<what<<'\n';std::exit(1);}};
+    // An episode is not the slot number. A retained hit or miss must
+    // never survive replacement, loss of proof, or a new mouse request.
+    {
+        using ProbeKind=ymcc::input::identityRefresh::Kind;
+        auto& slot=g_xinputFeedbackIdentity[3];
+        g_xinputSlotIdentityResolvedEpoch[3]=81;
+        const auto bind=[&](std::wstring_view route,ProbeKind kind=ProbeKind::Physical,bool available=true){
+            (void)slot.observe({available,false,false,false,route,kind,81,81,21,21});
+        };
+        NativeDesktopMouseRequest original,other;
+        original.route=L"mouse-A";original.power=21;
+        other.route=L"mouse-B";other.power=21;
+        const auto matches=[&]{return nativeDesktopMouseSameRoute(3,81,21,original);};
+        bind(L"mouse-a");
+        verify(matches() && matches() && !nativeDesktopMouseSameRoute(3,81,21,other),"route hit is case insensitive and request local");
+        verify(!nativeDesktopMouseSameRoute(4,81,21,original) && !nativeDesktopMouseSameRoute(3,82,21,original) &&
+            !nativeDesktopMouseSameRoute(3,81,22,original),"invalid slot, identity and power cannot use prior route");
+        g_xinputSlotIdentityResolvedEpoch[3]=80;
+        verify(!matches(),"stale slot resolution cannot reuse a hit");
+        g_xinputSlotIdentityResolvedEpoch[3]=81;
+        bind(L"",ProbeKind::Unknown);
+        verify(!matches(),"unknown binding never reuses a positive check");
+        bind(L"mouse-a");verify(matches(),"proved same route can recover");
+        bind(L"mouse-b");
+        verify(!matches() && !matches() && nativeDesktopMouseSameRoute(3,81,21,other),"new occupant invalidates cached positive and negative");
+        bind(L"mouse-a",ProbeKind::Virtual);verify(!matches(),"virtual endpoint cannot inherit physical route");
+        bind(L"",ProbeKind::Physical,false);verify(!matches(),"legacy fallback cannot inherit a physical binding");
+        bind(L"mouse-a");verify(matches(),"rebound physical route succeeds");
+        slot.disconnect();verify(!matches(),"disconnected route cannot use prior check");
+        g_xinputSlotIdentityResolvedEpoch[3]=0;
+    }
     auto deliver=[] {auto work=std::exchange(queued,{});if(work)work();};
     auto publish=[](const NativeGameValveSnapshot& value){g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(value));};
     NativeGameValveSnapshot noGame;

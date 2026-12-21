@@ -105,6 +105,21 @@ function Get-LocalDeploymentTree([string]$Root){
 function Test-LocalDeploymentImmutable([string]$Relative){
   return $Relative -match '^PowerControl/(fan-host-v2|handheldcompanion-runtime|ymcc-shared-runtime)(/|$)'
 }
+# The canonical installer retains a backup on the installation volume in
+# addition to the G: recovery archive. Check before authorizing exit and again
+# before mutation. A full incoming copy covers replacement and staging growth.
+function Assert-LocalDeploymentCapacity([string]$Root,$Incoming,$Previous){
+  $drive=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($Root))
+  $required=512MB
+  foreach($entry in @($Incoming)+@($Previous)){
+    $required+=[long]$entry.bytes+4096L
+  }
+  $free=$drive.AvailableFreeSpace
+  if($free -lt $required){
+    throw "LOCAL_DEPLOY_INSUFFICIENT_SPACE drive=$($drive.Name) availableBytes=$free requiredBytes=$required"
+  }
+  return @{volume=$drive.Name;availableBytes=$free;requiredBytes=$required}
+}
 function Assert-LocalDeploymentStopped {
   # Name lookups are bounded to the installed product's known resident roles.
   # Never stop a process here, and reject unknown paths rather than guessing.
@@ -306,6 +321,7 @@ try{
   }
   foreach($relative in $derivedPlan.retiredPaths){if(@($localNew.entries|Where-Object path -IEQ $relative).Count){throw 'LOCAL_DEPLOY_DERIVED_LEGACY_PACKAGE_CONFLICT'}}
   $localReceipt.derivedManagedPlan=$derivedPlan
+  $localReceipt.installCapacity=Assert-LocalDeploymentCapacity $InstallRoot $localAllIncoming $prior.entries
   $localReceipt.status='PLAN_VERIFIED';Write-LocalDeploymentReceipt $localReceipt
   if(!$Apply){
     # A verified preview can authorize the caller to close YMCC. Check the same
@@ -352,6 +368,7 @@ try{
   $localReceipt.canonicalChildBehavior='Original prerequisite preparation and native/InputHost/TDP helper smoke remain; no main app lifecycle or driver/device-setting operation requested'
   foreach($tool in $localReceipt.tools){if((Get-ExportFileHash $tool.fullPath) -cne $tool.sha256){throw ('LOCAL_DEPLOY_TOOL_CHANGED: '+$tool.path)}}
   Assert-LocalDeploymentDerivedPreimage $derivedPlan
+  $localReceipt.installCapacity=Assert-LocalDeploymentCapacity $InstallRoot $localAllIncoming $prior.entries
   $localReceipt.status='APPLYING_VERIFIED_IMMUTABLE_TUPLE';Write-LocalDeploymentReceipt $localReceipt
   $localImmutableStarted=$true
   $transition=Invoke-YmccLocalFanTransition -StageRoot $localStage -PowerControl (Join-Path $localInstallParent 'PowerControl')
@@ -391,10 +408,23 @@ try{
   $localReceipt.error=$_.Exception.Message;$localReceipt.status='REJECTED_BEFORE_INSTALL'
   if($localImmutableStarted -and !$localCommitted){
     $localReceipt.status='REPAIR_REQUIRED'
-    try{$localReceipt.immutableRepair=Invoke-YmccLocalFanTransition -StageRoot $localStage -PowerControl (Join-Path $localInstallParent 'PowerControl')}catch{$localReceipt.immutableRepairError=$_.Exception.Message}
+    # A new session may have started during the canonical child. Do not
+    # repair its loaded binaries or restore over its live settings.
+    function Test-LocalRepairAllowed {
+      if($localReceipt.Contains('repairDeferredReason')){return $false}
+      try { Assert-LocalDeploymentStopped; return $true }
+      catch { $localReceipt.repairDeferredReason=$_.Exception.Message; return $false }
+    }
+    if(Test-LocalRepairAllowed){
+      try{$localReceipt.immutableRepair=Invoke-YmccLocalFanTransition -StageRoot $localStage -PowerControl (Join-Path $localInstallParent 'PowerControl')}catch{$localReceipt.immutableRepairError=$_.Exception.Message}
+    }
     if($localBefore.Count -and $localBackup){
-      try{if($mutableState){Restore-LocalDeploymentMutable $mutableState $localNew.entries $localBackup $canonicalMutableWrites}}catch{$localReceipt.mutableRollbackError=$_.Exception.Message}
-      $localReceipt.rollback=Restore-LocalDeploymentOrdinary $localBefore $localAllIncoming $localBackup
+      if($mutableState -and (Test-LocalRepairAllowed)){
+        try{Restore-LocalDeploymentMutable $mutableState $localNew.entries $localBackup $canonicalMutableWrites}catch{$localReceipt.mutableRollbackError=$_.Exception.Message}
+      }
+      if(Test-LocalRepairAllowed){
+        $localReceipt.rollback=Restore-LocalDeploymentOrdinary $localBefore $localAllIncoming $localBackup
+      }
     }
     # Same production updater contract: never replace incoming immutable trees
     # with a former runtime/profile. Preserve stage, backup and explicit journal.

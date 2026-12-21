@@ -88,7 +88,12 @@ export async function runBrightnessOwner(out,args=[]){
  for(const [name,values]of Object.entries({mode:modes,side:sides,stage:stages,kind:kinds}))assert(!selected[name]||values.includes(selected[name]),'Unknown brightness '+name);
  const ts=require('typescript'),source=fs.readFileSync(root+'/src/bridge/yeman.ts','utf8'),ast=ts.createSourceFile('yeman.ts',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
  const functions=['setAcValueIndex','setDcValueIndex'].map(name=>{const nodes=ast.statements.filter(node=>ts.isFunctionDeclaration(node)&&node.name?.text===name);assert.equal(nodes.length,1,name);return nodes[0].getText(ast);});
+ const repository=root+'/src/bridge/settingsRepository.ts';
+ const repositoryAst=ts.createSourceFile('settingsRepository.ts',fs.readFileSync(repository,'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
+ const errors=repositoryAst.statements.filter(node=>ts.isClassDeclaration(node)&&node.name?.text==='SettingsPowerSuperseded');
+ assert.equal(errors.length,1,'Expected the repository power cancellation class');
  const memory=String.raw`
+ ${errors[0].getText(repositoryAst)}
  import {assertBootPreferenceOwner} from ACTUAL_OWNER;
  export const state={settings:null,side:'ac',brightness:50,effects:[],requests:[],stage:'current',change:()=>{},ownerReads:0};
  export const PW={YEMAN:'1cb8b882-a900-4b9f-9bac-99d151e64441'};
@@ -115,7 +120,7 @@ export async function runBrightnessOwner(out,args=[]){
  }
  `.replace('ACTUAL_OWNER',JSON.stringify(root+'/src/bridge/bootModeGlobalPreferences.ts'));
  const power="import {shell} from "+JSON.stringify(root+'/src/bridge/api.ts')+";export {PW,detectPowerModeReliable,getActiveScheme} from 'brightness-memory';import {PW} from 'brightness-memory';\n"+functions.join('\n');
- const built=await require('esbuild').build({stdin:{contents:"export * as platform from './src/bridge/bootModePlatform.ts';export {shell} from './src/bridge/api.ts';export {state} from 'brightness-memory';",resolveDir:root,sourcefile:'boot-brightness-owner.ts',loader:'ts'},
+ const built=await require('esbuild').build({stdin:{contents:"export * as platform from './src/bridge/bootModePlatform.ts';export {shell} from './src/bridge/api.ts';export {state,SettingsPowerSuperseded} from 'brightness-memory';",resolveDir:root,sourcefile:'boot-brightness-owner.ts',loader:'ts'},
   absWorkingDir:root,bundle:true,platform:'node',format:'esm',write:false,metafile:true,plugins:[{name:'owned-brightness',setup(build){
    build.onResolve({filter:/^(brightness-memory|\.\/ipc|\.\/settingsRepository)$/},()=>({path:'memory',namespace:'owned-brightness'}));
    build.onResolve({filter:/^\.\/powerLifecycleState$/},args=>args.importer.endsWith('bootModePlatform.ts')?{path:'memory',namespace:'owned-brightness'}:undefined);
@@ -125,7 +130,7 @@ export async function runBrightnessOwner(out,args=[]){
  const file=out?path.join(out,'brightness-owner.mjs'):null;
  if(file)fs.writeFileSync(file,built.outputFiles[0].text,{flag:'wx'});
  const api=await import(file?pathToFileURL(file):'data:text/javascript;base64,'+Buffer.from(built.outputFiles[0].contents).toString('base64')),m=api.state,defaults=JSON.parse(fs.readFileSync(root+'/PowerControl/settings-defaults-v1.json','utf8'));
- const inputFiles=[...new Set([...Object.keys(built.metafile.inputs).filter(name=>!name.startsWith('owned-brightness:')&&!name.startsWith('boot-')).map(name=>path.resolve(root,name)),root+'/src/bridge/yeman.ts',root+'/PowerControl/settings-defaults-v1.json'])];
+ const inputFiles=[...new Set([...Object.keys(built.metafile.inputs).filter(name=>!name.startsWith('owned-brightness:')&&!name.startsWith('boot-')).map(name=>path.resolve(root,name)),root+'/src/bridge/yeman.ts',repository,root+'/PowerControl/settings-defaults-v1.json'])];
  const pins=inputFiles.map(file=>({path:file,sha256:hash(file)})),raw=out?path.join(out,'brightness-owner-observations.jsonl'):null;
  if(raw)fs.closeSync(fs.openSync(raw,'wx'));
  const rows=[];
@@ -160,7 +165,11 @@ export async function runBrightnessOwner(out,args=[]){
   m.allowPower=stage!=='no-ready';m.revokeAfter=stage.startsWith('after-')?stage.slice(6):null;
   m.change=()=>{m.nativeRevoked=true;};
   let receipt,error;
-  try{receipt=await api.platform.applyBootBrightness(75);}catch(e){error=String(e);}
+  try{receipt=await api.platform.applyBootBrightness(75);}catch(e){
+   if(stage==='power-write')assert.equal(String(e),'Error: Native power permit expired');
+   else assert(e instanceof api.SettingsPowerSuperseded,stage+': '+String(e));
+   error=String(e);
+  }
   const expectedEffects={ 'no-ready':[], 'power-write':[], 'registry-read':['write'], 'after-write':['write'], 'after-activation':['write','activation'], current:['write','activation'] };
   const row={stage,receipt,error,effects:m.effects,requests:m.requests};
   if(raw)fs.appendFileSync(raw,JSON.stringify(row)+'\n');

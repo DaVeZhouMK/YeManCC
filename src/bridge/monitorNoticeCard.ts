@@ -56,6 +56,8 @@ export function createMonitorNoticeCard(feedback: ShortcutActionFeedback, opacit
 
   const card = document.createElement('div');
   card.className = 'shortcut-notice';
+  const alert = feedback.actionId === 'monitor.cpuAlert' && feedback.origin === 'monitor';
+  if (alert) card.classList.add('shortcut-notice--thermal');
   if (compact) card.classList.add('shortcut-notice--compact');
   if (range) {
     card.classList.add('shortcut-notice--adjust');
@@ -76,7 +78,7 @@ export function createMonitorNoticeCard(feedback: ShortcutActionFeedback, opacit
   icon.setAttribute('viewBox', '0 0 24 24');
   icon.setAttribute('aria-hidden', 'true');
   const glyph = document.createElementNS(svg, 'path');
-  glyph.setAttribute('d', icons[feedback.state]);
+  glyph.setAttribute('d', alert ? icons.failed : icons[feedback.state]);
   icon.append(glyph);
   const title = document.createElement('strong');
   title.className = 'shortcut-notice-title';

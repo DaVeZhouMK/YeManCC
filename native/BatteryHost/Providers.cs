@@ -277,6 +277,10 @@ internal sealed class MsiProvider : IChargeProvider,IChargeWriteAdmission
         var data=new byte[32];data[0]=215;var result=Packet("Get_Data",data);
         if(result.Length<2||result[0]!=1)throw new IOException("MSI 充电状态读取失败");
         int raw=result[1],percent=raw&127;
+        // A1M/A2VM/A8 field packets: 01 80 is an enabled flag with no
+        // threshold. Only the complete block-215 reply admits a first setting.
+        // Preserve the raw byte in the fence. Never report it as 0% or 100%.
+        if(raw==0x80&&result.Length==32)return new(null,raw);
         if(percent>100||((raw&128)!=0&&percent<20))throw new IOException("MSI 充电阈值未知");
         return new((raw&128)==0?100:percent,raw);
     }
@@ -284,6 +288,7 @@ internal sealed class MsiProvider : IChargeProvider,IChargeWriteAdmission
     public void Write(int value,Reading before,Action requireAvailable)
     {
         if(before.Raw is null)throw new IOException("缺少 MSI 原始状态");
+        if(value is <50 or >100||value%5!=0)throw new IOException("MSI 充电设置参数无效");
         if(Read().Raw!=before.Raw)throw new IOException("MSI 充电状态已变化，请重新读取");
         var data=new byte[32];data[0]=215;data[1]=(byte)Policy.MsiEncode(before.Raw.Value,value);
         _ = Packet("Set_Data",data,requireAvailable); // Set_Data has no documented status flag; Controller requires successful readback.

@@ -196,21 +196,29 @@ inline bool parseDetailRows(const void* data, std::size_t bytes, std::vector<Det
 
 // Use memcpy for the fixed prefix; validate record offsets and the actual
 // WCHAR pointer alignment before dereferencing any borrowed string bytes.
-inline void projectBasicRow(std::vector<Entry>& rows, DWORD pid, DWORD parent,
+inline void projectBasicRow(std::vector<Entry>& rows, std::size_t index, DWORD pid, DWORD parent,
     const SYSTEM_BASICPROCESS_INFORMATION& record) {
-    Entry entry{pid, {}, record.SequenceNumber, parent};
+    if (index == rows.size()) rows.emplace_back();
+    auto& entry = rows[index];
+    entry.pid = pid;
+    entry.parentPid = parent;
+    entry.sequence = record.SequenceNumber;
     if (record.ImageName.Length)
         entry.name.assign(record.ImageName.Buffer, record.ImageName.Length / sizeof(wchar_t));
-    rows.push_back(std::move(entry));
+    else
+        entry.name.clear();
 }
-inline void projectBasicRow(std::vector<ParentEntry>& rows, DWORD pid, DWORD parent,
+inline void projectBasicRow(std::vector<ParentEntry>& rows, std::size_t index, DWORD pid, DWORD parent,
     const SYSTEM_BASICPROCESS_INFORMATION&) {
-    rows.push_back({pid, parent});
+    if (index == rows.size()) rows.push_back({pid, parent});
+    else rows[index] = {pid, parent};
 }
 template<class Row>
 inline bool parseBasicRows(const void* data, std::size_t bytes,
     std::vector<Row>& rows, DWORD& error) {
-    rows.clear();
+    // Retired storage is not evidence. Overwrite every field, trim any old
+    // tail on success and discard the entire prefix on every failure.
+    std::size_t written = 0;
     error = ERROR_INVALID_DATA;
     const auto fail = [&] { rows.clear(); return false; };
     try {
@@ -220,7 +228,7 @@ inline bool parseBasicRows(const void* data, std::size_t bytes,
         std::size_t offset = 0;
         for (;;) {
             const auto remaining = bytes - offset;
-            if (remaining < sizeof(SYSTEM_BASICPROCESS_INFORMATION) || rows.size() >= maxRows)
+            if (remaining < sizeof(SYSTEM_BASICPROCESS_INFORMATION) || written >= maxRows)
                 return fail();
             SYSTEM_BASICPROCESS_INFORMATION record{};
             std::memcpy(&record, static_cast<const unsigned char*>(data) + offset, sizeof(record));
@@ -240,8 +248,12 @@ inline bool parseBasicRows(const void* data, std::size_t bytes,
                 (name && (name < low || name > high || capacity > high - name || name % alignof(wchar_t))) ||
                 (!name && (length || capacity)))
                 return fail();
-            projectBasicRow(rows, static_cast<DWORD>(pid), static_cast<DWORD>(parentPid), record);
-            if (!record.NextEntryOffset) { error = ERROR_SUCCESS; return true; }
+            projectBasicRow(rows, written++, static_cast<DWORD>(pid), static_cast<DWORD>(parentPid), record);
+            if (!record.NextEntryOffset) {
+                rows.resize(written);
+                error = ERROR_SUCCESS;
+                return true;
+            }
             offset += extent;
         }
     } catch (const std::bad_alloc&) {
@@ -294,6 +306,29 @@ inline bool parseDetails(const void* data, std::size_t bytes, std::vector<Detail
 }
 
 class Store {
+    // Only the final reader can return the storage. A reader can outlive the
+    // store, so the handoff owns no Store pointer and never takes its mutex.
+    struct RowBuffer {
+        std::vector<Entry> rows;
+        std::atomic<bool> available{true};
+    };
+    struct Published final : Snapshot {
+        std::shared_ptr<RowBuffer> buffer;
+        ~Published() {
+            if (!buffer) return;
+            // Bound the whole spare, including growth from unusually long names.
+            if (rows.capacity() <= 2048) {
+                std::size_t remaining = 256 * 1024 / sizeof(wchar_t);
+                for (const auto& row : rows) {
+                    if (row.name.capacity() >= remaining) { remaining = 0; break; }
+                    remaining -= row.name.capacity() + 1;
+                }
+                if (remaining) buffer->rows.swap(rows);
+            }
+            buffer->available.store(true, std::memory_order_release);
+        }
+    };
+    std::shared_ptr<RowBuffer> buffers_[2];
     std::mutex mutex_;
     std::shared_ptr<const Snapshot> cached_;
     Query cachedQuery_ = nullptr;
@@ -395,7 +430,10 @@ class Store {
     void produce(Snapshot& snapshot, Query query, bool allowToolhelp) {
         DWORD error = ERROR_NOT_SUPPORTED;
         snapshot.basicStatus = query ? queryBasic(query, snapshot.rows, error) : Status::Unavailable;
-        if (snapshot.basicStatus == Status::Unavailable && allowToolhelp) { toolhelp(snapshot); return; }
+        if (snapshot.basicStatus == Status::Unavailable) {
+            snapshot.rows.clear();
+            if (allowToolhelp) { toolhelp(snapshot); return; }
+        }
         if (snapshot.basicStatus == Status::Failed) { detail::fail(snapshot, error); return; }
         snapshot.status = snapshot.basicStatus;
         snapshot.error = error;
@@ -487,15 +525,28 @@ private:
 
         // A failed fresh request must never fall back to an older success.
         // Existing readers keep their own immutable, owning shared_ptr.
-        // Use only the previous count to avoid moving the same rows through
-        // repeated vector growth. All process facts still come from this read.
         const auto previousRows = cached_ ? cached_->rows.size() : 0;
         cached_.reset();
-        auto snapshot = std::make_shared<Snapshot>();
+        auto snapshot = std::make_shared<Published>();
+        if (query) {
+            // A game scan can hold its prior snapshot across a fresh query.
+            // Keep the same total storage limit, split between two readers.
+            for (auto& slot : buffers_) {
+                if (!slot) {
+                    try { slot = std::make_shared<RowBuffer>(); }
+                    catch (const std::bad_alloc&) { break; }
+                }
+                if (!slot->available.load(std::memory_order_acquire)) continue;
+                slot->available.store(false, std::memory_order_relaxed);
+                snapshot->buffer = slot;
+                snapshot->rows.swap(slot->rows);
+                break;
+            }
+        }
         snapshot->observedAt = now;
         snapshot->generation = ++generation_;
         snapshot->basicStatus = query ? Status::Failed : Status::Unavailable;
-        if (query && previousRows) {
+        if (query && previousRows && snapshot->rows.capacity() < previousRows) {
             // Leave room for small changes. Allocation is optional.
             try { snapshot->rows.reserve((std::min)(previousRows + 8, std::size_t{4096})); }
             catch (const std::bad_alloc&) {}

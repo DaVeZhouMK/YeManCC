@@ -52,6 +52,52 @@ template<class Check> inline void verifyEdges(const nlohmann::json& edges,const 
 #ifdef YMCC_DECKY_BUDGET_SOURCE
 #include "fixtures/decky_recovery_budget_cases.h"
 #endif
+// ROG 2026-12-18. The local WebView was unavailable while both mirror
+// operations failed. Exercise the actual worker with inert Steam boundaries.
+static void startupViewCases(){
+ using namespace ymcc::deckysidebar;
+ using namespace ymcc::sleeppower;
+ const auto check=[](bool ok,const char* why){if(!ok)throw std::runtime_error(why);};
+ for(const bool turnOff:{false,true}){
+  std::atomic<unsigned> admissions{},reads{},actions{},preflights{};
+  std::mutex mutex;std::condition_variable cv;bool parked=false,returned=false;
+  Runtime runtime;Config config;
+  config.executable=L"NEVER-LAUNCH.exe";config.home=L"NEVER-CREATE-DIRECTORY";
+  config.healthPowerReader=+[](SharedPowerV1* p,std::uint32_t n){
+   if(n!=sizeof(*p))return 0;
+   *p={};p->generation=3;p->flags=kKnown|kHardwareAllowed;return 1;
+  };
+  config.scopedConnectionHealth=[&](const auto&){
+   ++reads;return ConnectionHealth{true,true,"fixture-healthy"};
+  };
+  config.launchAdmission=[&]{++admissions;return LaunchAdmission{false,"steam-session-unconfirmed",true};};
+  config.preflight=[&]{++preflights;return std::string("fixture-no-launch");};
+  config.connectionStep=[&](auto){++actions;return nlohmann::json::object();};
+  config.changed=[&](const auto& state){
+   std::lock_guard lock(mutex);
+   if(state.phase=="waiting-manual-steam"&&state.enabled){
+    if(state.reason=="decky-local-view-pending"&&!state.admissionRetry)parked=true;
+    if(state.reason=="steam-session-unconfirmed")returned=true;
+   }
+   cv.notify_all();
+  };
+  auto wait=[&](bool& observed){std::unique_lock lock(mutex);return cv.wait_for(lock,std::chrono::seconds(3),[&]{return observed;});};
+  runtime.initialize(std::move(config));runtime.observeSteam(1,true);
+  runtime.startupViewFailed();
+  check(runtime.setEnabled(true)&&wait(parked),"failed startup must park with setting ON");
+  for(unsigned i=0;i<100;++i)runtime.requestConnectionCheck();
+  check(!admissions&&!reads&&!actions&&!preflights,"local failure cannot spend Steam recovery");
+  if(turnOff)check(runtime.setEnabled(false),"explicit OFF");
+  runtime.startupViewRestored();runtime.startupViewRestored();
+  if(!turnOff)check(wait(returned),"ready must recheck the actual Steam account");
+  runtime.shutdown();
+  check(!actions&&!preflights,"no page or loader work while account unresolved");
+  std::cout<<"startup OFF="<<turnOff<<" admissions="<<admissions.load()<<" health="<<reads.load()<<std::endl;
+  check(turnOff?(!admissions&&!reads):(admissions>0&&reads>0),"restore must respect OFF and refresh ON");
+ }
+ std::cout<<"ROG startup view recovery: parked, rechecked, OFF preserved"<<std::endl;
+}
+
 static int healthObservationFaultCase(){
  using namespace ymcc::deckysidebar;using Json=nlohmann::json;
  Runtime runtime;std::mutex mutex;std::condition_variable changed;
@@ -451,6 +497,18 @@ static void busyCommandRecoveryCase(){
  const auto quietAt=at+2+Window::settleGraceMs;
  const auto idle=Window::intervalMs;
  need(exhausted.observe(quietAt,missing,claim)==Action::exhausted&&spent==2,"unhealthy after reopen uses the existing observation ceiling");
+ auto manual=exhausted;
+ auto pressed=missing;pressed.explicitQuickAccess=true;
+ auto slow=pressed;slow.paused=true;
+ need(manual.observe(quietAt+1,slow,claim)==Action::none,"uncertain button read cannot repair");
+ need(manual.observe(quietAt+2,pressed,claim)==Action::reconnect,"explicit opening borrows one reconnect");
+ for(unsigned i=0;i<1000;++i)
+    need(manual.observe(quietAt+3+i,pressed,claim)==Action::none,"button storm cannot reset the ladder");
+ need(manual.observe(quietAt+idle+2,missing,claim)==Action::none,"idle after button must stay exhausted");
+ pressed.transportConnected=true;
+ need(manual.observe(quietAt+idle+3,pressed,claim)==Action::recycle,"later opening can repair missing UI");
+ need(manual.exhausted()&&spent==2,"explicit work never refunds page actions");
+ need(manual.observe(quietAt+idle+4,healthy,claim)==Action::recovered,"explicit repair still needs health proof");
  auto gap=pending;gap.required=false;gap.identity.clear();
  gap.pausedReadDue=quietAt+1000;
  need(exhausted.observe(quietAt+1,gap,claim)==Action::none,"identity gap is read only");
@@ -685,6 +743,9 @@ static int retainedLoaderHandoffCases(){
     std::cout<<"RETAINED_BUSY_PAUSE 6 PASS\nRETAINED_AFTER_BUSY 4 PASS\nRETAINED_LOADER_HANDOFF 7 PASS\n";return 0;
 }
 int main(int argc,char** argv){
+ if(argc==2&&std::string_view(argv[1])=="--startup-view"){
+  try{startupViewCases();return 0;}catch(const std::exception& error){std::cerr<<error.what()<<std::endl;return 1;}
+ }
 if(argc==2&&(std::string_view(argv[1])=="--binding-identity-wait"||std::string_view(argv[1])=="--binding-identity-wait-before")){
     try{return bindingIdentityWaitCases(std::string_view(argv[1])=="--binding-identity-wait-before");}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
@@ -1018,7 +1079,60 @@ static void connectionWakePowerCases(){
  }
  std::cout<<"CONNECTION_WAKE_POWER_PASS transitions=3 duplicatesPerTransition=16 realSleep=0\n";
 }
+static void inGameRecoveryCases(){
+ using namespace ymcc::deckysidebar;
+ using Action=ConnectionRecoveryWindow::Action;
+ static std::uint64_t game=1;
+ static unsigned reads=0;
+ const auto current=+[]() noexcept {++reads;return game;};
+ auto fault=[](bool backend,std::uint64_t pub,ULONGLONG at){
+  ConnectionHealth h{true,false,backend?"official-backend-unavailable":"official-hooks-unavailable"};
+  h.transportConnected=true;h.identity="session";
+  h.officialFault=ConnectionHealth::OfficialFault{"session:power:owner","document",7,pub,at,backend};return h;
+ };
+ InGameConnectionGuard guard;
+ ConnectionRecoveryWindow window;
+ unsigned reservations=0;
+ auto step=[&](ConnectionHealth h,ULONGLONG now){
+  guard.apply(h,current,now);
+  return window.observe(now,h,[&](Action){++reservations;return true;});
+ };
+ // Win5 10:46:00, loaded panel + independently closed store.
+ assert(step(fault(true,1,10000),10000)==Action::none&&window.timeout(10000)==30000);
+ for(unsigned i=0;i<40;++i)assert(step(fault(true,i+2,10001+i),10001+i)==Action::none);
+ assert(!window.episode()&&!reservations);
+ game=0;
+ assert(step(fault(true,43,40000),40000)==Action::recycle);
+ window.noOwnedLoader(40000,false);
+ assert(step(fault(true,43,40000),40000)==Action::rebuild&&reservations==1);
+ // Win5 10:46:21, a transient hook loss must not kill a live Loader.
+ game=1;window={};reservations=0;
+ auto miss=fault(false,1,50000);
+ assert(step(miss,50000)==Action::none&&window.timeout(50000)==5000);
+ assert(step(miss,55000)==Action::none);
+ assert(step(fault(false,2,54999),55000)==Action::none);
+ auto healthy=ConnectionHealth{true,true,"ok"};healthy.identity="session";
+ const auto before=reads;
+ assert(step(healthy,55001)==Action::none&&!window.episode()&&reads==before);
+ assert(step(fault(false,3,61000),61000)==Action::none);
+ for(int change=0;change<4;++change){
+  auto next=fault(false,4+change,67000+6000*change);
+  next.officialFault->scope="new";
+  if(change>=1)next.officialFault->document="replacement";
+  if(change>=2)next.officialFault->peer=9;
+  if(change>=3)++game;
+  assert(step(next,next.officialFault->observedAt)==Action::none);
+  miss=next;
+ }
+ ++miss.officialFault->publication;miss.officialFault->observedAt+=5000;
+ assert(step(miss,90000)==Action::recycle&&!reservations);
+ window={};
+ auto lost=ConnectionHealth{true,false,"authenticated-peer-missing"};lost.identity="session";
+ assert(step(lost,91000)==Action::reconnect);
+ std::cout<<"IN_GAME_RECOVERY_PASS realGameActions=0 realSteamActions=0\n";
+}
 static void officialBackendReconnectCases(){
+ inGameRecoveryCases();
  connectionWakePowerCases();
  using Backend=ymcc::deckysidebar::OfficialBackendRecoveryWindow;
  using Result=Backend::Observation;
@@ -1181,6 +1295,45 @@ static void bigPictureRecoveryCases(){
  deps.preflight=[&]{++preflightCount;return std::string{};};deps.reserveCleanup=[&](const auto&){++reservedCount;return true;};
  deps.reopenBigPicture=[&](const auto& current){++reopenCount;assert(current());return Json{{"ok",true},{"mutated",true}};};
  ymcc::deckyrepair::ManualRepair repair;
+ // The private final-cleanup worker receives a fresh, document-scoped
+ // read. A stale marker alone must not authorize another Steam operation.
+ {
+  using namespace ymcc::deckyrepair;
+  const auto original=mode;
+  Json cleanup=args;cleanup.erase("reopenBigPicture");cleanup["finalCleanup"]=true;
+  for(unsigned i=0;i<10;++i){
+   auto local=deps;local.loader="v4.0.0";
+   unsigned grants=0,calls=0;
+   mode=original;mode.erase("deckyEmptyFrontend");
+   mode["deckyBackendProbeGap"]="loader-not-present";
+   mode["deckyInterruptedBuild"]=std::string(64,'a');
+   switch(i){
+    case 1:mode.erase("deckyInterruptedBuild");break;
+    case 2:mode["deckyInterruptedBuild"]=std::string(64,'b');break;
+    case 3:mode["deckyBackendProbeGap"]="version-unavailable";break;
+    case 4:mode["deckyBackendConnected"]=false;break;
+    case 5:mode["modeEpoch"]="changed:2";break;
+    case 6:mode["observedAccount"]=100;break;
+    case 7:mode["deckyFrontendLoaded"]=false;break;
+    case 8:local.loader="v3.3.1";break;
+    case 9:mode["deckyHooksInstalled"]=true;break;
+   }
+   assert(target(session,mode,local.installed(),local.loader).is_null());
+   local.preflight=[]{return std::string{};};
+   local.reserveCleanup=[&](const auto&){++grants;return true;};
+   local.dispatch=[&](const auto&,const Json& action,const auto& admit){
+    ++calls;assert(admit()&&action.size()==8&&action.at("operation")=="decky.cleanupConnection"&&
+     action.at("interruptedDeckyImport")==true&&action.at("cleanupAuthorized")==true&&
+     action.at("expectedModeEpoch")=="doc:1"&&action.at("expectedAccount")==session.account);
+    return Json{{"ok",true},{"mutated",true}};
+   };
+   ManualRepair step;
+   const auto outcome=step.request(cleanup,local,Origin::FinalCleanup);
+   assert(outcome.value("ok",false)==(i==0)&&grants==(i==0)&&calls==(i==0));
+  }
+  mode=original;
+  std::cout<<"Interrupted import: 1 scoped cleanup and 9 refusal cases passed"<<std::endl;
+ }
  const auto notReady=mode;
  ready(mode);
  const auto healthy=repair.request(args,deps,ymcc::deckyrepair::Origin::ReopenBigPicture);

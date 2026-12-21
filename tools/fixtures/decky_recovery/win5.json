@@ -1,0 +1,20 @@
+[
+  [
+    {"generation": 0, "codes": [4, 18, 7], "elapsed": 437},
+    {"generation": 1, "codes": [18, 7, 4, 18, 7], "elapsed": 28265},
+    {"generation": 2, "codes": [4, 18, 7], "elapsed": 7500},
+    {"generation": 3, "codes": [4, 18, 7], "elapsed": 1578},
+    {"generation": 4, "codes": [4, 18, 7], "elapsed": 202969},
+    {"generation": 5, "codes": [4, 18, 7], "elapsed": 5219},
+    {"generation": 6, "codes": [4, 18, 7], "elapsed": 171032},
+    {"generation": 6, "codes": [4, 7, 18], "elapsed": 94}
+  ],
+  [
+    {"generation": 0, "codes": [4, 18, 7], "elapsed": 14297},
+    {"generation": 1, "codes": [4, 18, 7], "elapsed": 124953},
+    {"generation": 2, "codes": [4, 18, 7], "elapsed": 237593},
+    {"generation": 3, "codes": [4, 18, 7], "elapsed": 2613719},
+    {"generation": 4, "codes": [4, 18, 7], "elapsed": 969},
+    {"generation": 5, "codes": [4, 18, 7], "elapsed": 1937437}
+  ]
+]

@@ -109,6 +109,38 @@ int main() {
         inventory::invalidate();
         expect(steam::probeSteamPresence(cached) == 0 && basicQueries == queriesAfterScan + 1, "replaced census cannot reuse positive scan");
         expect(opens == fallbackOpens, "successful Basic census never opens Toolhelp");
+        // A replaced receipt may still be held by another consumer. Even the
+        // last reader may disappear on a different thread or after the store.
+        std::shared_ptr<const inventory::Snapshot> held;
+        {
+            inventory::Store store;
+            basicName = L"previous-long-image-name.exe";
+            held = store.read(fixtureBasic, 100, 0, false);
+            basicName = L"next-image-name.exe";
+            auto fresh = store.read(fixtureBasic, 101, 0, false);
+            expect(held->rows.at(0).name == L"previous-long-image-name.exe" &&
+                   fresh->rows.at(0).name == basicName, "long names stay bound to their own receipt");
+            std::weak_ptr<const inventory::Snapshot> retired = fresh;
+            fresh.reset();
+            basicName = L"";
+            auto blank = store.read(fixtureBasic, 102, 0, false);
+            expect(retired.expired() && blank->rows.at(0).name.empty(), "empty name replaces old contents");
+            held.reset();
+            basicName = L"after-release-long-name.exe";
+            held = store.read(fixtureBasic, 103, 0, false);
+            held.reset();
+            basicName = L"";
+            expect(store.read(fixtureBasic, 104, 0, false)->rows.at(0).name.empty(),
+                "retired storage cannot supply a previous name");
+            basicName = L"outlives-store.exe";
+            held = store.read(fixtureBasic, 105, 0, false);
+            basicAvailable = false;
+            const auto unavailable = store.read(fixtureBasic, 106, 0, false);
+            expect(unavailable->status == inventory::Status::Unavailable && unavailable->rows.empty(),
+                "unavailable census cannot publish recycled rows");
+            basicAvailable = true;
+        }
+        expect(held->rows.at(0).name == L"outlives-store.exe", "last reader can outlive store");
         std::cout << "STEAM_PRESENCE_PASS checks=" << checks << " hardwareOperations=0 processOperations=0\n";
         return 0;
     } catch(const std::exception& e) { std::cerr << "FAILED " << e.what() << '\n'; return 1; }

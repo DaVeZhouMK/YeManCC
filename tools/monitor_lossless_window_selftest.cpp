@@ -110,6 +110,7 @@ int main(){
         {"game-exited-during-image-query-with-unchanged-reported-window-pid",Change::GameExited,false,"game-process-liveness-unconfirmed"},
         {"game-lifetime-query-failed",Change::GameWaitFailed,false,"game-process-liveness-unconfirmed"},
         {"wrong-game-process-birth",Change::None,false,"game-birth-unconfirmed",gameBirth-1},
+        {"missing-poll-still-rejected-for-fps",Change::None,false,"missing-identity-or-poll",gameBirth,0},
         {"poll-not-newer-than-output-instance",Change::None,false,"poll-not-newer-than-render-process",gameBirth,2},
         {"power-denied-before-window-probe",Change::PowerDenied,false,"power-scope-retired"},
         {"power-revoked-during-image-query",Change::PowerRevokedDuringImage,false,"power-scope-retired"},
@@ -127,7 +128,30 @@ int main(){
         passed+=ok;
         std::cout<<(ok?"PASS ":"FAIL ")<<row.name<<" proof="<<(proof[0]!=0)<<" opens="<<fixtureOpens<<" closes="<<fixtureCloses<<'\n';
     }
-    std::cout<<"SUMMARY "<<passed<<'/'<<std::size(rows)<<'\n';
-    return passed==std::size(rows)?0:1;
+    // The foreground game can be below both the HUD and the LS renderer.
+    // The same lifetime checks apply to the HUD even without an FPS sample.
+    unsigned total=static_cast<unsigned>(std::size(rows));
+    auto checkHud=[&](Change during,ULONGLONG birth,DWORD selectedPid,bool above,bool staysAbove,
+                      bool expect,bool noOpens,const char* name){
+        using namespace ports;
+        queried=false;gameHandleOpen=gameCanWait=false;opens=closes=0;change=during;
+        unsigned checks=0;
+        const auto candidate=ymcc::simulated_monitorlossless::coveringOutput(game,selectedPid,birth,[]{
+            return change!=Change::PowerDenied&&!(change==Change::PowerRevokedDuringImage&&queried)&&
+                !(change==Change::PowerRevokedDuringClose&&closes>0);
+        },[&](HWND w){return w==output&&(++checks==1?above:staysAbove);});
+        const bool ok=candidate==(expect?output:nullptr)&&opens==closes&&(!noOpens||!opens)&&
+            (!expect||(checks==2&&queried));
+        passed+=ok;++total;
+        std::cout<<(ok?"PASS ":"FAIL ")<<"HUD "<<name<<" opens="<<opens<<" closes="<<closes<<'\n';
+    };
+    for(const auto& row:rows)if(row.poll==3)
+        checkHud(row.during,row.birth,gamePid,true,true,row.accept,row.during==Change::PowerDenied,row.name);
+    checkHud(Change::None,gameBirth,gamePid,false,false,false,true,"already-above-or-on-other-display");
+    checkHud(Change::None,gameBirth,gamePid,true,false,false,false,"z-order-changed-during-proof");
+    checkHud(Change::None,gameBirth,41,true,true,false,true,"foreground-is-not-selected-game");
+    checkHud(Change::None,0,gamePid,true,true,false,true,"no-game-birth");
+    std::cout<<"SUMMARY "<<passed<<'/'<<total<<'\n';
+    return passed==total?0:1;
 }
 #endif

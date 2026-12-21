@@ -40,6 +40,7 @@ internal static class LightSetterSelfTest
         view.Write(Oxp3OwnerLease.MagicOffset, Oxp3OwnerLease.HandoffMagic);
         view.Write(Oxp3OwnerLease.VersionOffset, Oxp3OwnerLease.HandoffVersion);
         view.Write(Oxp3OwnerLease.StateOffset, state);
+        view.Write(Oxp3OwnerLease.ModelTagOffset, Oxp3OwnerLease.OneXPlayer3ModelTag);
         view.Write(Oxp3OwnerLease.HeartbeatOffset, Environment.TickCount64);
         view.WriteArray(Oxp3OwnerLease.TokenOffset, tokenBytes, 0, tokenBytes.Length);
         view.WriteArray(Oxp3OwnerLease.PathOffset, pathBytes, 0, pathBytes.Length);

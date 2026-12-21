@@ -67,6 +67,7 @@ function Measure-FixtureTree([string]$Path,[int]$MaxEntries,[switch]$Details) {
   $directories=@{Runs=@{};Temp=@{}}
   $profileOwners=@{}
   $shaderCache=[ordered]@{roots=0;entries=0;files=0;bytes=0L}
+  $bootRetention=[ordered]@{roots=0;entries=0;bytes=0L;limit=16;entryLimit=2048;byteLimit=112MB;blockedBy=$null}
   $browserRetention=[ordered]@{legacyRoots=0;archives=0;entries=0;bytes=0L;limit=64;entryLimit=2048;byteLimit=112MB;blockedBy=$null}
   $profiles=[ordered]@{roots=0;entries=0;bytes=0L}
   $tempNames=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -90,6 +91,12 @@ function Measure-FixtureTree([string]$Path,[int]$MaxEntries,[switch]$Details) {
     if($Details){
      $relative=[IO.Path]::GetRelativePath($Path,$item.FullName)
      $parts=$relative -split '[\\/]',3
+     if($parts[0] -eq 'Temp' -and $parts.Count -ge 2 -and $parts[1] -match '^hwinfo-boot-[a-z0-9]{6}$'){
+      if($link){$bootRetention.blockedBy='BOOT_FAILURE_LINK'}
+      if($parts.Count -eq 2){$bootRetention.roots++}
+      else{$bootRetention.entries++}
+      if($regular){$bootRetention.bytes+=$item.Length}
+     }
      # Mirror checkScratchBudget in the detailed scan without opening archive contents.
      if($parts[0] -eq 'Temp' -and $parts.Count -ge 2 -and
         ($parts[1] -eq 'browser-failures' -or $parts[1] -match '^boot-file-ui-[a-z0-9]{6}$')){
@@ -191,6 +198,13 @@ function Measure-FixtureTree([string]$Path,[int]$MaxEntries,[switch]$Details) {
   $usage.webViewProfiles=$profiles
   $usage.browserShaderCache=$shaderCache
   if(!$usage.truncated){
+   $bootRetention.remaining=[Math]::Max(0,$bootRetention.limit-$bootRetention.roots)
+   if(!$bootRetention.blockedBy){
+    if(!$bootRetention.remaining){$bootRetention.blockedBy='BOOT_FAILURE_RUN_LIMIT'}
+    elseif($bootRetention.entries -gt $bootRetention.entryLimit){$bootRetention.blockedBy='BOOT_FAILURE_ENTRY_LIMIT'}
+    elseif($bootRetention.bytes -gt $bootRetention.byteLimit){$bootRetention.blockedBy='BOOT_FAILURE_BYTE_LIMIT'}
+   }
+   $usage.bootRetention=$bootRetention
    $used=$browserRetention.legacyRoots+$browserRetention.archives
    $browserRetention.remaining=[Math]::Max(0,$browserRetention.limit-$used)
    if(!$browserRetention.blockedBy){
@@ -211,6 +225,13 @@ function Measure-FixtureTree([string]$Path,[int]$MaxEntries,[switch]$Details) {
   foreach($zone in 'Runs','Temp'){
    foreach($row in $directories[$zone].Values){
     if($zone -eq 'Runs' -and $row.name -match '^([a-z][a-z0-9_]*-[0-9]{8})-[a-z][a-z0-9_-]*$'){
+     $stem=$Matches[1]
+    }elseif($row.name -match '^(.+)-[0-9]{1,2}$'){
+     $stem=$Matches[1]
+    }elseif($row.name -match '^(.+)-[a-z]+[0-9]{1,3}$'){
+     # Group numbered variants (file1, browser12) before opaque suffixes.
+     $stem=$Matches[1]
+    }elseif($row.name -match '^([a-z_]+)[0-9]{1,3}$'){
      $stem=$Matches[1]
     }else{
      $stem=$row.name -replace '-(?:[0-9]{6,8}-[0-9]{6}-[0-9]{3}|[0-9]{6}-[0-9]{3}|[a-z0-9]{6,8})$',''
@@ -278,6 +299,7 @@ function Get-FixtureScratchProfiles {
   'committed-delivery'=@{entries=256}
   boot=@{entries=512}
   browser=@{entries=2048}
+  'monitor-report'=@{entries=2;bytes=1MB}
   'monitor-native'=@{entries=128;bytes=128MB}
   'hud-module'=@{entries=8;bytes=24MB}
   'native-scratch'=@{entries=2048;bytes=512MB}
@@ -295,7 +317,7 @@ function Get-FixtureScratchPolicy($Policy,$Profile) {
 }
 
 function Get-FixtureStorageStatus([switch]$Details,[switch]$CheckWriters,
- [ValidateSet('default','committed-delivery','boot','browser','monitor-native','hud-module','standalone-output','native-scratch','snapshot','plan')][string]$ScratchProfile='default') {
+ [ValidateSet('default','committed-delivery','boot','browser','monitor-native','monitor-report','hud-module','standalone-output','native-scratch','snapshot','plan')][string]$ScratchProfile='default') {
  $policy=Get-FixtureStoragePolicy
  $basePolicy=$policy
  $defaultEntries=$policy.runEntries
@@ -338,9 +360,11 @@ function Get-FixtureStorageStatus([switch]$Details,[switch]$CheckWriters,
        elseif($usage.bytes+$small.runBytes -gt $small.maxBytes){'TOTAL_BYTES'}
        elseif($free -lt $small.minimumFreeBytes+$small.runBytes){'FREE_SPACE'}
        elseif($status.writerMutex -ne 'absent' -or $status.standaloneWriter -ne 'absent'){'BUSY'}
+     if($key -eq 'boot' -and !$reasonSmall){$reasonSmall=$usage.bootRetention.blockedBy}
      if($key -eq 'browser' -and !$reasonSmall){$reasonSmall=$usage.browserRetention.blockedBy}
      $summary[$key]=[ordered]@{entryLimit=$small.runEntries;limitMiB=$small.runBytes/1MB;entryMargin=$small.maxEntries-$usage.entries-$needed;blockedBy=$reasonSmall}
     }
+    $summary.boot.remainingFailureSlots=$usage.bootRetention.remaining
     $summary.browser.remainingFailureSlots=$usage.browserRetention.remaining
     $summary
    })

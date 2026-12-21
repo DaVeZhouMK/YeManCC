@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 
+import {singleFixtureFile} from './fixtures/single_fixture_file.mjs';
+await singleFixtureFile(save=>{
 const source = readFileSync(new URL('../native/main.cpp', import.meta.url), 'utf8');
 function handler(name) {
   const marker = `    ipc_on("${name}", `;
@@ -9,14 +11,15 @@ function handler(name) {
   assert(start >= 0 && end > start);
   return source.slice(start + marker.length, end) + '\n}';
 }
-assert(process.argv[2], 'Provide a new fixture.cpp path');
-writeFileSync(process.argv[2], String.raw`
+save(String.raw`
 #include <atomic>
 #include <cassert>
 #include <iostream>
 #include <mutex>
 #include <optional>
 #include "json.hpp"
+${readFileSync(new URL('../native/diagnostic_log_epoch.h',import.meta.url),'utf8').replace('#pragma once','')}
+namespace epoch = ymcc::logging::replayEpoch;
 using nlohmann::json;
 static std::mutex g_domainLogGateWriteMx;
 static std::atomic<bool> g_exitRequested, g_domainLogEnabled[2], g_fanLogEnabled, g_sensorDetailLogging;
@@ -45,9 +48,11 @@ int main() {
         revision = 4; live = true; g_exitRequested = false; saves = effects = 0;
         g_fanLogEnabled = g_sensorDetailLogging = false;
         g_domainLogEnabled[0] = g_domainLogEnabled[1] = false;
+        const epoch::Snapshot before;
         const auto rejected = [&](const json& args) {
             const auto reply = write(args);
             assert(reply["ok"] == false && reply["reason"] == "power-transition");
+            assert(epoch::detail.load()==before.gate);
             assert(saves == 0 && effects == 0 && !g_fanLogEnabled && !g_domainLogEnabled[0] && !g_domainLogEnabled[1]);
         };
         auto missing = request;
@@ -65,6 +70,27 @@ int main() {
     check("fan", fan);
     live = false;
     assert(fan(json::object()).at("enabled") == true && saves == 1 && effects == 4);
+    const auto retire = [&](auto write) {
+        live = true;
+        const epoch::Snapshot old;
+        auto off=request;
+        off["enabled"]=false;
+        write(off);
+        assert(!g_sensorDetailLogging && !g_fanLogEnabled && !g_domainLogEnabled[1]);
+        assert(epoch::detail.load()==old.gate+1);
+        write(request);
+        assert(g_sensorDetailLogging && epoch::detail.load()==old.gate+1);
+        {
+            const epoch::Replay pending(old);
+            assert(!epoch::permit(true) && epoch::permit(false));
+        }
+        const epoch::Snapshot fresh;
+        const epoch::Replay current(fresh);
+        assert(epoch::permit(true));
+    };
+    retire(domain);retire(fan);
+    std::cout << "PASS retired detailed records rejected after re-enable for both writers\n";
     std::cout << "PASS read-only fan during retired publication\n";
 }
-`, { flag: 'wx' });
+`);
+},{required:true,extension:'.cpp'});

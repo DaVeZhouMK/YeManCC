@@ -21,4 +21,4 @@ i16 缩放4/32767 g、2000/32767 dps，包含 -32768，不 clamp 成对称端点
 
 `node tools/legion_input_protocol_selftest.mjs` 使用已有 MSVC Release/Checked 编译、执行新头。已有本地 .NET SDK/compiler/reference pack 直接编译提取的纯 C# switch/body，实际执行得到765个向量的 float bit oracle；不 restore package，不下载/安装，不加载 HC/GamepadMotion/hidapi DLL，不访问 HID。覆盖手工 pins、signed extremes、两侧、byte1不偏移、swapped endian、每个short actual count、capacity/actual分离和有行为价值的变异体。
 
-所有证据在 workspace `Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/LegionFamilies/Protocol/<fresh>/`。logical->physical transport framing、实际 shipped wrapper/DLL 与 source 对应、真实设备/报文、RawInput/settings 接线、wire/Host 和完整硬件支持各须独立证明；单模块通过不等于硬件验收。
+默认运行结束后清理临时文件；显式留证用 --out 指定 Sim/Temp 或 Sim/Runs 下的新目录。历史 06c0b954 对照使用主线自带的两份 C# 源文件，仅允许还原 LF 后与固定 SHA-256 及 Git 对象标识完全一致，不再依赖旧构建目录。logical->physical transport framing、实际 shipped wrapper/DLL 与 source 对应、真实设备/报文、RawInput/settings 接线、wire/Host 和完整硬件支持各须独立证明；单模块通过不等于硬件验收。

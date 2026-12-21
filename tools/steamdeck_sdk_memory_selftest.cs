@@ -23,7 +23,7 @@ internal static partial class Program
   #if ROG_RECORDED_REPLAY
   if(args.Length!=2)return 2;
 #else
-  if(args.Length!=1)return 2;
+  if(args.Length!=1 && (args.Length<2 || args.Length>((args[1]==":edge:"||args[1]==":elite:")?514:513) || args[0]!=":memory:"))return 2;
 #endif
   nint mem=0;bool freed=false;var meta=new Dictionary<string,object?>();
   try{
@@ -79,6 +79,111 @@ internal static partial class Program
    controller.SubmitRawReport(Packet(80000,false));Check("explicit-release-is-the-only-neutral-in-final-step",read(out r)&&r.AsSpan().SequenceEqual(Packet(80000,false)));
 #if ROG_RECORDED_REPLAY
    meta["recordedHostReplay"]=RunRecordedHostReplay(controller,profile,read,args[1],Path.Combine(Path.GetDirectoryName(args[0])!,"recorded-host-output.jsonl"));
+#else
+   if(args.Length>2&&args[1]==":elite:"){
+    var resourceName=assembly.GetManifestResourceNames().Single(n=>n.EndsWith(@"microsoft\xbox-elite-v2.json",StringComparison.Ordinal));
+    using var source=assembly.GetManifestResourceStream(resourceName)!;
+    var model=JsonSerializer.Deserialize(source,innerType,options)!;
+    var eliteProfile=(HMProfile)typeof(HMProfile).GetConstructor(BindingFlags.NonPublic|BindingFlags.Instance,null,new[]{innerType},null)!.Invoke(new[]{model});
+    var eliteBuilder=innerType.GetMethod("GetOrBuildReportBuilder",Flags)!.Invoke(model,null)!;
+    int length=(int)eliteBuilder.GetType().GetProperty("InputReportByteSize")!.GetValue(eliteBuilder)!;
+    byte id=(byte)eliteBuilder.GetType().GetProperty("InputReportId")!.GetValue(eliteBuilder)!;
+    if(length!=17||id!=0)throw new InvalidDataException("Unexpected Elite layout");
+    nint block=Marshal.AllocHGlobal(362);
+    try{
+     Marshal.Copy(new byte[362],0,block,362);
+     var elite=(HMController)RuntimeHelpers.GetUninitializedObject(typeof(HMController));
+     Set(elite,"_submitLock",new object());Set(elite,"<Profile>k__BackingField",eliteProfile);
+     Set(elite,"_reportBuilder",eliteBuilder);Set(elite,"_reportBuffer",new byte[length]);Set(elite,"_inputView",block);
+     var ports=typeof(HMPortSet).GetConstructor(Flags,null,new[]{typeof(HMController),innerType},null)!.Invoke(new[]{elite,model});
+     Set(elite,"<Ports>k__BackingField",ports);
+     Set(elite,"_cachedSticks",eliteProfile.Sticks);Set(elite,"_cachedTriggers",eliteProfile.Triggers);
+     var reader=RuntimeHelpers.GetUninitializedObject(devType);
+     Set(reader,"_inputView",block);Set(reader,"_builder",eliteBuilder);
+     var consume=(ReadFrame)devType.GetMethod("TryReadInputFrame",Flags)!.CreateDelegate(typeof(ReadFrame),reader);
+     var frame=new byte[80];
+     if((nint)Field(elite,"_inputEvent")! !=0||(nint)Field(elite,"_companionInputEvent")! !=0||
+        Field(elite,"_idleThread")!=null||Field(reader,"_connection")!=null||Field(reader,"_inputThread")!=null||consume(frame,out _))
+      throw new InvalidOperationException("Elite fixture requires empty isolated memory");
+     var hashes=new List<string>();
+     var keys=new[]{HMAxis.X,HMAxis.Y,HMAxis.Rx,HMAxis.Ry,HMAxis.Z,HMAxis.Rz};
+     for(int i=2;i<args.Length;i++){
+      // The fixture transports two button bytes, a hat and six binary32 axes.
+      var recorded=Convert.FromHexString(args[i]);
+      if(recorded.Length!=27||recorded[2]>8||BinaryPrimitives.ReadUInt16LittleEndian(recorded)>2047)
+       throw new InvalidDataException("Elite state size or controls");
+      var axes=new Dictionary<HMAxis,float>();
+      for(int n=0;n<keys.Length;n++){
+       var axis=BinaryPrimitives.ReadSingleLittleEndian(recorded.AsSpan(3+4*n));
+       if(!float.IsFinite(axis)||axis<0||axis>1)throw new InvalidDataException("Elite axis");
+       axes[keys[n]]=axis;
+      }
+      var state=new HMGamepadState{Buttons=(HMButton)BinaryPrimitives.ReadUInt16LittleEndian(recorded),Hat=(HMHat)recorded[2],Axes=axes};
+      var expected=(byte[])eliteBuilder.GetType().GetMethod("BuildReport",Flags)!.Invoke(eliteBuilder,
+         new object?[]{axes,(int)state.Hat,(uint)state.Buttons,null,null,null})!;
+      elite.SubmitState(state);axes.Clear();Array.Clear(frame);
+      bool received=consume(frame,out int count);
+      Check("recorded-Elite-state-"+i,received&&count==17&&frame.AsSpan(0,count).SequenceEqual(expected));
+      hashes.Add(Convert.ToHexString(SHA256.HashData(frame.AsSpan(0,count))));
+     }
+     GC.KeepAlive(elite);GC.KeepAlive(reader);
+     meta["recordedEliteReadbackHashes"]=hashes;
+    }finally{Marshal.FreeHGlobal(block);}
+   }else if(args.Length>2&&args[1]==":edge:"){
+    var resourceName=assembly.GetManifestResourceNames().Single(n=>n.EndsWith(@"sony\dualsense-edge.json",StringComparison.Ordinal));
+    using var source=assembly.GetManifestResourceStream(resourceName)!;
+    using var definition=JsonDocument.Parse(source);
+    var defaults=definition.RootElement.GetProperty("inputDefaults").EnumerateArray()
+       .Select(pair=>(offset:pair.GetProperty("byte").GetInt32(),value:pair.GetProperty("value").GetByte())).ToArray();
+    if(!defaults.SequenceEqual(new[]{(49,(byte)128),(50,(byte)0),(51,(byte)0),(52,(byte)0)}))
+     throw new InvalidDataException("Unexpected Edge defaults");
+    var model=JsonSerializer.Deserialize(definition.RootElement,innerType,options)!;
+    var edgeProfile=(HMProfile)typeof(HMProfile).GetConstructor(BindingFlags.NonPublic|BindingFlags.Instance,null,new[]{innerType},null)!.Invoke(new[]{model});
+    var edgeBuilder=innerType.GetMethod("GetOrBuildReportBuilder",Flags)!.Invoke(model,null)!;
+    int length=(int)edgeBuilder.GetType().GetProperty("InputReportByteSize")!.GetValue(edgeBuilder)!;
+    byte id=(byte)edgeBuilder.GetType().GetProperty("InputReportId")!.GetValue(edgeBuilder)!;
+    if(length!=64||id!=1)throw new InvalidDataException($"Unexpected Edge layout {length}/{id}");
+    nint block=Marshal.AllocHGlobal(362);
+    try{
+     Marshal.Copy(new byte[362],0,block,362);
+     var edge=(HMController)RuntimeHelpers.GetUninitializedObject(typeof(HMController));
+     Set(edge,"_submitLock",new object());Set(edge,"<Profile>k__BackingField",edgeProfile);
+     Set(edge,"_reportBuilder",edgeBuilder);Set(edge,"_rawReportBuffer",new byte[length]);Set(edge,"_inputView",block);
+     var reader=RuntimeHelpers.GetUninitializedObject(devType);
+     Set(reader,"_inputView",block);Set(reader,"_builder",edgeBuilder);
+     var consume=(ReadFrame)devType.GetMethod("TryReadInputFrame",Flags)!.CreateDelegate(typeof(ReadFrame),reader);
+     var frame=new byte[80];
+     if((nint)Field(edge,"_inputEvent")! !=0||(nint)Field(edge,"_companionInputEvent")! !=0||
+        Field(reader,"_connection")!=null||Field(reader,"_inputThread")!=null||consume(frame,out _))
+      throw new InvalidOperationException("Edge fixture requires empty isolated memory");
+     var hashes=new List<string>();
+     for(int i=2;i<args.Length;i++){
+      var recorded=Convert.FromHexString(args[i]);
+      if(recorded.Length!=63)throw new InvalidDataException("Edge report size");
+      var expected=new byte[64];expected[0]=id;recorded.CopyTo(expected,1);
+      foreach(var field in defaults)expected[field.offset]=field.value;
+      edge.SubmitRawReport(recorded);Array.Clear(recorded);Array.Clear(frame);
+      bool received=consume(frame,out int count);
+      Check("recorded-Edge-frame-"+i,received&&count==64&&frame.AsSpan(0,count).SequenceEqual(expected));
+      hashes.Add(Convert.ToHexString(SHA256.HashData(frame.AsSpan(0,count))));
+     }
+     GC.KeepAlive(edge);GC.KeepAlive(reader);
+     meta["recordedEdgeReadbackHashes"]=hashes;
+    }finally{Marshal.FreeHGlobal(block);}
+   }else if(args.Length>1){
+    var hashes=new List<string>();
+    for(int i=1;i<args.Length;i++){
+     var recorded=Convert.FromHexString(args[i]);
+     if(recorded.Length!=64||BinaryPrimitives.ReadUInt32LittleEndian(recorded)!=0x40090001)
+        throw new InvalidDataException("SD64 report header");
+     controller.SubmitRawReport(recorded);
+     Array.Clear(recorded);
+     var received=read(out var copy);
+     Check("recorded-SD64-copy-"+i,received&&copy.Length==64&&Convert.ToHexString(copy)==args[i].ToUpperInvariant());
+     hashes.Add(Convert.ToHexString(SHA256.HashData(copy)));
+    }
+    meta["recordedSd64ReadbackHashes"]=hashes;
+   }
 #endif
    GC.KeepAlive(controller);GC.KeepAlive(dev);
   }catch(Exception e){failures++;meta["error"]=e.ToString();}

@@ -45,7 +45,12 @@ async function exercise(mode, reject, reuse = false) {
   if (mode === 'occupied') await writeFile(file, 'keep');
   const log = [], requests = [], probes = [];
   const args = [version, revision, dest, job, header, '100', '42', String(size), digest];
+  const adaptive = mode.startsWith('slow-');
+  const interrupted = mode === 'mid-transfer-close';
+  let tick = 0, delay = 0;
+  const ranges = [];
   const transport = {
+    clock: () => adaptive ? (tick++ ? 16000 + tick + delay : 0) : performance.now(),
     trace: (_time, ...fields) => log.push(fields),
     fetch: async url => {
       assert.equal(url, 'https://api.github.com/repos/DaVeZhouMK/YeManCC/releases/tags/' + tag);
@@ -59,7 +64,21 @@ async function exercise(mode, reject, reuse = false) {
       const accelerated = host === 'cdn.gh-proxy.org' || host === 'v6.gh-proxy.org';
       assert.ok(direct || (accelerated && url.endsWith('/' + official)));
       let response;
-      if (range) {
+      if (range && options.headers['if-range']) {
+        const [start, last] = range.slice(6).split('-');
+        const end = last ? Number(last) : size - 1;
+        ranges.push(range);
+        response = last ? Readable.from((async function* () {
+          yield Buffer.alloc(131072);
+          await new Promise(resolve => setImmediate(resolve));
+          if (mode === 'slow-burst') delay = 12500;
+          yield Buffer.alloc(131072);
+        })()) :
+          createReadStream(exe, { start: Number(start), end });
+        response.statusCode = 206;
+        response.headers = { etag: mode === 'slow-stale' && !last ? '"B"' : '"A"',
+          'content-range': 'bytes ' + start + '-' + end + '/' + size };
+      } else if (range) {
         probes.push(host);
         const end = Number(range.split('-')[1]);
         assert.ok(accelerated && end > 0 && end < size);
@@ -71,8 +90,12 @@ async function exercise(mode, reject, reuse = false) {
         requests.push(host);
         const corrupt = mode === 'bad-mirror' && accelerated;
         response = corrupt ? Readable.from([Buffer.from('truncated')]) : createReadStream(exe);
+        if (interrupted && accelerated) {
+          response.destroy();
+          response = createReadStream(exe, { end: 1048575 });
+        }
         response.statusCode = 200;
-        response.headers = { 'content-length': String(size) };
+        response.headers = { 'content-length': String(size), etag: adaptive || interrupted ? '"A"' : undefined };
       }
       queueMicrotask(() => resolve(response));
       return req;
@@ -95,6 +118,15 @@ async function exercise(mode, reject, reuse = false) {
       const expected = mode === 'bad-mirror' ? ['v6.gh-proxy.org','github.com'] :
         mode === 'no-mirrors' ? ['github.com'] : ['v6.gh-proxy.org'];
       assert.deepEqual(requests, expected);
+      if (interrupted) {
+        assert.deepEqual(ranges, ['bytes=1048576-']);
+        assert.ok(log.some(row => row[0] === 'DOWNLOAD_ROUTE_RECOVERED'));
+      }
+      if (adaptive) {
+        assert.equal(ranges.length, mode === 'slow-burst' ? 1 : 2);
+        if (mode === 'slow-switch') assert.ok(Number(ranges[1].slice(6,-1)) > Number(ranges[0].slice(6).split('-')[0]));
+        assert.equal(log.some(row => row[0] === 'DOWNLOAD_ROUTE_SWITCH'), mode === 'slow-switch');
+      }
       assert.equal(log.at(-1)[0], 'INSTALLER_DOWNLOAD_VERIFIED');
     }
   }
@@ -108,6 +140,10 @@ await exercise('accelerated', null, true);
 await exercise('already-present', null, true);
 await exercise('bad-mirror');
 await exercise('no-mirrors');
+await exercise('slow-switch');
+await exercise('slow-stale');
+await exercise('slow-burst');
+await exercise('mid-transfer-close');
 const summary = { status: 'INSTALLER_DOWNLOAD_REHEARSAL_OK', count: results.length, digest, size, target, network: false };
 await writeFile(join(root, 'result.json'), JSON.stringify({ ...summary, results }, null, 2), { flag: 'wx' });
 console.log(JSON.stringify(summary));

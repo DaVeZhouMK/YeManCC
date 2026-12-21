@@ -5,10 +5,22 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import {resolveHwinfoBaseline,withMonitorModelOutput,importMonitorBundle,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 const root = process.cwd();
-const task = path.resolve(process.env.YMCC_FEED_SUBSCRIPTION_OUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-feed-subscription-identity-20261016');
-const baseline = path.join(task, 'before'), out = path.join(task, 'tests'); fs.mkdirSync(out, { recursive: true });
+const baseline = path.resolve(process.env.YMCC_FEED_SUBSCRIPTION_INPUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-feed-subscription-identity-20261016/before');
+const historicalSources = {
+  "src/bridge/tdpRuntimeState.ts": "d80bf24e7e0c39df23506607447c64621794f932fe68bcb7ff41a445aab979a9",
+  "src/bridge/monitorAppliedTdp.ts": "09ca9e6801bfcf3933cf10a74f51a674531c8a60a6d7d42d4a33d66c3061f3b2",
+  "src/bridge/monitorData.ts": "c4ff30b94cd16f1d18192535453a8e086043cb6ee033fd745c500d86251fe3ee",
+  "src/bridge/monitorDisplayFeed.ts": "fee68724e0edd7c3a111876c7794f3dff469b4152b8ad22ecfdf941d3fa969ab"
+};
+const currentOnly=process.argv.length===3&&process.argv[2]==='--current-only';
+assert(currentOnly||process.argv.length===2);
+if(!currentOnly)for (const [relative, digest] of Object.entries(historicalSources))
+  resolveHwinfoBaseline(path.join(baseline, relative), digest);
+await withMonitorModelOutput(process.env.YMCC_FEED_SUBSCRIPTION_OUT, 'feed-subscription-identity', async task => {
+let bundleId = 0;
+
 const { build } = createRequire(path.join(root, 'package.json'))('esbuild');
 const pins = {}, io = globalThis.__feedSubscriptionIO = {}, checks = [], traces = {}, operations = {};
 const hash = text => crypto.createHash('sha256').update(text).digest('hex');
@@ -51,16 +63,16 @@ async function load(side) {
   } };
   const contents = ['monitorDisplayFeed', 'monitorAppliedTdp', 'tdpRuntimeState'].map(name => 'export * from ' + JSON.stringify(path.join(base, 'src/bridge/' + name + '.ts')) + ';').join('\n');
   const compiled = await build({ stdin: { contents, loader: 'ts', resolveDir: root }, bundle: true, platform: 'node', format: 'esm', write: false, plugins: [plugin] });
-  const file = path.join(out, side + '.mjs'); fs.writeFileSync(file, compiled.outputFiles[0].text);
-  return { m: await import(pathToFileURL(file).href + '?' + Date.now()), h };
+  ;
+  return { m: await importMonitorBundle(compiled,'model-'+(++bundleId)), h };
 }
-const sides = { before: await load('before'), after: await load('after') };
+const sides = currentOnly ? {after:await load('after')} : {before:await load('before'),after:await load('after')};
 const feedFor = (side, c, extra = {}) => sides[side].m.createLatestDisplayFeed(0, { ...c, key: String, ...extra });
 async function check(name, run) { try { await run(); checks.push(name); } catch (error) { console.error('Failed:', name); throw error; } }
 
 for (const pushNew of [false, true]) await check('rebind same callback during a batch, newer publication=' + pushNew, () => {
   const pair = {};
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), feed = feedFor(side, c), events = []; let offB, offNext, fired = false;
     const B = value => events.push(value), offA = feed.subscribe(value => {
       if (value === 1 && !fired) { fired = true; if (pushNew) feed.push(2); offB(); offNext = feed.subscribe(B); }
@@ -74,7 +86,7 @@ for (const pushNew of [false, true]) await check('rebind same callback during a 
 
 await check('two registrations of one callback retain independent disposal ownership', () => {
   const pair = {};
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), feed = feedFor(side, c), events = [], same = value => events.push(value);
     const a = feed.subscribe(same), b = feed.subscribe(same); c.set(1000); feed.push(1); a(); a(); c.set(2000); feed.push(2);
     assert.deepEqual(events, side === 'before' ? [0, 0, 1] : [0, 0, 1, 1, 2]);
@@ -84,7 +96,7 @@ await check('two registrations of one callback retain independent disposal owner
 });
 
 await check('releasing one duplicate keeps the pending notification and its only timer', () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), feed = feedFor(side, c), events = [], same = value => events.push(value);
     const a = feed.subscribe(same), b = feed.subscribe(same); c.set(100); feed.push(1); assert.equal(c.timers.size, 1);
     a(); assert.equal(c.timers.size, side === 'before' ? 0 : 1); c.at(1000);
@@ -93,7 +105,7 @@ await check('releasing one duplicate keeps the pending notification and its only
 });
 
 await check('removed callback does not receive the in-progress batch', () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), feed = feedFor(side, c), events = []; let b;
     const a = feed.subscribe(value => { if (value === 1) b(); }); b = feed.subscribe(value => events.push(value));
     c.set(1000); feed.push(1); assert.deepEqual(events, [0]); a(); feed.dispose(); assert.equal(c.timers.size, 0);
@@ -101,7 +113,7 @@ await check('removed callback does not receive the in-progress batch', () => {
 });
 
 await check('replacing a callback with a different callback preserves initial delivery once', () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), feed = feedFor(side, c), events = []; let b, next;
     const a = feed.subscribe(value => { if (value === 1) { feed.push(2); b(); next = feed.subscribe(value => events.push(['new', value])); } });
     b = feed.subscribe(value => events.push(['old', value])); c.set(1000); feed.push(1);
@@ -118,7 +130,7 @@ await check('two new owners of the same callback are not mistaken for its retire
 
 await check('plain reentrant push keeps a coherent old batch and coalesces the next one', () => {
   const tracesBySide = {};
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), feed = feedFor(side, c), events = [];
     const a = feed.subscribe(value => { events.push(['a', value]); if (value === 1) feed.push(2); });
     const b = feed.subscribe(value => events.push(['b', value])); c.set(1000); feed.push(1);
@@ -126,11 +138,12 @@ await check('plain reentrant push keeps a coherent old batch and coalesces the n
     c.at(2000); assert.deepEqual(events.slice(-2), [['a', 2], ['b', 2]]); tracesBySide[side] = events;
     a(); b(); feed.dispose(); assert.equal(c.timers.size, 0);
   }
-  assert.deepEqual(tracesBySide.after, tracesBySide.before);
+  assert.deepEqual(tracesBySide.after,[['a',0],['b',0],['a',1],['b',1],['a',2],['b',2]]);
+  if(!currentOnly)assert.deepEqual(tracesBySide.after, tracesBySide.before);
 });
 
 await check('last-owner rebind takes the latest cache and cancels the obsolete timer', () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), feed = feedFor(side, c), events = []; let a, next;
     const same = value => { events.push(value); if (value === 1) { feed.push(2); a(); next = feed.subscribe(same); } };
     a = feed.subscribe(same); c.set(1000); feed.push(1); assert.deepEqual(events, [0, 1, 2]); assert.equal(c.timers.size, 0);
@@ -139,7 +152,7 @@ await check('last-owner rebind takes the latest cache and cancels the obsolete t
 });
 
 await check('stale disposer and cancelled timer cannot detach or flush a new same-callback subscription', () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), feed = feedFor(side, c), events = [], same = value => events.push(value);
     const a = feed.subscribe(same); c.set(100); feed.push(1); const stale = [...c.timers.values()][0].fn; a();
     const b = feed.subscribe(same); c.set(200); feed.push(2); const pending = [...c.timers.keys()]; a(); stale();
@@ -155,7 +168,7 @@ await check('callback errors remain isolated for each owner and other subscriber
 });
 
 await check('disposing inside a callback prevents remaining old notifications and future registration', () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), feed = feedFor(side, c), seen = [];
     const a = feed.subscribe(value => { if (value === 1) feed.dispose(); }), b = feed.subscribe(value => seen.push(value));
     c.set(1000); feed.push(1); const after = feed.subscribe(value => seen.push(value)); feed.push(2); c.at(5000);
@@ -175,7 +188,7 @@ function tdpSource(side, c) {
 
 await check('actual TDP write receipts never roll back to the old batch after callback rebind', () => {
   const pair = {};
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), t = tdpSource(side, c), seen = []; let b, next, fired = false;
     const same = state => seen.push(state.watts), a = t.feed.subscribe(state => {
       if (state.status === 'applied' && state.watts === 30 && !fired) { fired = true; t.apply(45); b(); next = t.feed.subscribe(same); }
@@ -188,7 +201,7 @@ await check('actual TDP write receipts never roll back to the old batch after ca
 });
 
 await check('TDP duplicate owner release preserves updates with only one upstream subscription', () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), t = tdpSource(side, c), seen = [], same = state => seen.push(state.watts);
     const a = t.feed.subscribe(same), b = t.feed.subscribe(same); a(); c.set(1000); t.apply(45); c.at(2000);
     assert.equal(seen.at(-1), side === 'before' ? null : 45); assert.equal(t.counts.observe, 1); assert.equal(t.counts.unobserve, 0);
@@ -197,7 +210,7 @@ await check('TDP duplicate owner release preserves updates with only one upstrea
 });
 
 await check('TDP pending expiry still clears the surviving owner at the existing five-second deadline', () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), t = tdpSource(side, c); t.apply(30); const seen = [], same = state => seen.push(state.status);
     const a = t.feed.subscribe(same), b = t.feed.subscribe(same); c.set(100); t.store.begin('dc', 45); a(); c.at(5100);
     assert.equal(seen.at(-1), side === 'before' ? 'applied' : 'pending'); assert.equal(t.store.get().status, 'pending');
@@ -206,7 +219,7 @@ await check('TDP pending expiry still clears the surviving owner at the existing
 });
 
 await check('AC/DC invalidation reaches the surviving duplicate owner immediately', () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), t = tdpSource(side, c); t.apply(30); const seen = [], same = state => seen.push([state.mode, state.watts]);
     const a = t.feed.subscribe(same), b = t.feed.subscribe(same); a(); c.set(100); t.store.powerMode('ac');
     assert.deepEqual(seen.at(-1), side === 'before' ? ['dc', 30] : ['ac', null]); b(); assert.equal(t.counts.unobserve, 1); assert.equal(c.timers.size, 0);
@@ -214,7 +227,7 @@ await check('AC/DC invalidation reaches the surviving duplicate owner immediatel
 });
 
 await check('normal distinct listeners reuse their batch while retaining 200 publications and zero timers', () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const { h } = sides[side]; h.reset(); const c = clock(), feed = feedFor(side, c), aSeen = [], bSeen = [];
     const a = feed.subscribe(value => aSeen.push(value)), b = feed.subscribe(value => bSeen.push(value));
     for (let i = 1; i <= 200; ++i) { c.set(i * 1000); feed.push(i); }
@@ -223,12 +236,12 @@ await check('normal distinct listeners reuse their batch while retaining 200 pub
     operations[side] = { notifications: h.notifications, batchArrays: h.batchArrays, entriesCopied: h.entriesCopied, registrations: h.registrations, ...c.counters };
     a(); b(); feed.dispose(); assert.equal(c.timers.size, 0);
   }
-  assert.deepEqual({ ...operations.after, batchArrays: operations.before.batchArrays, entriesCopied: operations.before.entriesCopied }, operations.before);
+  if(!currentOnly)assert.deepEqual({ ...operations.after, batchArrays: operations.before.batchArrays, entriesCopied: operations.before.entriesCopied }, operations.before);
 });
 
 await check('fast coalescing keeps identical callbacks, latest values and one-timer budget', () => {
   const pair = {};
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const { h } = sides[side]; h.reset(); const c = clock(), feed = feedFor(side, c, { intervalMs: 200 }), seen = [];
     const off = feed.subscribe(value => seen.push(value));
     for (let i = 1; i <= 200; ++i) { c.at(i * 100); feed.push(i); }
@@ -236,12 +249,13 @@ await check('fast coalescing keeps identical callbacks, latest values and one-ti
     pair[side] = { seen, work: { notifications: h.notifications, batchArrays: h.batchArrays, entriesCopied: h.entriesCopied, ...c.counters } };
     off(); feed.dispose(); assert.equal(c.timers.size, 0);
   }
-  assert.equal(pair.after.work.batchArrays, 1); assert.equal(pair.after.work.entriesCopied, 1); assert.deepEqual({ ...pair.after, work: { ...pair.after.work, batchArrays: pair.before.work.batchArrays, entriesCopied: pair.before.work.entriesCopied } }, pair.before); operations.fast = pair.after.work;
+  assert.deepEqual(pair.after.seen,[0,...Array.from({length:100},(_,i)=>2*i+1),200]);
+  assert.equal(pair.after.work.batchArrays, 1); assert.equal(pair.after.work.entriesCopied, 1); if(!currentOnly)assert.deepEqual({ ...pair.after, work: { ...pair.after.work, batchArrays: pair.before.work.batchArrays, entriesCopied: pair.before.work.entriesCopied } }, pair.before); operations.fast = pair.after.work;
 });
 
 await check('outage urgency and recovery retain the existing normal display budget', () => {
   const pair = {};
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const c = clock(), feed = feedFor(side, c, { unavailable: value => value < 0 }), seen = [];
     const off = feed.subscribe(value => seen.push(value));
     c.set(100); feed.push(1); c.set(150); feed.push(-2); assert.equal(seen.at(-1), -2);
@@ -249,11 +263,14 @@ await check('outage urgency and recovery retain the existing normal display budg
     c.at(1000); assert.equal(seen.at(-1), -4); c.set(1100); feed.push(5); c.at(2000); assert.equal(seen.at(-1), 5);
     pair[side] = { seen, work: { ...c.counters } }; off(); feed.dispose(); assert.equal(c.timers.size, 0);
   }
-  assert.deepEqual(pair.after, pair.before);
+  assert.deepEqual(pair.after.seen,[0,-2,-4,5]);
+  if(!currentOnly)assert.deepEqual(pair.after, pair.before);
 });
 
 for (const [file, pin] of Object.entries(pins.after)) assert.equal(hash(fs.readFileSync(path.join(root, file))), pin, 'Changed tested source: ' + file);
-const result = { ok: true, cases: checks.length, checks, traces, operations, sourcePins: pins,
-  scope: 'Actual frozen/current feed, applied-TDP feed and runtime receipt store. Real reentrant callbacks and virtual time only. No desktop, app, hardware write, game or CPU percentage benchmark.' };
-fs.writeFileSync(path.join(task, 'FEED-SUBSCRIPTION-RESULT.json'), JSON.stringify(result, null, 2));
-console.log(JSON.stringify({ ok: true, cases: checks.length, traces, operations }, null, 2));
+const result = { ok: true, currentOnly, cases: checks.length, checks, traces, operations, sourcePins: pins,
+  scope: currentOnly?'Current feed and TDP subscriptions with synthetic events. No historical comparison.':'Actual frozen/current feed, applied-TDP feed and runtime receipt store. Real reentrant callbacks and virtual time only. No desktop, app, hardware write, game or CPU percentage benchmark.' };
+if(task)fs.writeFileSync(path.join(task, 'FEED-SUBSCRIPTION-RESULT.json'), monitorReportJson(result),{flag:'wx'});
+console.log(JSON.stringify({ ok: true, currentOnly, cases: checks.length, traces, operations }, null, 2));
+
+});

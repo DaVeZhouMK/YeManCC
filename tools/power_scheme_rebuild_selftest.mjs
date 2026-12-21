@@ -2,20 +2,35 @@
 // Native, powercfg, registry and filesystem commands are never executed.
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {readFileSync,writeFileSync,mkdirSync,realpathSync} from 'node:fs';
-import {dirname,resolve,relative,isAbsolute,sep} from 'node:path';
+import {readFileSync,writeFileSync} from 'node:fs';
+import {dirname,resolve,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 const repo=resolve(dirname(fileURLToPath(import.meta.url)),'..');
-const out=resolve(process.argv[2]||resolve(repo,'../../Build/Validation/PowerSchemeRebuild'));
-const memoryBundle=process.argv[3]==='--memory-bundle';
-if(memoryBundle){
- const workspace=realpathSync(resolve(repo,'../../..'));
- const location=relative(workspace,realpathSync(dirname(out)));
- assert(location!=='..'&&!location.startsWith('..'+sep)&&!isAbsolute(location),'Evidence parent must be inside the workspace');
- mkdirSync(out); // A fresh directory prevents overwriting an earlier receipt.
-}else mkdirSync(out,{recursive:true});
+import {withFreshFixtureOutput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+const cli=process.argv.slice(2);
+const usage='Usage: node tools/power_scheme_rebuild_selftest.mjs [absolute-fresh-directory] [--memory-bundle]';
+if(cli.length===1&&cli[0]==='--help')console.log(usage);
+else{
+ const inMemory=cli.at(-1)==='--memory-bundle';
+ if(inMemory)cli.pop();
+ assert(!cli.length||cli.length===1&&isAbsolute(cli[0]),usage);
+ const memoryBundle=!cli.length||inMemory;
+ const runFixture=async(out,env)=>{
+  const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+  const previous=keys.map(k=>process.env[k]);
+  try{
+   for(const key of keys)process.env[key]=out;
+   await runPowerSchemeFixture(out,{...env,ESBUILD_TEMP_DIR:out},memoryBundle);
+  }finally{
+   keys.forEach((key,i)=>{if(previous[i]===undefined)delete process.env[key];else process.env[key]=previous[i];});
+  }
+ };
+ if(cli.length)await withFreshFixtureOutput(cli[0],runFixture,{boundedOutput:true});
+ else await withHwinfoFixtureOutput(null,'native-scratch',runFixture,{logCleanup:()=>{}});
+}
+async function runPowerSchemeFixture(out,env,memoryBundle){
 const {build,stop}=createRequire(resolve(repo,'package.json'))('esbuild');
 const entry=String.raw`
 import assert from 'node:assert/strict';
@@ -181,13 +196,14 @@ const yeman=await import('./src/bridge/yeman.ts');
 const power=await import('./src/bridge/powerLifecycleState.ts');
 function resetFixture(options={}){
  fixture={logs:[],personality:[1,1],active:YM,plans:new Set([A,B,YM]),hasPow:true,settings:{schemaVersion:1},revision:1,calls:[],ipc:[],timerMs:[],schemeChecks:[],directory:'C:\\YMCC-MEMORY-'+tests.length,...options};
+ if(!options.incompleteBaseline)stampSettingsBaseline(fixture.settings);
  const offset=++fixtureScope*10;
  fixture.power={...(options.power??readyPower()),generation:41+offset,observedNotificationSequence:8+offset,publicationRevision:12+offset};
  return fixture;
 }
 async function run(name,options={},expectedError=null,action='rebuildYemanScheme'){
  resetFixture(options);
- if(action==='switchScheme'||action==='rebuildYemanScheme')stampSettingsBaseline(fixture.settings);
+
  const beforeExternal=[...fixture.plans].filter(g=>g!==YM).sort();
  const beforeYeman=fixture.plans.has(YM),beforeActive=fixture.active;
  const beforePersonality=[...fixture.personality];
@@ -429,6 +445,15 @@ async function wakeCase(name,options,run){
  try{await run(f);}finally{Date.now=now;off();}
  tests.push({name,action:'reconcilePowerSchemeAfterWake',pass:true,calls:f.calls,ipc:f.ipc});
 }
+await wakeCase('Incomplete settings cannot start automatic scheme recovery',{
+ incompleteBaseline:true,plans:new Set([A,B]),settings:{schemaVersion:1},
+},async f=>{
+ const original=structuredClone(f.settings);
+ await assert.rejects(yeman.ensureRememberedYemanSchemeActive(),/\u5c1a\u672a\u8bfb\u53d6\u6709\u6548\u7684\u914d\u7f6e\u6587\u6863/);
+ assert.deepEqual(f.settings,original);
+ assert(!f.ipc.some(r=>r.cmd==='power.setActiveScheme'||r.cmd==='settings.write'));
+ assert(!f.calls.some(c=>['/import','/setactive','/setacvalueindex','/setdcvalueindex'].includes(c[0])));
+});
 await wakeCase('Ordinary recovery without a supplied scope binds import, repair and native activation',{
  plans:new Set([A,B]),personality:[2,2],
 },async f=>{
@@ -442,12 +467,14 @@ await wakeCase('Ordinary recovery without a supplied scope binds import, repair 
 await wakeCase('Ordinary remembered restore does not replace the owner after expired publication admission',{
  plans:new Set([A,B]),renewReadyBeforeVerb:'/import',settings:{schemaVersion:1},
 },async f=>{
+ const initial=structuredClone(f.settings);
  const revision=f.power.publicationRevision;
  await assert.rejects(yeman.reconcileRememberedPowerScheme(),/original power publication expired/);
  const imports=f.ipc.filter(r=>r.cmd==='shell.run'&&r.args.args[0]==='/import');
  assert.equal(imports.length,1);assert.equal(imports[0].args.expectedPowerPublicationRevision,revision);
  assert.equal(f.active,A);assert(!f.plans.has(YM));
- assert.deepEqual(f.settings.power?.scheme,{},'Settings repair may create the empty scheme, not remember an owner');
+ assert.deepEqual(f.settings,initial,'Expired publication must preserve the complete settings document');
+ assert.equal(f.ipc.some(r=>r.cmd==='settings.write'),false);
  assert(!f.ipc.some(r=>r.cmd==='power.setActiveScheme'||(r.cmd==='shell.run'&&r.args.args[0]==='/setactive')));
 });
 await wakeCase('Automatic wake cannot import into a renewed Ready publication with the same tuple',{
@@ -551,7 +578,7 @@ await wakeCase('Unscoped scheduled selection uses one publication for both base 
  assert.equal(overlay.expectedPowerPublicationRevision,activation.powerPublicationRevision);
  assert.deepEqual([overlay.expectedPowerGeneration,overlay.expectedPowerSuspendSerial,overlay.expectedPowerNotificationSequence],activation.powerScope);
 });
-for(const reentrant of [false,true])await wakeCase(reentrant?'nested same scope Ready releases an old active scheme read':'same generation Ready releases an old active scheme read before its reply',{},async f=>{
+for(const reentrant of ['publication',false,true])await wakeCase(reentrant==='publication'?'publication renewal alone retires the original active read':reentrant?'nested same scope Ready releases an old active scheme read':'same generation Ready releases an old active scheme read before its reply',{},async f=>{
  let held;let attempts=0;let first,second;
  let armed=false;
  const off=power.onSharedPowerLifecycle(state=>{
@@ -561,7 +588,15 @@ for(const reentrant of [false,true])await wakeCase(reentrant?'nested same scope 
  const old=wakeScheme().then(result=>{first=result;});
  try{
   await flushWake();assert(held);assert.equal(first,undefined);
-  changePower({});await flushWake();assert.equal(first,undefined,'publication-only changes keep the active read');
+  if(reentrant==='publication'){
+   const before=power.getSharedPowerLifecycle();
+   changePower({});await flushWake();
+   const after=power.getSharedPowerLifecycle();
+   assert.equal(after.admissionRevision,before.admissionRevision);
+   assert.equal(after.observedNotificationSequence,before.observedNotificationSequence);
+   assert.notEqual(after.publicationRevision,before.publicationRevision);
+   assert.equal(first,'retry-on-ready');
+  }else
   if(reentrant){
    const before=power.getSharedPowerLifecycle();
    armed=true;changePower({hardwareWritesAllowed:false});
@@ -782,7 +817,7 @@ for(const writing of [false,true])await wakeCase(writing?'automatic wake preserv
  const old=request().then(()=>{first='completed';},error=>{first=error.message;});
  try{
   await flushWake();assert(held);assert.equal(imports(),Number(writing));
-  changePower({});await flushWake();assert.equal(first,undefined,'a publication refresh must not retire the request');
+  changePower({});await flushWake();assert.equal(first,writing?undefined:retired,'retire reads immediately but wait for issued imports');
   changePower({hardwareWritesAllowed:false});
   changePower({hardwareWritesAllowed:true});
   next=request().then(()=>{second='completed';},error=>{second=error.message;});
@@ -910,7 +945,7 @@ await wakeCase('Explicit rebuild cannot remember its scheme when Ready advances 
  assert.deepEqual(f.renewedSettingsRequest.powerScope,[f.power.generation,f.power.suspendSerial,f.power.observedNotificationSequence]);
 });
 const runtimeClosure={remainingOwnedTimers:ownedTimers.size,memoryWebViewOnly:true,realPowercfgExecuted:false,nativeApiExecuted:false,ipcTimeoutMs:5000,timeoutClock:'No-reply cases use the original bounded fast clock (10ms); requested IPC timeout is asserted as 5000ms'};
-writeFileSync(process.argv[2],JSON.stringify({passed:tests.length,total:tests.length,tests,coverage,runtimeClosure,actualBridgeModule:true,memoryIpcOnly:true,realPowercfgExecuted:false},null,2));
+writeFileSync(process.argv[2],JSON.stringify({passed:tests.length,total:tests.length,tests,coverage,runtimeClosure,actualBridgeModule:true,memoryIpcOnly:true,realPowercfgExecuted:false},null,2),{flag:'wx'});
 console.log(tests.length+'/'+tests.length+' power-scheme rebuild tests passed');
 `;
 const sha256=file=>createHash('sha256').update(readFileSync(file)).digest('hex');
@@ -926,7 +961,12 @@ const startedAt=new Date().toISOString(),started=performance.now();
 const args=memoryBundle?['--input-type=module','-',resultPath]:[bundlePath,resultPath];
 const input=memoryBundle?Buffer.from(built.outputFiles[0].contents):undefined;
 const bundleInput=input?{delivery:'stdin',bytes:input.length,sha256:createHash('sha256').update(input).digest('hex')}:undefined;
-const run=spawnSync(process.execPath,args,{input,encoding:'utf8',windowsHide:true,timeout:60000});
+const run=spawnSync(process.execPath,args,{input,env,encoding:'utf8',windowsHide:true,timeout:60000});
 writeFileSync(resolve(out,'process-receipt.json'),JSON.stringify({startedAt,finishedAt:new Date().toISOString(),elapsedMs:performance.now()-started,cwd:process.cwd(),node:process.execPath,nodeVersion:process.version,hostPid:process.pid,childPid:run.pid,command:[process.execPath,...args],timeoutMs:60000,status:run.status,signal:run.signal,error:run.error?String(run.error):null,esbuildStopped:true,bundleInput},null,2));
 writeFileSync(resolve(out,'run.log'),(run.stdout||'')+(run.stderr||''));
 assert.equal(run.status,0,run.stdout+'\n'+run.stderr);console.log(run.stdout.trim());
+
+const report=JSON.parse(readFileSync(resultPath,'utf8'));
+assert(report.passed===report.total&&report.total>0&&report.runtimeClosure.remainingOwnedTimers===0);
+assert(report.realPowercfgExecuted===false&&report.runtimeClosure.nativeApiExecuted===false);
+}

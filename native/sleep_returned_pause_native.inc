@@ -54,7 +54,7 @@ static void sgPruneRetainedWorkDeliveryLocked() {
     const auto wakeSerial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
     for(auto& pending:g_sgRetainedWorkDelivery)if(pending.order&&
         (!pending.item.wakeBoundaryMatches(wakeSequence,wakeSerial)||
-         (pending.item.generation!=current&&!(pending.item.kind==SgWork::WakeSuspend&&captured&&
+         (pending.item.generation!=current&&!(pending.item.kind==SgWork::WakeSuspend&&!pending.item.repeatInteractiveReady&&captured&&
           lease.powerGeneration==pending.item.generation))))pending={};
     for(auto& pending:g_sgWorkQ)if(pending.kind==SgWork::Suspend&&
         !pending.pauseCanceledDelivery&&
@@ -82,7 +82,7 @@ static void sgPruneRetainedWorkDeliveryLocked() {
     }
 }
 static bool sgWorkDeliveryCovers(const SgWorkItem& pending,const SgWorkItem& item,bool returned) {
-    if(pending.pauseCanceledDelivery||pending.kind!=item.kind||pending.generation!=item.generation)return false;
+    if(pending.repeatInteractiveReady||pending.pauseCanceledDelivery||pending.kind!=item.kind||pending.generation!=item.generation)return false;
     if(!pending.wakeBoundaryMatches(item.wakeSleepSequence,item.wakeSuspendSerial))return false;
     // A later S4 witness can survive an entry that supersedes this queued wake.
     if(pending.wakeOriginal107<item.wakeOriginal107||!pending.gameWakeCanCover(item)||!pending.automaticWakeCanCover(item))return false;

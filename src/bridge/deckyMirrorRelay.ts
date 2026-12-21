@@ -2,7 +2,8 @@
 // private per-snapshot admission never enters the public/client wire model.
 import { validSteamObservation, type SteamRunningObservation } from '../../decky-plugin/src/steamRunningContext';
 import type { MirrorSnapshot } from '../../decky-plugin/src/mirrorClient';
-import type { GameMirrorAdmission } from './deckyGameActions';import type { MirrorMutationContext } from './deckyFanActions';
+import type { GameMirrorAdmission } from './deckyGameActions';
+import type { MirrorMutationContext } from './deckyFanActions';
 import type { PowerLifecycleState } from './api';
 import type { captureSharedPowerPublicationPermit } from './powerLifecycleState';
 
@@ -709,7 +710,7 @@ export class ReadOnlyMirrorRelay {
     const scopedFrame = command === 'frame.setField';
     const scopedGlobalControl = command === 'touchpad.setField' || command === 'monitor.setEnabled' ||
       command === 'audioOptimization.setEnabled' || command === 'global.setField' ||
-      (command === 'game.setField' && (field === 'padPersona' || field === 'gyroEnabled' || field === 'gyroPreset'));
+      (command === 'game.setField' && (field === 'padPersona' || field === 'gyroEnabled' || field === 'gyroPreset' || typeof field === 'string' && field.startsWith('gyro.')));
     const requiresPowerPermit = scopedGameAction || scopedPerformance || scopedFrame || scopedGlobalControl;
     const powerPermit = requiresPowerPermit ? this.deps.captureMutationPowerPermit?.() : undefined;
     if (requiresPowerPermit && (!powerPermit || powerPermit.wire.powerScope[0] !== request.generation)) {

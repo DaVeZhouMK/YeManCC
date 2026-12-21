@@ -41,7 +41,7 @@ export async function hiddenRecoveryCases({height,open,command,press,actionCase,
       for(const name of ['高频日志 · 关','删除日志','导出日志']){
         const button=f.getByRole('button',{name,exact:true});
         assert.equal(await button.count(),1,'remaining log button missing: '+name);
-        assert.equal(await button.evaluate(el=>window.__gamepadAudit.focusables().includes(el)),true);
+        assert.equal(await button.evaluate(el=>window.__gamepadAudit.focusables().includes(el)),true,'Not focusable: '+name+' disabled='+await button.isDisabled()+' focus='+await f.evaluate(()=>document.activeElement?.className));
       }
       await press(f,f.getByRole('button',{name:'导出日志',exact:true}));
       await f.waitForFunction(()=>window.__previewCalls.some(c=>c.cmd==='logs.exportAll'));
@@ -88,13 +88,31 @@ async function main(){
   const nativeDefault='native/sleep_steam_preferences.h';
   assert.match(fs.readFileSync(path.join(root,nativeDefault),'utf8'),/inline\s+constexpr\s+bool\s+kAutoWakeRecoveryDefaultEnabled\s*=\s*true\s*;/,'native default must already be ON (read only)');
   assert.match(fs.readFileSync(path.join(root,'native/main.cpp'),'utf8'),/g_sleepRecoveryAutoEnabled\{ymcc::sleepprefs::kAutoWakeRecoveryDefaultEnabled\}/);
-  const task=path.join(base,mode);assert.ok(!fs.existsSync(task),'Use a fresh evidence run directory');fs.mkdirSync(task,{recursive:true});
-  const templates=path.join(root,'tools/ymcc_sim/global/ui-navigation/templates');fs.cpSync(templates,task,{recursive:true});
+  const {withHwinfoFixtureOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
+  const {displayOwnerDirectory}=await import('./boot_modes_fixture/harness.mjs');
+  const workspace=path.resolve(root,'../../..');
+  const runtime=displayOwnerDirectory(path.join(workspace,'Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
+  const browserDir=displayOwnerDirectory(path.join(workspace,'Temp/WakePasswordPw-20261207/chromium_headless_shell-1194/chrome-win'));
+  const browser=path.join(browserDir,'headless_shell.exe');
+  assert(fs.lstatSync(browser).isFile()&&!path.relative(browser,fs.realpathSync.native(browser)));
+  if(mode==='negative')assert(fs.lstatSync(path.join(base,'SettingsView.before.vue')).isFile());
+  return withHwinfoFixtureOutput(null,'browser',async (scratch,childEnv)=>{
+  const task=path.join(scratch,mode);assert.ok(!fs.existsSync(task),'Use a fresh evidence run directory');fs.mkdirSync(task,{recursive:true});
+  const templates=path.join(root,'tools/ymcc_sim/global/ui-navigation/templates');fs.cpSync(templates,task,{recursive:true,filter:file=>{
+    const item=fs.lstatSync(file);
+    assert(item.isDirectory()||item.isFile(),'Unexpected navigation template link');
+    return true;
+  }});
   fs.mkdirSync(path.join(task,'evidence'),{recursive:true});
   fs.copyFileSync(ownFile,path.join(task,'hiddenSettingsCases.mjs'));
   const original=fs.readFileSync(path.join(task,'steamDiagnosticsCases.mjs'),'utf8');
   const pivot=original.indexOf("  f=await open('/settings',height,{nativeWidth:'1'});");assert.ok(pivot>0);
   fs.writeFileSync(path.join(task,'steamDiagnosticsCases.mjs'),"import {hiddenRecoveryCases} from './hiddenSettingsCases.mjs';\n"+original.slice(0,pivot)+"  await hiddenRecoveryCases({height,open,command,press,actionCase,state,page,task});\n}\n");
+  // Reuse the monitor fixture's complete publication identity for scoped log actions.
+  const ipc=path.join(task,'memoryIpc.ts'),source=fs.readFileSync(ipc,'utf8');
+  const route="new URLSearchParams(location.search).get('route')==='/rtss'";
+  assert.equal(source.split(route).length,2);
+  fs.writeFileSync(ipc,source.replace(route,"['/settings','/rtss'].includes(new URLSearchParams(location.search).get('route')||'')"));
   let fixture=fs.readFileSync(path.join(task,'sleepRecoveryFixture.ts'),'utf8');
   fixture=fixture.replace('enabled:true',"enabled:(window as any).__hiddenRecoveryProbe?.enabled!==false");
   fixture=fixture.replace('async()=>({...value})',"async()=>{if((window as any).__hiddenRecoveryProbe)(window as any).__hiddenRecoveryProbe.reads++;return {...value};}");
@@ -103,15 +121,20 @@ async function main(){
   let verify=fs.readFileSync(path.join(task,'verify.mjs'),'utf8');
   verify="import {hiddenRecoveryCases} from './hiddenSettingsCases.mjs';\n"+verify.replace("const proofInputs=[","const proofInputs=['hiddenSettingsCases.mjs','build.mjs',");
   if(mode!=='full'){
-    const start=verify.indexOf('  await naturalNavigationCases('),end=verify.indexOf(' }finally{await context.close();');assert.ok(start>0&&end>start);
+    const start=verify.indexOf("  if(uiScope==='all'){"),end=verify.indexOf(' }finally{await context.close();');assert.ok(start>0&&end>start);
     verify=verify.slice(0,start)+'  await hiddenRecoveryCases({height,open,command,press,actionCase,state,page,task});\n'+verify.slice(end);
   }
+  assert(verify.includes("{channel:'msedge',headless:true}")&&verify.includes("fullUiAccepted:uiScope==='all'"));
+  verify=verify.replace("{channel:'msedge',headless:true}","{executablePath:process.env.YMCC_HIDDEN_BROWSER,headless:true}")
+    .replace("fullUiAccepted:uiScope==='all'","fullUiAccepted:false")
+    .replace('scope:uiScope,nativeReplay',`scope:'hidden-recovery-${mode}',nativeReplay`);
   fs.writeFileSync(path.join(task,'verify.mjs'),verify);
   if(mode==='negative'){
     const target=path.join(task,'Overrides/src/views/SettingsView.vue');fs.mkdirSync(path.dirname(target),{recursive:true});
     fs.copyFileSync(path.join(base,'SettingsView.before.vue'),target);
   }
-  const env={...process.env,YMCC_UI_SOURCE_ROOT:root};for(const key of ['NODE_OPTIONS','NODE_PATH','PLAYWRIGHT_NODEJS_PATH','YMCC_UI_TOOL_HELPER_URL','YMCC_UI_TOOL_MANIFEST','YMCC_SIM_GLOBAL_RUN'])delete env[key];
+  const env={...childEnv,YMCC_UI_SOURCE_ROOT:root,YMCC_UI_SCOPE:'all',YMCC_HIDDEN_BROWSER:browser,
+    YMCC_SIM_BROWSER_RUNTIME_ENTRY:path.join(runtime,'_hidden.cjs'),ESBUILD_TEMP_DIR:scratch};for(const key of ['NODE_OPTIONS','NODE_PATH','PLAYWRIGHT_NODEJS_PATH','YMCC_UI_TOOL_HELPER_URL','YMCC_UI_TOOL_MANIFEST','YMCC_SIM_GLOBAL_RUN'])delete env[key];
   async function run(file,args,log,timeout=480000){
     const fd=fs.openSync(path.join(task,log),'w');
     try{return await new Promise((resolve,reject)=>{const child=spawn(process.execPath,[file,...args],{cwd:root,env,windowsHide:true,stdio:['ignore',fd,fd],timeout});child.on('error',reject);child.on('exit',(code,signal)=>resolve({code,signal}));});}finally{fs.closeSync(fd);}
@@ -135,4 +158,5 @@ async function main(){
   if(mode==='negative'){summary.expectedFailureDetected=result.code!==0&&JSON.stringify(report).includes('RECOVERY_UI_MOUNTED');summary.pass=summary.expectedFailureDetected;summary.scope='Negative control: pre-patch SettingsView override; never release evidence';}
   fs.writeFileSync(path.join(task,'summary.json'),JSON.stringify(summary,null,2));console.log(JSON.stringify(summary,null,2));
   if(!summary.pass)process.exitCode=1;
+  });
 }

@@ -379,7 +379,11 @@ await check('Decky monitor retains the saved preference when its display acknowl
  const f=await fixture();
  let finish;
  try{
-   f.state.monitorApplyHook=()=>new Promise(resolve=>{finish=resolve;});
+   const applied=[];
+   f.state.monitorApplyHook=prefs=>{
+    applied.push(prefs.enabled);
+    return applied.length===1?new Promise(resolve=>{finish=resolve;}):Promise.resolve({ok:true,applied:'off',phase:'done'});
+   };
    const snapshot=await f.read(),id='monitor-late:'+ ++sequence;
    f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'monitor.setEnabled',runId,clientId:'monitor-late',id,sequence,
      generation:snapshot.generation,revision:snapshot.revision,args:{enabled:false}}});
@@ -396,8 +400,14 @@ await check('Decky monitor retains the saved preference when its display acknowl
    assert.equal(reply?.result?.saved,true);
    assert.equal(reply.result.applied,false);
    assert.equal(reply.result.pending,true);
+   // The current power owner re-applies the saved OFF once after the
+   // late ACK. It must neither save again nor replay ON.
    assert.equal(f.counts.monitorSaves,1);
-   assert.equal(f.counts.monitorApplies,1);
+   assert.deepEqual(applied,[false,false]);
+   assert.equal(f.counts.monitorApplies,2);
+   f.state.power.publicationRevision++;
+   f.emit('power.lifecycleChanged',structuredClone(f.state.power));await flush();
+   assert.equal(f.counts.monitorApplies,2);
  }finally{finish?.({ok:false});f.stop();}
 });
 await check('Decky touchpad write refuses a superseded exact Ready publication',async()=>{

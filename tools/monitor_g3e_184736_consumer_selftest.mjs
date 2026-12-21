@@ -1,11 +1,15 @@
 // Replay only the user's archived unified monitoring packets. No live probes.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_HWINFO_RTSS_MIRROR_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-duplicate-frame-research-20261016'),{build}=createRequire(path.join(root,'package.json'))('esbuild');
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {createRequire} from 'node:module';import {withMonitorModelOutput,importMonitorBundle,readPinnedMonitorJson,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
+const root=process.cwd();
+const inputDir=process.env.YMCC_HWINFO_RTSS_MIRROR_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-duplicate-frame-research-20261016';
+const payload=readPinnedMonitorJson(path.join(inputDir,'G3E-REPLAY-INPUT.json'),994081,'1b67fad0223b393ec52269c1895ce0807e0fe3cdd90eeebcc5526faf0c3ebdda');
+await withMonitorModelOutput(process.env.YMCC_HWINFO_RTSS_MIRROR_OUT,'g3e-184736-consumer',async out=>{
+const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const files=['monitorData','monitorHudModel','monitorHudFreshness'];
-const mocks={'./ipc':'export const isNativeRuntime=false;export const invoke=()=>{throw Error("Unexpected IPC")};export const on=()=>()=>{};','./api':'export const fs={};export const windowApi={};','./monitorAppliedTdp':'export const advanceMonitorTdpDisplay=()=>{};export const subscribeMonitorTdpState=()=>()=>{};'};
+const mocks={'./powerLifecycleState':'export const getSharedPowerLifecycle=()=>null,onSharedPowerLifecycle=()=>()=>{},sharedPowerOperationKey=()=>undefined,sharedPowerWriteScope=()=>null;','./ipc':'export const isNativeRuntime=false;export const invoke=()=>{throw Error("Unexpected IPC")};export const on=()=>()=>{};','./api':'export const fs={};export const windowApi={};','./monitorAppliedTdp':'export const advanceMonitorTdpDisplay=()=>{};export const subscribeMonitorTdpState=()=>()=>{};'};
 const b=await build({stdin:{resolveDir:root,loader:'ts',contents:files.map(n=>'export * from '+JSON.stringify('./src/bridge/'+n+'.ts')+';').join('\n')},bundle:true,platform:'node',format:'esm',write:false,plugins:[{name:'no-io',setup(b){b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:undefined);b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));}}]});
-fs.writeFileSync(path.join(out,'g3e-consumer.mjs'),b.outputFiles[0].text);const m=await import(pathToFileURL(path.join(out,'g3e-consumer.mjs')).href);
-const rows=JSON.parse(fs.readFileSync(path.join(out,'G3E-REPLAY-INPUT.json'),'utf8')).rows;
+const m=await importMonitorBundle(b,'g3e-184736-consumer');
+const rows=payload.rows;
 let at=0;const noIO=()=>{throw Error('Unexpected IO/timer')};
 const hub=m.createMonitorDataHub({now:()=>at,invoke:noIO,readTextFile:noIO,setTimer:noIO,clearTimer(){}});
 const stats={admitted:0,healthy:0,unhealthy:0,selectedVram:0,batteryStatus:0,expiredHardwareWithheld:0,measuredFps:0,missingGpuPower:0,missingVoltage:0};
@@ -44,4 +48,5 @@ const cases=[
 ];
 assert.equal(stats.admitted,204);assert.equal(stats.healthy,203);assert.equal(stats.unhealthy,1);assert.equal(stats.selectedVram,203);assert.equal(stats.batteryStatus,204);assert.equal(stats.expiredHardwareWithheld,204);
 const result={ok:true,checks:cases.length,cases,stats,rawHWiNFORowsAvailable:false,actualUnifiedHubAndModel:true,liveHardwareOrProcessOperations:false,newTimers:false,cpuPercentageMeasured:false,sourceSha256:Object.fromEntries(files.map(n=>[n,crypto.createHash('sha256').update(fs.readFileSync(path.join(root,'src/bridge',n+'.ts'))).digest('hex')]))};
-fs.writeFileSync(path.join(out,'G3E-CONSUMER-RESULT.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({ok:true,checks:cases.length,stats},null,2));
+if(out)fs.writeFileSync(path.join(out,'G3E-CONSUMER-RESULT.json'),monitorReportJson(result,{trailingNewline:true}),{flag:'wx'});console.log(JSON.stringify({ok:true,checks:cases.length,stats},null,2));
+});

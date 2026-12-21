@@ -98,12 +98,6 @@ inline Json prepare(bool upgradeLaunch, const std::wstring& primaryPath,
     }
     if (!leftGood || discardedForSize) {
         settingsBaseline::deactivateRecoveredState(next);
-        // A compatible backup may still contain an armed boot scenario. After
-        // damaged-primary recovery it cannot override the safe-stop defaults.
-        auto& extensions=settingsBaseline::recoveryObject(next,"extensions");
-        for(const auto* key:{"bootModes","bootModesAppliedBoot","bootModesActiveBoot","bootModesStartupResult",
-            "bootModesClaimWriteId","bootModesDeferredBoot","bootModesGlobalClaimBoot","bootModesIdentityMigration"})
-            extensions.erase(key);
     }
 
     // Archival is best-effort under the user's new-data-first upgrade policy.

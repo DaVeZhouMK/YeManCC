@@ -3,7 +3,8 @@ import fs from 'node:fs';import path from 'node:path';
 import {displayOwnerDirectory,fixtureScratchParent} from './boot_modes_fixture/harness.mjs';
 const emitSource=process.argv.length===3&&process.argv[2]==='--emit-source';
 const requested=process.env.YMCC_MONITOR_MEMORY_OUT;
-if(!emitSource&&!requested)throw Error('Use --emit-source or provide YMCC_MONITOR_MEMORY_OUT');
+const replay=process.argv.length===3&&process.argv[2]==='--replay';
+if(!emitSource&&!requested&&!replay)throw Error('Use --replay, --emit-source or provide YMCC_MONITOR_MEMORY_OUT');
 const root=process.cwd();
 const source=fs.readFileSync('native/main.cpp','utf8');const cut=(a,b)=>{let i=source.indexOf(a),j=source.indexOf(b,i);if(i<0||j<i)throw Error(a);return source.slice(i,j)};const r=root.replaceAll('\\','/');const structure=cut('struct NativeMonitorHw {','\n};')+'\n};',parser=cut('static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO('),publisher=cut('static std::string nativeMonitorTopPayloadText(','\n}')+'\n}';
 const header=`#include <windows.h>\n#include <cassert>\n#include <fstream>\n#include <iostream>\n#include <cstring>\n#include <limits>\n#include <vector>\n#include "${r}/native/monitor_frame_time.h"\n#include "${r}/native/monitor_memory_network.h"\n#include "${r}/native/monitor_gpu_selection.h"\n#include "${r}/native/monitor_filesystem_rates.h"\n#include "${r}/native/monitor_voltage.h"\n#include "${r}/native/monitor_text_fold.h"\n#include "${r}/native/monitor_freshness.h"\n#include "${r}/native/monitor_low_slots.h"\n#include "${r}/native/monitor_parse_reuse.h"\n#include "${r}/native/monitor_presented_target.h"\n#include "${r}/native/monitor_battery_energy.h"\n#include "${r}/native/monitor_rtss_global.h"\n#include "${r}/native/monitor_fan_receipt.h"\nusing json=nlohmann::json;static void monitorTestBarrierPause(int){}\n`;
@@ -40,6 +41,12 @@ int main(int argc,char**argv){assert(argc>=2);json cases=json::array();auto save
 `;
 const generated=header+structure+'\n'+parser+'\n'+publisher+'\n'+tests;
 if(emitSource)process.stdout.write(generated);
+else if(replay){
+ const {publishFixture}=await import('./fixtures/monitor_native_publication.mjs');
+ await publishFixture({variable:'YMCC_MONITOR_MEMORY_OUT',name:'memory',stem:'memory-publication',
+   executable:'memory-publication',receipt:'NATIVE-MEMORY-PAYLOADS.json',
+   consumer:'monitor_memory_data_selftest.mjs',cpp:generated});
+}
 else{
  const out=displayOwnerDirectory(requested);
  if(process.env.YMCC_SIM_MANAGED_RUN){

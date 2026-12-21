@@ -1,6 +1,6 @@
 // Windows x64, pure CPU/header validation. No GamepadMotion.dll, device, Host,
 // WinRT, power operation, runtime process, or network input is used.
-// node tools/legion_input_protocol_selftest.mjs [--out <fresh ControllerMotion/LegionFamilies/Protocol child>] [--vcvars <batch>]
+// node tools/legion_input_protocol_selftest.mjs [--out <fresh Sim/Temp or Sim/Runs child>] [--vcvars <batch>]
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,24 +20,19 @@ while (!fs.existsSync(path.join(workspace, 'Mainline/YeManCC-source/YeManCC/nati
 }
 const options = {}, args = process.argv.slice(2);
 for (let i = 0; i < args.length; ++i) {
-  if (['--out', '--vcvars'].includes(args[i]) && args[i + 1]) options[args[i].slice(2)] = args[++i];
+  if (['--out', '--vcvars'].includes(args[i]) && args[i + 1] && !args[i+1].startsWith("--") && !Object.hasOwn(options,args[i].slice(2))) options[args[i].slice(2)] = args[++i];
   else throw Error(`Unknown/incomplete option: ${args[i]}`);
 }
-const validation = path.join(workspace, 'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/LegionFamilies/Protocol');
-const out = path.resolve(options.out || path.join(validation, new Date().toISOString().replace(/[:.]/g, '-')));
-const inside = (base, target) => {
-  const relative = path.relative(base, target);
-  return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
-};
-if (!inside(validation, out) || path.relative(validation, out) === '') throw Error('Evidence requires a fresh ControllerMotion/LegionFamilies/Protocol child');
-fs.mkdirSync(validation, { recursive: true });
-const realRoot = fs.realpathSync(validation);
-if (!inside(validation, realRoot) || !inside(realRoot, validation)) throw Error('Validation root is redirected');
-let parent = out;
-while (!fs.existsSync(parent)) parent = path.dirname(parent);
-if (!inside(realRoot, fs.realpathSync(parent))) throw Error('Evidence parent is redirected');
-fs.mkdirSync(out, { recursive: true });
-if (fs.existsSync(path.join(out, 'source-bindings.json'))) throw Error('Choose a fresh directory; previous evidence is preserved');
+import {withMotionOutput,calibrationFixtureChildEnvironment,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {resolveHwinfoOutput} from './fixtures/hwinfo_fixture_output.mjs';
+const requested=options.out?resolveHwinfoOutput(path.resolve(options.out)):undefined;
+const primary=derivePrimary(workspace,fixtures);
+const sdk=path.join(workspace,'Environment/Toolchains/dotnet-sdk/10.0.400');
+if(!fs.existsSync(path.join(sdk,'dotnet.exe')))throw Error('Missing workspace .NET SDK');
+await withMotionOutput(workspace,requested,async(out,retained)=>{
+const localEnv={...calibrationFixtureChildEnvironment(out),DOTNET_ROOT:sdk,DOTNET_ROOT_X64:sdk,
+ DOTNET_CLI_HOME:out,DOTNET_MULTILEVEL_LOOKUP:'0',DOTNET_CLI_TELEMETRY_OPTOUT:'1',
+ DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE:'1',DOTNET_GENERATE_ASPNET_CERTIFICATE:'false'};
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const receipt = { schemaVersion: 1, status: 'running', startedAt: new Date().toISOString(),
   scope: 'pure logical Legion Tablet/GoS decoder; no physical framing admission', integratedIntoMain: false,
@@ -51,7 +46,7 @@ function logged(log, result) {
   if (result.error) throw result.error;
   return result;
 }
-function run(exe, argv, log, cwd = out, env = process.env) {
+function run(exe, argv, log, cwd = out, env = localEnv) {
   return logged(log, spawnSync(exe, argv, { cwd, env, windowsHide: true, encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 }));
 }
 function success(result, label) {
@@ -68,6 +63,7 @@ async function compile(argv, log, cwd, env) {
     child.on('error', error => { clearTimeout(timer); reject(error); });
     child.on('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
   });
+  if(result.status!==0)console.error((result.stdout+result.stderr).slice(0,1200));
   success(logged(log, result), log);
 }
 function replaceOnce(source, from, to) {
@@ -78,20 +74,26 @@ function replaceOnce(source, from, to) {
 try {
   if (process.platform !== 'win32' || process.arch !== 'x64') throw Error('This selftest requires the actual Windows x64 MSVC toolchain');
   const header = path.join(repo, 'native/legion_input_protocol.h');
-  const primary = derivePrimary(workspace, fixtures);
+
   receipt.primary = { commit: primary.pins.historicalCommit, files: primary.files.map(({text, ...record}) => record),
     minActualBytesDerivedFromSource: primary.minOffsets, tabletMisalignmentShiftsImuInPrimary: false,
     priorYmccImuMinusTwoCorrected: true, decoderTransportScope: 'one caller-normalized logical report; physical framing is not proven by this module' };
   const inputs = [runner, header, path.join(fixtures, 'harness.cpp'), path.join(fixtures, 'README.md'), path.join(fixtures, 'oracle.mjs'),path.join(fixtures,'execute-oracle.mjs'),
-    primary.pinsPath, primary.treePath, primary.acquisitionPath, ...primary.files.map(file => file.path)];
+    primary.pinsPath, primary.treePath, ...primary.files.map(file => file.path)];
   receipt.inputs = inputs.map(file => ({ path: file, sha256: sha(fs.readFileSync(file)) }));
   const source = fs.readFileSync(header, 'utf8');
   const sourceDir = path.join(out, 'sources'); fs.mkdirSync(sourceDir);
-  for (const file of inputs) fs.copyFileSync(file, path.join(sourceDir, path.basename(file)));
+  for (const file of inputs) {
+    const row=primary.files.find(item=>item.path===file);
+    if(row && sha(fs.readFileSync(file))!==row.checkoutSha256)throw Error('Primary changed during preparation');
+    if(!retained && !['harness.cpp','legion_input_protocol.h'].includes(path.basename(file)))continue;
+    const target=path.join(sourceDir,path.basename(file));
+    if(row)fs.writeFileSync(target,row.text,{flag:'wx'});else fs.copyFileSync(file,target);
+  }
   fs.writeFileSync(path.join(sourceDir, 'standalone.cpp'), '#include "legion_input_protocol.h"\nint main() { auto result = ymcc::legion_input::decodeLogical(ymcc::legion_input::Protocol::GoS, nullptr, 0, 0, 0); return result ? 1 : 0; }\n');
   receipt.headerSha256 = sha(source); save();
 
-  receipt.csharpOracle = executeCSharpOracle(primary,out,sourceDir,run,success);save();
+  receipt.csharpOracle = executeCSharpOracle(primary,out,sourceDir,run,success,sdk);save();
   console.log('Actual fixed C# source switch/body compiled and executed: '+receipt.csharpOracle.vectors+' bit-oracle vectors');
   let vcvars = options.vcvars;
   if (!vcvars) {
@@ -102,13 +104,13 @@ try {
   if (!fs.existsSync(vcvars) || /[\r\n"%]/.test(vcvars)) throw Error('Local MSVC environment batch is unavailable or has unsupported path characters');
   const environmentCmd = path.join(out, 'compiler-environment.cmd');
   if (/[&|<>^%\r\n"]/.test(environmentCmd)) throw Error('Unsupported batch output path characters');
-  fs.writeFileSync(environmentCmd, `@echo off\r\ncall "${vcvars}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\nset\r\n`);
+  fs.writeFileSync(environmentCmd,calibrationToolchainPreamble(vcvars)+'set PATH\r\nset INCLUDE\r\nset LIB\r\nset VCToolsVersion\r\nset WindowsSDKVersion\r\n');
   // Do not persist the full inherited environment, which may contain credentials.
   const environmentResult = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', environmentCmd], { cwd: out, windowsHide: true, encoding: 'utf8', timeout: 30000 });
   if (environmentResult.error) throw environmentResult.error;
   const environmentText = success(environmentResult, 'MSVC setup');
   fs.writeFileSync(path.join(out, 'environment-setup-status.log'), 'MSVC environment initialized; inherited values intentionally omitted.\n');
-  const env = { ...process.env };
+  const env = { ...localEnv };
   for (const line of environmentText.split(/\r?\n/)) {
     const at = line.indexOf('='); if (at <= 0) continue;
     const key = line.slice(0, at), existing = Object.keys(env).find(value => value.toLowerCase() === key.toLowerCase());
@@ -197,8 +199,9 @@ try {
   }
   for (const input of receipt.inputs) if (sha(fs.readFileSync(input.path)) !== input.sha256) throw Error(`Owned input changed during validation: ${input.path}`);
   receipt.status = 'pass'; receipt.finishedAt = new Date().toISOString(); save();
-  console.log(`PASS: ${controls.length} semantic mutants, both configurations. Evidence: ${out}`);
+  console.log(`PASS: ${controls.length} semantic mutants, both configurations. ${retained?'Evidence: '+out:'Temporary run.'}`);
 } catch (error) {
   receipt.status = 'fail'; receipt.error = error.message; receipt.finishedAt = new Date().toISOString(); save();
   console.error(error.stack || error.message); process.exitCode = 1;
 }
+});

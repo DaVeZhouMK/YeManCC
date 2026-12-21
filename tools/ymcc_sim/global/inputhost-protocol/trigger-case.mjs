@@ -5,7 +5,7 @@ import {need,readJson,writeJson,hash} from './provenance.mjs';
 import {prepareTrigger} from './extract-parser.mjs';
 export async function executeTrigger({root,source,build,command,project,spec}) {
  const dotnet=path.join(spec.dotnetRoot,'dotnet.exe');let profiles=[],originalReports=[],counterexample;
- const dir=path.join(root,'trigger'),binding=prepareTrigger(source,dir);const files=['Fixture.cs','GeneratedParsers.cs','ActualMetadata.cs','ProtocolEntry.cs','CurrentTriggerFixture.cs'];
+ const dir=path.join(root,'trigger'),binding=prepareTrigger(source,dir);const files=['Fixture.cs','GeneratedParsers.cs','ActualMetadata.cs','RemotePowerContracts.cs','RemoteNativePowerClient.cs','ProtocolEntry.cs','CurrentTriggerFixture.cs'];
  for(const name of ['ProtocolEntry.cs','CurrentTriggerFixture.cs'])fs.writeFileSync(path.join(dir,name),source[MODULE+'/'+name]);
  fs.writeFileSync(path.join(dir,'TriggerFixture.csproj'),project('TriggerFixture',files,'CurrentTriggerProtocolEntry',spec));
  const legacyFailures=[];

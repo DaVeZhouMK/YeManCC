@@ -274,6 +274,7 @@ MSI_Center_M_Server_UserScenario.exe
 MSI_Center_M_Server_GameLibrary.exe
 mongMode.exe
 # ROG / Armoury Crate
+CommandCenter.exe
 ArmouryCrate.exe
 ArmouryCrateSE.exe
 ArmouryCrateSE.UserSessionHelper.exe

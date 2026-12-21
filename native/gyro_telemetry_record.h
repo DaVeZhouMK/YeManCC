@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -52,8 +53,9 @@ private:
     const json& hostFieldValue(const char* name, const json& fallback) const {
         const json& host = hostFrameValue();
         if (!host.is_object()) (void)host.value(name, fallback); // preserve value() type errors
-        const auto found = host.find(name);
-        return found != host.end() ? *found : fallback;
+        const auto& fields = host.get_ref<const json::object_t&>();
+        const auto found = fields.find(std::string_view(name));
+        return found != fields.end() ? found->second : fallback;
     }
 public:
     // Only the producer of the known complete immutable inactive Host enables
@@ -84,33 +86,148 @@ public:
     const json& latencyValue() const { return hasHostFieldViews() ? hostFieldValue("latency", hostDefaults().object) : latency; }
 
 
-    // For diagnostics and the original value/type comparator only. Production
-    // integration must preserve the existing diagnostic gate observation order.
+private:
+    // Bind the fixed coordinate names once. Every component is overwritten
+    // on every frame, including signed zeros and non-finite readings.
+    template<std::size_t N> struct DiagnosticAxes {
+        std::array<json*, N> fields{};
+        explicit DiagnosticAxes(json& object) {
+            static_assert(N >= 2 && N <= 4);
+            object = json::object();
+            constexpr const char* names[] = {"w", "x", "y", "z"};
+            for (std::size_t i = 0; i < N; ++i)
+                fields[i] = &object[names[i + (N == 4 ? 0 : 1)]];
+        }
+        void set(const std::array<double, N>& values) const {
+            for (std::size_t i = 0; i < N; ++i) *fields[i] = values[i];
+        }
+    };
+
+    // One stable node per fixed diagnostic field. The object uses std::map,
+    // so adding or erasing the optional keys leaves these references valid.
+    struct DiagnosticTree {
+        json message = json::object();
+        json& data = (message["data"] = json::object());
+        json& sequence = data["sequence"];
+        json& timestampUtc = data["timestampUtc"];
+        json& sensorPresent = data["sensorPresent"];
+        DiagnosticAxes<3> gyro{data["gyro"]};
+        DiagnosticAxes<2> playerSpace{data["playerSpace"]};
+        DiagnosticAxes<2> worldSpace{data["worldSpace"]};
+        DiagnosticAxes<3> accel{data["accel"]};
+        DiagnosticAxes<3> rawAccel{data["rawAccel"]};
+        DiagnosticAxes<3> gravity{data["gravity"]};
+        DiagnosticAxes<3> processedAcceleration{data["processedAcceleration"]};
+        DiagnosticAxes<4> orientation{data["orientation"]};
+        json& gamepadMotionPlane = data["gamepadMotionPlane"];
+        json& output = data["output"];
+        json& targetStick = data["targetStick"];
+        json& leftStick = data["leftStick"];
+        json& rightStick = data["rightStick"];
+        json& motionAdmission = data["motionAdmission"];
+        json& motionTriggerResolved = data["motionTriggerResolved"];
+        json& aimingSightsTriggerResolved = data["aimingSightsTriggerResolved"];
+        json& motionContribution = data["motionContribution"];
+        json& layoutContribution = data["layoutContribution"];
+        json& motionManager = data["motionManager"];
+        json& layoutManager = data["layoutManager"];
+        json& latency = data["latency"];
+        json& hostFrame = data["hostFrame"];
+
+        DiagnosticTree() {
+            message["event"] = "gyro.telemetry";
+            data["schemaVersion"] = 1;
+            data["outputKind"] = "native-canonical-pipe-frame";
+        }
+        DiagnosticTree(const DiagnosticTree&) = delete;
+        DiagnosticTree& operator=(const DiagnosticTree&) = delete;
+
+        // The JSON destructor uses an allocating work stack for nonempty
+        // containers. Empty the shallow telemetry values from the leaves up.
+        // Deep inputs keep the library's iterative destruction path.
+        static void clearContainers(json& field, unsigned depth = 0) noexcept {
+            if (!field.is_structured() || depth >= 8) return;
+            for (auto& child : field) {
+                if (child.is_structured()) clearContainers(child, depth + 1);
+            }
+            field.clear();
+        }
+
+        void releaseValues() {
+            if (const auto it = data.find("inputReceiptPowerScope"); it != data.end()) {
+                it->clear();
+                data.erase(it);
+            }
+            data.erase("neptuneBuiltIn");
+            data.erase("neptuneRawCurrent");
+            for (auto* field : {&timestampUtc, &gamepadMotionPlane, &output, &targetStick,
+                    &leftStick, &rightStick, &motionAdmission, &motionContribution,
+                    &layoutContribution, &motionManager, &layoutManager, &latency, &hostFrame}) {
+                clearContainers(*field);
+                *field = nullptr;
+            }
+        }
+    };
+
+public:
     json tree() const {
-        json data = {
-            {"schemaVersion", 1}, {"sequence", static_cast<unsigned long long>(sequence)},
-            {"timestampUtc", timestampUtc}, {"sensorPresent", sensorPresent},
-            {"gyro", {{"x", gyro[0]}, {"y", gyro[1]}, {"z", gyro[2]}}},
-            {"playerSpace", {{"x", playerSpace[0]}, {"y", playerSpace[1]}}},
-            {"worldSpace", {{"x", worldSpace[0]}, {"y", worldSpace[1]}}},
-            {"accel", {{"x", accel[0]}, {"y", accel[1]}, {"z", accel[2]}}},
-            {"rawAccel", {{"x", rawAccel[0]}, {"y", rawAccel[1]}, {"z", rawAccel[2]}}},
-            {"gravity", {{"x", gravity[0]}, {"y", gravity[1]}, {"z", gravity[2]}}},
-            {"processedAcceleration", {{"x", processedAcceleration[0]}, {"y", processedAcceleration[1]}, {"z", processedAcceleration[2]}}},
-            {"orientation", {{"w", orientation[0]}, {"x", orientation[1]}, {"y", orientation[2]}, {"z", orientation[3]}}},
-            {"gamepadMotionPlane", gamepadMotionPlane}, {"output", outputValue()}, {"targetStick", targetStick},
-            {"leftStick", leftStickValue()}, {"rightStick", rightStickValue()}, {"motionAdmission", motionAdmission},
-            {"motionTriggerResolved", motionTriggerResolved}, {"aimingSightsTriggerResolved", aimingSightsTriggerResolved},
-            {"motionContribution", motionContributionValue()}, {"layoutContribution", layoutContributionValue()},
-            {"motionManager", motionManagerValue()}, {"layoutManager", layoutManagerValue()}, {"latency", latencyValue()},
-            {"outputKind", "native-canonical-pipe-frame"}, {"hostFrame", hostFrameValue()}
-        };
-        if(sleeppower::powerAdmitted(sourcePower))data["inputReceiptPowerScope"]=wirePowerScope();
-        if(neptuneBuiltIn)data["neptuneBuiltIn"]=true;
-        if(neptuneBuiltIn)data["neptuneRawCurrent"]=neptuneRawCurrent;
-        return data;
+        DiagnosticTree scratch;
+        fillDiagnosticTree(scratch);
+        return std::move(scratch.data);
     }
 
+    // The thread owns the nodes, never the Host payload. A nested call has
+    // its own tree and an exception discards the incomplete one.
+    std::string diagnosticEnvelope() const {
+        static thread_local std::unique_ptr<DiagnosticTree> storage;
+        auto scratch = std::move(storage);
+        if (!scratch) scratch = std::make_unique<DiagnosticTree>();
+        fillDiagnosticTree(*scratch);
+        std::string out;
+        out.reserve(2048);
+        nlohmann::detail::serializer<json> writer(
+            nlohmann::detail::output_adapter<char, json::string_t>(out), ' ', json::error_handler_t::strict);
+        writer.dump(scratch->message, false, false, 0);
+        scratch->releaseValues();
+        storage = std::move(scratch);
+        return out;
+    }
+
+private:
+    void fillDiagnosticTree(DiagnosticTree& tree) const {
+        tree.sequence = static_cast<unsigned long long>(sequence);
+        tree.timestampUtc = timestampUtc;
+        tree.sensorPresent = sensorPresent;
+        tree.gyro.set(gyro);
+        tree.playerSpace.set(playerSpace);
+        tree.worldSpace.set(worldSpace);
+        tree.accel.set(accel);
+        tree.rawAccel.set(rawAccel);
+        tree.gravity.set(gravity);
+        tree.processedAcceleration.set(processedAcceleration);
+        tree.orientation.set(orientation);
+        tree.gamepadMotionPlane = gamepadMotionPlane;
+        tree.output = outputValue();
+        tree.targetStick = targetStick;
+        tree.leftStick = leftStickValue();
+        tree.rightStick = rightStickValue();
+        tree.motionAdmission = motionAdmission;
+        tree.motionTriggerResolved = motionTriggerResolved;
+        tree.aimingSightsTriggerResolved = aimingSightsTriggerResolved;
+        tree.motionContribution = motionContributionValue();
+        tree.layoutContribution = layoutContributionValue();
+        tree.motionManager = motionManagerValue();
+        tree.layoutManager = layoutManagerValue();
+        tree.latency = latencyValue();
+        tree.hostFrame = hostFrameValue();
+        if (sleeppower::powerAdmitted(sourcePower)) tree.data["inputReceiptPowerScope"] = wirePowerScope();
+        if (neptuneBuiltIn) {
+            tree.data["neptuneBuiltIn"] = true;
+            tree.data["neptuneRawCurrent"] = neptuneRawCurrent;
+        }
+    }
+
+public:
     std::string envelope(json::error_handler_t handler = json::error_handler_t::strict) const {
         struct Adapter final : nlohmann::detail::output_adapter_protocol<char> {
             std::string& text;
@@ -143,19 +260,60 @@ public:
         // Match the actual ordered-json dump order. Strings, scalars and
         // dynamic trees still use the exact pinned library serializer.
         text.append("{\"data\":{");
-        key("\"accel\"", true); axes(accel);
+        key("\"accel\"", true);
+        const auto accelStart = text.size();
+        axes(accel);
+        const auto accelSize = text.size() - accelStart;
         key("\"aimingSightsTriggerResolved\""); value(json(aimingSightsTriggerResolved));
         key("\"gamepadMotionPlane\""); value(gamepadMotionPlane);
         key("\"gravity\""); axes(gravity);
         key("\"gyro\""); axes(gyro);
-        key("\"hostFrame\""); value(hostFrameValue());
+        key("\"hostFrame\"");
+        if (hasImmutableHostFields()) {
+            // Only the inactive producer pins a complete immutable host. One bounded
+            // entry per delivery thread, keyed by owner, alias and error policy.
+            struct HostWire {
+                std::weak_ptr<const json> owner;
+                json::error_handler_t policy{};
+                std::string bytes;
+            };
+            static thread_local HostWire cached;
+            if (cached.policy == handler && !cached.bytes.empty() &&
+                !cached.owner.owner_before(immutableHostFrame) && !immutableHostFrame.owner_before(cached.owner) &&
+                cached.owner.lock().get() == immutableHostFrame.get()) {
+                text.append(cached.bytes);
+            } else {
+                const auto begin = text.size();
+                value(hostFrameValue());
+                const auto size = text.size() - begin;
+                if (size <= 2048) {
+                    try {
+                        cached.bytes.assign(text, begin, size);
+                        cached.owner = immutableHostFrame;
+                        cached.policy = handler;
+                    } catch (const std::bad_alloc&) { cached.bytes.clear(); }
+                }
+            }
+        } else value(hostFrameValue());
         if(sleeppower::powerAdmitted(sourcePower)){
-            key("\"inputReceiptPowerScope\""); value(json(wirePowerScope()));
+            key("\"inputReceiptPowerScope\"");
+            // Serialize the same three unsigned values without allocating a temporary JSON array.
+            const auto [generation, serial, notification] = wirePowerScope();
+            text.push_back('[');
+            value(json(generation)); text.push_back(',');
+            value(json(serial)); text.push_back(',');
+            value(json(notification)); text.push_back(']');
         }
         key("\"latency\""); value(latencyValue());
         key("\"layoutContribution\""); value(layoutContributionValue());
         key("\"layoutManager\""); value(layoutManagerValue());
-        key("\"leftStick\""); value(leftStickValue());
+        // Only a host-backed output is an exact alias of the selected stick.
+        // Keep offsets into this envelope, never a view across string growth.
+        const bool hostOutput = hasHostFieldViews();
+        key("\"leftStick\"");
+        const auto leftStart = text.size();
+        value(leftStickValue());
+        const auto leftSize = text.size() - leftStart;
         key("\"motionAdmission\""); value(json(motionAdmission));
         key("\"motionContribution\""); value(motionContributionValue());
         key("\"motionManager\""); value(motionManagerValue());
@@ -163,12 +321,22 @@ public:
         if(neptuneBuiltIn){key("\"neptuneBuiltIn\""); value(json(true));}
         if(neptuneBuiltIn){key("\"neptuneRawCurrent\""); value(json(neptuneRawCurrent));}
         key("\"orientation\""); axes(orientation, true);
-        key("\"output\""); value(outputValue());
+        key("\"output\"");
+        const auto outputStart = text.size();
+        if (hostOutput && hostOutputLeft_) text.append(text, leftStart, leftSize);
+        else value(outputValue());
+        const auto outputSize = text.size() - outputStart;
         key("\"outputKind\""); text.append("\"native-canonical-pipe-frame\"");
         key("\"playerSpace\""); axes(playerSpace);
         key("\"processedAcceleration\""); axes(processedAcceleration);
-        key("\"rawAccel\""); axes(rawAccel);
-        key("\"rightStick\""); value(rightStickValue());
+        key("\"rawAccel\"");
+        // Only reuse bytes from this record. Numeric equality would collapse -0.0 into +0.0.
+        if (std::memcmp(accel.data(), rawAccel.data(), accel.size() * sizeof(double)) == 0)
+            text.append(text, accelStart, accelSize);
+        else axes(rawAccel);
+        key("\"rightStick\"");
+        if (hostOutput && !hostOutputLeft_) text.append(text, outputStart, outputSize);
+        else value(rightStickValue());
         key("\"schemaVersion\""); value(json(1));
         key("\"sensorPresent\""); value(json(sensorPresent));
         key("\"sequence\""); value(json(static_cast<unsigned long long>(sequence)));

@@ -93,17 +93,17 @@ End Function
  const record={name,code,elapsed,snapshotCount,dispatch:expected,children,stderr:result.stderr||''};cases.push(record);return record;
 }
 const cold=await run('cold');
-check('actual VBS runs under Windows Script Host and dispatches once',()=>{assert.equal(cold.code,0);assert.equal(cold.snapshotCount,1);assert.equal(cold.dispatch.length,3);assert(cold.elapsed<5000)});
-check('console addons with spaces, ampersand and Unicode paths have hidden windows',()=>{const addons=cold.children.filter(c=>!c.file.endsWith('steam.exe'));assert.equal(addons.length,2);for(const child of addons)assert.equal(child.consoleVisible,false);for(const line of cold.dispatch.filter(l=>!l.includes('-bigpicture')))assert(line.startsWith('0\tFalse\t'))});
+check('actual VBS runs under Windows Script Host and dispatches once',()=>{assert.equal(cold.code,0);assert.equal(cold.snapshotCount,1);assert.equal(cold.dispatch.length,1);assert(cold.elapsed<5000)});
+check('manual Steam ignores all common startup entries',()=>{assert(cold.children.every(c=>c.file.endsWith('steam.exe')));assert(!source.includes('YeManSteam"'))});
 check('Steam gets one asynchronous Big Picture launch; disabled/malformed/duplicate links add no launches',()=>{assert.equal(cold.dispatch.filter(l=>l.includes('-bigpicture')).length,1);assert(cold.dispatch.every(l=>l.includes('\tFalse\t')));assert(!cold.dispatch.some(l=>/cmd \/c|powershell|nircmd/i.test(l)))});
 const running=await run('running',{existing:[{}, {name:'Console Addon & Space.exe',path:'addon'}]});
-check('verified existing Steam is preserved with no mode URI, process launch or repeated Big Picture opening',()=>{assert.equal(running.code,0);assert.equal(running.dispatch.length,1);assert(!running.dispatch.some(l=>/steam:\/\/|-bigpicture|Console Addon & Space.exe/.test(l)))});
+check('verified existing Steam is preserved with no mode URI, process launch or repeated Big Picture opening',()=>{assert.equal(running.code,0);assert.equal(running.dispatch.length,0);assert(!running.dispatch.some(l=>/steam:\/\/|-bigpicture|Console Addon & Space.exe/.test(l)))});
 const foreign=await run('foreign',{existing:[{foreign:true},{name:'Console Addon & Space.exe',path:'addon',foreign:true}]});
-check('another Windows account cannot masquerade as the current users Steam/addon',()=>{assert.equal(foreign.code,0);assert.equal(foreign.dispatch.length,3);assert(foreign.dispatch.some(l=>l.includes('-bigpicture')))});
+check('another Windows account cannot masquerade as the current users Steam/addon',()=>{assert.equal(foreign.code,0);assert.equal(foreign.dispatch.length,1);assert(foreign.dispatch.some(l=>l.includes('-bigpicture')))});
 const unknown=await run('unknown',{existing:[{unreadable:true}]});
 check('unverifiable Steam ownership refuses launches instead of duplicating or touching addons',()=>{assert.equal(unknown.code,4);assert.equal(unknown.dispatch.length,0)});
 const unknownAddon=await run('unknown-addon',{existing:[{name:'Console Addon & Space.exe',path:'addon',unreadable:true}]});
-check('unverifiable addon is skipped while a verified Steam launch remains possible',()=>{assert.equal(unknownAddon.code,0);assert.equal(unknownAddon.dispatch.length,2);assert(!unknownAddon.dispatch.some(l=>l.includes('Console Addon & Space.exe')))});
+check('unverifiable addon is skipped while a verified Steam launch remains possible',()=>{assert.equal(unknownAddon.code,0);assert.equal(unknownAddon.dispatch.length,1);assert(!unknownAddon.dispatch.some(l=>l.includes('Console Addon & Space.exe')))});
 const queryFail=await run('query-fails',{queryError:true});
 check('process snapshot failure issues no fallback or retry launch',()=>{assert.equal(queryFail.code,2);assert.equal(queryFail.dispatch.length,0);assert.equal(queryFail.snapshotCount,1)});
 const noRegistry=await run('no-registry',{registry:false});
@@ -111,7 +111,7 @@ check('missing Steam install issues no addon or URI launch',()=>{assert.equal(no
 const fallback=await run('registry-fallback',{fallback:true});
 check('Steam registry fallback still reaches the original Big Picture arguments',()=>{assert.equal(fallback.code,0);assert.equal(fallback.dispatch.filter(l=>l.includes('-bigpicture -offline')).length,1)});
 const windowless=await run('wscript-cold',{host:'wscript.exe'});
-check('the production wscript host runs the same direct hidden launcher successfully',()=>{assert.equal(windowless.code,0);assert.equal(windowless.dispatch.length,3);for(const child of windowless.children.filter(c=>!c.file.endsWith('steam.exe')))assert.equal(child.consoleVisible,false)});
-check('VBS has no resident loop, sleeps, console shell chain, Xbox termination or startup writes',()=>{assert(!/WScript\.Sleep|Do\s+While|While\s+True|RegWrite|taskkill|cmd\s+\/c|nircmd\.exe|powershell|\.earlystart|YeManSteam2?\.bat/i.test(source.replace(/^'.*$/gm,'')));assert(source.includes('Launch(Quote(executable), 0)'))});
+check('the production wscript host runs the same direct hidden launcher successfully',()=>{assert.equal(windowless.code,0);assert.equal(windowless.dispatch.length,1);for(const child of windowless.children.filter(c=>!c.file.endsWith('steam.exe')))assert.equal(child.consoleVisible,false)});
+check('VBS has no resident loop, sleeps, console shell chain, Xbox termination or startup writes',()=>{assert(!/WScript\.Sleep|Do\s+While|While\s+True|RegWrite|taskkill|cmd\s+\/c|nircmd\.exe|powershell|\.earlystart|YeManSteam2?\.bat/i.test(source.replace(/^'.*$/gm,'')));assert(!source.includes('Launch(Quote(executable), 0)'))});
 const report={ok:true,passed:checks.length,checks,cases,realSteamOperations:0,realAddonLaunches:0,actualWshExecuted:true,actualInertChildProcesses:true,consoleVisibilityObserved:true,inventoryAndRegistryMocked:true};
 fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(report,null,2));console.log('STEAM_VBS_OK passed='+checks.length+' realSteamOperations=0');

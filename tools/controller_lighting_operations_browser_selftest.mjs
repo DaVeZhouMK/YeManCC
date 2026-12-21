@@ -4,15 +4,14 @@ const repo=process.cwd(),out=path.resolve(process.argv[2]);fs.mkdirSync(out,{rec
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');const{chromium}=createRequire(process.env.YMCC_UI_TEST_REQUIRE_ANCHOR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_lighting.cjs')('playwright');
 const styles=[],errors=[],cases=[];
 const mocks={
- '@/bridge/api':`export const gamepadFeedback={capabilities:async()=>structuredClone(window.f.caps),setLed:async a=>{window.f.applies.push(structuredClone(a));return {ok:true,physicalEffectVerified:false}},vibrate:async()=>{throw Error('Unexpected vibration')}};`,
+ '@/bridge/api':`export const gamepadFeedback={capabilities:async()=>structuredClone(window.f.caps),setLed:async a=>{window.f.applies.push(structuredClone(a));if(window.f.failure!==undefined)return {ok:false,reason:window.f.failure};if(window.f.busy>0){window.f.busy--;return {ok:false,reason:"owner-lease-busy"}}return {ok:true,physicalEffectVerified:false}},vibrate:async()=>{throw Error('Unexpected vibration')}};`,
  '@/bridge/ipc':`export async function invoke(){return {}};`,
  '@/bridge/powerLifecycleState':`export function captureSharedPowerPublicationPermit(){return {wire:{},current:()=>true,check(){}}}export async function confirmSharedPowerPublication({current}){return current()}export function onSharedPowerLifecycle(){return ()=>{}}`,
- '@/bridge/settingsRepository':`export async function loadScopedSettings(scope){scope.check();if(window.__settingsRuntimeFallback)throw Error('settings unavailable');return structuredClone(window.f.settings)};export async function saveSettingsSection(section,value){window.f.saved.push({section,value:JSON.parse(JSON.stringify(value))});window.f.settings[section]=JSON.parse(JSON.stringify(value))};`,
- '@/gamepad/focus':`export function focusGamepadElement(n){n?.focus()};export function getGamepadPopupPlacement(){return {style:{},above:false}};`,
+ '@/bridge/settingsRepository':`export async function loadScopedSettings(scope){scope.check();if(window.__settingsRuntimeFallback)throw Error('settings unavailable');return structuredClone(window.f.settings)};export async function saveSettingsSection(section,value){window.f.saved.push({section,value:JSON.parse(JSON.stringify(value))});Object.assign(window.f.settings[section].feedback.lighting,JSON.parse(JSON.stringify(value.feedback.lighting)))};`,
 };
-mocks['@/bridge/settingsRepository']+='export async function saveControllerLightingTuning(){throw Error("unexpected tuning write")}';
+mocks['@/bridge/settingsRepository']+='export async function saveControllerLightingTuning(field,value,baseline,current){if(!current())return;const lighting=window.f.settings.gamepad.feedback.lighting;if(lighting.mode!==baseline.mode||lighting[field]!==baseline.value)throw Error("unexpected lighting baseline");lighting[field]=value;return {confirmed:true,lighting:structuredClone(lighting)}}';
 const bundle=await build({stdin:{resolveDir:repo,loader:'ts',contents:`import{createApp,h}from'vue';import Card from './src/components/ControllerFeedbackCapabilitiesCard.vue';let app;
-window.mount=(scenario)=>{app?.unmount();const supported=scenario==='onex';window.f={applies:[],saved:[],caps:{ledAvailable:true,supportsSecondColor:scenario==='x2mini',brightnessAvailable:scenario!=='loki',ledEffects:scenario==='x2mini'?['solid','breathing']:supported?['solid','preset']:['solid','rainbow'],ledPresets:supported?Array.from({length:11},(_,i)=>({id:'LEDPreset_OneXPlayerX1_Preset'+String(i+1).padStart(2,'0'),label:'预设 '+(i+1)})):[],presetDeclared:scenario==='x2mini'||scenario==='mini'||supported,presetImplemented:supported,vibrationAvailable:false,physicalPrimarySlot:-1},settings:{gamepad:{feedback:{vibrationStrength:70,lighting:{enabled:true,off:false,mode:supported?'preset':'solid',presetId:'LEDPreset_OneXPlayerX1_Preset09',color:'#112233',color2:'#445566',speed:65,brightness:42}}}}};app=createApp({render:()=>h(Card)});app.mount('#app')};window.mount('onex');`},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.png':'dataurl','.svg':'dataurl'},alias:{'@':path.join(repo,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'lighting-fixture',setup(b){
+window.mount=(scenario)=>{app?.unmount();const supported=scenario==='onex';window.f={applies:[],saved:[],caps:{ledAvailable:true,supportsSecondColor:scenario==='x2mini',secondaryBreathingOnly:scenario==='x2mini',lightingFixedSpeed:scenario==='x2mini',brightnessAvailable:scenario!=='loki',ledEffects:scenario==='x2mini'?['solid','breathing']:supported?['solid','preset']:['solid','rainbow'],ledPresets:supported?Array.from({length:11},(_,i)=>({id:'LEDPreset_OneXPlayerX1_Preset'+String(i+1).padStart(2,'0'),label:'预设 '+(i+1)})):[],presetDeclared:scenario==='x2mini'||scenario==='mini'||supported,presetImplemented:supported,vibrationAvailable:false,physicalPrimarySlot:-1},settings:{gamepad:{feedback:{vibrationStrength:70,lighting:{enabled:true,off:false,mode:supported?'preset':'solid',presetId:'LEDPreset_OneXPlayerX1_Preset09',color:'#112233',color2:'#445566',speed:65,brightness:42}}}}};app=createApp({render:()=>h(Card)});app.mount('#app')};window.mount('onex');`},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.png':'dataurl','.svg':'dataurl'},alias:{'@':path.join(repo,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'lighting-fixture',setup(b){
  b.onResolve({filter:/.*/},a=>a.path in mocks?{path:a.path,namespace:'mock'}:undefined);b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts',resolveDir:repo}));
  b.onLoad({filter:/\.vue$/},a=>{const{descriptor}=parse(fs.readFileSync(a.path,'utf8'),{filename:a.path}),id='data-v-'+crypto.createHash('sha1').update(a.path).digest('hex').slice(0,8);const c=compileScript(descriptor,{id,inlineTemplate:true});for(const s of descriptor.styles){const css=compileStyle({source:s.content,filename:a.path,id,scoped:s.scoped});assert.deepEqual(css.errors,[]);styles.push(css.code)}return{contents:c.content.replace('export default','const C =')+'\nC.__scopeId='+JSON.stringify(id)+';export default C;',loader:'ts',resolveDir:path.dirname(a.path)}});
 }}]});
@@ -47,7 +46,7 @@ try{
  assert.equal(await page.getByRole('slider',{name:'亮度',exact:true}).count(),1);
  await page.locator('.effect-field button').first().click();
  assert.equal(await page.getByRole('option').count(),2);
- await page.getByRole('option',{name:'呼吸',exact:true}).click();
+ await page.getByRole('option',{name:'副灯呼吸',exact:true}).click();
  await page.waitForFunction(()=>window.f.applies.length===2);
  call=await page.evaluate(()=>window.f.applies[1]);
  assert.equal(call.mode,'breathing');
@@ -55,5 +54,65 @@ try{
  assert.equal(call.color,'#112233');
  assert.equal(call.color2,'#445566');
  cases.push('X2 Mini Pro exposes two effects and submits separate primary and secondary colors');
+ const brightness=page.getByRole('slider',{name:'亮度',exact:true});
+ assert.equal(await page.getByRole('slider',{name:'速度',exact:true}).isDisabled(),true);
+ await brightness.evaluate(el=>{
+   el.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerId:8,button:0}));
+   el.value='65';el.dispatchEvent(new Event('input',{bubbles:true}));
+   el.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:8,button:0}));
+ });
+ const expectApply=async(count,enabled)=>{
+   await page.waitForFunction(n=>window.f.applies.length>=n,count,{timeout:4000});
+   const calls=await page.evaluate(()=>window.f.applies);
+   assert.equal(calls.length,count);
+   assert.equal(calls.at(-1).enabled,enabled);
+   assert.equal(calls.at(-1).brightness,enabled?65:0);
+   assert.equal(calls.at(-1).mode,'breathing');
+   assert.equal(calls.at(-1).color2,'#445566');
+ };
+ await expectApply(3,true);
+ cases.push('X2 Mini Pro active breathing survives 65 percent brightness commit');
+ for(const [index,count] of [[1,4],[0,6]]){
+   const toggle=page.locator('.light-switch').nth(index).locator('button').first();
+   await toggle.click({timeout:3000});await expectApply(count,false);
+   await toggle.click({timeout:3000});await expectApply(count+1,true);
+ }
+ cases.push('X2 Mini Pro restores breathing after brightness and control switches');
+ // A previous helper may still own the endpoint. A new edit must win
+ // while its predecessor is waiting for a pre-write refusal to clear.
+ await page.evaluate(()=>{window.f.busy=4});
+ const choose=async label=>{
+   await page.locator('.effect-field button').first().click();
+   const option=page.getByRole('option',{name:label,exact:true});
+   await option.waitFor({state:'visible',timeout:2000});
+   await option.click({timeout:1500});
+ };
+ await choose('常亮');
+ await page.waitForFunction(()=>window.f.applies.length>=8,null,{timeout:4000});
+ await choose('副灯呼吸');
+ await page.waitForFunction(()=>window.f.applies.length>=12,null,{timeout:6000});
+ await page.waitForTimeout(1300);
+ const pending=await page.evaluate(()=>window.f.applies.slice(7));
+ assert.equal(pending[0].mode,'solid');
+ const firstBreathing=pending.findIndex(x=>x.mode==='breathing');
+ assert.ok(firstBreathing>0);
+ assert.ok(pending.slice(firstBreathing).every(x=>x.mode==='breathing'&&x.brightness===65&&x.enabled));
+ assert.equal(pending.length,5);
+ cases.push('Rapid solid to breathing edits keep the last request after four pre-write refusals');
+ for(const [reason,message] of [
+   ['aura-reopen-failed','ROG Aura 灯光接口未连接或无法打开'],
+   ['aura-interface-mismatch','ROG Aura 接口信息已变化'],
+   ['aura-probe-failed','ROG Aura 灯光接口未响应'],
+   ['aura-output-failed','ROG Aura 灯效写入失败'],
+   ['aura-short-write','ROG Aura 灯效数据未完整发送'],
+   ['aura-brightness-failed','ROG Aura 亮度写入失败'],
+   ['','设备未返回失败原因'],
+ ]) {
+   await page.evaluate(value=>{window.mount('rog');window.f.failure=value;},reason);
+   await page.locator('.feedback-status').filter({hasText:message}).waitFor({timeout:3000});
+   assert.equal(await page.evaluate(()=>window.f.applies.length),1);
+ }
+ cases.push('Aura failures identify the affected operation, without automatic replay');
+ cases.push('Legacy empty failure reason remains actionable');
  assert.deepEqual(errors,[]);fs.writeFileSync(path.join(out,'browser-results.json'),JSON.stringify({ok:true,cases,errors,browserPort:server.address().port,hardwareIo:false,HCAssemblyLoaded:false,scope:'real Vue card and controls with IPC/settings memory fakes'},null,2));console.log('LIGHTING_OPERATIONS_BROWSER_OK groups='+cases.length+' deviceOperations=0');
 }finally{await browser?.close();await new Promise(r=>server.close(r));}

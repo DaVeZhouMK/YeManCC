@@ -104,7 +104,10 @@ static bool prepareLegacy(const HidHideVisibilitySnapshot& snapshot){
 static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool continueStartup,
         uint64_t settledStartupOffTicket,const Context* bootContext,bool verifyLoanOnly=false){
     if(verifyLoanOnly && (allowStartupRefresh || continueStartup || settledStartupOffTicket || bootContext ||
-        pending || startupRefreshDeferred || legacyCandidate || legacyRejected))return false;
+        pending || legacyCandidate || legacyRejected))return false;
+    // External priority may have interrupted the one startup-resume call.
+    // Its scheduling hint cannot stand in for outstanding target history.
+    if(verifyLoanOnly && startupRefreshDeferred && !inputHostTargetReturnHistorySettledLocked())return false;
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
     // Original offline coordinator uses explicit inert leaves; it must never
     // accidentally open the user's store or device configuration in a test.
@@ -151,11 +154,12 @@ static bool returnColdLocked(const char* reason,bool allowStartupRefresh,bool co
     }
     const bool migration=!session->record()->nativeVisibility && legacyCandidate.has_value();
     const auto candidate=session->record()->nativeVisibility?session->record()->nativeVisibility:legacyCandidate;
-    // External priority owns the builtin hide. Only prove a clean history here.
-    // Never use this exception to migrate, unhide, launch a helper or clear debt.
-    if(verifyLoanOnly)return !candidate && !legacyRejected && currentScope(false);
-    if(!candidate){pending=false;startupRefreshDeferred=false;return true;}
     const bool refreshOnly=!migration && startupRefreshOnly(*session->record());
+    // A retired startup refresh can leave a marked, fully returned record.
+    // Like ordinary isolation, let the next durable reservation supersede it.
+    // Loan verification itself must not migrate, unhide, refresh or clear it.
+    if(verifyLoanOnly)return (!candidate || refreshOnly) && !legacyRejected && currentScope(false);
+    if(!candidate){pending=false;startupRefreshDeferred=false;return true;}
     pending=!refreshOnly; // refresh-only evidence owes no configuration
     if(machine.rfind("windows-machine-guid:",0)!=0){note("cold-return-deferred","strong-machine-binding-unavailable");return false;}
     auto duty=*candidate;

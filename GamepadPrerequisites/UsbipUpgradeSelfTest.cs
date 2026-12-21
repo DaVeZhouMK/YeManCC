@@ -61,7 +61,7 @@ internal static class UsbipUpgradeSelfTest
     private sealed class BusModel : UsbipUpgrade.Runtime
     {
         internal const string Core = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        internal readonly Version Target = new("0.9.8.1");
+        internal readonly Version Target;
         internal UsbipUpgrade.Inventory Inventory;
         internal readonly List<UsbipUpgrade.Snapshot> States = new();
         internal readonly List<(int Boot, string Operation)> SdkCalls = new();
@@ -76,9 +76,11 @@ internal static class UsbipUpgradeSelfTest
         public bool RestartRequired => true; // actual approved Windows uninstaller
         internal string BootSession => YeManCC.UsbipMaintenanceState.BootSessionPrefix + $"{{00000000-0000-4000-8000-{Boot:D12}}}";
         private static readonly Guid Loader = new("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
-        internal BusModel(bool legacy = false) => Inventory = legacy
-            ? new(Target, new("0.9.7.7"), true, true, false)
-            : new(Target, null, false, true, false);
+        internal BusModel(bool legacy = false, Version? target = null) {
+            Target = target ?? new Version("0.9.8.1");
+            Inventory = legacy ? new(Target, new("0.9.7.7"), true, true, false)
+                : new(Target, null, false, true, false);
+        }
         private void Step(string label)
         {
             int n = Steps.TryGetValue(label, out int previous) ? previous + 1 : 1;
@@ -176,6 +178,23 @@ internal static class UsbipUpgradeSelfTest
             Need(model.SdkCalls.GroupBy(c => c.Boot).All(g => g.Count() <= 1), "interrupted same-target attempt never repeats managed SDK terminals within one boot");
             return result;
         }
+        foreach (var future in new[] { new Version("0.9.8.2"), new Version("0.10.0.0"), new Version("1.0.0.0") }) {
+            var today = new Version("0.9.8.1");
+            var model = new BusModel(target:future) { Inventory = new(future,today,true,true,false) };
+            Need(Run(model,false).phase=="update-found" && model.SdkCalls.Count==0,"future observation is read-only");
+            Need(Run(model).phase=="reboot-required","future product uninstalled before reboot");
+            model.Reopen();
+            Need(Run(model).phase=="reboot-required" && model.SdkCalls.Count==1,"no same boot reinstall");
+            model.RestartWindows();
+            Need(Run(model).phase=="complete" && model.Inventory.Installed==future,"future install confirmed");
+            Need(Run(model).phase=="current" && model.SdkCalls.Count==2,"no repeated mutation");
+        }
+        var stamp=new DateTime(2027,1,1);
+        var nextDriver=new Version("2.1.0.1");
+        Need(HidMaestroPackagePreparation.ClassifyStamp("10/19/2026 2.0.0.2201",stamp,nextDriver)=="known-legacy","today becomes reviewed legacy");
+        Need(HidMaestroPackagePreparation.ClassifyStamp("01/01/2027 2.1.0.1",stamp,nextDriver)=="current","future HIDM stamp");
+        Need(HidMaestroPackagePreparation.ClassifyStamp("01/01/2027 2.1.0.2",stamp,nextDriver)=="newer-preserved-protocol-unverified","future HIDM newer revision");
+        Need(HidMaestroPackagePreparation.ClassifyStamp("10/18/2026 2.0.0.2201",stamp,nextDriver)=="unknown-version","unreviewed stamp preserved");
         // Inventory facts cross privilege, consumer, owner, prepare and pending
         // conditions; expected base verdicts are data, not a second executor.
         var inventories = new (UsbipUpgrade.Inventory Inventory, string Kind, string Base)[] {
@@ -292,6 +311,17 @@ internal static class UsbipUpgradeSelfTest
         bool Complete(string? currentBoot = null) => UsbipUpgrade.WindowsRuntime.CompleteOwnedInstallRecord(file, BusModel.Core, target, "current", currentBoot ?? boot);
         try {
             ++scenarios; Need(!Complete(), "no active install record is not manufactured by current-state confirmation");
+            // A readable old annotation must not consume the next SDK's entire record budget.
+            var priorBytes=System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {opaque=new string('z',3980)});
+            string backup=file+".ymcc-before-"+Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(priorBytes)).ToLowerInvariant()+".bak";
+            try {
+                File.WriteAllBytes(file,priorBytes);
+                YeManCC.UsbipMaintenanceState.WriteRecord(file,ValidRecord());
+                var saved=YeManCC.UsbipMaintenanceState.ReadRecord(file,pending:true);
+                Need(saved.Kind==YeManCC.UsbipMaintenanceState.RecordKind.Ready &&
+                    saved.Value.GetProperty("targetVersion").GetString()==target.ToString() &&
+                    File.ReadAllBytes(backup).SequenceEqual(priorBytes),"oversized legacy annotations retained in backup, not active record");
+            } finally { File.Delete(backup); File.Delete(file); }
             foreach (string variant in new[] { "matching", "hash-case", "foreign-session", "foreign-core", "foreign-target", "foreign-boot", "uninstall", "unknown-operation", "schema", "null-boot", "nonstring-boot", "missing-core", "bad-json", "oversize", "current-boot-unknown" }) {
                 ++scenarios; var row = ValidRecord();
                 switch (variant) {
@@ -359,6 +389,17 @@ internal static class UsbipUpgradeSelfTest
     {
         int checks = 0;
         void Need(bool ok, string name) { if (!ok) throw new Exception(name); ++checks; }
+        // A new Snapshot property must also reach the one-shot writer.
+        foreach (var phase in new[] { "current", "newer-preserved", "not-installed", "update-found", "reboot-required", "unverified" })
+        foreach (var match in new[] { true, false }) {
+            const string root = "G:\\测试 & 🎮\\YeMan", session = "42:1234";
+            var observed = new UsbipUpgrade.Snapshot(1, phase, match ? "0.9.8.1" : "", "0.9.8.1",
+                "中文 \"quoted\"\r\n\\\t<>&" + (match ? new string('x', 2048) : ""), match ? int.MaxValue : 0, match);
+            var expected = System.Text.Json.JsonSerializer.Serialize(new { batch = "GP-USBIP-OBSERVE-1",
+                ownerPid = 42, installRoot = root, session, usbipUpgrade = observed });
+            Need(Program.EncodeUsbipObservation(42, root, session, observed) == expected,
+                "read-only USBIP observation preserves the complete JSON contract");
+        }
         UsbipUpgrade.Snapshot Run(Fake f, bool prepare = true) => UsbipUpgrade.Execute(f, prepare);
         {var f = new Fake { FailInspect = true };var observed = UsbipUpgrade.Observe(f);Need(observed.phase=="unverified" && observed.detail.Contains("Access to the path is denied"), "read-only ACL error is unknown current state, not another failed upgrade");Need(f.Calls.SequenceEqual(new[]{"inspect"}) && f.States.Count==0 && !f.Attempted,"read-only failure never changes maintenance state");}
         foreach (var (installed, current, reboot, expected) in new[] {
@@ -395,6 +436,8 @@ internal static class UsbipUpgradeSelfTest
             Need(!f.Attempted && !f.Calls.Contains("uninstall"), "busy/nonadmin legacy product remains untouched");
         }
         const string targetHash = "abd4fc43dce40e027e4acc884cbfe92433e026206f6565c5ee5284a39441169a";
+        foreach(var driver in new[]{targetHash,"38c64546938ea99b6c3ec69f3e5169ad79afc47a59faceb51cfb35d038e249a2"})
+            Need(UsbipUpgrade.WindowsRuntime.LegacyProductMatchesDriver(new("0.9.8.1"),new("0.10.0.0"),driver,new string('b',64)), "verified prior UDE recognized");
         const string oldHash = "51db440065393e588a6b2585508c50eb3e1510b7b06d9afa6c5bde583751ea7d";
         Need(UsbipUpgrade.WindowsRuntime.LegacyProductMatchesDriver(new("0.9.7.7"), new("0.9.8.1"), targetHash, targetHash), "reviewed old product accepts pinned current UDE for uninstall admission");
         Need(UsbipUpgrade.WindowsRuntime.LegacyProductMatchesDriver(new("0.9.7.7"), new("0.9.8.1"), oldHash, targetHash), "exact reviewed legacy UDE remains eligible");
@@ -654,6 +697,13 @@ internal static class UsbipUpgradeSelfTest
         // Same canonical suite, new boot-handoff boundaries; no extra fixture.
         var volatileBootA = "windows-volatile-v2|" + previousBoot.ToString("B").ToUpperInvariant();
         var volatileBootB = "windows-volatile-v2|" + nextBoot.ToString("B").ToUpperInvariant();
+        using (var legacyAttempt = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(new {
+            schemaVersion=2,coreSha256=BusModel.Core,targetVersion="0.9.8.1",bootSessionIdentity=volatileBootA }))) {
+            bool Blocks(string? session)=>UsbipUpgrade.WindowsRuntime.AttemptStillBlocks(legacyAttempt.RootElement,
+                BusModel.Core,null,new Version("0.10.0.0"),previousBoot,8,session);
+            Need(Blocks(volatileBootA) && Blocks(null) && !Blocks(volatileBootB),
+                "incomplete old attempt loses veto only after confirmed different Windows boot");
+        }
         using (var sessionRecord = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(new {
             operation="usbip-uninstall", coreSha256="core", installedVersion="0.9.7.7", targetVersion="0.9.8.1", mutationStarted=true,
             bootIdentifier=previousBoot.ToString("D"), bootSequence=8, bootSessionIdentity=volatileBootA }))) {

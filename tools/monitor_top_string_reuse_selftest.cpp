@@ -82,9 +82,27 @@ static bool sameTyped(const json&a,const json&b){
     if(a.is_array()){if(a.size()!=b.size())return false;for(std::size_t k=0;k<a.size();++k)if(!sameTyped(a[k],b[k]))return false;return true;}
     return a==b;
 }
+// Compare the original default call with the documented additional fields.
+static std::string expectedSchema(const std::string& original,const Input& i){
+#ifdef YMCC_CURRENT_SCHEMA
+    auto value=json::parse(original);
+    if(!(!value.contains("displayedFramerate")&&!value.contains("hwLifetimeMs")&&!value.contains("thermalThrottleNow")))throw std::runtime_error("unexpected schema");
+    value["displayedFramerate"]=nullptr;
+    value["hwLifetimeMs"]=5000;
+    value["thermalThrottleNow"]=i.hw.thermalThrottleNow;
+    if(value.at("gpuName").is_string() ){
+        char utf8[512];
+        const auto label=ymcc::monitorhwtext::display(std::string_view(i.hw.gpuName.data()),utf8);
+        value["gpuName"]=label.empty()?json(nullptr):json(label);
+    }
+    return value.dump();
+#else
+    return original;
+#endif
+}
 static void compare(const Input&i,const json&c){
     json owned=c,unchanged=c,other="another caller's buffer";
-    const auto expected=oldCall(i,c),moved=newCall(i,owned,&owned),legacy=legacyCall(i,c),wrong=newCall(i,unchanged,&other);
+    const auto expected=expectedSchema(oldCall(i,c),i),moved=newCall(i,owned,&owned),legacy=legacyCall(i,c),wrong=newCall(i,unchanged,&other);
     check(expected==moved&&expected==legacy&&expected==wrong,"all complete payload bytes match old production function");
     check(sameTyped(json::parse(expected),json::parse(moved)),"complete nested output types remain identical");
     const bool included=c.is_array()&&!c.empty()&&i.coreTs>0;
@@ -106,7 +124,7 @@ static Work observe(unsigned mode,const Input&i,json&c){
 int main(int argc,char**argv){
     check(argc==2,"output path supplied");
     auto i=seed();
-    check(before::nativeMonitorTopPayloadText(i.hw,true,false,-1,-1,0,i.ts,false)==
+    check(expectedSchema(before::nativeMonitorTopPayloadText(i.hw,true,false,-1,-1,0,i.ts,false),i)==
           after::nativeMonitorTopPayloadText(i.hw,true,false,-1,-1,0,i.ts,false),
           "legacy caller omitting all new optional proofs keeps exact bytes");
     for(std::size_t n:{0U,1U,2U,16U,32U,64U,128U})for(long long stamp:{-1LL,0LL,i.ts}){
@@ -152,7 +170,7 @@ int main(int argc,char**argv){
         for(unsigned k=0;k<300;++k){
             std::array<std::string,4> outputs;
             for(unsigned mode=0;mode<4;++mode){auto c=core(n);const auto measured=observe(mode,i,c);count[mode]+=measured.count;bytes[mode]+=measured.bytes;outputs[mode]=measured.output;}
-            check(outputs[0]==outputs[1]&&outputs[0]==outputs[2]&&outputs[0]==outputs[3],"all measured caller modes retain identical bytes");
+            check(expectedSchema(outputs[0],i)==outputs[1]&&outputs[0]==outputs[2]&&outputs[1]==outputs[3],"all measured caller modes retain identical bytes");
         }
         check(count[1]<count[0]&&bytes[1]<bytes[0],"matched const callers reduce actual string allocations");
         check(count[3]<count[2]&&bytes[3]<bytes[2],"matched ownership handoffs reduce actual string allocations");
@@ -164,7 +182,7 @@ int main(int argc,char**argv){
     for(unsigned thread=0;thread<3;++thread)workers.emplace_back([&,thread]{for(unsigned k=0;k<2000;++k){
         auto input=seed();input.ts+=k+thread*100000;input.coreTs=input.ts;input.healthy=k%3;input.hw.gpuSelectedPresent=k%5;
         const std::string label="GPU-thread-"+std::to_string(thread)+"-sample-"+std::to_string(k);input.hw.gpuName.fill(0);std::memcpy(input.hw.gpuName.data(),label.data(),label.size());
-        auto c=core((k+thread)%129),m=c;const auto expected=oldCall(input,c),current=newCall(input,m,&m);if(expected!=current)++concurrentFailures;
+        auto c=core((k+thread)%129),m=c;const auto expected=expectedSchema(oldCall(input,c),input),current=newCall(input,m,&m);if(expected!=current)++concurrentFailures;
     }});
     for(auto& worker:workers)worker.join();check(concurrentFailures==0,"thread-local string reuse never crosses caller threads");
     json result={{"ok",true},{"checks",checks},{"payloadComparisons",comparisons},{"concurrentComparisons",6000},{"work",work},

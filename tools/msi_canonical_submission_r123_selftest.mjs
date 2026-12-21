@@ -1,3 +1,4 @@
+import {withFrameOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import {fileURLToPath,pathToFileURL} from 'node:url';
 let repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -18,7 +19,10 @@ const sourcePath=name=>name==='native/main.cpp'?mainFile:
 const {calibrationToolchainPreamble}=await import(pathToFileURL(path.join(repo,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs')).href);
 const {controllerInputFixtureInputs,snapshotControllerInputFixture}=await import(pathToFileURL(path.join(repo,'tools/lib/hc_controller_input_fixture.mjs')).href);
 const {extract,sha}=await import(pathToFileURL(path.join(repo,'tools/fixtures/msi_owned_return_retired_io/source-binding.mjs')).href);
-await withCalibrationRun(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..'),!out,async scratch=>{
+const allocate=run=>out
+ ? withFrameOutput(path.resolve(out),dir=>run(path.resolve(dir)),'msi-read')
+ : withCalibrationRun(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..'),true,run);
+await allocate(async scratch=>{
 out??=scratch;
 const run=path.join(out,new Date().toISOString().replace(/[:.]/g,'-')),inc=path.join(run,'source');fs.mkdirSync(inc,{recursive:true});const files=[...controllerInputFixtureInputs,'native/main.cpp','native/controller_hid_source_lane.h','native/neptune_input_protocol.h','native/neptune_gamepad.h','native/neptune_source_runtime.h','native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/legion_motion_source.h','native/windows_motion_submission.h','native/virtual_output_status.h','native/msi_virtual_report_diagnostic.h','native/input_host_shared_power.h','native/physical_source_reader_bridge.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','deps/json/json.hpp'];const bytes=new Map(files.map(n=>[n,fs.readFileSync(sourcePath(n))])),main=bytes.get('native/main.cpp').toString('utf8'),bindings=[];const fn=n=>extract(main,'function',n,'native/main.cpp',bindings),st=n=>extract(main,'struct',n,'native/main.cpp',bindings);
 function block(text,label,a,b){const i=text.indexOf(a),j=text.indexOf(b,i);assert(i>=0&&j>i,label);const v=text.slice(i,j);bindings.push({symbol:label,sha256:sha(v),fragment:true});return v;}
@@ -26,7 +30,7 @@ const read=fn('gamepadReadStateUnlocked'),pump=fn('msiDinputPump'),state=st('Msi
 function hasMsiBusCallOrder(body){
  const read=[...body.matchAll(/^    gamepadReadState\(false(?:, discoveryObserved)?\);\r?$/gm)];
  const pump=[...body.matchAll(/^    msiDinputPump\(\);\r?$/gm)];
- const snapshot=[...body.matchAll(/^        sourceSnapshot = g_inputCaptureGamepadSnapshot;\r?$/gm)];
+ const snapshot=[...body.matchAll(/^    const auto sourceSnapshot = \[\] \{\r?\n        std::lock_guard<std::mutex> lock\(g_inputCaptureGamepadSnapshotMx\);\r?\n        return g_inputCaptureGamepadSnapshot;\r?\n    \}\(\);\r?$/gm)];
  return read.length===1&&pump.length===1&&snapshot.length===1&&read[0].index<pump[0].index&&pump[0].index<snapshot[0].index;
 }
 assert(hasMsiBusCallOrder(bus),'actual BUS call order changed before compilation');

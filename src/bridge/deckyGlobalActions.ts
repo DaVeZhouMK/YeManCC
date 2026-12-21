@@ -9,23 +9,92 @@ import type { MirrorActionResult } from './deckyFanActions';
 import type { MirrorField } from '../../decky-plugin/src/mirrorClient';
 import { currentVirtualTargetPolicy } from './virtualTargetPolicyState';
 import { virtualTargetOptions, virtualTargetSelectionError, requireVirtualTargetAllowed, type VirtualTargetPolicy } from './virtualTargetPolicy';
-import { DECKY_PAD_CHOICES, DECKY_GYRO_CHOICES } from './deckyInputOptions';
-import { gyroMotionForEnable, gyroMotionParamsForPreset, isGyroPresetKey } from './gyroPresetModel';
+import { DECKY_PAD_CHOICES, DECKY_GYRO_CHOICES, DECKY_GYRO_CONTROLS, gyroControlEnabled } from './deckyInputOptions';
+import { type GyroPresetKey, gyroMotionForEnable, gyroMotionParamsForPreset, isGyroPresetKey } from './gyroPresetModel';
 
-export interface GlobalMirrorRead {schedule:PerformanceScheduleConfig;input:InputSettingsSnapshot;source:string;fields:Record<string,MirrorField>;}
+// GyroMotionView remembers UI mode in presets but native 'on' with a key
+// means hold-to-suppress. Preserve the remembered key while always-on.
+function tuningValues(motion: InputSettingsSnapshot['gyroMotion'], preset: GyroPresetKey) {
+ const stored = motion.presets?.[preset];
+ const values:Record<string,string> = {};
+ for (const [key, control] of Object.entries(DECKY_GYRO_CONTROLS)) {
+  const remembered = stored?.[key];
+  let raw = remembered ?? motion[key];
+  if (key==='motionMode' && remembered==null && raw==='on' &&
+      /^(RT|LT|RB|LB)$/i.test(String(motion.motionTrigger))) raw='suppress';
+  if ('choices' in control) {
+   if (key==='motionTrigger'||key==='aimingSightsTrigger') raw=String(raw??'').toUpperCase();
+   values[key]=control.choices.some(c=>c.data===raw)?raw:control.initial;
+  } else {
+   const {min,max,scale,initial}=control;
+   values[key]=String(typeof raw==='number'&&Number.isFinite(raw)
+    ? Math.round(Math.min(max,Math.max(min,raw))*scale)/scale : initial);
+  }
+ }
+ return values;
+}
+
+function tuningPatch(current:GlobalMirrorRead,key:string,value:string) {
+ const tuning=current.tuning;
+ if(!tuning || !Object.prototype.hasOwnProperty.call(DECKY_GYRO_CONTROLS,key) ||
+    !gyroControlEnabled(key,tuning.values))throw Error('GLOBAL_MIRROR_VALUE_DENIED');
+ const control=DECKY_GYRO_CONTROLS[key];
+ let chosen:string|number=value;
+ if('choices' in control){
+  if(!control.choices.some(c=>c.data===value))throw Error('GLOBAL_MIRROR_VALUE_DENIED');
+ }else{
+  chosen=Number(value);
+  if(String(chosen)!==value || !Number.isSafeInteger(chosen*control.scale) ||
+    chosen<control.min || chosen>control.max)throw Error('GLOBAL_MIRROR_VALUE_DENIED');
+ }
+ if(tuning.values[key]===value)return null;
+ const preset=tuning.preset;
+ const motion=current.input.gyroMotion;
+ const stored=motion.presets?.[preset];
+ const params:Record<string,unknown>={};
+ // Only the preset owns these advanced settings; keep them across a first
+ // edit of legacy top-level input without copying device/calibration fields.
+ for(const field of ['outputAxis','steeringAxis','gyroMultiplier','motionSensitivityX','motionSensitivityY',
+    'accelerometerMultiplier','innerDeadzone','outerDeadzone','antiDeadzone','outputShape','invertHorizontal',
+    'invertVertical','motionSensitivityArray','responseCurvePoints','autoCalibrate']){
+  if(stored?.[field]===undefined&&motion[field]!==undefined)params[field]=motion[field];
+ }
+ // Only seed missing preset entries. Never round or replace unrelated
+ // fine-grained values when a user changes one field in Decky.
+ for(const [field,raw] of Object.entries(tuning.values)){
+  if(stored?.[field]!==undefined)continue;
+  params[field]='choices' in DECKY_GYRO_CONTROLS[field]?raw:
+    typeof motion[field]==='number'?motion[field]:Number(raw);
+ }
+ params[key]=chosen;
+ const native:Record<string,unknown>={};
+ if(key==='motionMode'||key==='motionTrigger'){
+  const trigger={motionMode:tuning.values.motionMode,motionTrigger:tuning.values.motionTrigger,[key]:chosen};
+  Object.assign(params,trigger);
+  Object.assign(native,gyroMotionParamsForPreset(preset,{[preset]:trigger}));
+ }else{
+  native[key]=key==='aimingSightsTrigger'&&!chosen?null:chosen;
+ }
+ // Input CAS deep-merges this preset only, preserving all sibling banks.
+ return {gyroMotion:{...native,preset,activePreset:preset,presets:{[preset]:params}}};
+}
+export interface GlobalMirrorRead {tuning?:{revision:number;preset:GyroPresetKey;values:Record<string,string>};schedule:PerformanceScheduleConfig;input:InputSettingsSnapshot;source:string;fields:Record<string,MirrorField>;}
 export type ReadGlobalInputSettings = <T>(load: () => Promise<T>) => Promise<T>;
 export type GlobalInputPower = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
 export function globalMirrorRead(schedule:PerformanceScheduleConfig,input:InputSettingsSnapshot,policy:VirtualTargetPolicy|null=currentVirtualTargetPolicy()):GlobalMirrorRead {
  const target=input.outputTarget||{},blocked=!!virtualTargetSelectionError(target.persona,policy);
  const field=(value:string,choices:MirrorField['choices'],supported=true):MirrorField=>({value,choices:structuredClone(choices),supported});
  const motion=input.gyroMotion||{},gyroSupported=target.persona!=='disabled'&&DECKY_PAD_CHOICES.some(o=>o.data===target.persona);
- const preset=isGyroPresetKey(motion.preset)?motion.preset:'fps';
- return {schedule:structuredClone(schedule),input:structuredClone(input),source:JSON.stringify({schedule,input,...(policy?{virtualTargetPolicy:policy}:{})}),fields:{padPersona:field(String(target.persona||'disabled'),virtualTargetOptions(DECKY_PAD_CHOICES,policy)),gyroEnabled:field(target.gyroEnabled===true&&motion.enabled===true&&gyroSupported?'on':'off',[{data:'off',label:'关闭'},{data:'on',label:'开启',...(blocked?{disabled:true}:{})}],gyroSupported),gyroPreset:field(preset,DECKY_GYRO_CHOICES,gyroSupported&&!blocked)}};
+ const preset=isGyroPresetKey(motion.activePreset)?motion.activePreset:isGyroPresetKey(motion.preset)?motion.preset:'fps';
+ const tuning=Number.isSafeInteger(input.revision)&&input.revision>=0&&gyroSupported&&!blocked&&motion.enabled===true&&target.gyroEnabled===true&&preset!=='steam'
+  ? {revision:input.revision,preset,values:tuningValues(motion,preset)}:undefined;
+ return {tuning,schedule:structuredClone(schedule),input:structuredClone(input),source:JSON.stringify({schedule,input,...(policy?{virtualTargetPolicy:policy}:{})}),fields:{padPersona:field(String(target.persona||'disabled'),virtualTargetOptions(DECKY_PAD_CHOICES,policy)),gyroEnabled:field(target.gyroEnabled===true&&motion.enabled===true&&gyroSupported?'on':'off',[{data:'off',label:'关闭'},{data:'on',label:'开启',...(blocked?{disabled:true}:{})}],gyroSupported),gyroPreset:field(preset,DECKY_GYRO_CHOICES,gyroSupported&&!blocked)}};
 }
 export function createGlobalMirrorActions(deps:{allowed:()=>boolean;game:()=>unknown;locked:()=>boolean;contextCurrent?:(context:RelayMutationContext)=>boolean;targetPolicy?:()=>VirtualTargetPolicy|null;side:()=> 'ac'|'dc'|null;read:()=>Promise<GlobalMirrorRead>;power:(context:RelayMutationContext)=>Promise<PowerLifecycleState>;acquire:(owner:string)=>(()=>void)|null;
 cas:(revision:number,patch:Record<string,unknown>,isCurrent?:()=>boolean,options?:{powerPublication:GlobalInputPower})=>Promise<{ok:boolean;value:InputSettingsSnapshot}>;closeJoyxoff:(power?:GlobalInputPower)=>Promise<boolean>;finishInput?:(saved:boolean,context:RelayMutationContext,power?:GlobalInputPower)=>Promise<MirrorActionResult>;clearShortcut:(power?:GlobalInputPower)=>Promise<unknown>}) {
  return {async execute(args:Record<string,unknown>,context:RelayMutationContext&{readSettings?:ReadGlobalInputSettings;inputPower?:GlobalInputPower},onCommit?:(value:InputSettingsSnapshot,shortcutCleared:boolean)=>void):Promise<MirrorActionResult>{
-  if(Object.keys(args).length!==2||!['padPersona','gyroEnabled','gyroPreset'].includes(String(args.field))||typeof args.value!=='string')throw Error('GLOBAL_MIRROR_INVALID_REQUEST');
+  const tuning=typeof args.field==='string'&&args.field.startsWith('gyro.');
+  if(Object.keys(args).length!==2||(!tuning&&!['padPersona','gyroEnabled','gyroPreset'].includes(String(args.field)))||typeof args.value!=='string')throw Error('GLOBAL_MIRROR_INVALID_REQUEST');
   // Default remains the no-game contract. YMCC may explicitly admit the same
   // confirmed game in global scope, fenced by its original profile receipt.
   const contextCurrent=()=>deps.contextCurrent?deps.contextCurrent(context):!deps.game()&&context.gameIdentity==='';
@@ -71,9 +140,8 @@ cas:(revision:number,patch:Record<string,unknown>,isCurrent?:()=>boolean,options
   try{
    await gate();const current=await (context.readSettings?context.readSettings(deps.read):deps.read());checkpoint();if(!context.controlAdmission?.global||current.source!==context.controlAdmission.global)throw Error('GAME_MIRROR_SOURCE_CHANGED');
    const checkTarget=()=>requireVirtualTargetAllowed(args.field==='padPersona'?args.value:current.input.outputTarget?.persona,
-    deps.targetPolicy?deps.targetPolicy():currentVirtualTargetPolicy(),args.field==='padPersona'?args.value!=='disabled':args.field==='gyroPreset'||args.value==='on');
+    deps.targetPolicy?deps.targetPolicy():currentVirtualTargetPolicy(),args.field==='padPersona'?args.value!=='disabled':tuning||args.field==='gyroPreset'||args.value==='on');
    checkTarget();
-   const data=current.fields[String(args.field)];if(!data?.supported||!data.choices.some(o=>o.data===args.value&&!o.disabled))throw Error('GLOBAL_MIRROR_VALUE_DENIED');
    const save=async(patch:Record<string,unknown>)=>{
     await gate();checkTarget();
     const result=await deps.cas(current.input.revision,{...patch,gameOverride:null},()=>{try{checkpoint();checkTarget();return true;}catch{return false;}},
@@ -81,6 +149,12 @@ cas:(revision:number,patch:Record<string,unknown>,isCurrent?:()=>boolean,options
     if(!result.ok)throw Error('GAME_MIRROR_SOURCE_CHANGED');
     return committed(result.value);
    };
+   if(tuning){
+    const patch=tuningPatch(current,String(args.field).slice(5),args.value);
+    if(!patch)return {saved:false,applied:false,notice:'陀螺仪参数未改变'};
+    return await save(patch);
+   }
+   const data=current.fields[String(args.field)];if(!data?.supported||!data.choices.some(o=>o.data===args.value&&!o.disabled))throw Error('GLOBAL_MIRROR_VALUE_DENIED');
    if(args.field==='gyroEnabled'||args.field==='gyroPreset'){
     if(args.field==='gyroPreset'&&current.fields.gyroEnabled.value!=='on')throw Error('GLOBAL_MIRROR_GYRO_DISABLED');
     if(data.value===args.value)return {saved:false,applied:false,notice:'全局陀螺仪设置未改变'};

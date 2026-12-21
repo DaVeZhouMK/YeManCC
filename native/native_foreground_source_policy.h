@@ -2,6 +2,7 @@
 #include "msi_native_foreground_isolation.h"
 #include <algorithm>
 #include <initializer_list>
+#include <cstring>
 #include <string>
 namespace ymcc::nativeForeground {
 enum class Profile { Unsupported, Msi, Rog, Gpd };
@@ -29,6 +30,31 @@ inline Profile machineProfile(const std::string& manufacturer,const std::string&
     if(vendor.find("ASUSTEK")!=std::string::npos && hasModel(board,{"RC71L","RC72LA","RC73XA","RC73YA"}))return Profile::Rog;
     if(vendor.find("GPD")!=std::string::npos && hasModel(board,{"WIN2","G1618-03","G1618-04","G1618-05","G1617-01","G1617-02","G1619-03","G1619-04","G1619-05"}))return Profile::Gpd;
     return Profile::Unsupported;
+}
+// Cache only the pure vendor/board classification. Device, power, and
+// foreground admission still run on every call. Keep no reference to SMBIOS.
+inline Profile currentMachineProfile(const std::string& vendor,const std::string& board) {
+    struct Entry {
+        char vendor[96], board[96];
+        std::size_t vendorSize, boardSize;
+        Profile result;
+        bool valid;
+    };
+    static thread_local Entry last{};
+    if (vendor.size()>sizeof(last.vendor) || board.size()>sizeof(last.board))
+        return machineProfile(vendor,board);
+    if (last.valid && last.vendorSize==vendor.size() && last.boardSize==board.size() &&
+        std::memcmp(last.vendor,vendor.data(),vendor.size())==0 &&
+        std::memcmp(last.board,board.data(),board.size())==0)
+        return last.result;
+    const auto result=machineProfile(vendor,board);
+    std::memcpy(last.vendor,vendor.data(),vendor.size());
+    std::memcpy(last.board,board.data(),board.size());
+    last.vendorSize=vendor.size();
+    last.boardSize=board.size();
+    last.result=result;
+    last.valid=true;
+    return result;
 }
 inline const char* name(Profile profile) {
     switch(profile){case Profile::Msi:return "msi";case Profile::Rog:return "rog";case Profile::Gpd:return "gpd";default:return "unsupported";}

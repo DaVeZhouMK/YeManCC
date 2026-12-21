@@ -47,7 +47,7 @@ if ($running.Count -gt 0 -and ($running.Count -ne 1 -or $running[0].Path -ne $rt
 # running, this legacy command only owns the Global limiter and its dispatch.
 # A failed write to an unrelated profile must not block that dispatch.
 if (-not $running.Count) {
-    $null = & (Join-Path $PSScriptRoot 'RTSS-InjectionBlacklist.ps1') -RtssDirectory $rtss.Dir
+    $null = & (Join-Path $PSScriptRoot 'RTSS-InjectionBlacklist.ps1') -RtssDirectory $rtss.Dir -RetireLegacyBridge
 }
 $globalPath = Join-Path $rtss.Dir 'Profiles\Global'
 

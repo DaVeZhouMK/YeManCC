@@ -578,6 +578,9 @@ elif args.mutation=='wake-armed-locale-regressed':
     expected_failure='actual armed parser accepts supported single empty marker without inventory collision'
 if args.component_scope=='all':
     native_text=(out/'sleep_static_wake_native.inc').read_text('utf-8-sig')
+    summary_start=native_text.index('static json swStatusSummary(')
+    summary_end=native_text.index('static ymcc::staticwake::OperationReceipts g_swOperationReceipts;',summary_start)
+    (out/'static_wake_status_binding.inc').write_text(native_text[summary_start:summary_end],encoding='utf-8')
     timing_parts=[]
     for start,stop in [('    struct WorkTiming {','    void invalidateObservations()'),
                        ('    bool overrides(', '    bool inventory(')]:

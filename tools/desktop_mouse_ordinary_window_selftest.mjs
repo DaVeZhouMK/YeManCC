@@ -4,13 +4,14 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
-import {withDesktopMouseFixtureOutput,desktopMouseFixtureEnv} from './fixtures/desktop_mouse_fixture_output.mjs';
+import {desktopMouseFixtureEnv,pinMouseBuild} from './fixtures/desktop_mouse_fixture_output.mjs';
+import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 // Windows-only: the compiled fixture owns its HWND and never activates its
 // private desktop, launches YMCC, or accesses an input device.
 const root=path.resolve(import.meta.dirname,'..');
 assert.equal(process.platform,'win32','Ordinary window self-test requires Windows');
-withDesktopMouseFixtureOutput(root,process.argv[2],'mouse-ordinary-window-',out=>{
+await withMotionOutput(path.resolve(root,'../../..'),process.argv[2],out=>{
   const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8').replaceAll('\r\n','\n');
   const body=name=>extract(main,name).code;
   const write=(name,text)=>fs.writeFileSync(path.join(out,name+'.inc'),text,{flag:'wx'});
@@ -49,8 +50,10 @@ withDesktopMouseFixtureOutput(root,process.argv[2],'mouse-ordinary-window-',out=
   const build=spawnSync('cmd.exe',['/d','/c',cmd],options);
   fs.writeFileSync(path.join(out,'compile.log'),(build.stdout??'')+(build.stderr??''));
   assert.equal(build.status,0,build.error?.message??((build.stdout??'')+(build.stderr??'')));
+  const retire=pinMouseBuild(out);
   const run=spawnSync(exe,[],{...options,timeout:15000});
   fs.writeFileSync(path.join(out,'run.log'),(run.stdout??'')+(run.stderr??''));
   assert.equal(run.status,0,run.error?.message??run.stderr);
+  retire();
   console.log(run.stdout.trimEnd());
 });

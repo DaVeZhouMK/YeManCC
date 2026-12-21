@@ -6,8 +6,8 @@ import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, get
 
 const options = [
   { value: 0, label: '关闭节能' },
-  { value: 1, label: '中等电源节省量' },
-  { value: 2, label: '最大电源节省量' },
+  { value: 1, label: '中等节能' },
+  { value: 2, label: '最大节能' },
 ];
 const level = ref<PcieLinkSavingsLevel | ''>('');
 const busy = ref(true);
@@ -124,7 +124,7 @@ async function select(value: string | number, accepted: () => void) {
   <section class="card" aria-label="USB节能">
     <h3 class="card-title">USB节能</h3>
     <div class="pcie-savings-row">
-      <span class="muted body">Wi-Fi、蓝牙外设供电控制［推荐最大电源节省量］</span>
+      <span class="muted body">Wi-Fi 与蓝牙供电</span>
       <Dropdown :model-value="level" :options="options" :disabled="busy" :commit="select" retry-current aria-label="USB节能档位" />
     </div>
     <p v-if="message" class="muted body" role="status">{{ message }}</p>

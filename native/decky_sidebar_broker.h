@@ -257,7 +257,7 @@ class Broker {
                             inputFailure="request-json-error";const auto request=Json::parse(frame.payload);
                             inputFailure="request-identity-error";if(!request.is_object()||request.value("runId",std::string{})!=runId_)throw std::runtime_error("stale-run");
                             inputFailure="request-command-error";const auto command=request.value("command",std::string{});
-                            if(command!="snapshot"&&command!="game.setField"&&command!="fan.setEnabled"&&command!="fan.setPreset"&&command!="fan.setChoice"&&command!="frame.setField"&&command!="touchpad.setField"&&command!="global.setField"&&command!="audioOptimization.setEnabled"&&command!="monitor.setEnabled"&&command!="performance.setControls"&&command!="hud.status"&&command!="hud.ack"&&command!="wallpaper.context"&&command!="wallpaper.status"&&command!="wallpaper.neighbors"&&command!="updater.status"&&command!="updater.request")throw std::runtime_error("command-denied");
+                            if(command!="snapshot"&&command!="game.setField"&&command!="fan.setEnabled"&&command!="fan.setPreset"&&command!="fan.setChoice"&&command!="frame.setField"&&command!="touchpad.setField"&&command!="global.setField"&&command!="audioOptimization.setEnabled"&&command!="monitor.setEnabled"&&command!="performance.setControls"&&command!="hud.status"&&command!="hud.ack"&&command!="wallpaper.context"&&command!="wallpaper.status"&&command!="wallpaper.neighbors"&&command!="updater.status"&&command!="updater.request"&&command!="controls.request")throw std::runtime_error("command-denied");
                             inputFailure="request-callback-error";if(reporting_.load()&&config_.request)config_.request(connection,request);
                         }
                         if(authenticated&&peer!=INVALID_SOCKET&&!input.empty()&&!fragmentDeadline)fragmentDeadline=GetTickCount64()+3000;
@@ -299,7 +299,7 @@ public:
             worker_=std::thread([this]{run();});return true;
         }catch(...){stopLocked();return false;}
     }
-    Json bootstrap() {std::lock_guard lock(state_);if(!active_)return Json::object();return {{"endpoint","ws://127.0.0.1:"+std::to_string(port_)+"/mirror"},{"token",token_},{"runId",runId_},{"hudProtocol",1},{"wallpaperProtocol",1},{"wallpaperPrefetchProtocol",0},{"updaterProtocol",1}};}
+    Json bootstrap() {std::lock_guard lock(state_);if(!active_)return Json::object();return {{"endpoint","ws://127.0.0.1:"+std::to_string(port_)+"/mirror"},{"token",token_},{"runId",runId_},{"hudProtocol",1},{"wallpaperProtocol",1},{"wallpaperPrefetchProtocol",0},{"updaterProtocol",1},{"controlsProtocol",1}};}
     Json status() {std::lock_guard lock(state_);Json result={{"active",active_},{"runId",runId_},{"connection",connection_},{"connected",!connection_.empty()},{"revision",revision_},{"connectionRevision",connectionRevision_}};
         if(connection_.empty()&&lastPeerClose_.is_object())result["peerClose"]=lastPeerClose_;return result;}
     // Watch hints can request a read before the mirror authenticates.

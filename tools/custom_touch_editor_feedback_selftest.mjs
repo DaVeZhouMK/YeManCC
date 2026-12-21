@@ -3,34 +3,69 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
+import {withFreshFixtureOutput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {publishFreshFixtureReport} from './fixtures/single_fixture_file.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
-assert(process.argv.length===3&&path.isAbsolute(process.argv[2]),'Use a new absolute evidence directory');
-const out=path.resolve(process.argv[2]);
-assert(!out.toLowerCase().startsWith(root.toLowerCase()+path.sep)&&root!==out,'Evidence must be outside source');
-assert(!/["%&|<>^\r\n]/.test(out+root),'Unsupported tool path');
-fs.mkdirSync(out);
+const [requested,...extra]=process.argv.slice(2);
+const usage='Usage: node tools/custom_touch_editor_feedback_selftest.mjs [absolute-fresh-directory]';
+assert(!extra.length,usage);
+if(requested==='--help')console.log(usage);
+else if(requested===undefined)await execute();
+else{
+ assert(path.isAbsolute(requested),usage);
+ await withFreshFixtureOutput(requested,dir=>execute(dir),{boundedOutput:true});
+}
+
+function execute(output){
+ return withHwinfoFixtureOutput(null,'native-scratch',out=>{
+  try{run(out,output);}
+  catch(error){
+   if(output)for(const leaf of ['compile.log','run.log','results.json']){
+    const file=path.join(out,leaf);
+    if(fs.existsSync(file)&&!fs.existsSync(path.join(output,leaf)))
+     publishFreshFixtureReport(output,leaf,fs.readFileSync(file,'utf8'));
+   }
+   throw error;
+  }
+ },{logCleanup:()=>{}});
+}
+
+function run(out,output){
+const {vc,env}=monitorWorkspaceMsvc(out);
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const native=path.join(root,'native');
 const source=path.join(root,'tools/custom_touch_editor_feedback_selftest.cpp');
-const setup='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
-const compiler=path.join(out,'build.cmd'),exe=path.join(out,'editor.exe');
+const exe=path.join(out,'editor.exe');
 const before=Object.fromEntries([source,...['custom_touch_config.h','custom_touch_overlay.h','screen_touchpads.h','screen_touchpad_owner.h'].map(f=>path.join(native,f))].map(f=>[f,sha(f)]));
-fs.writeFileSync(compiler,calibrationToolchainPreamble(setup)+[
- `cl /nologo /EHsc /std:c++20 /utf-8 /O2 /MT /DNOMINMAX /DUNICODE /D_UNICODE /DYMCC_SCREEN_NATIVE_INPUT_CANDIDATE=1 /I"${native}" /I"${path.join(root,'deps/json')}" "${source}" /Fe:"${exe}" /Fo:"${path.join(out,'editor.obj')}" /sourceDependencies "${path.join(out,'dependencies.json')}" /link user32.lib gdi32.lib ole32.lib shell32.lib`,
- 'exit /b %errorlevel%','',
-].join('\r\n'));
-const built=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',compiler],{cwd:out,encoding:'utf8',windowsHide:true,timeout:90000});
+const args=['/nologo','/EHsc','/std:c++20','/utf-8','/O2','/MT','/DNOMINMAX','/DUNICODE','/D_UNICODE',
+ '/DYMCC_SCREEN_NATIVE_INPUT_CANDIDATE=1','/I'+native,'/I'+path.join(root,'deps/json'),source,
+ '/Fe:'+exe,'/Fo:'+path.join(out,'editor.obj'),'/sourceDependencies',path.join(out,'dependencies.json'),
+ '/link','user32.lib','gdi32.lib','ole32.lib','shell32.lib'];
+const built=spawnSync(vc,args,{cwd:out,env,encoding:'utf8',windowsHide:true,timeout:90000});
 fs.writeFileSync(path.join(out,'compile.log'),(built.stdout||'')+(built.stderr||''));
-assert.equal(built.status,0,'Editor fixture compilation failed: '+out);
+if(built.error)throw built.error;
+assert.equal(built.status,0,'Editor fixture compilation failed: '+(built.stdout||'').slice(-1200));
 const report=path.join(out,'results.json');
-const run=spawnSync(exe,[report],{cwd:out,encoding:'utf8',windowsHide:true,timeout:20000});
+const run=spawnSync(exe,[report],{cwd:out,env,encoding:'utf8',windowsHide:true,timeout:20000});
 fs.writeFileSync(path.join(out,'run.log'),(run.stdout||'')+(run.stderr||''));
 assert(fs.existsSync(report),'Editor fixture did not produce its report');
 const result=JSON.parse(fs.readFileSync(report,'utf8'));
 assert(Object.entries(before).every(([file,hash])=>sha(file)===hash),'Selected product inputs changed');
-fs.writeFileSync(path.join(out,'receipt.json'),JSON.stringify({sources:before,exeSha256:sha(exe),exitCode:run.status,checks:result.checks,ok:result.ok},null,2));
+assert(Array.isArray(result.cases)&&result.checks===result.cases.length&&result.checks>0);
+assert.equal(result.ok,result.cases.every(item=>item.ok===true));
+for(const key of ['physicalInputs','realAudio','realSleep','realSettingsWrites'])assert.equal(result[key],false,key);
+for(const key of ['private-desktop-closed','active-input-desktop-unchanged'])
+ assert(result.cases.some(item=>item.name===key&&item.ok===true),key);
+if(output){
+ publishFreshFixtureReport(output,'results.json',fs.readFileSync(report,'utf8'));
+ publishFreshFixtureReport(output,'receipt.json',JSON.stringify({sources:before,resultSha256:sha(report),exeSha256:sha(exe),
+  compilerSha256:sha(vc),dependenciesSha256:sha(path.join(out,'dependencies.json')),
+  exitCode:run.status,checks:result.checks,ok:run.status===0&&result.ok===true},null,2));
+}
 assert.equal(run.status,0,JSON.stringify(result.cases.filter(test=>!test.ok)));
 assert.equal(result.ok,true);
 console.log(`CUSTOM_TOUCH_EDITOR_FEEDBACK_OK ${result.checks}`);
+
+}

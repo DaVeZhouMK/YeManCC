@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import {compile,createSSRApp} from 'vue';
+import {renderToString} from 'vue/server-renderer';
 import {buildSync,transformSync} from 'esbuild';
 import {fileURLToPath} from 'node:url';
 // Read-only JUPITER regression trace, not live hardware.
@@ -57,3 +59,36 @@ assert.deepEqual(Array.from(context.expired()),[false,'等待读数']);
 assert.deepEqual(send(true,true,2),[true,'有读数',2]);
 assert.deepEqual(send(false,false),[false,'等待读数',0]);
 console.log('PASS: independent page preview, stationary, raw zero, timeout, recovery and loss');
+
+// Render the real header and power row with virtual output off, as in the field screenshot.
+const render=compile('<div>'+part('<div class="gyro-heading-status"', '</header>')+
+  part('<div v-if="deckSteamDirect" class="deck-steam-status"', '<p v-if="busy ||')+'</div>');
+const direct=vm.runInNewContext('() => deckSteamDirect.value', context);
+async function checkStatus(preset, tone, expected, builtIn=true) {
+  context.preset={value:preset};
+  context.virtualControllerStatus={value:{tone}};
+  vm.runInNewContext('deckBuiltIn.value='+builtIn,context);
+  const state={deckSteamDirect:direct(),deckBuiltIn:builtIn,gyroConnected:vm.runInNewContext('gyroConnected.value',context),
+    deckMotionLabel:vm.runInNewContext('deckMotionLabel.value',context),virtualControllerReady:false,
+    virtualControllerStatus:{tone,detail:'detail',text:'虚拟手柄状态'},gyroPowerState:'warning',gyroPowerLabel:'虚拟手柄不可用',
+    gyroRequested:true,virtualPadLink:true,controlsLocked:false,openSimulation(){},toggleVirtualPadLink(){},toggleGyroPower(){}};
+  const app=createSSRApp({render,setup:()=>state});
+  app.component('InlineIcon',{render:()=>null});
+  const html=await renderToString(app);
+  assert(html.includes(expected),html);
+  assert.equal(html.includes('读取成功'),expected==='读取成功');
+  assert.equal(html.includes('虚拟手柄不可用'),expected==='虚拟手柄不可用');
+  if (state.deckSteamDirect) assert(!/未启用虚拟手柄|虚拟手柄联动|体感映射/.test(html));
+}
+send(true,true,0);
+await checkStatus('steam','off','读取成功');
+await checkStatus('fps','off','虚拟手柄不可用');
+await checkStatus('steam','warning','虚拟手柄不可用');
+await checkStatus('steam','off','虚拟手柄不可用',false);
+send(true,false);
+await checkStatus('steam','off','原始六轴全零');
+now+=1001;expiry();
+await checkStatus('steam','off','等待读数');
+send(true,true,-0.1);
+await checkStatus('steam','off','读取成功');
+console.log('PASS: 7 Steam Deck status renders including virtual fault and non-Deck controls');

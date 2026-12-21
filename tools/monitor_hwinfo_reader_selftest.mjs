@@ -64,10 +64,12 @@ parser = parser.replace(frameGroup, frameGroup + '\n            ++frameGroupRead
 const reader = slice(main,'static bool monitorReadHWiNFO(','// Remains the sole CPU sampling entry');
 const helpers = slice(generated, 'struct Row{', 'json parse(const std::vector<Row>&');
 const fixture = String.raw`
+#include "${process.cwd().replaceAll('\\','/')}/native/monitor_frame_output.h"
 static bool simulated=true;
 static constexpr double wall=1700000010;
+static double readerNow=wall;
 static double sgNowEpoch(){
-    if(simulated)return wall;
+    if(simulated)return readerNow;
     FILETIME t;GetSystemTimeAsFileTime(&t);
     return (double((uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime)-116444736000000000.0)/10000000.0;
 }
@@ -138,6 +140,93 @@ int main(int argc,char**argv){
     unsigned tests=0, failures=0;
     auto pass=[&](const char* name,bool ok){if(!ok){std::cerr<<"FAIL "<<name<<' '<<trace<<'\n';++failures;return;}++tests;std::cout<<"PASS "<<name<<'\n';};
     const auto reset=[&]{for(auto& m:maps)m={};trace.clear();changing=removedLabel=nullptr;changingSensorName=nullptr;sensorChanges=0;mutations=0;reuse.reset();};
+    {
+        using namespace ymcc::monitorpresented;
+        auto frames=[&](const char* caption,uint64_t poll,double value){
+            auto b=buffer({{"Framerate Presented (avg)","FPS",value,10},
+                           {"Framerate Displayed (avg)","FPS",value+1,10},
+                           {"Framerate Presented (1%)","FPS",42,10},
+                           {"Framerate Displayed (1%)","FPS",37,10}});
+            put(b,12,poll);put(b,44,3000u);
+            constexpr unsigned slot=48+10*268;
+            put(b,slot,0xF0000FF0u);
+            memcpy(b.data()+slot+136,caption,strlen(caption));
+            return b;
+        };
+        reset();
+        pass("focus diagnostics classify known sources without exposing arbitrary names",
+            std::string_view(captureKind("PresentMon [dwm.exe]",L"pkp"))=="desktop"&&
+            std::string_view(captureKind("PresentMon [obs64.exe]",L"pkp"))=="recorder"&&
+            std::string_view(captureKind("PresentMon [PrivateAccount.exe]",L"pkp"))=="other-or-unknown");
+        maps[0].bytes=frames("PresentMon [dwm.exe]",fresh,144);
+        maps[1].bytes=frames("PresentMon [pkp.exe]",old,300);
+        maps[2].bytes=frames("PresentMon [pkp.exe]",fresh,59);
+        NativeMonitorHw primary;
+        pass("Win5 primary is healthy but belongs to another app",
+            monitorReadHWiNFO(primary,&reuse,L"pkp")&&primary.fps==144&&trace=="0mquc");
+        Refocus focus;
+        ymcc::monitorframe::Output output;
+        std::string text,status;
+        unsigned scans=0,verifications=0,notices=0;
+        bool foreground=true,loseFocus=false;
+        const auto tick=[&](uint64_t delta,uint64_t poll,uint64_t born=99){
+            trace.clear();text.clear();
+            const uint64_t at=(fresh-10)*1000+delta;
+            readerNow=double(at)/1000;
+            focus.missing(output,2016,born,"pkp",100+delta,at,poll,text,
+                [&]{++verifications;return foreground;},
+                [&](HudReading& match){
+                    ++scans;
+                    if(loseFocus)foreground=false;
+                    return monitorReadHWiNFO(primary,nullptr,L"pkp",false,true,0,&match);
+                },[&](const char* s,uint32_t){status=s;++notices;});
+        };
+        tick(0,fresh-10);tick(9999,fresh-1);tick(10000,fresh-10);
+        pass("no active work before 10s or while repeating a poll",!scans&&!verifications&&text.empty());
+        tick(10000,fresh);
+        const auto packet=json::parse(text,nullptr,false);
+        pass("first 10s refocus skips foreign and stale mappings and recovers real 60 FPS and Low",
+             scans==1&&trace=="0mquc1mquc2mquc"&&packet.is_object()&&packet["fps"]==60&&packet["fps1"]==42&&
+             packet["fpsObservedAt"]==fresh*1000&&packet["fpsSource"]=="hwinfo-displayed"&&status=="recovered");
+        pass("HUD search never replaces primary sensors or their parse cache",primary.fps==144&&reuse.isBoundTo(0));
+        tick(11000,fresh);
+        pass("healthy alternate follows a single source without a full scan",trace=="2mquc"&&!text.empty()&&notices==1);
+        tick(12000,fresh,100);
+        pass("PID reuse starts a new gap and cannot inherit FPS",trace.empty()&&text.empty());
+        foreground=false;tick(22000,fresh+12,100);
+        pass("background game never probes",trace.empty()&&status=="foreground-unconfirmed");
+        foreground=true;loseFocus=true;tick(32000,fresh+22,100);
+        pass("retired game proof cannot be rebound",text.empty()&&status=="no-matching-row");
+        loseFocus=false;foreground=true;
+        focus={};tick(0,fresh-10);loseFocus=true;tick(10000,fresh);
+        pass("focus lost during scan rejects an otherwise good game packet",text.empty()&&status=="foreground-changed");
+        loseFocus=false;foreground=true;focus={};
+        maps[2].bytes=frames("PresentMon [pkp.exe]",fresh,59);
+        put(maps[2].bytes,48+10*268,0xF00F5000u);
+        tick(0,fresh-10);tick(10000,fresh);
+        pass("RTSS mirror never qualifies as an alternate",status=="no-matching-row"&&text.empty());
+        maps[2]={};focus={};scans=notices=0;
+        maps[1]={};tick(0,fresh-10);tick(10000,fresh);
+        pass("single HW map locked on DWM must stay blank",text.empty()&&scans==1&&status=="no-matching-row");
+        maps[0].bytes=frames("PresentMon [pkp.exe]",fresh,59);
+        tick(20000,fresh+10);
+        pass("a ten-second old matching reading stays expired",text.empty());
+        maps[0].bytes=frames("PresentMon [pkp.exe]",fresh+20,59);
+        tick(30000,fresh+20);
+        pass("a single fresh map retargeted to the game resumes without a restart",
+            !text.empty()&&status=="recovered"&&focus.source==0);
+        maps[0].bytes=frames("PresentMon [dwm.exe]",fresh,144);
+        focus={};scans=notices=0;
+        for(unsigned i=0;i<903;++i){
+            const auto poll=fresh-10+i-i%3;
+            put(maps[0].bytes,12,poll);
+            tick(i*1000,poll);
+        }
+        readerNow=wall;
+        pass("903 missing packets keep checking without adopting another application",
+             scans==90&&notices==1&&text.empty()&&status=="no-matching-row");
+        reset();
+    }
     maps[0].bytes=sample(fresh,61);maps[1].bytes=sample(fresh,62);
     pass("first healthy map wins",monitorReadHWiNFO(result,&reuse)&&result.tempC==61&&result.packagePower==43&&trace=="0mquc");
     trace.clear();

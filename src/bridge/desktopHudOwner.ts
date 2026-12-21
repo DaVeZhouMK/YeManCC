@@ -1,7 +1,7 @@
 // Native desktop HUD ownership. Consume the same sample source as Steam;
 // native owns foreground/geometry tracking and a renderer-independent deadman.
 import { admitHudDragPlacement, matchesHudDragPlacement, sameHudDragCoordinates, type HudDragPlacement } from './monitorHudDrag';
-import { monitorEditorContext, normalizeMonitorOutput, type HudTemplateId, type HudData, type MonitorOutputPreferences } from './monitorHudModel';
+import { hudLayoutFields, monitorEditorContext, normalizeMonitorOutput, type HudTemplateId, type HudData, type MonitorOutputPreferences } from './monitorHudModel';
 import { equalSettingsDocuments } from './settingsBaseline';
 import type { DesktopHudFrame } from './desktopHudProtocol';
 import { hudDisplayWirePreferences, hudWireData } from './monitorHudWire';
@@ -452,7 +452,7 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       if(openingElapsed())expireOpening();
       if(deps.externalClock){
         const elapsed=deps.now()-lastSend;
-        if(elapsed<0||elapsed>=(prefs.ymcc.fields.frametimeGraph?200:1000))void tick();
+        if(elapsed<0||elapsed>=(hudLayoutFields(prefs.ymcc).frametimeGraph?200:1000))void tick();
       }
     },
     clockUnavailable(reason:string){

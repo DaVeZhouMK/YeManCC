@@ -8,6 +8,29 @@ static int checks=0,failed=0;
 static void check(bool condition,const char* assertion){++checks;if(!condition){++failed;std::cout<<"FAIL "<<assertion<<'\n';}}
 int main(int argc,char** argv){using Gate=ymcc::VirtualStartProtection;
  const std::string_view selected=argc==2?argv[1]:"";
+ if(selected=="late-neptune"){
+  for(const auto* persona:{"elite","dualsense-edge"}){
+   Gate g;const auto id=g.admit(persona,0).requestId;
+   check(g.beginVerification(id,"success",24000),"late candidate accepted");
+   check(!g.finishVerification(id,"success",28999,true),"4999 ms observation insufficient");
+   check(!g.finishVerification(id,"success",29000,false),"proof required");
+   check(!g.finishVerification(id,"failure",29000,true),"only success releases early");
+   check(g.finishVerification(id,"success",29000,true),"5000 ms and final second admit proof");
+   check(!g.view(29000).locked,"release on late success");
+  }
+  Gate early;auto id=early.admit("elite",0).requestId;
+  check(early.beginVerification(id,"success",21000)&&!early.finishVerification(id,"success",28999,true),"outside final second");
+  Gate delayed;id=delayed.admit("elite",0).requestId;
+  check(delayed.beginVerification(id,"success",25000)&&!delayed.finishVerification(id,"success",29999,true),"last second cannot shorten five seconds");
+  check(!delayed.finishVerification(id,"success",30000,true)&&delayed.view(30000).phase=="expired","no renewal at hard deadline");
+  Gate stale;id=stale.admit("elite",0).requestId;
+  stale.beginVerification(id,"success",24000);stale.beginVerification(id,"failure",25000);
+  check(!stale.finishVerification(id,"success",29000,true),"withdrawn proof cannot settle");
+  Gate other;id=other.admit("steamdeck",0).requestId;
+  check(other.beginVerification(id,"success",24000)&&!other.finishVerification(id,"success",29000,true),"unqualified persona");
+  std::cout<<"LATE_NEPTUNE checks="<<checks<<" failed="<<failed<<'\n';
+  return failed?1:0;
+ }
  const bool all=argc==1;
  if(!all && (argc!=2 || (selected!="premature-fallback" && selected!="no-settle" &&
     selected!="no-maximum" && selected!="stale-completion" &&

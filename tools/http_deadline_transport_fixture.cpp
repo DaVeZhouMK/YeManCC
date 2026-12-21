@@ -21,6 +21,11 @@ int main(int argc,char** argv) {
     transport.send("{}");transport.headers();
     DWORD status=0,bytes=sizeof(status);WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&bytes,nullptr);
     const auto body=transport.readAll(8u<<20);
+    if (path == L"/binary") {
+      if (body.size() != 98321) return 10;
+      for (size_t i = 0; i < body.size(); ++i)
+        if (static_cast<unsigned char>(body[i]) != i % 251) return 11;
+    }
     std::cout<<"OK status="<<status<<" bytes="<<body.size()<<" elapsed="<<GetTickCount64()-start<<"\n";
     return 0;
   } catch(const std::exception& e){std::cout<<"ERROR "<<e.what()<<" elapsed="<<GetTickCount64()-start<<"\n";return 7;}

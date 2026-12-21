@@ -71,6 +71,15 @@ if(options.simulationPower){
  export const invoke=async command=>command==='power.lifecycle'?structuredClone(fact):null;
  window.__simulationPower=patch=>{fact={...fact,...patch};for(const fn of listeners.get('power.lifecycleChanged')||[])fn(structuredClone(fact));};`;
 }
+// The panel uses the real read-only auto-memory policy when showing removal
+// confirmation. Keep storage mocked and pin the two pure policy helpers.
+const scheduleText=pin(path.join(root,'src/bridge/performanceSchedule.ts')).toString('utf8');
+for(const name of ['isGameCustomAutoMemoryExcluded','allowsGameCustomAutoMemory']){
+ const marker='export function '+name+'(';
+ const start=scheduleText.indexOf(marker),end=scheduleText.indexOf('\n}',start);
+ assert(start>=0 && start===scheduleText.lastIndexOf(marker) && end>start,'Performance policy helper missing or ambiguous: '+name);
+ mocks.performanceSchedule+='\n'+scheduleText.slice(start,end+2)+'\n';
+}
 const styles=[];
 let entry=`import {createApp,h,ref,nextTick,KeepAlive} from 'vue';import Panel from './src/components/ContinuousPerformancePanel.vue';import {performancePanelTarget} from './src/gamepad/performanceNavigation';import Page from './src/views/PerformanceScheduleView.vue';import {normalizeContinuousControls,defaultContinuousBank} from './src/bridge/performanceControls';import {frameRatePair} from './src/bridge/frameRateModel';import {spatialNavigationTarget,createSpatialMeasurements,type SpatialMeasurements} from './src/gamepad/spatial';
  const params=new URLSearchParams(location.search),template=params.get('template')==='desktop'?'desktop':'portable';window.__fixture={side:'ac',powerSchemes:{ac:'yeman',dc:'yeman'},hybrid:params.get('uniform')!=='1',controls:normalizeContinuousControls({ac:defaultContinuousBank('ac',template),dc:defaultContinuousBank('dc',template)}),frames:frameRatePair({ac:template==='desktop'?200:120,dc:60}),smt:'on',game:{name:'a.exe',path:'C:/Games/a.exe',pid:77,processCreated:'100077'},writes:[],scopes:[],reads:[],delays:[],rejectedWrites:[],effectiveScope:'global',gameReady:params.get('pending')!=='1'};window.__fixture.dedicatedControls=structuredClone(window.__fixture.controls);window.__fixture.dedicatedFrames=structuredClone(window.__fixture.frames);window.__fixture.initialDedicatedControls=structuredClone(window.__fixture.dedicatedControls);window.__fixture.initialDedicatedFrames=structuredClone(window.__fixture.dedicatedFrames);window.__fixture.games={'a.exe':{controls:window.__fixture.dedicatedControls,frames:window.__fixture.dedicatedFrames}};window.__settle=async()=>{await nextTick();await new Promise(requestAnimationFrame);await nextTick();};

@@ -321,8 +321,9 @@ export function focusGamepadElement(el: HTMLElement | null, options: { scroll?: 
  * scrolled page back to that initial control or select the fixed monitor.
  * The engine supplies the current modal's admitted candidates.
  */
-export function recoverGamepadFocus(elements: readonly HTMLElement[]): boolean {
+export function recoverGamepadFocus(elements: readonly HTMLElement[], retainedOnly = false): boolean {
   if (!elements.length) return false;
+  if (retainedOnly && (!rememberedGamepadFocus || !elements.includes(rememberedGamepadFocus))) return false;
   const modals = [...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].filter(el => el.getBoundingClientRect().height > 0);
   const modal = modals[modals.length - 1];
   const pageElements = elements.filter(el => el.closest('.app-content'));
@@ -340,6 +341,11 @@ export function recoverGamepadFocus(elements: readonly HTMLElement[]): boolean {
   // different control while the original selected row is still on screen.
   const pending = rememberedGamepadFocus?.isConnected && rememberedGamepadFocus.matches(':disabled, [aria-disabled="true"]') ? rememberedGamepadFocus : null;
   if (pending && (modal ? modal.contains(pending) : !!pending.closest('.app-content')) && visible(pending)) return false;
+  if (retainedOnly) {
+    const previous = rememberedGamepadFocus;
+    return !!previous && pool.includes(previous) && visible(previous) &&
+      focusGamepadElement(previous, { scroll: 'preserve' });
+  }
   const candidates = pool.filter(visible);
   const retained = rememberedGamepadFocus && candidates.includes(rememberedGamepadFocus) ? rememberedGamepadFocus : candidates.find(el => el.classList.contains('focused'));
   const initial = candidates.find(el => el.dataset.gpInitialFocus === 'true');

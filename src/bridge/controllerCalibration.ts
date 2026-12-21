@@ -282,6 +282,7 @@ export class CalibrationEditor {
   }
   setObservationPower(scope: string | undefined): void {
     if (this.observationScope === scope) return;
+    this.state.centerReceipt = null;
     this.observationScope = scope;
     if (!this.mounted) return;
     this.retireObservation();
@@ -338,15 +339,21 @@ export class CalibrationEditor {
     if (previous && sameSource(previous.source, snapshot.source) && snapshot.inputRevision < previous.inputRevision) return;
     const sourceChanged = !!previous && !sameNullableSource(previous.source, snapshot.source);
     this.evidence.snapshot(snapshot);
+    // Live axis frames are not new operations. Preserve terminal feedback until
+    // another edit, observation restart, device change or settings revision.
+    const settingsChanged = !previous || previous.inputRevision !== snapshot.inputRevision ||
+      previous.inputConfigHash !== snapshot.inputConfigHash;
+    const refreshing = !this.state.available;
     this.state.snapshot = snapshot; this.state.available = true;
-    if (sourceChanged) { this.state.centerReceipt = null; this.cancelCenter(); }
+    if (sourceChanged || settingsChanged || refreshing) this.state.centerReceipt = null;
+    if (sourceChanged || (settingsChanged && this.centerRequest)) this.cancelCenter();
     if (!this.state.dirty || sourceChanged) {
       this.baseline = copy(snapshot.config); this.state.draft = copy(snapshot.config);
       this.baseRevision = snapshot.inputRevision; this.state.dirty = false;
     }
     if (sourceChanged) { ++this.draftVersion; this.state.feedback = '手柄来源已变化，未应用的调整已丢弃'; }
-    else if (!this.state.dirty && !this.state.applying && !this.state.sampling) this.state.feedback = '调整后点击应用';
-    if (this.centerRequest && this.centerRequest.revision !== snapshot.inputRevision) this.cancelCenter();
+    else if ((settingsChanged || refreshing) && !this.state.applying && !this.state.sampling)
+      this.state.feedback = this.state.dirty ? '有未应用的调整' : '调整后点击应用';
     const terminal = snapshot.centerSession;
     if (this.state.sampling && terminal && !terminal.active && terminal.sessionId === (this.centerSession || this.centerRequestedSession)) {
       const early = this.earlyCenter.get(terminal.sessionId);
@@ -359,6 +366,10 @@ export class CalibrationEditor {
     if (!this.mounted || this.state.applying || this.state.sampling || !this.state.snapshot || !this.state.available || !this.state.draft.enabled) return;
     const draft = copy(this.state.draft); edit(draft);
     if (!validateAxisCalibration(draft)) return;
+    const measured = this.state.centerReceipt;
+    if (measured && (!draft.enabled || !draft.sticksEnabled || !draft.sticks[measured.side].enabled ||
+        measured.centerX !== draft.sticks[measured.side].centerX || measured.centerY !== draft.sticks[measured.side].centerY))
+      this.state.centerReceipt = null;
     ++this.draftVersion; this.state.draft = draft; this.state.dirty = !equalConfig(draft, this.baseline);
     this.state.feedback = this.state.dirty ? '有未应用的调整' : '参数未修改'; this.publish();
   }
@@ -366,6 +377,7 @@ export class CalibrationEditor {
   setEnabled(enabled: boolean): void {
     if (typeof enabled !== 'boolean' || !this.mounted || this.state.applying || !this.state.snapshot || !this.state.available) return;
     this.cancelCenter();
+    this.state.centerReceipt = null;
     ++this.draftVersion; this.state.draft = { ...this.state.draft, enabled };
     this.state.dirty = !equalConfig(this.state.draft, this.baseline);
     this.state.feedback = this.state.dirty ? '有未应用的调整' : '参数未修改'; this.publish();
@@ -411,6 +423,7 @@ export class CalibrationEditor {
           (snapshot.inputRevision === observed.inputRevision && snapshot.inputConfigHash !== observed.inputConfigHash))) throw new Error('应用回执已过期，请重新进入核对');
       this.baseline = copy(snapshot.config); this.state.draft = copy(snapshot.config); this.state.dirty = false;
       this.baseRevision = snapshot.inputRevision; this.state.snapshot = snapshot;
+      this.state.centerReceipt = null;
       if (snapshot.inputDocument) acceptNativeInputSettingsCommit(snapshot.inputDocument, snapshot.inputRevision, snapshot.inputConfigHash);
       this.evidence.emit('apply', 'saved-validated', () => ({ requestId, editorLife: life, saved: true, ...traceSnapshot(snapshot) }));
       this.feedback('参数已保存，生效状态以当前通路回执为准');
@@ -473,17 +486,25 @@ export class CalibrationEditor {
         !Number.isFinite(receipt.centerX) || !Number.isFinite(receipt.centerY) || Math.hypot(receipt.centerX, receipt.centerY) > .15) {
       this.evidence.emit('center', 'terminal-invalid', () => ({ sessionId: receipt.sessionId, source: traceSource(request.source), expectedInputRevision: request.revision })); this.clearCenter(); this.feedback('校准结果不适用于当前手柄'); return;
     }
-    this.evidence.emit('center', 'draft-only', () => ({ sessionId: receipt.sessionId, source: traceSource(request.source), expectedInputRevision: request.revision, side: request.side, sampleCount: receipt.sampleCount, noiseP99: receipt.noiseP99, centerX: receipt.centerX, centerY: receipt.centerY, requiresExplicitApply: true }));
     this.clearCenter();
     this.update(config => { config.sticks[request.side].centerX = receipt.centerX; config.sticks[request.side].centerY = receipt.centerY; });
     this.state.centerReceipt = { ok: true, sessionId: receipt.sessionId, source: copy(request.source),
       expectedInputRevision: request.revision, side: request.side, sampleCount: receipt.sampleCount,
       centerX: receipt.centerX, centerY: receipt.centerY, noiseP99: receipt.noiseP99 };
-    this.feedback(this.state.dirty ? '轴心采样完成，点击应用后保存' : '轴心采样完成，当前参数无需修改');
+    const saved = this.baseline.sticks[request.side];
+    const changed = saved.centerX !== receipt.centerX || saved.centerY !== receipt.centerY;
+    this.evidence.emit('center', 'draft-only', () => ({
+      sessionId: receipt.sessionId, source: traceSource(request.source), expectedInputRevision: request.revision,
+      side: request.side, sampleCount: receipt.sampleCount, noiseP99: receipt.noiseP99,
+      centerX: receipt.centerX, centerY: receipt.centerY, centerChanged: changed, requiresExplicitApply: this.state.dirty,
+    }));
+    this.feedback(changed ? '轴心采样完成，点击应用后保存' :
+      receipt.centerX === 0 && receipt.centerY === 0 ? '轴心已居中，无需修改' : '轴心与已保存的偏移一致，无需修改');
   }
   private clearCenter(): void { ++this.centerToken; this.centerSession = null; this.centerRequestedSession = null; this.stopCenter = null; this.centerRequest = null; this.earlyCenter.clear(); this.state.sampling = false; this.state.centerSide = null; }
   cancelCenter(): void {
     if (this.centerRequest) this.evidence.emit('center', 'cancel-requested', () => ({ sessionId: this.centerSession || this.centerRequestedSession, source: traceSource(this.centerRequest!.source), expectedInputRevision: this.centerRequest!.revision, nativeTerminalVerified: false }));
+    if (this.state.sampling) this.state.feedback = this.state.dirty ? '有未应用的调整' : '调整后点击应用';
     const stop = this.stopCenter; this.clearCenter();
     stop?.();
     this.publish();

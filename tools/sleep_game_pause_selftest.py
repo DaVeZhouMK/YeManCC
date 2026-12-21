@@ -228,7 +228,7 @@ static std::atomic<uint64_t> g_sharedPowerSuspendSerial{0};
 std::condition_variable g_sgWorkCv;
 bool g_sgWorkStop=false;
 unsigned long long g_sgWorkWakeRevision=0;
-struct NativeDetectedGame { DWORD pid=100; ULONGLONG processCreated=1234; uint64_t workingSet=768ULL*1024*1024; std::wstring path,title,name; };
+struct NativeDetectedGame { DWORD pid=100; ULONGLONG processCreated=1234; uint64_t workingSet=768ULL*1024*1024; std::wstring path,title,name; bool customConfigured=false,whitelisted=false; };
 // No battery journal or game metadata is written during pause replay.
 static std::string W2U(const std::wstring&){return {};}
 namespace sleepBatteryHistory {
@@ -238,8 +238,8 @@ static void outcome(const char*,ULONGLONG) noexcept {}
 struct SgSleepTarget { DWORD pid=0; ULONGLONG processCreated=0, valveGeneration=0, powerGeneration=0; bool captured=false, markerOwned=false; };
 struct SgSuspendResult { DWORD pid=0; uint64_t ws=0; bool frozen=false; };
 struct SgResumeResult { int count=0; std::string names; std::vector<DWORD> pids; };
-struct Task { ULONGLONG generation=7; SgSleepMode mode=SgSleepMode::S3; SgRetryKind retryKind=SgRetryKind::None; unsigned retryAttempt=0; ULONGLONG retryEntryFileTime=0; bool unexpectedWakeConsumed=false; } g_sgTask;
-struct { YmccFamily family=YmccFamily::Handheld; } g_machineIdentity;
+struct Task { ULONGLONG generation=7; SgSleepMode mode=SgSleepMode::S3; SgRetryKind retryKind=SgRetryKind::None; unsigned retryAttempt=0; ULONGLONG retryEntryFileTime=0; bool unexpectedWakeConsumed=false; ULONGLONG standaloneEntry=0, standaloneSequence=0, standaloneSerial=0; } g_sgTask;
+struct { YmccFamily family=YmccFamily::Handheld; std::string processor; } g_machineIdentity;
 std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Suspending};
 static std::mutex g_powerResumeReadyMx;
 std::atomic<bool> g_hardwareWriteGate{true};
@@ -260,13 +260,13 @@ struct CancelReceiptPort {ULONGLONG sequence=0,fileTime100ns=0;unsigned type=0;e
 extern "C" void returnedPublicReset();
 extern "C" void returnedPublicPublish(unsigned long type,unsigned long long time,bool posted);
 extern "C" void returnedPublicRead(unsigned long long* sequence,unsigned long long* time);
-struct CancelDispatchPort {CancelReceiptPort resume;CancelReceiptPort latestSleepBoundary()const{return {};}CancelReceiptPort latestActualSuspend()const{return {};}CancelReceiptPort latestResumeBoundary()const{
+struct CancelDispatchPort {CancelReceiptPort resume,suspend;CancelReceiptPort latestSleepBoundary()const{return {};}CancelReceiptPort latestActualSuspend()const{return suspend;}CancelReceiptPort latestResumeBoundary()const{
 #ifdef YMCC_RETURNED_PUBLIC_DISPATCH
  CancelReceiptPort value;returnedPublicRead(&value.sequence,&value.fileTime100ns);return value;
 #else
  return resume;
 #endif
-}bool pendingSuspend()const{return false;}ULONGLONG activeResumeReceiptTick()const{return 0;}ULONGLONG observedSleepBoundarySequence()const{return 0;}ULONGLONG observedSequence()const{return latestResumeBoundary().sequence;}bool signalOwnerWake(){++readyOwnerSignals;return readyOwnerEventAvailable;}
+}bool pendingSuspend()const{return false;}ULONGLONG activeResumeReceiptTick()const{return 0;}ULONGLONG observedSleepBoundarySequence()const{return suspend.sequence;}ULONGLONG observedSequence()const{return latestResumeBoundary().sequence;}bool signalOwnerWake(){++readyOwnerSignals;return readyOwnerEventAvailable;}
  CancelReceiptPort pendingReplay()const{return readyRepairSuspend?CancelReceiptPort{1,0,4}:CancelReceiptPort{};}
  template<class Forward> void scheduleReceiptReplay(Forward&&){assert(false && "unselected timer rejection");}
 } g_sleepPowerDispatch;
@@ -349,7 +349,29 @@ bool sgPlatformIsAlwaysOnAlwaysConnected(){return aoac;}
 // This PID-only fixture supplies S0 intent explicitly; capability routing is
 // tested with real production handlers in the S3/non-user companion replay.
 bool sgModernStandbyRepairSupported(){return true;}
-bool nativeValveReadCurrentTarget(NativeDetectedGame* target,ULONGLONG* generation){if(!targetAvailable)return false;*target=detected;*generation=11;return true;}
+enum class NativeGameDiscoveryState { Complete, Pending };
+struct NativeGameValveSnapshot {
+ NativeDetectedGame game;
+ ULONGLONG identityGeneration=11,generation=11,rulesEpoch=1,qualificationObservedAt=1;
+ NativeGameDiscoveryState discoveryState=NativeGameDiscoveryState::Complete;
+};
+struct NativeGameSelectionReceipt {NativeGameValveSnapshot target; ULONGLONG powerGeneration=0;};
+static std::atomic<ULONGLONG> g_gameRulesEpoch{1};
+static NativeGameValveSnapshot gameSelection;
+struct PublishedGamePort {
+ const NativeGameValveSnapshot* load(std::memory_order) const {return targetAvailable?&gameSelection:nullptr;}
+} g_gameValveObservation;
+bool nativeValveReadCurrentSelection(NativeGameSelectionReceipt* selected){
+ if(!targetAvailable)return false;
+ selected->target=gameSelection;selected->target.game=detected;selected->powerGeneration=currentPowerGeneration();
+ return true;
+}
+template<class Action>
+bool nativeValveWithCurrentSelection(const NativeGameSelectionReceipt& selected,Action&& action){
+ return targetAvailable && selected.target.identityGeneration==gameSelection.identityGeneration &&
+        selected.target.rulesEpoch==g_gameRulesEpoch.load() && selected.powerGeneration==currentPowerGeneration() &&
+        selected.target.game.pid==detected.pid && selected.target.game.processCreated==detected.processCreated && action();
+}
 bool nativeValveValidateOwnedSuspendedTarget(const std::wstring& dir,DWORD pid,ULONGLONG created){
  if(dir==SG_MANUAL_DIR)return manualLease;
  return markerExists && pid==100 && created==markerCreated && created==actualCreated;
@@ -414,10 +436,13 @@ namespace fspath {
 }
 SgResumeResult sgResumeMarkedDirectoryUnlocked(const std::wstring& dir,bool){assert(dir==SG_SLEEP_LEASE_DIR); if(markerExists && !resumeFails){markerExists=false;freezeDepth=0;}return {};}
 std::function<void()> pauseFinalHook;
-json sgSuspendGameByPidUnlocked(DWORD pid,const std::wstring& dir,ULONGLONG created,const NativeDetectedGame*,bool,ULONGLONG gen,const std::function<bool()>& requestCurrent=std::function<bool()>()){
+json sgSuspendGameByPidUnlocked(DWORD pid,const std::wstring& dir,ULONGLONG created,const NativeDetectedGame*,bool,ULONGLONG gen,const std::function<bool()>& requestCurrent,const std::function<long(HANDLE,bool&,ULONGLONG&)>& suspendCurrent){
  if(pauseFinalHook){auto hook=std::exchange(pauseFinalHook,{});hook();}
  if(requestCurrent&&!requestCurrent())return {{"paused",false},{"pauseReason","request-revoked"}};
  assert(pid==100 && dir==SG_SLEEP_LEASE_DIR && created==actualCreated);
+ bool attempted=false;ULONGLONG tick=0;
+ if(!suspendCurrent||suspendCurrent(reinterpret_cast<HANDLE>(pid),attempted,tick)<0||!attempted)
+  return {{"paused",false},{"pauseReason","selection-revoked"}};
  ++suspendCalls;
  json invocation={{"paused",true},{"okCount",1},{"failCount",0},
   {"ntApiAttempted",true},{"ntStatus",0},{"identityMatches",true},
@@ -440,6 +465,10 @@ bool sgClassifyAgedNonUserWake(ULONGLONG,ULONGLONG,ULONGLONG){assert(!sgNonUserW
 bool sgExternalDeviceWakeIntentAge(ULONGLONG& age){age=0;return false;}
 void stopPowerResumeWatchdog(){}
 void armPowerResumeWatchdog(ULONGLONG){}
+unsigned bluetoothWakeRequests=0;
+void sgBluetoothWake(bool admitted){if(admitted)++bluetoothWakeRequests;}
+unsigned bluetoothSuspendRequests=0;
+void sgBluetoothSuspend(ULONGLONG,ULONGLONG){++bluetoothSuspendRequests;}
 void sgClearInternalSleepRequest(const char*){}
 void hidHideInvalidateRawInputIdentityCache(){}
 void xinputSlotsMarkDiscoveryDirty(){}
@@ -564,7 +593,7 @@ void reset(){
  g_sgModernStandbyActive=true;g_sgModernWakeClassified=false;g_sgModernWakeClassifiedTick=0;
  g_sgLastModernStandbyIntentTick=0;g_lastResumeNotifyTick=0;g_sgSleepIntentArmed=false;
  g_sgSleepQueryGateClosed=false;g_sgSleepQueryOwnsGeneration=false;g_sgSleepQueryGeneration=0;
- g_machineIdentity.family=YmccFamily::Handheld;aoac=false;targetAvailable=true;manualLease=false;
+ g_machineIdentity.family=YmccFamily::Handheld;aoac=false;targetAvailable=true;manualLease=false;gameSelection={};g_gameRulesEpoch=1;
  markerExists=false;resumeFails=false;swapOnOpen=false;processAlive=true;actualCreated=1234;markerCreated=1234;markerReadBody.clear();markerReadOffset=0;
  manualMarkerIoFailed=false;markerIoFailed=false;focusCalls=0;recoveryCancelCalls=0;ntResumeAttempts=0;resumeDelayHook={};resumeOpenHook={};resumeDrainHook={};resumeMarkerReadHook={};
  markerGeneration=7;nowTick=10000;g_sgSleepTarget={};detected={};queue.clear();facts.clear();pauseHook={};cancelEntered=false;
@@ -603,6 +632,69 @@ int main(){
  reset();
  int passed=0;
  auto pass=[&](const char* name){++passed;std::cout<<"PASS "<<name<<"\n";};
+ for(bool query:{false,true})for(bool autoFirst:{false,true})for(bool single:{false,true}){
+  reset();g_machineIdentity.family=YmccFamily::Gpd;g_powerGeneration=6;g_sgSleepCycleActive=false;g_sgRepairEligible=false;
+  handlePowerResumeNotification(SgWork::WakeSuspend,"resume_suspend");
+  assert(g_sgModernWakeClassified&&g_sgModernWakeClassifiedTick);
+  queue.clear();g_powerLifecycle=PowerLifecycle::Ready;nowTick+=20000;
+  ymcc::sleeppower::SharedPowerV1 oldEdge{},newEdge{};
+  assert(ymcc::sleeppower::capturePower(&readSharedSystemPower,oldEdge));
+  struct Receipt { unsigned long long sequence=4,fileTime100ns=0; explicit operator bool()const{return true;} } powerReceipt;
+  unsigned long long g_sgConfirmedSuspendGeneration=0,g_sgConfirmedSuspendReceiptSequence=0;
+  __WIN5_STARTS__
+  g_powerLifecycle=PowerLifecycle::Suspended;clearPowerResumeReady();g_lastResumeNotifyTick=0;
+  g_hardwareWriteGate=false;nowTick+=19593;
+  assert(!ymcc::sleeppower::capturePower(&readSharedSystemPower,newEdge));
+  auto deliver=[&](bool automatic){
+   constexpr int TRUE=1;
+   if(automatic){__WIN5_AUTO__}
+   else{__WIN5_INTERACTIVE__
+    handlePowerResumeNotification(SgWork::WakeSuspend,"resume_suspend");
+   }}
+   return TRUE;
+  };
+  deliver(autoFirst);
+  if(g_powerLifecycle!=PowerLifecycle::Resuming||queue.empty()||queue.back().second!=7){
+   std::cerr<<"Win5 S4 blocked query="<<query<<" autoFirst="<<autoFirst<<" classified="<<g_sgModernWakeClassified<<std::endl;
+   return 1;
+  }
+  if(!single)deliver(!autoFirst);
+  const bool automaticOnly=single&&autoFirst;
+  assert(g_sgModernWakeClassified==!automaticOnly&&currentPowerGeneration()==7&&g_inputReady&&g_hardwareWriteGate);
+  const auto queued=queue.size();
+  if(!single){deliver(true);deliver(false);assert(queue.size()==queued);}
+  assert(!hardwareWriteAllowed()&&readyMessages.empty());
+  assert(!ymcc::sleeppower::capturePower(&readSharedSystemPower,newEdge));
+  const auto boundary=capturePowerResumeBoundary();
+  publishPowerResumeReady(6,boundary);
+  assert(readyMessages.empty());
+  const auto kind=automaticOnly?SgWork::WakeAutomatic:SgWork::WakeSuspend;
+  assert(queue.back().first==kind);
+  SgWorkItem item{kind,7};
+  item.wakeSleepSequence=boundary.sequence;
+  item.wakeSuspendSerial=boundary.suspendSerial;
+  do{
+   if(item.kind==SgWork::WakeAutomatic){__WIN5_AUTO_WORKER__}
+   else{__WIN5_INTERACTIVE_WORKER__}
+  }while(false);
+  const auto worker=readPowerResumeReady(7);
+  assert(readyMessages.size()==1&&readyMessages.back()==7&&worker.worker);
+  assert(std::strcmp(worker.originName(),automaticOnly?"automatic-resume":"interactive-resume")==0);
+  assert(!hardwareWriteAllowed()&&resumeCalls==0);
+  unsigned long long feedback=0;
+  const auto notification=g_sleepPowerDispatch.observedSequence();
+  assert(!commitPowerResumeGate(worker,notification+1,false,false,feedback));
+  assert(g_powerLifecycle==PowerLifecycle::Resuming&&!hardwareWriteAllowed());
+  assert(commitPowerResumeGate(worker,notification,false,false,feedback));
+  assert(g_powerLifecycle==PowerLifecycle::Ready&&hardwareWriteAllowed()&&g_inputReady);
+  assert(!ymcc::sleeppower::powerCurrent(&readSharedSystemPower,oldEdge));
+  assert(ymcc::sleeppower::capturePower(&readSharedSystemPower,newEdge));
+  assert(ymcc::sleeppower::powerCurrent(&readSharedSystemPower,newEdge));
+  assert(!commitPowerResumeGate(worker,notification,false,false,feedback));
+  if(!single){deliver(false);deliver(true);assert(queue.size()==queued);}
+  assert(currentPowerGeneration()==7&&hardwareWriteAllowed());
+ }
+ pass("Win5 S4 after interactive wake: direct/query, single or paired returns, duplicates");
  for(bool known:{false,true})for(bool caps:{false,true})for(bool enabled:{false,true}){
   reset();g_machineIdentity.family=known?YmccFamily::Handheld:YmccFamily::Unknown;aoac=caps;g_sgPauseResume=enabled;
   assert(sgShouldKeepInputDuringStandby()==(known||caps));auto r=sgPauseSleepTarget(7);
@@ -617,10 +709,15 @@ int main(){
   if(!paused)freeze();assert(suspendCalls==1&&freezeDepth==1);
  }
  pass("PBT then 506 joins original generation before or after pause worker");
+ // Win5 20261219, PID 9288: a 506 intent ended 2 seconds later with
+ // SleepEntered=false and no PBT suspend or admitted interactive resume.
  reset();g_sgModernStandbyActive=false;g_powerLifecycle=PowerLifecycle::Ready;
+ bluetoothSuspendRequests=0;
  sgBeginModernStandbyIntent(sgNowFileTime());assert(currentPowerGeneration()==8&&queue.size()==1);freeze();sgBeginModernStandbyIntent(sgNowFileTime());
  assert(suspendCalls==1&&queue.size()==1&&abortCalls==0);
+ assert(bluetoothSuspendRequests==0);
  pass("506 first and duplicate 506 queue one pause transaction");
+ pass("Win5 unconfirmed 506 leaves Bluetooth untouched until an admitted suspend");
  for(bool alreadySuspending:{false,true})for(unsigned mode:{0U,1U,2U}){
   reset();g_sgModernStandbyActive=false;
   g_powerLifecycle=alreadySuspending?PowerLifecycle::Suspending:PowerLifecycle::Ready;
@@ -794,6 +891,25 @@ int main(){
  assert(hardwareWriteAllowed()&&feedbackReturn==19);
  pass("only the current worker receipt commits Ready and returns the captured feedback generation");
  reset();g_powerLifecycle=PowerLifecycle::Resuming;
+ {
+  g_sgKernelCycles.reset();
+  const auto interactive=capturePowerResumeBoundary(0,0,200);
+  const auto ticket=recordPowerResumeReady(7,interactive,true,ReadyOrigin::Interactive);
+  assert(ticket&&recordPowerResumeReady(7,capturePowerResumeBoundary(120),true,ReadyOrigin::KernelS4)==ticket);
+  const auto kept=readPowerResumeReady(7,ticket);
+  assert(kept.worker&&kept.origin==ReadyOrigin::Interactive&&kept.boundary.interactiveWakeCutoff==200);
+  g_sgKernelCycles.record(506,{160,7,20});
+  assert(readPowerResumeReady(7,ticket).worker);
+  g_sgKernelCycles.record(506,{201,7,1});
+  assert(!readPowerResumeReady(7,ticket).worker);
+  assert(!commitPowerResumeGate(kept,g_sleepPowerDispatch.observedSequence(),false,false,feedbackReturn));
+  assert(!hardwareWriteAllowed());
+  const auto successor=recordPowerResumeReady(7,capturePowerResumeBoundary(220),true,ReadyOrigin::KernelS4);
+  assert(successor>ticket&&readPowerResumeReady(7,successor).origin==ReadyOrigin::KernelS4);
+  g_sgKernelCycles.reset();
+  pass("a later interactive receipt survives older S4 delivery but not the next suspend");
+ }
+ reset();g_powerLifecycle=PowerLifecycle::Resuming;
  const auto kernelBoundary=capturePowerResumeBoundary(120);
  const auto kernelTicket=recordPowerResumeReady(7,kernelBoundary,true,ReadyOrigin::KernelS4);
  assert(kernelTicket&&std::strcmp(readPowerResumeReady(7,kernelTicket).originName(),"kernel-s4-107")==0);
@@ -844,6 +960,28 @@ int main(){
  reset();freeze();g_sensorSuspendCallbackActive=true;sgAbortSleepIntent("user-cancel", 0);
  assert(resumeCalls==1&&freezeDepth==0&&!markerExists&&g_powerLifecycle==PowerLifecycle::Ready&&!g_sensorSuspendCallbackActive);
  pass("canceled sleep recovers only its exact lease");
+ for(int variant=0;variant<6;++variant){
+  reset();freeze();g_powerLifecycle=PowerLifecycle::Suspended;
+  g_sgTask.standaloneEntry=100;
+  g_sgTask.standaloneSequence=g_sleepPowerDispatch.observedSleepBoundarySequence();
+  g_sgTask.standaloneSerial=g_sharedPowerSuspendSerial.load();
+  g_sgLatestSleepEntryFileTime=100;
+  g_sgOriginalPowerButtonWakeFileTime=300;
+  if(variant==1)resumeOpenHook=[]{g_sgLatestSleepEntryFileTime=150;};
+  if(variant==2)resumeOpenHook=[]{++g_sharedPowerSuspendSerial;};
+  if(variant==3)++g_sgTask.standaloneSequence;
+  // A handoff (507/20) or completed hibernate (107) can advance the
+  // system watermark without changing either Native suspend counter.
+  g_sgSleepTimeoutSuccessfulExit=99;
+  if(variant==4)resumeOpenHook=[]{g_sgSleepTimeoutSuccessfulExit=150;};
+  if(variant==5)g_sgSleepTimeoutSuccessfulExit=100;
+  sgAbortSleepIntent("s0-button-not-entered",100);
+  if(!variant)assert(resumeCalls==1&&!markerExists&&g_powerLifecycle==PowerLifecycle::Ready);
+  else assert(resumeCalls==0&&markerExists&&g_powerLifecycle==PowerLifecycle::Suspended);
+  g_sgSleepTimeoutSuccessfulExit=0;
+  g_sgLatestSleepEntryFileTime=0;g_sgOriginalPowerButtonWakeFileTime=0;
+ }
+ pass("unentered button cancellation cannot borrow a later wake or cross suspend ingress");
  reset();std::thread cancelThread;
  pauseHook=[&]{
   cancelThread=std::thread([]{sgAbortSleepIntent("cancel-during-freeze", 0);});
@@ -856,6 +994,18 @@ int main(){
  std::cout<<"native sleep-game pause selftest: "<<passed<<" groups PASS (actual extracted functions; OS/input boundaries mocked)\n";
 }
 '''
+# Win5 20261219: interactive wake followed by bare S4, no S3 task or game lease.
+# Exercise the real generation starts and both dispatch guards with no retry active.
+starts = re.findall(r'                const auto generation = g_powerGeneration.fetch_add\(1, std::memory_order_acq_rel\) \+ 1;.*?(?=hidHideInvalidateRawInputIdentityCache\(\);)',source,re.S)
+assert len(starts)==2
+interactive = section('if (g_sgModernWakeClassified && !g_sgSleepCycleActive.load()', 'sgClearInternalSleepRequest("pbt-resume-suspend-handheld")')
+automatic = wake_auto[wake_auto.index('if (g_sgModernWakeClassified)'):wake_auto.index('if (g_sgModernStandbyActive)')]
+for tag,kind,end in [('AUTO','WakeAutomatic','            } else if (item.kind == SgWork::WakeHibernate) {'),
+                     ('INTERACTIVE','WakeSuspend','            }\n        } catch (...) {')]:
+    branch=section('            } else if (item.kind == SgWork::'+kind+') {',end)
+    checks=checks.replace('__WIN5_'+tag+'_WORKER__',branch[branch.index('{')+1:])
+checks=checks.replace('__WIN5_STARTS__', 'if(query){'+starts[0]+'}else{'+starts[1]+'}')
+checks=checks.replace('__WIN5_AUTO__',automatic).replace('__WIN5_INTERACTIVE__',interactive)
 checks=checks.replace('__RESET_STRICT_WAKE__','g_sgWakeAcceptedMarkers.clear();' if 'sgConfirmStrictWakeLeaseResume(' in strict_header else '')
 preamble=preamble.replace('enum class YmccFamily { Unknown, Handheld };',family_enum)
 preamble=preamble.replace('YmccFamily::Handheld','YmccFamily::AsusRogAllyX')
@@ -1213,6 +1363,8 @@ checks = checks.replace(' std::cout<<"native sleep-game pause selftest:', ' asse
  'oemPort':'counted generation/reason/order only; no OEM production scheduler',
  'realProcessOrSleepOperations':False
 },ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+if not args.returned_pause_bottom_only:
+    preamble+="\nusing LONG=long; static auto fnNtSuspend=+[](HANDLE)->long{return 0;};\n"
 if args.returned_pause_bottom_only:
     # Replace only the old counted suspend reimplementation. All complete
     # production layers now execute; the NT/marker/session leaves stay inert.
@@ -1259,6 +1411,7 @@ if args.ordinary_pause_only:
     dispatch=(repo/'native/sleep_power_dispatch.h').read_text(encoding='utf-8-sig')
     receipt=dispatch[dispatch.index('    struct Receipt {'):dispatch.index('    enum class QueryDisposition')]
     ports='namespace ymcc::sleeppower { struct Dispatch { using Sequence=std::uint64_t; using ULONG=unsigned long;\n'+receipt+'}; }\n'+r"""
+constexpr unsigned PBT_APMRESUMESUSPEND=7;
 static SgWorkItem g_sgLastQueuedGameWake{};
 static unsigned ordinarySteamCaptures=0,ordinarySteamReadyCalls=0,ordinarySteamOriginalCalls=0,ordinarySteamFault=0;
 static ULONGLONG ordinarySteamBoundary=0;
@@ -1274,7 +1427,7 @@ static void sgQueueWork(SgWork,unsigned long long,ULONGLONG=0,const SgWorkItem* 
 """
     preamble=preamble.replace(fake,ports)
     steam_auto=args.source.parent/'sleep_recovery_auto.h'
-    functions+='\n'+function('sleepRecoveryAutoCaptureSuspend',steam_auto.read_text(encoding='utf-8-sig'),'native/sleep_recovery_auto.h')+'\n'+function('sgQueueWork')+'\n'
+    functions+='\n'+function('sleepRecoveryAutoCaptureSuspend',steam_auto.read_text(encoding='utf-8-sig'),'native/sleep_recovery_auto.h')+'\n'+function('sgContinuingSleepWake')+'\n'+function('sgPublishedPauseIdentity')+'\n'+function('sgQueueWork')+'\n'
 
 if args.returned_pause_only:
     choices=['normal','newer-entry','duplicate-queue','ordinary-already-queued','manual-before-queue','manual-after-queue','manual-and-new-entry','manual-at-metadata','manual-at-final-nt','changed-generation','phase-ready','exit-after-queue','pause-disabled','target-changed','partial-return','unknown-return','queue-stopped','option-at-metadata','guard-at-final-nt','repair-at-final-nt', 'public-auto-after-queue', 'public-user-after-queue', 'public-critical-after-queue', 'public-auto-at-metadata', 'public-auto-final-nt', 'public-auto-post-failed', 'public-auto-during-return', 'public-old-before-entry', 'public-unknown-before-queue', 'public-clock-back-after-queue', 'public-auto-during-clock-read', 'public-suspend-only', 'public-successor-after-stale-returned', 'public-successor-after-stale-ordinary']
@@ -1378,12 +1531,12 @@ int main(){
 """.replace('SELECTED_VALUES','{'+','.join(report_json.dumps(x) for x in selected)+'}')
 
 if args.ordinary_pause_only:
-    cases=['normal', 'manual-after-queue', 'manual-during-capture', 'manual-at-metadata', 'manual-before-final-nt', 'manual-before-queue', 'manual-and-new-entry', 'old-manual-before-new-suspend', 'no-original-receipt-no-manual', 'no-original-receipt-after-manual', 'future-suspend-receipt', 'resume-before-queue', 'resume-after-queue', 'resume-at-final-nt', 'resume-during-clock-read', 'old-resume-before-new-suspend', 'duplicate-suspend-boundary', 'guard-off-still-capture', 'pause-off-still-capture', 'generation-after-queue', 'exit-after-queue', 'option-at-metadata', 'resume-sequence-with-older-time', 'successor-after-stale-ordinary-resume', 'successor-after-stale-ordinary-manual', 'successor-after-stale-ordinary-both', 'successor-after-stale-returned-resume', 'successor-after-stale-returned-manual', 'successor-after-stale-returned-both', 'current-returned-already-queued', 'legacy-pause-already-queued']
+    cases=['normal', 'empty-selection-before-capture','selection-during-capture','selection-aba-at-metadata','selection-before-final-nt','rules-before-final-nt','selection-heartbeat', 'manual-after-queue', 'manual-during-capture', 'manual-at-metadata', 'manual-before-final-nt', 'manual-before-queue', 'manual-and-new-entry', 'old-manual-before-new-suspend', 'no-original-receipt-no-manual', 'no-original-receipt-after-manual', 'future-suspend-receipt', 'resume-before-queue', 'resume-after-queue', 'resume-at-final-nt', 'resume-during-clock-read', 'old-resume-before-new-suspend', 'duplicate-suspend-boundary', 'guard-off-still-capture', 'pause-off-still-capture', 'generation-after-queue', 'exit-after-queue', 'option-at-metadata', 'resume-sequence-with-older-time', 'successor-after-stale-ordinary-resume', 'successor-after-stale-ordinary-manual', 'successor-after-stale-ordinary-both', 'successor-after-stale-returned-resume', 'successor-after-stale-returned-manual', 'successor-after-stale-returned-both', 'current-returned-already-queued', 'legacy-pause-already-queued']
     if args.ordinary_pause_case=='recovery-queue-ownership':cases=['recovery-queue-ownership']
     if args.ordinary_pause_case=='pause-completion-ownership':cases=['pause-completion-ownership']
     cases+=['steam-capture-failure','steam-ready-failure','steam-original-failure','steam-capture-failure-with-wake']
     if args.ordinary_pause_case not in ('recovery-queue-ownership', 'pause-completion-ownership'):
-        cases+=['ready-only-before-game-wake','game-wake-before-ready-only','original-507-queue-cutoff','automatic-507-queue-cutoff','classified-wake-queue-cutoff']
+        cases+=['ready-only-before-game-wake','game-wake-before-ready-only','original-507-queue-cutoff','automatic-507-queue-cutoff','classified-wake-queue-cutoff','s0-continuing-game-radio']
     if args.ordinary_pause_case is not None:
         if args.ordinary_pause_case not in cases:parser.error('unknown ordinary pause case')
         cases=[args.ordinary_pause_case]
@@ -1434,6 +1587,113 @@ int main(){
    assert(!sgTakeWorkDeliveryLocked(taken)&&!suspendCalls&&!resumeCalls);
    observations.push_back({{"scenario",scenario},{"newerCutoffRetained",true},{"broadcastNotCoveredByCutoff",true},
       {"successorRejectedOldAdmission",true},{"retainedSlotReplaced",true}});
+   continue;
+  }
+  if(scenario=="s0-continuing-game-radio"){
+   const auto g=currentPowerGeneration();
+   const auto before=bluetoothWakeRequests;
+   // Win5, 2026-12-20: both an early direct PBT and a delayed classifier
+   // finish must use the original timestamps, not the dispatch clock.
+   const ULONGLONG exitAt=400000000,entryAt=exitAt+15528,receipt=exitAt+42000;
+   g_sleepPowerDispatch.suspend={1,123700000,4};
+   auto split=[&](int reason,bool continuing){
+     g_sgKernelCycles.reset();
+     g_sgKernelCycles.record(506,{123660000,g,1});
+     g_sgKernelCycles.record(507,{exitAt,g,reason,0,continuing,!continuing});
+   };
+   split(55,true);
+   assert(sgContinuingSleepWake(g,123700000,receipt)==exitAt);
+   g_sgKernelCycles.record(506,{entryAt,g,55});
+   sgQueueWork(SgWork::WakeSuspend,g,receipt);
+   assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().wakeGameReadyOnly&&bluetoothWakeRequests==before);
+   assert(!sgContinuingSleepWake(g+1,123700000,receipt));
+   assert(!sgContinuingSleepWake(g,0,receipt));
+   assert(!sgContinuingSleepWake(g,entryAt,receipt));
+   assert(!sgContinuingSleepWake(g,123700000,receipt+50000000));
+   // Final PBT may be received before the final 507. The previous split
+   // cannot hold that wake, even if no new Native suspend was delivered.
+   sgQueueWork(SgWork::WakeSuspend,g,receipt+50000000);
+   assert(!g_sgWorkQ.back().wakeGameReadyOnly&&bluetoothWakeRequests==before+1);
+   g_sgWorkQ.clear();
+   g_sgKernelCycles.record(507,{receipt+50000001,g,1,0,false,true});
+   assert(!sgContinuingSleepWake(g,123700000,receipt));
+   split(55,false);
+   assert(!sgContinuingSleepWake(g,123700000,receipt));
+   split(55,true);
+   g_sgKernelCycles.record(507,{exitAt,g,55,0,false,true});
+   assert(!sgContinuingSleepWake(g,123700000,receipt));
+   split(55,true);
+   g_sgKernelCycles.record(506,{entryAt,g,12});
+   assert(!sgContinuingSleepWake(g,123700000,receipt));
+   // Claw 8 AI+ 258V: original FILETIME offsets, not journal arrival times.
+   // Also exercise the G3/Extreme CPU names with the same fully identified signals.
+   using Sample=ymcc::sleeppower::KernelCycleSample;
+   for(const int reason:{28,16777220}){
+     const bool ac=reason==28;
+     const ULONGLONG origin=10000000, suspend=origin+(ac?804396:638389),
+         at=origin+(ac?712576200:11440764),next=origin+(ac?712587419:11450226),
+         pbt=origin+(ac?712607447:11455696),total=ac?71258086:1144571,slept=ac?71168885:1064142;
+     const ULONGLONG id=ac?115:73;
+     const Sample first{origin,g,1,0,false,false,0,{23,id}};
+     Sample segment{at,g,reason,0,true,false,0,{23,id,id+2}};
+     if(ac)segment.acSplit={0,total,slept};
+     const Sample successor{next,g,reason,0,false,false,0,{23,id+2}};
+     const Sample parsed{at,g,reason,total,true,false,slept};
+     auto seed=[&](Sample exit,Sample tail,Sample accounting){
+       g_sgKernelCycles.reset();
+       g_sgKernelCycles.record(506,first);
+       g_sgKernelCycles.observeSleepExit(accounting);
+       g_sgKernelCycles.record(507,exit);
+       if(tail.at)g_sgKernelCycles.record(506,tail);
+     };
+     const auto held=[&]{return sgContinuingSleepWake(g,suspend,pbt);};
+     seed(segment,successor,parsed);
+     for(const char* cpu:{"","AMD RYZEN Z1 EXTREME","NOTINTEL(R) CORE(TM) ULTRA 7 258V"}){
+       g_machineIdentity.processor=cpu;assert(!held());
+     }
+     for(const char* cpu:{"INTEL(R) ARC(TM) G3","INTEL(R) ARC(TM) G3 EXTREME","INTEL(R) CORE(TM) ULTRA 7 258V"}){
+       g_machineIdentity.processor=cpu;
+       if(held()!=at){std::cerr<<"missing continuing Intel split: "<<reason<<"\n";return 2;}
+     }
+     assert(!sgContinuingSleepWake(g,suspend,at+1000001));
+     assert(!sgContinuingSleepWake(g,suspend,at-1));
+     // The 506 can be published just before the actual suspend advances
+     // the generation. No unobserved generation may be bridged.
+     auto older=first;older.generation=g-1;
+     g_sgKernelCycles.reset();g_sgKernelCycles.record(506,older);
+     g_sgKernelCycles.observeSleepExit(parsed);g_sgKernelCycles.record(507,segment);
+     g_sgKernelCycles.record(506,successor);assert(held()==at);
+     g_sgKernelCycles.recordOriginalButtonWake(at+1,g);assert(!held());
+     seed(segment,successor,parsed);g_sgKernelCycles.record(506,{0,g,1});assert(!held());
+     auto wrong=parsed;wrong.sleepUs=0;seed(segment,successor,wrong);assert(!held());
+     wrong=parsed;wrong.sessionUs+=17000;seed(segment,successor,wrong);assert(!held());
+     seed(segment,successor,parsed);
+     assert(!sgContinuingSleepWake(g,origin-1,pbt));
+     assert(!sgContinuingSleepWake(g+1,suspend,pbt));
+     g_sleepPowerDispatch.suspend={1,suspend,4};
+     const auto radio=bluetoothWakeRequests;
+     sgQueueWork(SgWork::WakeSuspend,g,pbt);
+     assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().wakeGameReadyOnly&&bluetoothWakeRequests==radio);
+     g_sgKernelCycles.record(507,{pbt+10000000,g,1,0,false,true});
+     assert(!held());
+     sgQueueWork(SgWork::WakeSuspend,g,pbt+10000001);
+     assert(g_sgWorkQ.size()==2&&!g_sgWorkQ.back().wakeGameReadyOnly&&bluetoothWakeRequests==radio+1);
+     g_sgWorkQ.clear();g_sgLastQueuedGameWake={};
+     seed(segment,{},parsed);assert(!held());
+     seed(segment,successor,{});assert(!held());
+     auto tail=successor;tail.identity.boot=24;seed(segment,tail,parsed);assert(!held());
+     tail=successor;tail.identity.scenarioV2=id+3;seed(segment,tail,parsed);assert(!held());
+     tail=successor;tail.generation=g+1;seed(segment,tail,parsed);assert(!held());
+     tail=successor;tail.reason=12;seed(segment,tail,parsed);assert(!held());
+     auto bad=segment;bad.identity.exitScenario.reset();seed(bad,successor,parsed);assert(!held());
+     bad=segment;bad.continuing=false;bad.sessionEnded=true;seed(bad,successor,parsed);assert(!held());
+     if(ac){bad=segment;bad.acSplit={};seed(bad,successor,parsed);assert(!held());}
+     seed(segment,successor,parsed);g_sgKernelCycles.record(507,{at,g,1,0,false,true});assert(!held());
+     seed(segment,successor,parsed);g_sgKernelCycles.recordUnclassifiedClassicResume({next,g});assert(!held());
+   }
+   g_machineIdentity.processor.clear();
+   g_sleepPowerDispatch.suspend={};g_sgLastQueuedGameWake={};
+   observations.push_back({{"scenario",scenario},{"continuationReadyOnly",true},{"finalWakeDelivered",true},{"intelPairedSplits",2}});
    continue;
   }
   if(scenario=="classified-wake-queue-cutoff"){
@@ -1515,6 +1775,10 @@ int main(){
   g_sgLastPowerButtonSleepIntentFileTime=200;g_sgLatestSleepEntryFileTime=200;
   g_sgLatestUserSleepEntryFileTime=200;g_sgOriginalPowerButtonWakeFileTime=100;
   if(scenario=="manual-during-capture"||scenario=="steam-capture-failure-with-wake")ordinaryCaptureHook=[]{g_sgOriginalPowerButtonWakeFileTime=300;};
+  if(scenario=="empty-selection-before-capture"){targetAvailable=false;ordinaryCaptureHook=[]{targetAvailable=true;};}
+  if(scenario=="selection-during-capture")ordinaryCaptureHook=[]{++gameSelection.identityGeneration;};
+  if(scenario=="selection-aba-at-metadata")pauseMetadataHook=[]{gameSelection.identityGeneration+=2;};
+  if(scenario=="selection-heartbeat")ordinaryCaptureHook=[]{++gameSelection.generation;};
   if(scenario=="manual-before-queue")g_sgOriginalPowerButtonWakeFileTime=300;
   if(scenario=="no-original-receipt-no-manual")g_sgOriginalPowerButtonWakeFileTime=0;
   if(scenario=="resume-before-queue")returnedPublicPublish(18,300,true);
@@ -1542,6 +1806,8 @@ int main(){
   }
   if(scenario=="manual-after-queue")g_sgOriginalPowerButtonWakeFileTime=300;
   if(scenario=="manual-at-metadata")pauseMetadataHook=[]{g_sgOriginalPowerButtonWakeFileTime=300;};
+  if(scenario=="selection-before-final-nt")pauseFinalHook=[]{++gameSelection.identityGeneration;};
+  if(scenario=="rules-before-final-nt")pauseFinalHook=[]{++g_gameRulesEpoch;};
   if(scenario=="manual-before-final-nt")pauseFinalHook=[]{g_sgOriginalPowerButtonWakeFileTime=300;};
   if(scenario=="manual-and-new-entry"){g_sgOriginalPowerButtonWakeFileTime=300;g_sgLatestSleepEntryFileTime=400;}
   if(scenario=="resume-after-queue")returnedPublicPublish(18,300,true);
@@ -1559,7 +1825,7 @@ int main(){
   const auto queued=g_sgWorkQ.size();
   while(!g_sgWorkQ.empty()){const auto item=g_sgWorkQ.front();g_sgWorkQ.pop_front();runProductionSuspendPause(item.generation,&item);}
   observations.push_back({{"scenario",scenario},{"queued",queued},{"steamCaptures",ordinarySteamCaptures},{"suspendCalls",suspendCalls},{"freezeDepth",freezeDepth},{"markerOwned",g_sgSleepTarget.markerOwned},{"lastOriginalWake",g_sgOriginalPowerButtonWakeFileTime.load()}});
-  const bool expectedPause=scenario=="normal"||scenario=="old-manual-before-new-suspend"||scenario=="no-original-receipt-no-manual"||scenario=="old-resume-before-new-suspend"||scenario=="duplicate-suspend-boundary"||successor||scenario=="current-returned-already-queued"||scenario=="legacy-pause-already-queued";
+  const bool expectedPause=scenario=="normal"||scenario=="selection-heartbeat"||scenario=="old-manual-before-new-suspend"||scenario=="no-original-receipt-no-manual"||scenario=="old-resume-before-new-suspend"||scenario=="duplicate-suspend-boundary"||successor||scenario=="current-returned-already-queued"||scenario=="legacy-pause-already-queued";
   const bool preRejected=scenario=="manual-before-queue"||scenario=="resume-before-queue"||scenario=="no-original-receipt-after-manual"||scenario=="future-suspend-receipt";
   assert(ordinarySteamCaptures==(preRejected?0U:(scenario=="duplicate-suspend-boundary"||successor)?2U:1U));
   assert(ordinarySteamReadyCalls==ordinarySteamCaptures&&ordinarySteamOriginalCalls==ordinarySteamCaptures);
@@ -1572,6 +1838,7 @@ int main(){
   const bool effectivePause=expectedPause||(ordinarySteamFault&&scenario!="steam-capture-failure-with-wake");
   assert(suspendCalls==(effectivePause?1:0)&&freezeDepth==(effectivePause?1:0)&&markerExists==effectivePause);
   if(scenario=="manual-at-metadata"||scenario=="option-at-metadata"||
+     scenario=="selection-aba-at-metadata"||scenario=="selection-before-final-nt"||scenario=="rules-before-final-nt"||
      scenario=="manual-before-final-nt"||scenario=="resume-at-final-nt")
    assert(!g_sgSleepTarget.captured&&"canceled pause must retire its provisional game target");
   if(effectivePause)assert(g_sgSleepTarget.captured&&g_sgSleepTarget.markerOwned);

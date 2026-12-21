@@ -4,19 +4,17 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {extract} from './extract_main.mjs';
-import {calibrationFixtureChildEnvironment, makeFreshCalibrationFixtureOutput} from '../hc_reviewed_calibration/toolchain.mjs';
+import {calibrationFixtureChildEnvironment, withMotionOutput} from '../hc_reviewed_calibration/toolchain.mjs';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const pin=p=>{const b=fs.readFileSync(p);return {path:p,bytes:b.length,sha256:sha(b)};};
-export function runRawPacket(repo){
+export async function runRawPacket(repo){
  const args=process.argv.slice(2),o={};
  for(let i=0;i<args.length;++i){const a=args[i];assert(['--raw-packet-only','--prepare-only','--out','--raw-python','--raw-declarations','--raw-deadline','--raw-phase'].includes(a),'Unsupported raw-only option '+a);assert(!Object.hasOwn(o,a),'Duplicate raw-only option '+a);if(['--raw-packet-only','--prepare-only'].includes(a))o[a]=true;else {assert(args[i+1]&&!args[i+1].startsWith('--'),'Missing value '+a);o[a]=args[++i];}}
  assert(o['--raw-phase']===undefined||['remaining-controls','final-bounds-suffix','mouse-payload-before','mouse-payload-admission','mouse-payload-controls'].includes(o['--raw-phase']),'Unknown raw continuation phase');
  assert(o['--raw-packet-only']&&o['--out'],'raw-only needs explicit fresh --out');
  const out=path.resolve(o['--out']);
- const approved=['G:/YeManCC-Work/Testing/YMCC/Evidence','G:/YeManCC-Work/Build/Validation'].map(p=>path.resolve(p).toLowerCase()+path.sep);
- assert(approved.some(p=>out.toLowerCase().startsWith(p)),'Use core Evidence or Validation root');
  if(!o['--prepare-only']){assert(o['--raw-python']&&o['--raw-declarations']&&o['--raw-deadline'],'Execution requires explicit Python, predeclared input graph and deadline');assert(Number.isFinite(+o['--raw-deadline'])&&+o['--raw-deadline']>Date.now()+30000,'Invalid/expired deadline');}
- makeFreshCalibrationFixtureOutput('G:/YeManCC-Work',out);
+ return withMotionOutput(path.resolve(repo,'../../..'),out,async()=>{
  const write=(name,b)=>fs.writeFileSync(path.join(out,name),b,{flag:'wx'});
  const fixture=path.join(repo,'tools/fixtures/legion_motion_consumer');
  const main=path.join(repo,'native/main.cpp'),body=fs.readFileSync(main,'utf8');
@@ -33,4 +31,5 @@ export function runRawPacket(repo){
  write('driver.stdout.log',run.stdout||'');write('driver.stderr.log',run.stderr||'');
  assert(!run.error&&run.signal===null&&run.status===0,'raw-only producer failed; retain raw receipts and stop');
  const final=JSON.parse(fs.readFileSync(path.join(out,'RESULT.json'),'utf8'));assert.equal(final.status,'PASSED_SCOPED_DISPATCHER');console.log(JSON.stringify(final));
+ });
 }

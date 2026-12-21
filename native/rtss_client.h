@@ -1,10 +1,12 @@
 // Included by main.cpp after the existing process/path/file helpers.
 #include "rtss/app_guard.h"
+#ifdef YMCC_RTSS_LEGACY_BRIDGE_FIXTURE
+#include "rtss_profile_text.h"
 #include "rtss/overlay_power_wire.h"
 #include "rtss/overlay_native_anchor.h"
+#endif
 #include "rtss/profile_power.h"
 #include "sleep_power_revocation.h"
-#include "rtss_profile_text.h"
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #include <functional>
@@ -51,6 +53,7 @@ static json nativeRtssReloadProfiles(const std::wstring& dllPath, const std::fun
     }
     return json{{"ok", true},{"profileDispatchCompleted",true}};
 }
+#ifdef YMCC_RTSS_LEGACY_BRIDGE_FIXTURE
 struct RtssBridgeSearch { std::wstring dir; HWND window = nullptr; };
 static BOOL CALLBACK nativeRtssFindBridge(HWND window, LPARAM value) {
     auto& search = *reinterpret_cast<RtssBridgeSearch*>(value);
@@ -144,6 +147,22 @@ static json nativeRtssBridgeTransportFailure(DWORD error) {
     return json{{"ok",false},{"error","RTSS 模板桥暂未响应，调节结果未确认；未替换插件或重启任何进程"},
         {"errorCode","RTSS_BRIDGE_UNRESPONSIVE"},{"win32Error",error}};
 }
+#endif
+static bool nativeRtssInspectPeer(const std::wstring& image,DWORD session,DWORD pid,
+        ymcc::sleeppower::remote::ProcessIdentityV1& match){
+    using namespace ymcc::sleeppower::remote;
+    DWORD peerSession=MAXDWORD;
+    if(!ProcessIdToSessionId(pid,&peerSession))return false;
+    if(peerSession!=session)return true;
+    KernelHandle held(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid));
+    wchar_t path[1024]{};DWORD size=static_cast<DWORD>(std::size(path));
+    ProcessIdentityV1 id;
+    if(!held||!processIdentity(held.get(),id)||id.session!=session||
+       !QueryFullProcessImageNameW(held.get(),0,path,&size)||!sameFinalPath(std::wstring(path,size),image)||
+       WaitForSingleObject(held.get(),0)!=WAIT_TIMEOUT||match.pid)return false;
+    match=id;
+    return true;
+}
 struct NativeRtssStartupCensus {bool known=false;ymcc::sleeppower::remote::ProcessIdentityV1 matched;};
 static NativeRtssStartupCensus nativeRtssStartupCensus(const std::wstring& image,DWORD exclude=0){
     using namespace ymcc::sleeppower::remote;
@@ -155,20 +174,12 @@ static NativeRtssStartupCensus nativeRtssStartupCensus(const std::wstring& image
     ProcessIdentityV1 match;
     do{
         if(entry.th32ProcessID==exclude||_wcsicmp(entry.szExeFile,L"RTSS.exe"))continue;
-        DWORD peerSession=MAXDWORD;
-        if(!ProcessIdToSessionId(entry.th32ProcessID,&peerSession))return {};
-        if(peerSession!=session)continue;
-        KernelHandle held(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,entry.th32ProcessID));
-        wchar_t path[ymcc::rtss::kNativeAnchorMaxChars]{};DWORD size=static_cast<DWORD>(std::size(path));
-        ProcessIdentityV1 id;
-        if(!held||!processIdentity(held.get(),id)||id.session!=session||
-           !QueryFullProcessImageNameW(held.get(),0,path,&size)||!sameFinalPath(std::wstring(path,size),image)||
-           WaitForSingleObject(held.get(),0)!=WAIT_TIMEOUT||match.pid)return {};
-        match=id;
+        if(!nativeRtssInspectPeer(image,session,entry.th32ProcessID,match))return {};
     }while(Process32NextW(snapshot.get(),&entry));
     if(GetLastError()!=ERROR_NO_MORE_FILES)return {};
     return {true,match};
 }
+#ifdef YMCC_RTSS_LEGACY_BRIDGE_FIXTURE
 // Called under g_rtssBridgeMx, with no selected host running. The retained
 // release DLL is authoritative, including after an interrupted/rolled-back
 // upgrade. Publish it atomically before allowing the next RTSS to run.
@@ -446,7 +457,8 @@ static json nativeRtssMissingBridge(const std::wstring& dir) {
     return json{{"ok", false}, {"error", detail}, {"errorCode", "RTSS_BRIDGE_UNAVAILABLE"},
         {"bridgeState", state}, {"bridgeInstalled", installed}, {"bridgeEnabled", enabled}};
 }
-// Apply only the two RTSS executable profiles. The OS INI API preserves the
+#endif
+// Apply only the selected RTSS executable profiles. The OS INI API preserves the
 // existing profile encoding; its writes stay in an owned temporary file until
 // the original sleep/Boot owner authorizes each independent publish.
 static constexpr unsigned rtssBrowserBit=8u,rtssAppBit=4u;
@@ -548,6 +560,23 @@ static json nativeRtssProtectBrowser(const std::wstring& dir,const std::function
     if(!dispatched)result["reloadError"]=reload.value("error","HOST_RETIRED");
     return result;
 }
+// Older releases left our plugin enabled in the RTSS installation. Only
+// change our own existing switch, while the selected host is offline.
+static bool nativeRtssRetireLegacyPlugin(const fspath::path& root,const std::function<bool()>& current) {
+    const auto profiles=root/L"Profiles", config=profiles/L"Config";
+    for(const auto& path:{profiles,config}){
+        const DWORD attrs=GetFileAttributesW(path.c_str());
+        if(attrs==INVALID_FILE_ATTRIBUTES){
+            const DWORD error=GetLastError();
+            return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND;
+        }
+        if(attrs&FILE_ATTRIBUTE_REPARSE_POINT)return false;
+    }
+    constexpr auto key=L"YMCCOverlayBridge.dll";
+    if(!GetPrivateProfileIntW(L"Plugins",key,0,config.c_str()))return true;
+    return current() && WritePrivateProfileStringW(L"Plugins",key,L"0",config.c_str()) &&
+        GetPrivateProfileIntW(L"Plugins",key,1,config.c_str())==0;
+}
 // Startup never invokes the compatibility script: the held suspended child
 // is the only object retired on a lost grant. Existing RTSS is not stopped.
 static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>& current,
@@ -576,24 +605,20 @@ static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>&
     }
     if(dir.empty()||dir.find(L'\0')!=dir.npos||!fspath::path(dir).is_absolute())return denied("RTSS_START_INVALID_PATH");
     const auto image=(fspath::path(dir)/L"RTSS.exe").wstring();
-    if(!file_exists(image)||!file_exists((fspath::path(dir)/L"RTSSHooks64.dll").wstring())||
-       !file_exists((fspath::path(dir)/L"Plugins/Client/OverlayEditor.dll").wstring()))return denied("RTSS_START_INVALID_PATH");
+    if(!file_exists(image)||!file_exists((fspath::path(dir)/L"RTSSHooks64.dll").wstring()))return denied("RTSS_START_INVALID_PATH");
     const auto before=nativeRtssStartupCensus(image);
     if(!before.known)return denied("RTSS_START_HOST_UNCONFIRMED");
     if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
     if(before.matched.pid)return {{"ok",true},{"alreadyRunning",true},{"pid",before.matched.pid},{"processCreated",std::to_string(before.matched.birth100ns)}};
-    // The logon owner can start RTSS before the WebView has ever prepared it.
-    // Both startup paths must provision the same release bridge here. A
-    // refused or incomplete update must not silently start the old plugin.
+    // Logon and manual launches only need the frame limiter. Neither owns the OSD.
     if(beforeLogonDispatch){
         bool enabled=false;
         try {enabled=beforeLogonDispatch();}catch(...){}
         if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
         if(!enabled)return denied("RTSS_LOGON_TASK_RETIRED");
     }
-    const auto bridge=nativeRtssProvisionBridgeLocked(fspath::path(dir),current,true);
-    if(!bridge.value("ok",false))return bridge;
-    if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
+    if(!nativeRtssRetireLegacyPlugin(dir,allowed))
+        return denied(allowed()?"RTSS_LEGACY_PLUGIN_DISABLE_FAILED":"RTSS_OVERLAY_POWER_EXPIRED");
     (void)ymcc::rtssguard::protect(true);
     if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
     STARTUPINFOW startup{sizeof startup};startup.dwFlags=STARTF_USESHOWWINDOW;startup.wShowWindow=SW_HIDE;
@@ -636,6 +661,7 @@ static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>&
     return {{"ok",stillCurrent&&previous==1},{"launchDispatched",true},{"pid",created.pid},{"processCreated",std::to_string(created.birth100ns)},
         {"errorCode",!stillCurrent?"RTSS_OVERLAY_POWER_EXPIRED":previous?"":"RTSS_START_RESUME_UNCONFIRMED"}};
 }
+#ifdef YMCC_RTSS_LEGACY_BRIDGE_FIXTURE
 static bool nativeRtssSendScoped(const NativeRtssHeldBridge& host,ULONG_PTR tag,ymcc::rtss::OverlayPowerPacket& packet,DWORD_PTR& reply){
     if(!host.current()){SetLastError(ERROR_INVALID_WINDOW_HANDLE);return false;}
     COPYDATASTRUCT data{tag,sizeof(packet),&packet};SetLastError(ERROR_SUCCESS);
@@ -845,3 +871,4 @@ static json nativeRtssLoadOverlay(const std::wstring& dir,const std::string& lay
         {"configurationRestored",prepared.restored},{"templateRestored",templateRecovery.changed},
         {"templateBackupCreated",templateRecovery.backupCreated}};
 }
+#endif

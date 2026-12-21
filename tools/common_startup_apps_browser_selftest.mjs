@@ -1,0 +1,237 @@
+import assert from 'node:assert/strict'
+import path from 'node:path'
+import fs from 'node:fs'
+import {runtimeBundle,listenBootFixture,workspaceChromium,launchBootBrowser,withBootBrowserScratch} from './boot_modes_fixture/harness.mjs'
+import {bootPageServer,buildBrowser} from './boot_modes_fixture/buildBrowser.mjs'
+import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs'
+
+const steam=fs.readFileSync('src/views/SteamView.vue','utf8')
+assert(!steam.includes('steam-addon-list')&&!steam.includes('联动启动项'))
+await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
+ const profile=path.join(dir,'session')
+ fs.mkdirSync(profile)
+ await withBootBrowserScratch(profile,()=>measure(profile),async()=>{
+  const runtime=await runtimeBundle(dir,{inMemory:true})
+  const seed=await runtime.boot.captureBootModeSnapshot()
+  seed.steamDecky.enabled=null
+  seed.frameGeneration.enabled=null
+  const built=await buildBrowser(dir,seed,{inMemory:true})
+  const server=bootPageServer(built,()=>{})
+  await listenBootFixture(server)
+  let session
+  try{
+   session=await launchBootBrowser(workspaceChromium)
+   const origin='http://127.0.0.1:'+server.address().port
+   for(const height of [720,800]){
+    const page=await session.browser.newPage({viewport:{width:1280,height}})
+    const errors=[]
+    page.on('pageerror',e=>errors.push(e.message))
+    page.setDefaultTimeout(4000)
+    await page.route('**/*',r=>r.request().url().startsWith(origin+'/')?r.continue():r.abort())
+    await page.goto(origin+'/')
+    const button=name=>page.getByRole('button',{name,exact:true})
+    const list=page.locator('[data-boot-startup-group="programs"]')
+    const fixed=list.locator('[data-app-module="frameGeneration"]')
+    const custom=list.locator('[data-app-module="custom"]')
+    const flag=(row,on)=>row.getByRole('button',{name:on?'启动':'不启动',exact:true})
+    const active=(row,on)=>flag(row,on).and(page.locator('[aria-pressed="true"]:enabled')).waitFor()
+    const publish=async(data,remount=false)=>page.evaluate(({data,remount})=>{
+     window.__bootMemory.setCommonApps(data)
+     if(remount)window.__bootRemountPower()
+     else window.dispatchEvent(new CustomEvent('ipc:steam.links.config.editCompleted',{detail:{requestId:'y-menu'}}))
+    },{data,remount})
+    const data={ok:true,fixed:{steamscale:{enabled:true,token:'on'},steamcheat:{enabled:false,token:'off'}},custom:[]}
+    const journal=()=>page.evaluate(()=>window.__bootMemory.nativeCalls)
+    const actions=async()=> (await journal()).filter(c=>c.op==='fixture.linkedEdit').map(c=>c.value.op)
+    await list.locator('.add:enabled').waitFor()
+    const linkedReads=async()=> (await journal()).filter(c=>c.op==='ipc.steam.links.config.get').length
+    const before=await linkedReads()
+    await page.evaluate(()=>{window.__bootMemory.holdNextOverviewRead=true;window.__bootRemountPower()})
+    await page.waitForFunction(()=>!!window.__bootMemory.releaseOverviewRead)
+    assert.equal(await list.getAttribute('aria-busy'),'true')
+    assert.equal(await list.locator('button,input,[tabindex],[aria-pressed]').count(),0)
+    assert.equal(await linkedReads(),before,'pending shell must not start an extra linked config read')
+    const positions=()=>page.evaluate(()=>['.boot-panel-actions','.common-summary','.addon-card','.boot-common-startup']
+      .map(sel=>document.querySelector(sel).getBoundingClientRect().top))
+    const pending=await positions()
+    await page.evaluate(()=>window.__bootMemory.releaseOverviewRead())
+    await list.locator('.add:enabled').waitFor()
+    const loaded=await positions()
+    assert.equal(await linkedReads(),before+1,'one linked-config reader after the document is ready')
+    assert.equal(await list.getAttribute('aria-busy'),'false')
+    assert.ok(loaded.every((top,i)=>Math.abs(top-pending[i])<2),JSON.stringify({pending,loaded}))
+    console.log('PASS',height,'non-interactive pending rows and stable startup controls',pending,loaded)
+    await page.evaluate(()=>{window.__bootFailNextOverviewRead=true;window.__bootRemountPower()})
+    const retry=page.locator('.boot-panel-reload')
+    await retry.waitFor()
+    assert.equal(await list.count(),0,'a failed read cannot leave a loading shell or stale switches')
+    assert.equal(await linkedReads(),before+1)
+    await retry.click()
+    await list.locator('.add:enabled').waitFor()
+    assert.equal(await linkedReads(),before+2,'retry must mount exactly one reader')
+    const delay=list.locator('[data-field="softwareLaunch.delay"] input')
+    const command=async action=>{
+     await page.evaluate(action=>window.__bootGamepad.command(action),action)
+     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    }
+    const startDelay=async()=>{
+     await delay.evaluate(el=>window.__bootGamepad.focus(el))
+     await command('confirm')
+     assert.equal(await page.evaluate(()=>window.__bootGamepad.editing()),true)
+     await command('slider-increase')
+    }
+    const beforeDelay=await page.evaluate(()=>window.__bootMemory.document)
+    const seconds=await delay.inputValue()
+    await startDelay()
+    assert.notEqual(await delay.inputValue(),seconds)
+    await command('back')
+    assert.equal(await page.evaluate(()=>window.__bootGamepad.editing()),false)
+    assert.equal(await delay.inputValue(),seconds,'B must discard the unsaved startup delay')
+    assert.deepEqual(await page.evaluate(()=>window.__bootMemory.document),beforeDelay)
+    const staleChange=()=>delay.evaluate(el=>{
+     el.value='29'
+     el.dispatchEvent(new Event('input',{bubbles:true}))
+     el.dispatchEvent(new Event('change',{bubbles:true}))
+    })
+    for(const reason of ['blur','pointercancel','refresh','down']){
+     await startDelay()
+     if(reason==='refresh'){
+      await page.evaluate(()=>window.dispatchEvent(new Event('boot-audio:committed')))
+     }else if(reason==='down')await command('nav-down')
+     else if(reason==='blur')await delay.blur()
+     else await delay.dispatchEvent('pointercancel')
+     await page.waitForFunction(()=>!window.__bootGamepad.editing())
+     await staleChange()
+     assert.equal(await delay.inputValue(),seconds,reason)
+     assert.deepEqual(await page.evaluate(()=>window.__bootMemory.document),beforeDelay,reason)
+    }
+    await startDelay()
+    const desired=Number(await delay.inputValue())
+    await command('confirm')
+    await page.waitForFunction(n=>window.__bootMemory.document.global.softwareLaunch.delay===n,desired)
+    assert.equal((await page.evaluate(()=>window.__bootMemory.document.revision)),beforeDelay.revision+1)
+    await page.evaluate(()=>window.__bootRemountPower())
+    await list.locator('.add:enabled').waitFor()
+    assert.equal(await delay.inputValue(),String(desired))
+    console.log('PASS',height,'startup delay B, blur, pointer cancel, refresh, down, late events, confirm and reopen')
+    const savedDelay=async value=>{
+     await page.waitForFunction(v=>window.__bootMemory.document.global.softwareLaunch.delay===v,value)
+     await list.locator('.add:enabled').waitFor()
+     assert.equal(await delay.inputValue(),String(value))
+    }
+    await delay.press('End')
+    await savedDelay(30)
+    await delay.press('Home')
+    await savedDelay(0)
+    const rect=await delay.boundingBox()
+    await page.mouse.click(rect.x+rect.width/2,rect.y+rect.height/2)
+    await savedDelay(15)
+    assert.equal(await page.evaluate(()=>window.__bootMemory.document.revision),beforeDelay.revision+4)
+    console.log('PASS',height,'startup delay keyboard limits, pointer midpoint, one save per change')
+    const committedDelay=await page.evaluate(()=>window.__bootMemory.document)
+    await startDelay()
+    await page.evaluate(()=>{window.__bootMemory.failNextSave=true})
+    await command('confirm')
+    await page.locator('.common-error').filter({hasText:'fixture save failure'}).waitFor()
+    assert.equal(await delay.inputValue(),'15','failed delay commit must reveal the previous value')
+    assert.deepEqual(await page.evaluate(()=>window.__bootMemory.document),committedDelay)
+    await startDelay()
+    await command('confirm')
+    await savedDelay(16)
+    await page.locator('.common-error').waitFor({state:'detached'})
+    assert.equal(await page.evaluate(()=>window.__bootMemory.document.revision),committedDelay.revision+1)
+    console.log('PASS',height,'startup delay failed write retains prior value and explicit retry persists once')
+    await publish(data)
+    await active(fixed,true)
+    for(const id of ['audioOptimization','frameGeneration','steamcheat']){
+     const row=list.locator('[data-app-module="'+id+'"]')
+     await row.waitFor({state:'visible'})
+     assert.equal(await row.locator('.remove').count(),0,'fixed presets cannot be removed: '+id)
+     assert.equal(await flag(row,true).count(),1)
+     assert.equal(await flag(row,false).count(),1)
+    }
+    await flag(fixed,false).click()
+    await active(fixed,false)
+    await flag(fixed,false).focus()
+    await publish(data)
+    await active(fixed,true)
+    assert(await flag(fixed,false).evaluate(el=>document.activeElement===el),'Y refresh must return focus to the same control')
+    data.fixed.steamscale.token='from-y'
+    data.custom.push({id:'app',exe:'C:/test/自选 程序.exe',name:'自选 程序',enabled:true,token:'added'})
+    await publish(data)
+    await active(fixed,true)
+    await active(custom,true)
+    assert.equal(await custom.locator('.remove').count(),1,'custom removal retained')
+    await flag(custom,false).click()
+    await active(custom,false)
+    await page.evaluate(()=>window.__bootRemountPower())
+    await active(custom,false)
+    await active(fixed,true)
+    await custom.locator('.play').click()
+    await custom.locator('.remove').click()
+    await custom.waitFor({state:'detached'})
+    assert.deepEqual(await actions(),['fixed','toggle','delete'])
+    assert.deepEqual((await journal()).filter(c=>c.op==='fixture.launch').map(c=>c.value),['C:/test/自选 程序.exe'])
+    data.custom=[]
+    data.fixed.steamscale.token=null
+    data.unreadableCustom=1
+    await publish(data,true)
+    await list.getByText(/自选启动文件/).waitFor()
+    assert.equal(await flag(fixed,true).count(),0)
+    assert.match(await fixed.innerText(),/配置未确认/)
+    assert(await flag(list.locator('[data-app-module="steamcheat"]'),true).isEnabled())
+    data.fixed.steamscale={enabled:false,token:'off'}
+    delete data.unreadableCustom
+    await page.evaluate(data=>window.__bootMemory.setCommonApps(data),data)
+    await list.getByRole('button',{name:'重新读取'}).click()
+    await active(fixed,false)
+    await publish({...data,ok:false})
+    await list.getByText('联动应用清单未确认，请重新读取。').waitFor()
+    assert(await flag(fixed,true).isDisabled())
+    const audio=list.locator('[data-app-module="audioOptimization"]')
+    const boot=()=>page.evaluate(()=>window.__bootMemory.document)
+    const original=await boot()
+    const readCount=await linkedReads()
+    for(const value of [true,false]){
+     const target=flag(audio,value)
+     assert.ok(await target.isEnabled(),'FxSound must not depend on the unavailable linked app list')
+     await target.focus()
+     if(value){
+      await page.evaluate(()=>{window.__bootMemory.holdNextSave=true;window.__bootMemory.failNextSave=true})
+      await target.press('Enter')
+      await page.waitForFunction(()=>!!window.__bootMemory.releaseSave)
+      assert(await target.isDisabled(),'a pending boot save still locks FxSound')
+      await page.evaluate(()=>window.__bootMemory.releaseSave())
+      await page.locator('.common-error').filter({hasText:'fixture save failure'}).waitFor()
+      await active(audio,false)
+      assert.deepEqual(await boot(),original,'a failed FxSound edit cannot mutate other settings')
+      await target.focus()
+     }
+     await target.press('Enter')
+     await active(audio,value)
+     assert.equal(await target.evaluate(el=>document.activeElement===el),true)
+     assert.equal((await boot()).global.audioOptimization.enabled,value)
+     assert.deepEqual((await boot()).global.softwareLaunch,original.global.softwareLaunch)
+     assert.deepEqual((await boot()).scenes,original.scenes)
+     assert.equal(await linkedReads(),readCount)
+     assert(await flag(fixed,true).isDisabled())
+     assert(await list.locator('.add').isDisabled())
+     assert(await list.locator('[aria-label="启动时机"]').isDisabled())
+     assert(await list.locator('[data-field="softwareLaunch.delay"] input').isDisabled())
+     assert(await fixed.locator('.play').isDisabled())
+     assert(await flag(list.locator('[data-app-module="steamcheat"]'),true).isDisabled())
+    }
+    assert.equal((await boot()).revision,original.revision+2)
+    assert.deepEqual(await actions(),['fixed','toggle','delete'])
+    data.fixed.steamscale={enabled:true,token:'back'}
+    await page.evaluate(data=>window.__bootMemory.setCommonApps(data),data)
+    await list.getByRole('button',{name:'重新读取'}).click()
+    await active(fixed,true)
+    assert.deepEqual(await actions(),['fixed','toggle','delete'])
+    assert.deepEqual(errors,[])
+    await page.close()
+    console.log('PASS',height,'common startup controls, Y menu, remount, launch, delete and recovery')
+   }
+  }finally{try{await session?.close()}finally{await new Promise(resolve=>server.close(resolve))}}
+ })
+})

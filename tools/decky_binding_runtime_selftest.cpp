@@ -2112,7 +2112,7 @@ inline Json healing(const std::filesystem::path& output,bool retained,const std:
                 need(loader.value&&binding.value&&h.runtime.ownsLiveProcess(loader.value)&&
                     WaitForSingleObject(binding.value,0)==WAIT_TIMEOUT,"fatal OFF must meet the owned live Loader and binding");
                 const std::string run(32,'a');
-                need(ymcc::deckyhealth::matches(Json{{"reason",fatalReason},{"runId",run}},middle,run),"fatal close reason not admitted");
+                need(ymcc::deckyhealth::frontendFault(fatalReason)&&middle.value("enabled",false),"legacy explicit OFF fixture starts enabled");
             }
             const auto offAt=GetTickCount64();
             bool bindingReturned=false;
@@ -2555,7 +2555,7 @@ struct CssUsePublicationPort {
 };
 inline CssUsePublicationPort g_steamCssUse;
 inline Cost g_deckyCostContext;
-inline std::string deckySidebarStartMirrorBroker(){++brokerStarts;return {};}
+inline std::string deckySidebarStartMirrorBroker(const std::string&){++brokerStarts;return {};}
 inline Json deckySidebarEnvironment(bool,const std::function<bool()>& = {},bool = false){return {{"ready",true}};}
 inline std::atomic<bool> g_exitRequested{false};
 // Overlay startup is outside this offline Runtime consumer scope; retain the
@@ -3980,6 +3980,57 @@ inline Json offlineIdentity(const std::filesystem::path& output){
     pendingHealth();need(actual::refreshes==refreshAt+2,"unconfirmed-admission-still-rechecks-at-thirty-seconds");
     actual::observedSession.account=12345678;actual::observedMode["deckyAccountWatchAvailable"]=true;
     actual::observedMode["observedAccount"]=12345678;
+    {
+        // Win5 2026-12-19: same game, retained sidebar, then a single missed QAM commit.
+        using namespace ymcc::deckysidebar;
+        auto& source=actual::g_steamModeObserver;
+        const auto saved=actual::observedMode;
+        const auto oldPublication=source.controlledPublication,oldTick=source.controlledObservationTick;
+        const auto oldPeer=source.controlledPeerRevision;
+        const auto prior=actual::g_deckyMirrorBroker.connected;
+        actual::g_deckyMirrorBroker.connected=true;
+        source.controlledPeerRevision=actual::g_deckyMirrorBroker.authRevision.load();
+        actual::observedMode.update(Json{{"modeEpoch","win5:1"},{"deckyHooksInstalled",true},
+            {"deckyQamPanelState","native-ready-commit"},{"deckyBackendConnected",false},{"deckyBackendState","socket-closed"},
+            {"deckyClientConnected",true},{"deckyClientChecking",false},{"deckyClientVerified",true}});
+        auto read=actual::actualConnectionHealth();
+        auto publish=[&](ULONGLONG at){
+            ++source.controlledPublication;source.controlledObservationTick=at;actual::fixedTick=at;return read();
+        };
+        InGameConnectionGuard guard;
+        const auto playing=+[]() noexcept -> std::uint64_t {return 1;};
+        const auto first=publish(152431);
+        need(first.paused&&!first.connected,"first backend close still needs evidence");
+        auto loss=publish(160041);
+        need(loss.required&&!loss.connected&&!loss.paused&&loss.officialFault&&loss.officialFault->backendOnly,
+            "Win5 confirmed official-only outage");
+        guard.apply(loss,playing,160041);
+        need(loss.paused&&!loss.connected&&loss.pausedReadDue==190041,"game keeps verified mirror at idle cadence");
+        actual::observedMode["deckyClientVerified"]=false;
+        auto unverified=publish(160042);guard.apply(unverified,playing,160042);
+        need(!unverified.paused&&!unverified.connected&&!unverified.officialFault,"unverified mirror retains recovery");
+        actual::observedMode["deckyClientVerified"]=true;
+        ++source.controlledPeerRevision;
+        need(!publish(160043).officialFault,"old peer cannot defer repair");
+        --source.controlledPeerRevision;
+        actual::observedMode.update(Json{{"deckyBackendConnected",true},{"deckyBackendState","socket-open"},{"deckyQamPanelState","unobserved"}});
+        need(publish(176292).connected,"live backend before transient hook miss");
+        actual::observedMode["deckyHooksInstalled"]=false;
+        auto miss=publish(181295);guard.apply(miss,playing,181296);
+        need(miss.paused&&!miss.connected&&miss.officialFault&&!miss.officialFault->backendOnly,"single hook miss must not recycle Loader");
+        auto same=read();guard.apply(same,playing,186302);
+        need(same.paused,"reread of same publication cannot confirm a miss");
+        actual::observedMode["deckyHooksInstalled"]=true;
+        auto restored=publish(186302);guard.apply(restored,playing,186302);
+        need(restored.connected&&!restored.paused,"hook recovered before next action");
+        actual::observedMode["deckyHooksInstalled"]=false;
+        auto again=publish(191303);guard.apply(again,playing,191303);
+        auto persistent=publish(196311);guard.apply(persistent,playing,196312);
+        need(again.paused&&!persistent.paused&&!persistent.connected,"two fresh hook failures keep normal repair");
+        source.controlledPublication=oldPublication;source.controlledObservationTick=oldTick;source.controlledPeerRevision=oldPeer;
+        actual::observedMode=saved;actual::g_deckyMirrorBroker.connected=prior;actual::fixedTick=130000;
+        std::cout<<"WIN5_GAME_HEALTH_PASS official=deferred cache=held persistent=repair stalePeer=refused"<<std::endl;
+    }
     auto admittedHealth=actual::actualConnectionHealth();const auto admittedAt=actual::refreshes;
     actual::fixedTick=200000;need(admittedHealth().required,"confirmed-bigpicture-retains-recovery-authority");
     actual::fixedTick=204999;admittedHealth();need(actual::refreshes==admittedAt+1,"admitted-outage-no-early-evidence-read");

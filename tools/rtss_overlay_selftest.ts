@@ -1022,8 +1022,37 @@ async function main() {
   disposeShared=power.onSharedPowerLifecycle(()=>{}, {observeNotificationSequence:true,observeSuspendSerial:true});
   handler?.({data:{event:'power.lifecycleChanged',data:sharedPower}});
   assert.deepEqual(power.sharedPowerWriteScope(power.getSharedPowerLifecycle()),[1,0,0]);
-  const scopes=['--boot-output-owner-only','--bridge-readiness-only','--atomic-reload-cancellation-only','--power-write-preparation-only','--overlay-power-only','--stop-power-only','--reset-publication-only','--boot-task-owner-only','--boot-task-read-power-only','--control-center-power-only','--frame-limit-script-path-only','--frame-limit-publication-only','--enable-from-all-off-only','--exclusion-hardening-only','--custom-hide-only'].filter(flag=>process.argv.includes(flag));
+  const scopes=['--monitor-isolation-only','--boot-output-owner-only','--bridge-readiness-only','--atomic-reload-cancellation-only','--power-write-preparation-only','--overlay-power-only','--stop-power-only','--reset-publication-only','--boot-task-owner-only','--boot-task-read-power-only','--control-center-power-only','--frame-limit-script-path-only','--frame-limit-publication-only','--enable-from-all-off-only','--exclusion-hardening-only','--custom-hide-only'].filter(flag=>process.argv.includes(flag));
   assert(scopes.length<=1,'Choose one explicit RTSS scope');
+  if(scopes[0]==='--monitor-isolation-only'){
+    const api=await import('@/bridge/yeman');
+    api.setPowerControlDir('G:/fixture/PowerControl');
+    const start=calls.length;
+    rtssInstalled=true;
+    running=false;
+    text='[OSD]\r\nEnableOSD=1\r\nZoomRatio=7\r\n[Framerate]\r\nLimit=60\r\n';
+    const original=text;
+    assert.equal(await api.ensureRtssStartupExclusions(new AbortController().signal),true);
+    assert.equal(running,false);
+    await api.toggleRtss(true);
+    assert.equal(running,true);
+    await api.toggleRtss(true);
+    assert.equal(await api.ensureRtssStartupExclusions(new AbortController().signal),true);
+    const before=calls.length;
+    for(const layout of ['W','L','J','off'] as const) await assert.rejects(api.setOverlayLayout(layout),/RTSS_OSD_RETIRED/);
+    await assert.rejects(api.setRtssZoom(3),/RTSS_OSD_RETIRED/);
+    assert.equal(await api.readOverlayLayout(),'');
+    assert.equal(await api.monitorOn(),false);
+    assert.equal((await api.readRtssMonitorState()).visible,false);
+    assert.equal(calls.length,before);
+    assert.equal(text,original);
+    const effects=calls.slice(start);
+    assert.equal(effects.filter(c=>c.cmd==='rtss.start').length,1);
+    assert(effects.some(c=>c.cmd==='rtss.prepareExclusions'));
+    assert(!effects.some(c=>/Overlay|OsdVisible/.test(c.cmd)||/OverlayEditor|\.ovl|YMCCOverlayBridge/i.test(JSON.stringify(c.args))));
+    console.log('RTSS isolation passed: offline startup, launch, running host, frontend recreation, retired controls');
+    return;
+  }
   if(scopes[0]==='--custom-hide-only'){
     const {setOverlayLayout,setPowerControlDir}=await import('@/bridge/yeman');
     setPowerControlDir('G:/fixture/PowerControl');
@@ -1527,7 +1556,7 @@ async function main() {
     await assert.rejects(toggleRtss(false,undefined,true,old),/RTSS_OVERLAY_POWER_EXPIRED/);
     assert.equal(stopCalls().length,0);
     const fresh=captureRtssOverlayPower();
-    await toggleRtss(false,undefined,true,fresh);
+    await toggleRtss(false);
     assert.deepEqual(stopCalls().map(c=>c.args),[{powerScope:[1,0,0],powerPublicationRevision:fresh.publicationRevision}]);
     rtssOwnerReplyHook=async cmd=>{if(cmd==='rtss.stopIfNoGame'){publish(false);publish(true);}};
     await assert.rejects(toggleRtss(false,undefined,true),/RTSS_OVERLAY_POWER_EXPIRED/);
@@ -1535,6 +1564,9 @@ async function main() {
     stopReceipt={ok:false,attempted:1,stopped:1,pending:1,error:1223,reason:'partial'};
     await assert.rejects(toggleRtss(false,undefined,true),/已停止 1，待确认 1/);
     assert.equal(stopCalls().length,3,'A partial result must not replay the close');
+    await assert.rejects(toggleRtss(false,undefined,false),/已停止 1，待确认 1/);
+    assert.equal(stopCalls().length,4);
+    assert.ok(!calls.some(c=>c.cmd==='shell.run' && JSON.stringify(c.args).includes('taskkill')));
     rtssOwnerReplyHook=null;
     console.log('RTSS_STOP_POWER_PASS old intent, fresh wire, late success, partial receipt');
     return;
@@ -1618,8 +1650,8 @@ async function main() {
     let settings:any,ownerReads=0,readCounts:Record<string,number>={};
     const reset=(mode:string,scenario:string)=>{bridge.setPowerControlDir('C:/TestYMCC/PowerControl');settings=structuredClone(defaults);settings.input.revision=7;settings.extensions={bootModes:{schema:1,revision:3,current:mode}};running=scenario!=='toggle-on'&&scenario!=='saved';if(scenario==='toggle-on')exclusionProfiles.clear();rtssInstalled=true;calls.length=0;ownerReads=0;readCounts={};rtssOwnerWireContext=undefined;text='[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n[OSD]\r\nZoomRatio=5\r\n';return captureBootPreferenceWrite({origin:'boot-mode',bootContext:{input:structuredClone(settings.input),extensions:structuredClone(settings.extensions)}});};
     const mutate=(kind:string)=>{if(kind==='revision')settings.input.revision++;if(kind==='hash')settings.input.diagnostics.inputLoggingEnabled=!settings.input.diagnostics.inputLoggingEnabled;if(kind==='mode')settings.extensions.bootModes.revision++;if(kind==='result')settings.extensions.bootModesStartupResult={schema:1,revision:99};if(kind==='observed')settings.input.startupObservedBoot='other-boot';if(kind==='ack')settings.input.hostAcknowledgedRevision=17;if(kind==='unrelated')settings.extensions.peer=true;};
-    const label=(cmd:string,args:any)=>{if(cmd==='rtss.findRegisteredInstall')return 'directory';if(cmd==='rtss.prepareOverlay')return 'prepare';if(cmd==='rtss.loadOverlay')return 'load';if(cmd==='rtss.reloadProfiles')return 'reload';if(cmd==='rtss.start')return 'launch';if(cmd==='proc.identities')return 'identity';if(cmd==='rtss.prepareExclusions')return 'exclusion';if(cmd==='shell.run')return args.program==='cmd'?'stop':'directory';if(cmd==='proc.running')return 'running';if(cmd==='fs.exists'||(cmd==='fs.stat'&&args.allowMissing))return args.path===cfg?'layout-exists':args.path===dir+'\\Profiles\\Global'?'zoom-exists':'directory';if(cmd==='fs.writeTextFileAtomic')return args.path===cfg?'layout-write':'zoom-write';if(cmd==='fs.readTextFile'){const n=readCounts[args.path]=(readCounts[args.path]??0)+1;return args.path===cfg?(n===1?'layout-read':'layout-readback'):'zoom-read-'+n;}return cmd;};
-    const effects=(list:typeof calls)=>list.filter(c=>['rtss.prepareOverlay','rtss.loadOverlay','rtss.reloadProfiles','rtss.start','rtss.prepareExclusions','shell.hidden','fs.writeTextFileAtomic'].includes(c.cmd)||c.cmd==='shell.run'&&(c.args.program==='cmd'||c.args.program==='powershell.exe'&&c.args.args.includes('-File'))).map(c=>c.cmd);
+    const label=(cmd:string,args:any)=>{if(cmd==='rtss.findRegisteredInstall')return 'directory';if(cmd==='rtss.prepareOverlay')return 'prepare';if(cmd==='rtss.loadOverlay')return 'load';if(cmd==='rtss.reloadProfiles')return 'reload';if(cmd==='rtss.start')return 'launch';if(cmd==='proc.identities')return 'identity';if(cmd==='rtss.prepareExclusions')return 'exclusion';if(cmd==='rtss.stopIfNoGame')return 'stop';if(cmd==='shell.run')return 'directory';if(cmd==='proc.running')return 'running';if(cmd==='fs.exists'||(cmd==='fs.stat'&&args.allowMissing))return args.path===cfg?'layout-exists':args.path===dir+'\\Profiles\\Global'?'zoom-exists':'directory';if(cmd==='fs.writeTextFileAtomic')return args.path===cfg?'layout-write':'zoom-write';if(cmd==='fs.readTextFile'){const n=readCounts[args.path]=(readCounts[args.path]??0)+1;return args.path===cfg?(n===1?'layout-read':'layout-readback'):'zoom-read-'+n;}return cmd;};
+    const effects=(list:typeof calls)=>list.filter(c=>['rtss.stopIfNoGame','rtss.prepareOverlay','rtss.loadOverlay','rtss.reloadProfiles','rtss.start','rtss.prepareExclusions','shell.hidden','fs.writeTextFileAtomic'].includes(c.cmd)||c.cmd==='shell.run'&&(c.args.program==='cmd'||c.args.program==='powershell.exe'&&c.args.args.includes('-File'))).map(c=>c.cmd);
     const run=(scenario:string,current?:any)=>{rtssOwnerWireContext=current?.bootContext;return scenario==='toggle-on'?bridge.toggleRtss(true,current):scenario==='toggle-off'?bridge.toggleRtss(false,current):bridge.setOverlayLayout(scenario==='online-off'?'off':'L',scenario==='online'?4:undefined,current);};
     let observationFile:number|undefined;
     const append=(row:any)=>{if(observationFile!==undefined)writeFileSync(observationFile,JSON.stringify(row)+'\n');};

@@ -188,6 +188,34 @@ For attested report versions, `outcomes.disabledFinalCleanupCoverage` counts qua
 
 Run `./tools/joint_log_audit_selftest.ps1` from the repository root to exercise the entry point with temporary ZIP fixtures. It checks complete and partial results, ordered input and report bindings, and rejection of missing inputs or existing output directories.
 
+## Steam Deck motion triage
+
+Use the manual replay below with the original ZIP. Read each sidecar input's
+`laneAuditDecisionSummary.inputs[].neptuneMotionV1` separately. Do not pool
+rotated files across exports or treat file timestamps as process identity.
+
+- Low frequency: `statusRows` counts export-writer status rows, not physical
+  IMU reports. `selectionRows` records the reported selection reason; an
+  unreported reason is not a rejection. Projection v3 separates validated
+  non-export or unresolved rows in `excludedStatusRowsByWriterV1`.
+- High frequency: `reports.matchedKeys` joins retained capture and status
+  records by writer PID and birth, power and raw generations, capture tick,
+  revision and sequence. Top-level Windows gyro counters are not Neptune
+  sequences. A conflicting sequence scope is excluded from this join.
+- For unmatched keys, prefer `reports.captureContextRangeV1` over the global
+  tick range. `no-retained-context` means no capture key survived for that
+  writer and generation pair. Even an in-range key does not prove continuous
+  recording. Missing or capped evidence is not a count of lost samples.
+- Export snapshot: check `snapshot.state` separately from `operationBindingV1`.
+  The binding value `snapshot-missing` means the snapshot lacks its operation
+  field, not that the file is absent. Require an unambiguous snapshot, manifest
+  and availability receipt before citing `reported-operation-matched`.
+  Agreement is correlation, not writer authentication or hardware verification.
+
+For a new device run, keep the original ZIP intact and check its running build,
+operation binding and selection reasons before comparing captures. If the
+detail stream is absent, report that gap rather than inferring sensor failure.
+
 ## Manual replay
 
 Run from the repository root. With only `--source` and `--zip`, `log_lane_audit.py` prints a read-only triage summary; `--stdout-summary` makes that choice explicit. This output is not a verifier sidecar and has no full-report binding. Use `--output` to retain a report. For a verifiable pair, use the same ordered inputs throughout and choose a separate, new output directory; the lane audit never overwrites an existing report. When run from the `G:/YeManCC-Work` checkout, all retained outputs must stay inside that workspace, even when `--workspace-output-root` is omitted.

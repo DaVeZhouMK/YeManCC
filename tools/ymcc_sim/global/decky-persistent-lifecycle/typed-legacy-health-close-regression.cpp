@@ -186,6 +186,10 @@ inline int server(const std::filesystem::path& directory,const std::wstring& rea
                             }
                             value=(step=="fatal"||step=="stale-document")?std::string("decky-render-failed"):std::string{};log["readbacks"]=log["readbacks"].get<unsigned>()+1;
                         }
+                        else if(expression.find("const fatal=")!=std::string::npos){
+                            value=step=="fatal"&&!run.empty()&&expression.find(run)!=std::string::npos;
+                            log["verifications"]=log.value("verifications",0u)+1;
+                        }
                         else if(expression.rfind("window.__YMCC_DECKY_MIRROR__?.runId === ",0)==0)value=step!="stale-document";
                         else if(expression.find("ymcc-decky-health-stop")!=std::string::npos){value=true;log["teardowns"]=log["teardowns"].get<unsigned>()+1;}
                         else if(expression=="!window.DeckyPluginLoader")value=false;
@@ -283,19 +287,19 @@ inline bool ymSettingsWriteSection(const char* section,const Json& value){++sett
 // External ports below never admit the unexercised boot-context branch.
 inline std::atomic<bool> g_exitRequested{false};
 inline struct OwnedIsolationInput { bool isolated=false; } g_aiFanMockSession;
-struct SettingsFileGuard { SettingsFileGuard(){throw std::runtime_error("health-fixture-boot-context-not-exercised");} };
-inline Json ymSettingsReadUnlocked(){throw std::runtime_error("health-fixture-boot-context-not-exercised");}
-inline bool ymSettingsBootWriteMatches(const Json&,const Json*,const Json&,bool,bool){throw std::runtime_error("health-fixture-boot-context-not-exercised");}
+struct SettingsFileGuard { std::lock_guard<std::mutex> lock{ioMutex}; };
+inline Json ymSettingsReadUnlocked(){return load(settingsPath);}
+inline bool ymSettingsBootWriteMatches(const Json&,const Json* context,const Json&,bool,bool){return !context;} // No boot-mode ownership in this fixture.
 // Execute the exact product prepareSection callback against private JSON only.
 // The existing failure injection (settingsPath is a directory) stays effective.
-template<class Update> inline bool ymSettingsWriteSection(const char* section,const Json& initial,Update update){++settingsWrites;try{Json all=Json::object();if(std::filesystem::is_regular_file(settingsPath))all=load(settingsPath);Json value=all.value(section,initial);if(!update(value,all))return false;all[section]=std::move(value);save(settingsPath,all);return true;}catch(...){return false;}}
+template<class Update> inline bool ymSettingsWriteSection(const char* section,const Json& initial,Update update,const std::function<bool()>& current={}){if(current&&!current())return false;++settingsWrites;try{Json all=Json::object();if(std::filesystem::is_regular_file(settingsPath))all=load(settingsPath);Json value=all.value(section,initial);if(!update(value,all))return false;all[section]=std::move(value);save(settingsPath,all);return true;}catch(...){return false;}}
 inline Json deckySidebarEnvironment(bool,const std::function<bool()>& owner={},bool=false){if(owner&&!owner())return {{"ready",false},{"reason","health-fixture-owner-expired"}};const auto image=std::filesystem::path(detail::executable());return {{"ready",std::filesystem::is_regular_file(image)&&image.parent_path()==fixtureScope.parent_path()},{"scope","only source-built owned fixture resource admission"}};}
 inline void deckySidebarDiagnostic(const char* name,const Json& detail,bool=false){std::lock_guard lock(ioMutex);diagnostics.push_back({{"event",name},{"detail",detail}});}
-inline std::string deckySidebarStartMirrorBroker(){return g_deckyMirrorBroker.start({})?std::string{}:std::string("mirror-broker-not-active");}
+inline std::string deckySidebarStartMirrorBroker(const std::string& frontend){if(!frontend.empty()&&frontend!=retainedFixtureBuild)return "unexpected-build-id";return g_deckyMirrorBroker.start({})?std::string{}:std::string("mirror-broker-not-active");}
 // The owner and reason mapping are real; only the desktop notification sink is inert.
 inline unsigned fixtureNotifications=0;
 inline const wchar_t* fixtureNotificationBody=nullptr;
-static bool showNativeNotification(const wchar_t* title,const wchar_t* body) noexcept{
+inline bool showNativeNotification(const wchar_t* title,const wchar_t* body) noexcept{
     ++fixtureNotifications;
     fixtureNotificationBody=title&&std::wstring_view(title)==L"Decky \u5df2\u5173\u95ed"?body:nullptr;
     return fixtureNotificationBody!=nullptr;
@@ -311,6 +315,9 @@ inline LRESULT CALLBACK window(HWND hwnd,UINT message,WPARAM wParam,LPARAM lPara
 }}
 inline void pump(){MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}}
 template<class F>bool await(F condition,DWORD ms){const auto until=GetTickCount64()+ms;while(!condition()&&GetTickCount64()<until){pump();Sleep(2);}pump();return condition();}
+inline Json lastFault;
+inline std::atomic<unsigned> faultCount{0};
+inline Json readFault(){std::lock_guard lock(ioMutex);return lastFault;}
 inline void initialize(bool retained=false){settingsPath=fixtureScope/L"private-settings.json";POWER_CONTROL_DIR=fixtureScope.wstring();save(settingsPath,{{"extensions",{{"deckySidebar",{{"enabled",true}}}}}});
     g_steamModeObserver.retained=retained;
     WNDCLASSW clazz{};clazz.lpfnWndProc=window;clazz.hInstance=GetModuleHandleW(nullptr);clazz.lpszClassName=L"YMCC-Typed-HealthClose-Owner";need(RegisterClassW(&clazz)!=0,"owner-window-class");
@@ -319,7 +326,12 @@ inline void initialize(bool retained=false){settingsPath=fixtureScope/L"private-
     config.changed=[](const State& state){if(state.phase!="starting"&&state.phase!="loader-started"&&state.phase!="reconnecting"&&state.phase!="frontend-attached")g_deckyMirrorBroker.stop();if(state.phase=="loader-started")++launched;changed.notify_all();};
     if(retained)config.launchAdmission=[] {return LaunchAdmission{true,"retained-exact-fixture",false,"",true};};
     config.healthPowerReader=&readFixturePower;
-    config.ownedBinding=client;config.bindingPlan=[](BindingMode mode,std::uint64_t generation,const auto& current){++plans;return deckySidebarOwnedBindingPlan(mode,generation,current);};config.bindingDiagnosticBorrowed=deckySidebarOwnedBindingDiagnostic;
+    config.ownedBinding=client;config.bindingPlan=[](BindingMode mode,std::uint64_t generation,const auto& current){++plans;return deckySidebarOwnedBindingPlan(mode,generation,current);};config.bindingDiagnosticBorrowed=[](const Json& detail,const char* kind){
+        deckySidebarOwnedBindingDiagnostic(detail,kind);
+        if(detail.value("bootstrapStage",std::string{})=="connection-check"&&detail.value("reason",std::string{})=="decky-render-failed"){
+            std::lock_guard lock(ioMutex);lastFault=detail;++faultCount;
+        }
+    };
     g_deckySidebarRuntime.initialize(std::move(config));
 }
 inline void finish(){g_deckySidebarRuntime.shutdown();g_deckyMirrorBroker.stop();pump();if(g_hwnd){DestroyWindow(g_hwnd);g_hwnd=nullptr;}UnregisterClassW(L"YMCC-Typed-HealthClose-Owner",GetModuleHandleW(nullptr));}
@@ -370,24 +382,23 @@ inline void run(ContextServer& context){
         extra(("negative.cdp-"+step+"-cannot-close").c_str(),consumed&&g_deckySidebarRuntime.snapshot().enabled&&g_deckySidebarRuntime.snapshot().pid==before.pid&&settingsWrites==calls&&plans==generation,{{"barrierConsumed",consumed},{"beforePid",before.pid},{"observedPid",g_deckySidebarRuntime.snapshot().pid},{"plansBefore",generation},{"plansAfter",plans.load()},{"settingsWritesBefore",calls},{"settingsWritesAfter",settingsWrites.load()},{"serverAlive",context.alive()},{"server",context.state()},{"resources",resources()}});
     }
     const auto run=g_deckyMirrorBroker.bootstrap().at("runId").get<std::string>();Json event;
-    context.setStep("fatal");const bool queued=waitFor([&]{std::lock_guard lock(g_deckyEventMutex);return !g_deckyEvents.empty();},1000);
-    // Inspect the actual worker-produced
-    // event before the original owner case consumes it; no UI pump occurs here.
-    {std::lock_guard lock(g_deckyEventMutex);for(const auto& packet:g_deckyEvents)if(packet.value("event",std::string{})=="deckySidebar.safetyStop")event=packet.at("data");}
+    const auto beforeFault=faultCount.load(),writesAtFault=settingsWrites.load(),notices=fixtureNotifications;
+    context.setStep("fatal");const bool observed=await([&]{return faultCount>beforeFault;},1000);event=readFault();
     const auto live=deckySidebarStateJson(g_deckySidebarRuntime.snapshot());
-    observation={{"queued",queued},{"event",event},{"state",live},{"runId",run},{"server",context.state()}};
-    check(!event.empty()&&ymcc::deckyhealth::matches(event,live,run),"scoped actual fatal evidence admitted");
-    const auto notices=fixtureNotifications;
-    const auto stopAt=GetTickCount64();pump();const bool terminated=WaitForSingleObject(child.value,1000)==WAIT_OBJECT_0;const auto elapsed=GetTickCount64()-stopAt;
-    need(fixtureNotifications==notices+1&&fixtureNotificationBody&&std::wstring_view(fixtureNotificationBody)==deckySafetyNotificationBody("decky-render-failed"),"current-fatal-owner-notification");
+    observation={{"observed",observed},{"event",event},{"state",live},{"runId",run},{"server",context.state()}};
+    check(observed&&event.value("runId",std::string{})==run&&live.value("enabled",false)&&settingsWrites==writesAtFault&&
+          fixtureNotifications==notices&&WaitForSingleObject(child.value,70)==WAIT_TIMEOUT&&ymSettingsSection("extensions").at("deckySidebar").at("enabled")==true,
+          "scoped fault leaves the owned child and preference intact");
+    const auto stopAt=GetTickCount64();deckySidebarSetEnabled(false);pump();
+    const bool terminated=WaitForSingleObject(child.value,1000)==WAIT_OBJECT_0;const auto elapsed=GetTickCount64()-stopAt;
     const auto after=resources();observation={{"offMs",elapsed},{"resources",after},{"contextAlive",context.alive()},{"server",context.state()}};
     check(terminated&&context.alive()&&zero(client->snapshot()),"normal off kills and waits for only the owned Job child");
     check(!g_deckySidebarRuntime.snapshot().enabled&&g_deckySidebarRuntime.snapshot().phase=="disabled"&&g_deckySidebarRuntime.snapshot().pid==0,"off state and process ownership are consistent");
-    check(g_deckySidebarRuntime.snapshot().reason=="decky-render-failed","close reason survives worker final disabled publication");
-    extra("current.owned-watch-cancel-and-private-safety-persistence",measured::cancels>0&&ymSettingsSection("extensions").at("deckySidebar").at("disabledReason")=="decky-render-failed"&&!g_deckyMirrorBroker.status().value("active",true),after);
+    check(g_deckySidebarRuntime.snapshot().reason.empty(),"explicit OFF has no automatic fault reason");
+    extra("current.owned-watch-cancel-and-private-user-off",measured::cancels>0&&ymSettingsSection("extensions").at("deckySidebar").at("enabled")==false&&!g_deckyMirrorBroker.status().value("active",true),after);
     const auto n=launched.load(),plan=plans.load(),create=measured::creations.load();g_deckySidebarRuntime.observeSteam(0);g_deckySidebarRuntime.observeSteam(1,true);g_deckySidebarRuntime.requestTransportRecovery();g_deckySidebarRuntime.requestBindingRefresh(1);g_deckySidebarRuntime.requestLaunchAdmissionRefresh();
-    observation=resources();check(launched==n&&!g_deckySidebarRuntime.snapshot().enabled&&g_deckySidebarRuntime.snapshot().reason=="decky-render-failed"&&plans==plan&&measured::creations==create,"session and transport events cannot reopen safety close");
-    context.setStep("idle");deckySidebarSetEnabled(true);
+    observation=resources();check(launched==n&&!g_deckySidebarRuntime.snapshot().enabled&&g_deckySidebarRuntime.snapshot().reason.empty()&&plans==plan&&measured::creations==create,"session and transport events cannot reopen explicit OFF");
+    context.setStep("idle");deckySidebarSetEnabled(true,ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});
     bool reenabled=false;{std::unique_lock lock(changedMutex);reenabled=changed.wait_for(lock,std::chrono::seconds(3),[&]{return launched>n;});}
     observation=resources();check(reenabled,"explicit user re-enable can start a new owned child");
     check(g_deckySidebarRuntime.snapshot().reason!="decky-render-failed","explicit enable clears runtime fault");
@@ -395,14 +406,14 @@ inline void run(ContextServer& context){
     const auto cancelBefore=measured::cancels.load();const auto shutdownAt=GetTickCount64();g_deckySidebarRuntime.shutdown();
     extra("current.original-final-shutdown-cancels-real-watch",originalFinalChild.value&&WaitForSingleObject(originalFinalChild.value,1000)==WAIT_OBJECT_0&&zero(client->snapshot())&&context.alive()&&measured::cancels>cancelBefore,{{"shutdownMs",GetTickCount64()-shutdownAt},{"resources",resources()}});
     // Supplemental negative sequence starts after the original complete test.
-    deckySidebarSetEnabled(true);need(await([&]{return g_deckySidebarRuntime.snapshot().phase=="loader-started";},3000),"supplemental-owned-reenable");
+    deckySidebarSetEnabled(true,ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});need(await([&]{return g_deckySidebarRuntime.snapshot().phase=="loader-started";},3000),"supplemental-owned-reenable");
     const auto second=g_deckySidebarRuntime.snapshot();detail::Handle secondChild{OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,second.pid)};
-    const auto writes=settingsWrites.load(),beforeStaleNotice=fixtureNotifications;deckySidebarAcceptSafetyStop(event);
+    const auto writes=settingsWrites.load(),beforeStaleNotice=fixtureNotifications;deckySidebarOwnedBindingDiagnostic(event,"diagnostic");
     extra("negative.previous-run-queued-fatal-cannot-close-new-runtime",g_deckySidebarRuntime.snapshot().enabled&&g_deckySidebarRuntime.snapshot().pid==second.pid&&settingsWrites==writes&&fixtureNotifications==beforeStaleNotice,resources());
-    // A real private-storage open error must not block the production safety OFF.
-    const auto savedSettings=settingsPath;settingsPath=fixtureScope;context.setStep("fatal");
-    const bool safetyClosed=await([]{return !g_deckySidebarRuntime.snapshot().enabled;},1000);
-    extra("negative.private-settings-write-error-cannot-block-fatal-off",safetyClosed&&secondChild.value&&WaitForSingleObject(secondChild.value,1000)==WAIT_OBJECT_0&&g_deckySidebarRuntime.snapshot().reason=="decky-render-failed"&&zero(client->snapshot())&&context.alive(),{{"resources",resources()},{"server",context.state()}});settingsPath=savedSettings;
+    // A fault must not even attempt to open the unwritable private settings path.
+    const auto savedSettings=settingsPath;settingsPath=fixtureScope;const auto previousFault=faultCount.load();context.setStep("fatal");
+    const bool reported=await([&]{return faultCount>previousFault;},1000);
+    extra("negative.private-settings-error-cannot-disable",reported&&settingsWrites==writes&&secondChild.value&&WaitForSingleObject(secondChild.value,70)==WAIT_TIMEOUT&&g_deckySidebarRuntime.snapshot().enabled&&context.alive(),{{"resources",resources()},{"server",context.state()}});settingsPath=savedSettings;
     const auto count=launched.load();deckySidebarSetEnabled(false);g_deckySidebarRuntime.requestTransportRecovery();g_deckySidebarRuntime.requestBindingRefresh(999);g_deckySidebarRuntime.requestLaunchAdmissionRefresh();pump();
     extra("negative.explicit-off-rejects-late-health-and-recovery",!g_deckySidebarRuntime.snapshot().enabled&&g_deckySidebarRuntime.snapshot().pid==0&&launched==count&&zero(client->snapshot()),resources());
     g_deckySidebarRuntime.shutdown();extra("current.shutdown-owned-resource-proof",zero(client->snapshot())&&context.alive(),resources());
@@ -417,7 +428,7 @@ inline Json retainedFrontendHealth(ContextServer& context){
     const auto frontend=fixtureScope/L"decky/plugins/ymcc-sidebar/dist/index.js";std::filesystem::create_directories(frontend.parent_path());{std::ofstream file(frontend);file<<"// YMCC_DECKY_FRONTEND_BUILD_ID="<<retainedFixtureBuild<<'\n';need(bool(file),"retained-fixture-frontend-marker");}
     // The preceding safety-OFF veto survives Runtime teardown. Only the
     // existing explicit enable owner may clear it for this new scenario.
-    initialize(true);const auto loaderLaunches=launched.load();g_deckySidebarRuntime.observeSteam(1,true);deckySidebarSetEnabled(true);
+    initialize(true);const auto loaderLaunches=launched.load();g_deckySidebarRuntime.observeSteam(1,true);deckySidebarSetEnabled(true,ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});
     const bool attached=await([]{return g_deckySidebarRuntime.snapshot().phase=="frontend-attached";},3000);
     const auto before=g_deckySidebarRuntime.snapshot();const auto firstRun=g_deckyMirrorBroker.bootstrap().value("runId",std::string{});const auto active=client->snapshot();detail::Handle firstWorker{OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,active.processId)};
     if(!checkRetained("retained.actual-binding-without-owned-loader",attached&&before.enabled&&before.pid==0&&launched==loaderLaunches&&firstWorker.value&&active.pendingIo>0&&!firstRun.empty()&&context.alive(),resources()))return returned();
@@ -426,34 +437,29 @@ inline Json retainedFrontendHealth(ContextServer& context){
     if(!checkRetained("retained.foreign-run-cannot-disable",foreignRun&&g_deckySidebarRuntime.snapshot().enabled&&settingsWrites==writes,resources()))return returned();
     context.setStep("foreign-context");const bool foreignContext=await([&]{return context.state().value("barriers",0u)>barriers;},1000);
     if(!checkRetained("retained.foreign-context-cannot-disable",foreignContext&&g_deckySidebarRuntime.snapshot().enabled&&settingsWrites==writes,resources()))return returned();
-    context.setStep("fatal");const bool queued=waitFor([]{std::lock_guard lock(g_deckyEventMutex);return !g_deckyEvents.empty();},1000);Json event;
-    {std::lock_guard lock(g_deckyEventMutex);for(const auto& packet:g_deckyEvents)if(packet.value("event",std::string{})=="deckySidebar.safetyStop")event=packet.at("data");}
+    const auto previousFault=faultCount.load();context.setStep("fatal");
+    const bool observed=waitFor([&]{return faultCount>previousFault;},1000);const auto event=readFault();
     const auto holdStart=GetTickCount64();const auto plansBeforeHold=plans.load();
-    const bool transportRejected=!g_deckySidebarRuntime.requestTransportRecovery();
-    const bool resumeRejected=!g_deckySidebarRuntime.requestBindingRefresh(88000);
-    const bool admissionRejected=!g_deckySidebarRuntime.requestLaunchAdmissionRefresh();
-    const bool connectionCheckRejected=!g_deckySidebarRuntime.requestConnectionCheck();
-    const bool preparationRejected=!g_deckySidebarRuntime.requestPreparationRefresh(88000);
-    Sleep(1700); // Deliberately no UI pump; owner OFF's original1500ms budget starts after dispatch.
-    const auto atDispatch=deckySidebarStateJson(g_deckySidebarRuntime.snapshot());
-    const auto currentRunAtDispatch=g_deckyMirrorBroker.bootstrap().value("runId",std::string{});
-    const Json held={{"queuedWithoutUiPumpMs",GetTickCount64()-holdStart},{"transportRejected",transportRejected},{"resumeRejected",resumeRejected},{"admissionRejected",admissionRejected},{"connectionCheckRejected",connectionCheckRejected},{"preparationRejected",preparationRejected},{"plansBefore",plansBeforeHold},{"plansAfter",plans.load()},{"runBefore",firstRun},{"runAfter",currentRunAtDispatch},{"oldWorkerExitedBeforeOwner",WaitForSingleObject(firstWorker.value,0)==WAIT_OBJECT_0},{"resources",resources()}};
-    const bool heldCurrent=transportRejected&&resumeRejected&&admissionRejected&&connectionCheckRejected&&preparationRejected&&plans.load()==plansBeforeHold&&currentRunAtDispatch==firstRun&&WaitForSingleObject(firstWorker.value,0)==WAIT_OBJECT_0;
-
-    if(!checkRetained("retained.actual-fatal-event-is-admitted",queued&&!event.empty()&&heldCurrent&&g_deckySidebarRuntime.acceptsSafetyStop(event,currentRunAtDispatch),{{"queued",queued},{"event",event},{"state",atDispatch},{"runId",firstRun},{"held",held}}))return returned();
-    const auto start=GetTickCount64();deckySidebarAcceptSafetyStop(event);pump();const auto off=g_deckySidebarRuntime.snapshot();const auto elapsed=GetTickCount64()-start;
-    if(!checkRetained("retained.fatal-owner-off-stops-only-own-worker",elapsed<1500&&!off.enabled&&off.pid==0&&off.reason=="decky-render-failed"&&zero(client->snapshot())&&WaitForSingleObject(firstWorker.value,1000)==WAIT_OBJECT_0&&context.alive()&&launched==loaderLaunches,{{"offMs",elapsed},{"resources",resources()}}))return returned();
-    if(!checkRetained("retained.fatal-reason-is-persisted",ymSettingsSection("extensions").at("deckySidebar").at("disabledReason")=="decky-render-failed",resources()))return returned();
-    context.setStep("idle");deckySidebarSetEnabled(true);const bool reattached=await([]{return g_deckySidebarRuntime.snapshot().phase=="frontend-attached";},3000);const auto secondRun=g_deckyMirrorBroker.bootstrap().value("runId",std::string{});const auto writesBeforeOld=settingsWrites.load();deckySidebarAcceptSafetyStop(event);pump();
+    const bool checkRequested=g_deckySidebarRuntime.requestConnectionCheck();
+    Sleep(1700); // A delayed UI owner cannot park or disable a retained binding.
+    const auto currentRun=g_deckyMirrorBroker.bootstrap().value("runId",std::string{});
+    const bool alive=WaitForSingleObject(firstWorker.value,0)==WAIT_TIMEOUT;
+    const Json held={{"queuedWithoutUiPumpMs",GetTickCount64()-holdStart},{"checkRequested",checkRequested},{"workerAlive",alive},{"plansBefore",plansBeforeHold},{"plansAfter",plans.load()},{"runBefore",firstRun},{"runAfter",currentRun},{"resources",resources()}};
+    if(!checkRetained("retained.actual-fault-observed",observed&&event.value("runId",std::string{})==firstRun&&checkRequested&&alive&&currentRun==firstRun&&plans.load()==plansBeforeHold&&settingsWrites==writes&&g_deckySidebarRuntime.snapshot().enabled,{{"event",event},{"held",held}}))return returned();
+    const auto start=GetTickCount64();deckySidebarSetEnabled(false);pump();const auto off=g_deckySidebarRuntime.snapshot();const auto elapsed=GetTickCount64()-start;
+    if(!checkRetained("retained.user-off-stops-only-own-worker",elapsed<1500&&!off.enabled&&off.pid==0&&off.reason.empty()&&zero(client->snapshot())&&WaitForSingleObject(firstWorker.value,1000)==WAIT_OBJECT_0&&context.alive()&&launched==loaderLaunches,{{"offMs",elapsed},{"resources",resources()}}))return returned();
+    const auto preference=ymSettingsSection("extensions").at("deckySidebar");
+    if(!checkRetained("retained.only-user-off-is-persisted",preference.at("enabled")==false&&!preference.contains("disabledReason")&&settingsWrites==writes+1,resources()))return returned();
+    context.setStep("idle");deckySidebarSetEnabled(true,ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});const bool reattached=await([]{return g_deckySidebarRuntime.snapshot().phase=="frontend-attached";},3000);const auto secondRun=g_deckyMirrorBroker.bootstrap().value("runId",std::string{});const auto writesBeforeOld=settingsWrites.load();deckySidebarOwnedBindingDiagnostic(event,"diagnostic");pump();
     if(!checkRetained("retained.previous-run-cannot-close-new-connection",reattached&&!secondRun.empty()&&secondRun!=firstRun&&g_deckySidebarRuntime.snapshot().enabled&&settingsWrites==writesBeforeOld&&launched==loaderLaunches,resources()))return returned();
-    deckySidebarSetEnabled(false);g_deckySidebarRuntime.requestTransportRecovery();g_deckySidebarRuntime.requestBindingRefresh(99000);g_deckySidebarRuntime.requestLaunchAdmissionRefresh();deckySidebarAcceptSafetyStop(event);pump();
+    deckySidebarSetEnabled(false);g_deckySidebarRuntime.requestTransportRecovery();g_deckySidebarRuntime.requestBindingRefresh(99000);g_deckySidebarRuntime.requestLaunchAdmissionRefresh();deckySidebarOwnedBindingDiagnostic(event,"diagnostic");pump();
     if(!checkRetained("retained.explicit-off-rejects-late-events",!g_deckySidebarRuntime.snapshot().enabled&&zero(client->snapshot())&&context.alive()&&launched==loaderLaunches,resources()))return returned();
-    context.setStep("idle");deckySidebarSetEnabled(true);need(await([]{return g_deckySidebarRuntime.snapshot().phase=="frontend-attached";},3000),"retained-session-reset-start");
-    context.setStep("fatal");need(waitFor([]{std::lock_guard lock(g_deckyEventMutex);return !g_deckyEvents.empty();},1000),"retained-session-reset-fatal-queued");Json beforeSessionEvent;
-    {std::lock_guard lock(g_deckyEventMutex);for(const auto& packet:g_deckyEvents)if(packet.value("event",std::string{})=="deckySidebar.safetyStop")beforeSessionEvent=packet.at("data");}
-    const auto beforeSessionRun=g_deckyMirrorBroker.bootstrap().value("runId",std::string{});need(g_deckySidebarRuntime.acceptsSafetyStop(beforeSessionEvent,beforeSessionRun),"retained-session-reset-current-fault");
-    context.setStep("idle");g_deckySidebarRuntime.observeSteam(1,true);const auto beforeOldWrite=settingsWrites.load();deckySidebarAcceptSafetyStop(beforeSessionEvent);
-    if(!checkRetained("retained.new-session-invalidates-queued-fatal",g_deckySidebarRuntime.snapshot().enabled&&!g_deckySidebarRuntime.acceptsSafetyStop(beforeSessionEvent,beforeSessionRun)&&settingsWrites==beforeOldWrite,resources()))return returned();
+    context.setStep("idle");deckySidebarSetEnabled(true,ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});need(await([]{return g_deckySidebarRuntime.snapshot().phase=="frontend-attached";},3000),"retained-session-reset-start");
+    const auto generation=faultCount.load();context.setStep("fatal");
+    need(await([&]{return faultCount>generation;},1000),"retained-session-reset-current-fault");const auto old=readFault();
+    context.setStep("idle");g_deckySidebarRuntime.observeSteam(1,true);const auto beforeOldWrite=settingsWrites.load();
+    deckySidebarOwnedBindingDiagnostic(old,"diagnostic");
+    if(!checkRetained("retained.new-session-invalidates-queued-fatal",g_deckySidebarRuntime.snapshot().enabled&&settingsWrites==beforeOldWrite,resources()))return returned();
     deckySidebarSetEnabled(false);pump();
     // Restore the ordinary configuration before the original20-cycle stress.
     consumer::finish();initialize();return returned();
@@ -494,7 +500,7 @@ int wmain(int argc,wchar_t** argv){
             // The independent direct AsyncRequest gate remains mandatory and separate.
             if(!notificationOnly&&!report.contains("error")){
                 const auto stressStart=GetTickCount64();const auto stressHandlesBefore=handles();const auto stressThreadsBefore=threadCount();Json stressRows=Json::array();bool stressOkay=true;
-                context.setStep("idle");deckySidebarSetEnabled(true);need(await([&]{return g_deckySidebarRuntime.snapshot().phase=="loader-started";},3000),"stress-initial-owned-loader");
+                context.setStep("idle");deckySidebarSetEnabled(true,ymcc::bootPreferences::WriteOrigin::Runtime,{},nullptr,[]{return true;});need(await([&]{return g_deckySidebarRuntime.snapshot().phase=="loader-started";},3000),"stress-initial-owned-loader");
                 for(unsigned iteration=0;iteration<20;++iteration){
                     const auto brokerBefore=g_deckyMirrorBroker.bootstrap();
                     const auto before=client->snapshot();const auto beforeLoader=g_deckySidebarRuntime.snapshot().pid;const auto readbacks=context.state().value("bootstraps",0u);detail::Handle previous{OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,before.processId)};

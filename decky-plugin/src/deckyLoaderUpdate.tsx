@@ -1,3 +1,5 @@
+import {MenuSettings} from './MenuSettings';
+export {MenuSettings,DisplaySettings,MenuPage} from './MenuSettings';
 import {supportsOfficialUpdaterConsumer} from './deckyLoaderConsumer';
 import {DeckyUpdaterClient} from './deckyUpdaterClient';
 import {type UpdaterView} from './deckyUpdaterProtocol';
@@ -63,7 +65,7 @@ export function installLoaderUpdateRow({host,ui,reactDom,routerHook,client}:any)
       try{observer.observe(doc.body,{childList:true,subtree:true});scan();}catch(error){try{disposeSurface();}catch{}throw error;}
       return disposeSurface;
     },[]);
-    const ParentProvider=target?.provider;return <><span ref={anchor} style={{display:'none'}}/>{target&&reactDom.createPortal(<ParentProvider value={target.parent}><LoaderUpdateRow key="ymcc-loader-update" host={host} ui={ui} cache={cache} client={client}/></ParentProvider>,target.mount)}</>;
+    const ParentProvider=target?.provider;return <><span ref={anchor} style={{display:'none'}}/>{target&&reactDom.createPortal(<ParentProvider value={target.parent}><MenuSettings host={host} ui={ui} client={client}/><LoaderUpdateRow key="ymcc-loader-update" host={host} ui={ui} cache={cache} client={client}/></ParentProvider>,target.mount)}</>;
   }
   const dispose=()=>{if(disposed)return;disposed=true;const releases=[...owners];owners.clear();cache.clear();releaseAll([...releases,()=>routerHook.removeGlobalComponent('YMCC.DeckyLoaderUpdate')]);};
   // Failed registration has no caller-owned disposer; undo partial setup here.

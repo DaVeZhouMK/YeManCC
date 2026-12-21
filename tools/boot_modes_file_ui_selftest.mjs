@@ -5,13 +5,19 @@ import fs from 'node:fs';import path from 'node:path';import assert from 'node:a
 import {createBootFileScratch,reserveBootFixtureReport,captureBootFixturePng,writeBootFixtureFile,repo,fixture,hash,fingerprints,runtimeBundle,listenBootFixture} from './boot_modes_fixture/harness.mjs';
 import {withBootFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {bootPageServer,buildBrowser,launchWorkspaceBootBrowser} from './boot_modes_fixture/buildBrowser.mjs';
+const compactEvidence=!process.argv.includes('--keep-copies');
 const keepBundles=process.argv.includes('--keep-bundles');
-import {prepareDiskSettings,createDiskRuntime,nativeInputs} from './boot_modes_fixture/diskSettings.mjs';
+import {prepareDiskSettings,createDiskRuntime,nativeInputs,bundleUiEvidence,bundleNativeEvidence,publishDiskReport} from './boot_modes_fixture/diskSettings.mjs';
 import * as touchProfilePreparation from './boot_modes_fixture/touchProfilesNative.mjs';
 import {productionTouchBridge,runTouchProfilesFileCases} from './boot_modes_fixture/touchProfilesFileCases.mjs';
 import {editSoftwareOwner,verifySoftwareOwner} from './boot_modes_fixture/softwareOwnerUi.mjs';
 import {inspectLegacyOrigin,adoptLegacyOrigin} from './boot_modes_fixture/legacyOriginUi.mjs';
-await withBootFixtureOutput(process.argv.slice(2),runBoot);
+const touchScratch=process.argv.includes('--touch-profiles-only')&&process.argv.includes('--touch-profiles-producer')&&
+ process.argv.slice(2).every(arg=>arg.startsWith('--touch-profiles-'));
+if(touchScratch){
+ const {withMotionOutput}=await import('./fixtures/hc_reviewed_calibration/toolchain.mjs');
+ await withMotionOutput(path.resolve(import.meta.dirname,'../../../..'),undefined,runBoot);
+}else await withBootFixtureOutput(process.argv.slice(2),runBoot);
 async function runBoot(out){
 const softwareOwnerOnly=process.argv.includes('--software-owner-only'),legacyOriginOnly=process.argv.includes('--legacy-origin-only'),collectFailures=process.argv.includes('--collect-failures');
 const uiOnly=process.argv.includes('--ui-only');
@@ -24,13 +30,15 @@ const selectedResolutionOnly=resolutions.length===1;
 if([uiOnly,softwareOwnerOnly,legacyOriginOnly,nativeFileOnly,process.argv.includes('--touch-profiles-only'),process.argv.includes('--preparation-only')].filter(Boolean).length>1)throw Error('Choose one exact file/UI scope');
 assert(!nativeFileOnly||!selectedResolutionOnly,'Native file scope does not take a resolution');
 const finalReplacementOnly=process.argv.includes('--preparation-final-replacement-only');
+const ownershipCases=process.argv.includes('--preparation-ownership');
+assert(!ownershipCases||process.argv.includes('--preparation-only')&&!selectedResolutionOnly&&!finalReplacementOnly,'Ownership cases require the preparation file scope');
 assert(!finalReplacementOnly||process.argv.includes('--preparation-only')&&!selectedResolutionOnly,'Preparation replacement requires the preparation file scope');
 if(process.argv.includes('--preparation-only')){
  const {runPreparationFileEntry}=await import('./boot_modes_fixture/preparation.mjs');
- await runPreparationFileEntry(out,{finalReplacementOnly});
+ await runPreparationFileEntry(out,{finalReplacementOnly,ownershipCases});
 }else if(process.argv.includes('--touch-profiles-only')){
  const {runTouchProfilesFileEntry}=await import('./boot_modes_fixture/touchProfilesFileCases.mjs');
- await runTouchProfilesFileEntry(out,process.argv.slice(2));
+ await runTouchProfilesFileEntry(out,process.argv.slice(2),{temporary:touchScratch});
 }else{
 const report={selection:softwareOwnerOnly?'software-owner':legacyOriginOnly?'legacy-origin':'all',wholeSuite:boundedUiOnly?'NOT_RUN':'executed',notRun:boundedUiOnly?['touch profile group','native-first migration group','invalid input group','transaction group',...(uiOnly?[]:['non-custom UI cases'])]:[],schema:1,suite:'boot-modes-file-ui',pass:false,caseId:'settings.boot-modes-file-ui',scope:'Actual Vue/PowerView shell and gamepad engine -> actual boot bridge/settings repository -> production Win32 atomic file IO/metadata and native delta/CAS writers -> native startup policy -> fresh frontend repository. System app mutex, InputHost admission, services, registry and hardware owners are isolated. No installed app or physical reboot.',assertions:[],policyFailures:[],presetObservations:[],navigationFailures:[],sourceHashes:{},pageErrors:[],networkRejected:[],screenshots:[],coverage:[],timing:{}};
 if(nativeFileOnly){
@@ -61,7 +69,7 @@ const reloadButton=page=>page.getByRole('button',{name:'重新读取',exact:true
 async function assertQuietOverviewFailure(page,warnings,from,action,detail){
  await reloadButton(page).waitFor();
  assert.equal(await page.locator('.boot-panel-content').locator('.boot-error,.boot-status,.boot-boot-notice,[role="alert"],[role="status"],[aria-live]').count(),0);
- assert.equal(await reloadButton(page).evaluate(button=>!!button.previousElementSibling?.matches('.boot-summary')),true,'Recovery belongs below the summary');
+ assert.equal(await reloadButton(page).evaluate(button=>!!button.previousElementSibling?.matches('.boot-current, .boot-panel-actions')),true,'Recovery belongs below the summary');
  const observed=warnings.slice(from);
  assert(observed.some(text=>text.includes(`[开机模式] ${action}：`)&&(!detail||text.includes(detail))),JSON.stringify(observed));
 }
@@ -83,7 +91,7 @@ async function choose(page,mode){
  },ids.indexOf(mode));assert.equal(reached,true,'mode row gamepad reachability');
  const before=fs.readFileSync(active.file,'utf8');
  const actionReached=await page.evaluate(()=>{
-  const button=[...document.querySelectorAll('button')].find(el=>el.textContent?.trim()==='设为开机模式');
+  const button=document.querySelector('.boot-panel-actions .primary');
   window.__bootGamepad.command('nav-down');if(button!==document.activeElement)window.__bootGamepad.command('nav-right');return button===document.activeElement;
  });assert.equal(actionReached,true,'mode -> startup action natural direction');assert.equal(fs.readFileSync(active.file,'utf8'),before,'preview selection wrote settings');
  await command(page,'confirm');
@@ -103,33 +111,39 @@ async function editorPeek(page,mode,height){
  await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));const returned=await edit.evaluate(el=>el===document.activeElement),actual=await page.evaluate(()=>({tag:document.activeElement?.tagName,text:document.activeElement?.textContent?.trim().slice(0,80),className:document.activeElement?.className}));if(!returned)report.navigationFailures.push({height,mode,expected:'edit trigger',actual,rule:'B must restore focus to the reachable opener after asynchronous loading'});return {returned,actual};
 }
 async function editPersonaThroughUi(page,mode,persona,softwareCheck=false,expectedAutoBackend){
- const labels={disabled:'关闭虚拟手柄',elite:'Xbox',steamdeck:'SteamDeck','dualsense-edge':'PS5'};
+ const labels={disabled:'关闭',elite:'Xbox',steamdeck:'SteamDeck','dualsense-edge':'PS5'};
  const card=page.locator('.boot-mode-cards button').nth(ids.indexOf(mode));await focus(page,card);await command(page,'confirm');
  const edit=page.getByRole('button',{name:'编辑配置',exact:true});await focus(page,edit);await command(page,'confirm');await page.locator('.boot-workbench').waitFor();
- const category=page.locator('.boot-workbench nav button').filter({hasText:'手柄与陀螺仪'});await focus(page,category);await command(page,'confirm');
+ const category=page.locator('.boot-workbench nav button').filter({hasText:'手柄控制'});await focus(page,category);await command(page,'confirm');
  const module=page.locator('[data-boot-module="input"]');
- if(mode!=='global'){const own=module.getByRole('button',{name:'模式单独设置',exact:true});await focus(page,own);await command(page,'confirm');}
- const dropdown=page.locator('[data-field="input.persona"] button');assert.equal(await dropdown.isEnabled(),true,'persona input locked');await focus(page,dropdown);await command(page,'confirm');await page.locator('[role="listbox"]').waitFor();
- const positions=await page.getByRole('option').evaluateAll((nodes,label)=>({current:nodes.findIndex(el=>el===document.activeElement),target:nodes.findIndex(el=>el.textContent.trim()===label)}),labels[persona]);assert(positions.current>=0&&positions.target>=0,'persona option is not reachable');
- for(let n=0;n<Math.abs(positions.target-positions.current);n++)await command(page,positions.target>positions.current?'nav-down':'nav-up');await command(page,'confirm');await page.locator('[role="listbox"]').waitFor({state:'detached'});assert.equal((await dropdown.innerText()).trim(),labels[persona]);
- const mouse=page.locator('[data-field="input.mouse"] button');
+ if(mode!=='global'){const own=module.getByRole('button',{name:'单独设置',exact:true});await focus(page,own);await command(page,'confirm');}
+ const pads=page.locator('[data-field="input.persona"] button');
+ const navigate=async (row,target)=>{
+  const index=await row.evaluateAll((els,target)=>els.findIndex(e=>e.textContent.trim()===target),target);
+  assert(index>=0);
+  await focus(page,row.first());
+  for(let i=0;i<index;i++)await command(page,'nav-right');
+  assert(await row.nth(index).evaluate(el=>el===document.activeElement),'choice unreachable: '+target);
+  await command(page,'confirm');
+  assert.equal(await row.nth(index).getAttribute('aria-pressed'),'true');
+ };
+ await navigate(pads,labels[persona]);
+ const mouse=page.locator('[data-field="input.mouse"] button[aria-pressed=true]');
  const globalProfiles=()=>(({desktopMouseProfile,desktopMouseCustomProfiles})=>({desktopMouseProfile,desktopMouseCustomProfiles}))(active.read().gamepad);
  const beforeProfiles=globalProfiles();
  let mousePreset;
  if(persona!=='steamdeck'){
   if(expectedAutoBackend)assert.equal((await mouse.innerText()).trim(),'关闭');
-  await command(page,'nav-right');assert(await mouse.evaluate(el=>el===document.activeElement),'Right from persona must reach mouse');
-  await command(page,'nav-left');assert(await dropdown.evaluate(el=>el===document.activeElement),'Left from mouse must return to persona');
-  await command(page,'nav-right');await command(page,'confirm');await page.locator('[role="listbox"]').waitFor();
-  const label=softwareCheck&&mode!=='global'?'YMCC 鼠标':'自动';
-  const pos=await page.getByRole('option').evaluateAll((nodes,label)=>({current:nodes.findIndex(el=>el===document.activeElement),target:nodes.findIndex(el=>el.textContent.trim()===label)}),label);
-  assert(pos.current>=0&&pos.target>=0,'AUTO option is not reachable');
-  for(let n=0;n<Math.abs(pos.target-pos.current);n++)await command(page,pos.target>pos.current?'nav-down':'nav-up');
-  await command(page,'confirm');await page.locator('[role="listbox"]').waitFor({state:'detached'});assert.equal((await mouse.innerText()).trim(),label);
-  if(label==='YMCC 鼠标'){
+  await command(page,'nav-down');
+  assert(await page.locator('[data-policy]:focus').count(),'Down from gamepad must reach mouse');
+  await command(page,'nav-up');assert(await page.locator('[data-persona]:focus').count(),'Up from mouse must return to gamepad');
+  const yn=softwareCheck&&mode!=='global';
+  await navigate(page.locator('[data-policy]'),yn?'开启':'自动');
+  if(yn){
+   await navigate(page.locator('[data-backend]:enabled'),'YMCC 鼠标');
    const preset=page.locator('[data-field="input.desktopMousePreset"] button');
    await command(page,'nav-down');assert(await preset.evaluate(el=>el===document.activeElement),'Down from mouse must reach mouse template');
-   await command(page,'nav-up');assert(await mouse.evaluate(el=>el===document.activeElement),'Up from template must return to mouse');
+   await command(page,'nav-up');assert(await page.locator('[data-backend]:focus').count(),'Up from template must return to backend');
    await command(page,'nav-down');await command(page,'confirm');await page.locator('[role="listbox"]').waitFor();
    mousePreset=mode==='xbox'?2:3;
    const positions=await page.getByRole('option').evaluateAll((nodes,preset)=>({current:nodes.findIndex(el=>el===document.activeElement),target:nodes.findIndex(el=>el.textContent.trim()===`自定义 ${preset-1}`)}),mousePreset);
@@ -139,8 +153,7 @@ async function editPersonaThroughUi(page,mode,persona,softwareCheck=false,expect
    assert.equal((await preset.innerText()).trim(),`自定义 ${mousePreset-1}`);
   }
  }
- const softwareOwner=softwareCheck?await editSoftwareOwner({page,mode,focus,command,read:active.read,ids}):null;
- const beforeRevision=active.read().extensions?.bootModes?.revision??0,save=page.locator('.boot-workbench-top button').filter({hasText:'保存预设'});await focus(page,save);await command(page,'confirm');await page.waitForFunction(revision=>window.__bootFileDocument?.revision>revision,beforeRevision);
+ const beforeRevision=active.read().extensions?.bootModes?.revision??0,save=page.locator('.boot-workbench footer button').filter({hasText:'保存配置'});await focus(page,save);await command(page,'confirm');await page.waitForFunction(revision=>window.__bootFileDocument?.revision>revision,beforeRevision);
  const saved=active.read().extensions.bootModes;assert.equal(active.a.model.resolveBootMode(saved,mode).input.persona,persona,'save replaced the chosen persona');
  if(persona!=='steamdeck'){
   assert.equal(active.a.model.resolveBootMode(saved,mode).input.mouse,mousePreset===undefined?'auto':'ymcc','save replaced the chosen mouse policy');
@@ -157,13 +170,16 @@ async function editPersonaThroughUi(page,mode,persona,softwareCheck=false,expect
   for(const input of [saved.global.input,receipt])assert.deepEqual([input.mouse,input.mousePolicy,input.mouseBackend],['auto','auto',expectedAutoBackend]);
  }
  await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});
- await focus(page,edit);await command(page,'confirm');await page.locator('.boot-workbench').waitFor();await focus(page,category);await command(page,'confirm');assert.equal((await page.locator('[data-field="input.persona"] button').innerText()).trim(),labels[persona],'reopening reset the saved persona');
+ await focus(page,edit);await command(page,'confirm');await page.locator('.boot-workbench').waitFor();await focus(page,category);await command(page,'confirm');assert.equal((await page.locator('[data-field="input.persona"] button[aria-pressed=true]').innerText()).trim(),labels[persona],'reopening reset the saved persona');
  if(expectedAutoBackend){
   assert.equal((await mouse.innerText()).trim(),'自动','reopening reset the mouse policy');
   assert.equal(await page.evaluate(()=>window.__bootFileDocument.global.input.mouseBackend),expectedAutoBackend);
  }
- const software=softwareOwner?await verifySoftwareOwner({page,mode,owner:softwareOwner,saved:active.read().extensions.bootModes,focus,command,read:active.read}):undefined;await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});
- return {changedThroughDropdown:true,savedOnce:true,reopened:true,persona,...(software?{software}:{}),...(expectedAutoBackend?{reopenedMouseBackend:expectedAutoBackend}:{})};
+ await command(page,'back');
+ await page.locator('.boot-workbench').waitFor({state:'detached'});
+ const softwareOwner=softwareCheck?await editSoftwareOwner({page,mode,focus,command,read:active.read,ids}):null;
+ const software=softwareOwner?await verifySoftwareOwner({page,mode,owner:softwareOwner,saved:active.read().extensions.bootModes,focus,command,read:active.read}):undefined;
+ return {changedThroughSegments:true,savedOnce:true,reopened:true,persona,...(software?{software}:{}),...(expectedAutoBackend?{reopenedMouseBackend:expectedAutoBackend}:{})};
 }
 const cases=[];
 for(const target of ids)cases.push({kind:'absent',source:'global',target});
@@ -191,7 +207,7 @@ if(rangeArgs.length||listArgs.length){
 }
 let touchBridge,ownedStorage;
 const reportName='boot-modes-file-ui.json';
-reserveBootFixtureReport(out,reportName,'Boot Modes file UI',{schema:1,suite:report.suite,selection:report.selection},[progressName,'boot-runtime.mjs','native','ui'],{screenshots:true});
+reserveBootFixtureReport(out,reportName,'Boot Modes file UI',{schema:1,suite:report.suite,selection:report.selection},[progressName,'boot-runtime.mjs','native','ui','files'],{screenshots:true});
 fs.closeSync(fs.openSync(progressFile,'wx'));
 try{
  sources.add('tools/boot_modes_fixture/softwareOwnerUi.mjs');sources.add('tools/boot_modes_fixture/legacyOriginUi.mjs');
@@ -214,10 +230,14 @@ try{
  // Native runs before the renderer on a real launch. Deliberately keep the
  // materialized cache stale; choosing/saving through the new UI first would
  // hide the v1 upgrade defect this boundary must exercise.
+ const nativeEvidence=(disk,directory)=>{
+  const receipt=disk.flush();
+  return receipt?{fileEvidence:{directory,...receipt}}:{};
+ };
  const upgradeRows=[];
  for(const mode of ids)for(const version of [1,2])for(const custom of [false,true]){
   const name=`native-first-${mode}-v${version}-${custom?'custom':'factory'}`;
-  const disk=await createDiskRuntime(out+'/'+name,native,{storageDirectory:path.join(report.storageWorkspace,name),moduleDirectory:out+'/runtime-module'});collect(disk.a);
+  const disk=await createDiskRuntime(out+'/'+name,native,{compactEvidence,storageDirectory:path.join(report.storageWorkspace,name),moduleDirectory:out+'/runtime-module'});collect(disk.a);
   const value=fileRead(repo+'/PowerControl/settings-defaults-v1.json'),document=seedRuntime.model.createBootModeDocument(seed);
   document.boot=mode;document.bootEnabled=true;document.controllerDefaultsVersion=version;
   if(mode!=='global')document.scenes[mode].overrides.input={persona:'steamdeck',mouse:'steamdeck',outputTarget:{persona:'steamdeck',buttonMappingEnabled:true},...(custom?{mouse:'off'}:{})};
@@ -233,13 +253,13 @@ try{
   assert.deepEqual(committed.extensions.bootModes,expectedDocument,name+' native must not partially stamp the renderer touch migration');
   const context=await disk.a.boot.loadBootModes({editorOnly:true});assert.equal(disk.a.model.resolveBootMode(context.document,mode).input.persona,expected,name+' renderer disagrees with native');
   const sameBootInput={...committed.input,revision:committed.input.revision+1,outputTarget:{...committed.input.outputTarget,persona:'elite'}};disk.writeRaw({...committed,input:sameBootInput});
-  const reopened=JSON.parse((await disk.startup('fixture-windows-boot-2','reopen-in-same-boot')).content);assert.equal(reopened.input.outputTarget.persona,'elite',name+' reconciliation hot-applied a future boot preference');
-  disk.flush();upgradeRows.push({mode,version,custom,expected,nativeBeforeRenderer:true,staleCacheReconciled:true,sameBootPreserved:true});
+  const reopened=JSON.parse((await disk.startup('fixture-windows-boot-2','reopen-in-same-boot')).content);assert.equal(reopened.input.outputTarget.persona,'disabled',name+' same-boot restart inherited a live controller');
+  upgradeRows.push({...nativeEvidence(disk,name),mode,version,custom,expected,nativeBeforeRenderer:true,staleCacheReconciled:true,sameBootOutputOff:true});
  }
  report.assertions.push({name:'native-first v1/v2 migration agrees with renderer and preserves custom/follow-global intent',pass:true,evidence:upgradeRows});
  const invalidInputRows=[];
  for(const mode of ids)for(const fault of ['future-boot-schema','persona-type','motion-type','scene-type','boot-switch-type','preparation-status','preparation-status-array','preparation-state-array','preparation-missing-step','preparation-incomplete','preparation-observation']){
-  const name='native-invalid-'+mode+'-'+fault,disk=await createDiskRuntime(out+'/'+name,native,{storageDirectory:path.join(report.storageWorkspace,name),moduleDirectory:out+'/runtime-module'});collect(disk.a);
+  const name='native-invalid-'+mode+'-'+fault,disk=await createDiskRuntime(out+'/'+name,native,{compactEvidence,storageDirectory:path.join(report.storageWorkspace,name),moduleDirectory:out+'/runtime-module'});collect(disk.a);
   const document=seedRuntime.model.createBootModeDocument(seed);document.boot=mode;document.bootEnabled=true;
   if(fault==='future-boot-schema')document.schema=99;
   else if(fault==='boot-switch-type')document.bootEnabled='yes';
@@ -257,12 +277,12 @@ try{
   else{const snapshot=mode==='global'?document.global:document.scenes[mode].overrides;snapshot[fault==='persona-type'?'input':'gyro']=fault==='persona-type'?{persona:{bad:true}}:{motion:[]};}
   const value=fileRead(repo+'/PowerControl/settings-defaults-v1.json');value.extensions={...value.extensions,bootModes:document};value.startupDesired={...value.startupDesired,virtualGamepadPersona:'steamdeck'};disk.writeRaw(value);const before=fs.readFileSync(disk.file,'utf8');
   if(fault.startsWith('preparation-'))await assert.rejects(disk.a.boot.loadBootModes({overviewOnly:true}),/开机准备回执无效/);
-  await assert.rejects(disk.startup('fixture-next-boot','fixture-new-session'),/boot-mode-startup-data-invalid/);assert.equal(fs.readFileSync(disk.file,'utf8'),before,'native invalid intent changed the source');invalidInputRows.push({mode,fault,sourcePreserved:true,oldCacheNotApplied:true});disk.flush();
+  await assert.rejects(disk.startup('fixture-next-boot','fixture-new-session'),/boot-mode-startup-data-invalid/);assert.equal(fs.readFileSync(disk.file,'utf8'),before,'native invalid intent changed the source');invalidInputRows.push({mode,fault,sourcePreserved:true,oldCacheNotApplied:true,...nativeEvidence(disk,name)});
  }
  report.assertions.push({name:'native startup rejects malformed/future boot input instead of applying stale startupDesired',pass:true,evidence:invalidInputRows});
  const transactionRows=[];
  for(const mode of ids)for(const fault of ['concurrent-before-commit','commit-ack-lost']){
-  const name='transaction-'+mode+'-'+fault,disk=await createDiskRuntime(out+'/'+name,native,{storageDirectory:path.join(report.storageWorkspace,name),moduleDirectory:out+'/runtime-module'});collect(disk.a);
+  const name='transaction-'+mode+'-'+fault,disk=await createDiskRuntime(out+'/'+name,native,{compactEvidence,storageDirectory:path.join(report.storageWorkspace,name),moduleDirectory:out+'/runtime-module'});collect(disk.a);
   const value=fileRead(repo+'/PowerControl/settings-defaults-v1.json'),document=seedRuntime.model.createBootModeDocument(seed);value.extensions={...value.extensions,bootModes:document};disk.writeRaw(value);
   const loaded=await disk.a.boot.loadBootModes({overviewOnly:true}),draft=loaded.document;
   const config=mode==='global'?draft.global:(draft.scenes[mode].overrides);config.display={brightness:22};
@@ -276,7 +296,7 @@ try{
    const onDisk=disk.read().extensions.bootModes;assert.equal(onDisk.revision,draft.revision+1);assert.equal(disk.a.model.resolveBootMode(onDisk,mode).display.brightness,22);
    const reopened=await disk.a.boot.loadBootModes({overviewOnly:true});assert.equal(reopened.document.revision,onDisk.revision);assert.equal(disk.a.repository.getSettingsRecoveryState().status,'ready');const revised=reopened.document;const own=mode==='global'?revised.global:revised.scenes[mode].overrides;own.display={brightness:23};await disk.a.boot.saveBootModes(revised);assert.equal(disk.a.model.resolveBootMode(disk.read().extensions.bootModes,mode).display.brightness,23);
   }
-  transactionRows.push({mode,fault,pass:true,templatesIsolated:true,noLiveApply:true});disk.flush();
+  transactionRows.push({mode,fault,pass:true,templatesIsolated:true,noLiveApply:true,...nativeEvidence(disk,name)});
  }
  report.assertions.push({name:'four modes reject stale atomic writes and recover after a committed acknowledgement is lost',pass:true,evidence:transactionRows});
  }
@@ -310,7 +330,7 @@ try{
    const {a}=active;
    const request=(async()=>{
     // The standalone panel omits App.vue, which owns the Ready subscription.
-    const stop=operation==='chooseBootMode'?await a.ports.startAppPowerWatch():undefined;
+    const stop=['chooseBootMode','bootModeConnections'].includes(operation)?await a.ports.startAppPowerWatch():undefined;
     try{return await a.boot[operation](...args);}finally{stop?.();}
    })();backendTasks.add(request);
    let outcome='rejected';
@@ -328,7 +348,8 @@ try{
    const firstWarning=warnings.length;
    const firstUiCall=uiCalls.length;progress('ui-case-start',{name});
    try{
-    active=await createDiskRuntime(dir,native,{storageDirectory:path.join(report.storageWorkspace,height+'-'+String(index).padStart(2,'0')),moduleDirectory:out+'/runtime-module'});collect(active.a);const defaults=JSON.parse(fs.readFileSync(repo+'/PowerControl/settings-defaults-v1.json','utf8'));
+    active=undefined;
+    active=await createDiskRuntime(dir,native,{compactEvidence,storageDirectory:path.join(report.storageWorkspace,height+'-'+String(index).padStart(2,'0')),moduleDirectory:out+'/runtime-module'});collect(active.a);const defaults=JSON.parse(fs.readFileSync(repo+'/PowerControl/settings-defaults-v1.json','utf8'));
     if(c.kind==='field-win5')active.writeRaw(JSON.parse(fs.readFileSync(repo+'/tools/boot_modes_fixture/fixtures/win5-unconfigured-20261025.json','utf8')));
     else if(c.kind==='legacy')active.writeRaw({schemaVersion:1,input:{revision:7,outputTarget:{persona:'disabled',buttonMappingEnabled:false},startupAppliedSession:'legacy-native-process'},startupDesired:{virtualGamepadPersona:'disabled'},future:{sentinel:'keep'}});
     else if(c.kind!=='absent'){
@@ -418,7 +439,7 @@ try{
      await focus(page,page.locator('.boot-mode-cards button').nth(0));await command(page,'confirm');
      const edit=page.getByRole('button',{name:'编辑配置',exact:true});await focus(page,edit);await command(page,'confirm');await page.locator('.boot-workbench').waitFor();
      const category=page.locator('[data-boot-category="input"]');await focus(page,category);await command(page,'confirm');
-     assert.equal((await page.locator('[data-field="input.persona"] button').innerText()).trim(),'关闭虚拟手柄','mode 1 editor imported the running SteamDeck persona');
+     assert.equal((await page.locator('[data-field="input.persona"] button[aria-pressed=true]').innerText()).trim(),'关闭','mode 1 editor imported the running SteamDeck persona');
      const loadedTemplates=await page.evaluate(()=>{const global=structuredClone(window.__bootFileDocument.global);delete global.controller;return {global,scenes:window.__bootFileDocument.scenes};});assert.deepEqual(loadedTemplates,entry.savedTemplatesBeforeLiveEdit,'opening the editor imported live settings into a saved preset');
      if(legacyOriginOnly){
       const stored=active.read().extensions.bootModes.global.input;
@@ -448,7 +469,7 @@ try{
      assert.equal(receipt.steps.steam.state,'failed');assert.match(document.bootNotice,/injected:startup\.steam/);
      assert.deepEqual(await page.evaluate(()=>window.__bootFileDocument.preparation),receipt);
      assert.deepEqual((await active.a.boot.loadBootModes({overviewOnly:true})).document.preparation,receipt);
-     fs.copyFileSync(active.file,dir+'/partial-preparation-settings.json');
+     active.capture('partial-preparation-settings.json');
      await choose(page,c.target);
      const retried=active.read().extensions.bootModes;
      assert.equal(retried.revision,document.revision+1);assert.equal(retried.preparation.status,'prepared');
@@ -465,13 +486,13 @@ try{
     const selected=active.read();assert.equal(selected.extensions.bootModes.boot,c.target);assert.equal(selected.extensions.bootModes.bootEnabled,true);assert.equal(selected.input.outputTarget.persona,currentPersona,'selection hot-applied the controller');assert.equal(selected.extensions.bootModes.current,before.extensions?.bootModes?.current||'global');assert.equal(await page.evaluate(()=>window.__bootFileCalls.filter(op=>op==='saveBootModes').length),entry.editorSavesBeforeSelection,'selection performed an extra editor save');
     if(c.kind==='custom')assert.deepEqual(selected.extensions.bootModes.futureMetadata,{provider:'fixture-peer',entries:[null,{keep:false}]},'next-boot selection discarded mode metadata');
     const expectedHome=c.target==='global'?entry.homeBefore:c.target==='xbox'||c.target==='xbox-steam'?'Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App':'';assert.equal(active.a.ports.state.homeApp,expectedHome,'Windows home must be prepared immediately before the simulated reboot');assert.equal(active.a.ports.state.xbox,c.target==='global'?entry.xboxFlagBefore:c.target==='xbox'||c.target==='xbox-steam');assert.equal(active.a.ports.state.steam,c.target==='steam'||c.target==='xbox-steam','advanced .earlystart must be OFF for modes 1/2 and ON for 3/4');assert.equal(active.a.ports.state.earlyCommand.length>0,c.target==='steam'||c.target==='xbox-steam');entry.advancedStartup=active.a.ports.state.steam;entry.immediateHome=active.a.ports.state.homeApp;entry.immediateXboxFlag=active.a.ports.state.xbox;
-    entry.savedPersona=selected.startupDesired.virtualGamepadPersona;entry.summary=await page.locator('.boot-summary').innerText();fs.copyFileSync(active.file,dir+'/selected-settings.json');
+    entry.savedPersona=selected.startupDesired.virtualGamepadPersona;entry.summary=await page.locator('.boot-current').innerText();active.capture('selected-settings.json');
     const expected=c.custom??entry.requestedPersona;
     if(c.kind==='field-win5'){const expectedField=c.custom??'disabled';assert.equal(expected,expectedField,'Win5 defaults/custom intent must follow the independent four-mode contract');}
     assert.equal(entry.savedPersona,expected,'intent differs from configured/global scene');
     if(entry.editorPreservedDefaultOff){assert.equal(entry.savedPersona,'disabled');assert.equal(selected.input.outputTarget.persona,'steamdeck','returning mode 1 must not hot-apply input');assert.deepEqual({global:selected.extensions.bootModes.global,scenes:selected.extensions.bootModes.scenes},entry.savedTemplatesBeforeLiveEdit);}
     report.presetObservations.push({name,height,mode:c.target,requestedPersona:entry.requestedPersona,savedPersona:entry.savedPersona,custom:c.custom??null});
-    const same=await active.startup('fixture-windows-boot-1','same-boot-new-process');assert.equal(same.ok,true);assert.equal(JSON.parse(same.content).input.outputTarget.persona,currentPersona,'app restart replayed next boot');
+    const same=await active.startup('fixture-windows-boot-1','same-boot-new-process');assert.equal(same.ok,true);assert.equal(JSON.parse(same.content).input.outputTarget.persona,'disabled','app restart inherited virtual output');
     const first=await active.startup('fixture-windows-boot-2','first-process-after-reboot');assert.equal(first.ok,true);assert.equal(JSON.parse(first.content).input.outputTarget.persona,expected);entry.firstBootPersona=JSON.parse(first.content).input.outputTarget.persona;
     next=await active.moduleAt('next-boot');collect(next);Object.assign(next.ports.settings,await next.repository.loadSettings());next.ports.hooks.bootIdentity=()=> 'fixture-windows-boot-2';
     if(steamTarget){
@@ -501,14 +522,15 @@ try{
     if(c.kind==='custom'){assert.deepEqual(restored.extensions.bootModes.futureMetadata,{provider:'fixture-peer',entries:[null,{keep:false}]},'startup restore discarded mode metadata');entry.opaqueMetadataPreserved=true;}
     if(c.kind==='custom'){
      const modes=restored.extensions.bootModes;
-     assert.equal(modes.global.audioOptimization.enabled,false);
-     if(c.target!=='global'){
-      assert.equal(modes.scenes[c.target].overrides.audioOptimization,undefined);
-      assert.equal(modes.scenes[c.target].rememberedOverrides.audioOptimization.enabled,true);
+     assert.equal(modes.global.audioOptimization.enabled,true);
+     for(const scene of Object.values(modes.scenes)){
+      assert.equal(scene.overrides.audioOptimization,undefined);
+      assert.equal(scene.rememberedOverrides?.audioOptimization,undefined);
      }
-     assert.equal(restored.extensions.bootModesStartupResult.modules.audioOptimization.state,'disabled');
+     const startup='saved';
+     assert.equal(restored.extensions.bootModesStartupResult.modules.audioOptimization.state,startup);
      assert(!next.ports.calls.some(row=>row.op==='ipc.fxsound.setEnabled'));
-     entry.fxSound={global:false,rememberedOn:c.target!=='global',startup:'disabled',requests:0};
+     entry.fxSound={global:true,rememberedOn:false,startup,requests:0};
     }
     const sceneMousePreset=restored.extensions.bootModes.scenes[c.target]?.overrides.input?.desktopMousePreset;
     if(sceneMousePreset!==undefined){
@@ -536,8 +558,8 @@ try{
     }
     if(c.expectedAutoBackend)assert.deepEqual([restored.gamepad.mouseMode,restored.gamepad.mouseBackend],['auto',c.expectedAutoBackend]);
     if(entry.sharedShortcutSaved){assert.equal(Object.hasOwn(restored.extensions.bootModes.global,'controller'),false);assert.deepEqual(restored.extensions.bootModeGlobalShortcutsBackup,entry.retiredShortcutBackup,'retired backup was duplicated or replaced');assert(restored.input.buttonMapping.rules.shortcutRules.some(r=>r.id===entry.sharedShortcutSaved));const effective=await native.invoke(active.file,{operation:'shortcutRules'});assert.equal(effective.rules.some(r=>r.id===entry.sharedShortcutSaved),true,'restart lost a shared global shortcut');entry.sharedShortcutSurvivedRestart=true;entry.nativeEffectiveRulesVerified=true;entry.noModeShortcutBackup=true;}
-    const revision=restored.extensions.bootModes.revision;await next.boot.restoreSelectedBootMode();assert.equal(active.read().extensions.bootModes.revision,revision,'same boot restored more than once');const reopened=await active.startup('fixture-windows-boot-2','another-process-after-wake');assert.equal(reopened.ok,true);assert.equal(JSON.parse(reopened.content).input.outputTarget.persona,expected);
-    fs.copyFileSync(active.file,dir+'/restored-settings.json');
+    const revision=restored.extensions.bootModes.revision;await next.boot.restoreSelectedBootMode();assert.equal(active.read().extensions.bootModes.revision,revision,'same boot restored more than once');const reopened=await active.startup('fixture-windows-boot-2','another-process-after-wake');assert.equal(reopened.ok,true);assert.equal(JSON.parse(reopened.content).input.outputTarget.persona,'disabled');
+    active.capture('restored-settings.json');
     if(c.kind==='absent'){const screenshot=await captureBootFixturePng(page,out,height+'-'+c.target+'-overview.png');report.screenshots.push(screenshot);}
     if(legacyOriginOnly){
      assert.equal(restored.extensions.bootModes.global.performance.controls,undefined);
@@ -547,11 +569,11 @@ try{
      assert.equal(next.ports.calls.filter(row=>row.op==='performance.apply').length,0);
      active.a.ports.hooks.bootIdentity=()=> 'fixture-windows-boot-2';
      entry.legacyOrigin=await adoptLegacyOrigin({page,focus,command,read:active.read,out,name});
-     report.screenshots.push(...entry.legacyOrigin.screenshots);fs.copyFileSync(active.file,dir+'/adopted-settings.json');
+     report.screenshots.push(...entry.legacyOrigin.screenshots);active.capture('adopted-settings.json');
     }
     entry.noExtraEditorSave=true;entry.noHotApply=true;entry.sameBootDoesNotReplay=true;entry.oneRestorePerNewBoot=true;entry.storageAndStartupPass=true;entry.pass=entry.editorReturn?.returned!==false;report.assertions.push(entry);
    }catch(error){entry.error=error.stack||String(error);entry.uiCallsAtFailure=uiCalls.slice(firstUiCall);entry.pendingUiCallsAtFailure=backendTasks.size;report.assertions.push(entry);console.error('FAIL',name,error.message);try{await captureBootFixturePng(page,out,name+'-failure.png');}catch{}}
-   finally{entry.elapsedMs=performance.now()-began;if(c.fault)entry.overviewWarnings=warnings.slice(firstWarning);active?.a.boot.cancelBootModeDeferredMouse?.();next?.boot.cancelBootModeDeferredMouse?.();do{await Promise.allSettled([...backendTasks]);}while(backendTasks.size);entry.uiCalls=uiCalls.slice(firstUiCall);active?.flush();progress('ui-case-end',{name,pass:entry.pass,elapsedCaseMs:entry.elapsedMs,uiCallsAtFailure:entry.uiCallsAtFailure,pendingUiCallsAtFailure:entry.pendingUiCallsAtFailure,uiCalls:entry.uiCalls});}
+   finally{entry.elapsedMs=performance.now()-began;if(c.fault)entry.overviewWarnings=warnings.slice(firstWarning);active?.a.boot.cancelBootModeDeferredMouse?.();next?.boot.cancelBootModeDeferredMouse?.();do{await Promise.allSettled([...backendTasks]);}while(backendTasks.size);entry.uiCalls=uiCalls.slice(firstUiCall);entry.fileEvidence=active?.flush();progress('ui-case-end',{name,pass:entry.pass,elapsedCaseMs:entry.elapsedMs,uiCallsAtFailure:entry.uiCallsAtFailure,pendingUiCallsAtFailure:entry.pendingUiCallsAtFailure,uiCalls:entry.uiCalls});}
    if(!entry.pass&&!collectFailures)break uiResolutionLoop;
   }
   await page.close();
@@ -569,7 +591,17 @@ finally{
   if(closed){await closeResource('remove owned file UI scratch',()=>ownedStorage.remove());report.storageWorkspaceCleanup=closed?'REMOVED':'REFUSED_OR_FAILED';}
   else report.storageWorkspaceCleanup='RETAINED_CLOSE_FAILED';
  }else if(report.storageWorkspace)report.storageWorkspaceCleanup='PROVIDER_OWNED';
- report.inputsUnchanged=[...pinned].every(([p,h])=>fs.existsSync(path.join(repo,p))&&hash(path.join(repo,p))===h);report.sourceHashes=Object.fromEntries(pinned);report.pass=report.pass&&report.inputsUnchanged;report.coverage={resolutions:[{width:1280,height:720},{width:1280,height:800}],modes:ids,configuredCasesPerResolution:cases.length,allSourceTargetTransitionsPerResolution:cases.filter(row=>row.kind==='transition').length,editorSaveRequired:false,physicalReboot:false,deviceEnumeration:false};report.expectedUiCases=[720,800].flatMap(height=>cases.map(c=>height+'-'+c.kind+'-'+c.source+'-to-'+c.target+(c.fault?'-'+c.fault:'')+(c.kind==='field-win5'&&c.custom?'-custom-'+c.custom:'')));report.notRunCases=report.expectedUiCases.filter(name=>!report.assertions.some(row=>row.name===name));report.counts={scenarios:report.assertions.length,passed:report.assertions.filter(x=>x.pass).length,failed:report.assertions.filter(x=>!x.pass).length,policyFailures:report.policyFailures.length,navigationFailures:report.navigationFailures.length,storageAndStartupPassed:report.assertions.filter(x=>x.storageAndStartupPass).length};report.timing.totalMs=performance.now()-started;writeBootFixtureFile(out,reportName,JSON.stringify(report,null,2));}
+ const pendingArchives=[];
+ report.inputsUnchanged=[...pinned].every(([p,h])=>fs.existsSync(path.join(repo,p))&&hash(path.join(repo,p))===h);report.sourceHashes=Object.fromEntries(pinned);report.pass=report.pass&&report.inputsUnchanged;report.coverage={resolutions:[{width:1280,height:720},{width:1280,height:800}],modes:ids,configuredCasesPerResolution:cases.length,allSourceTargetTransitionsPerResolution:cases.filter(row=>row.kind==='transition').length,editorSaveRequired:false,physicalReboot:false,deviceEnumeration:false};report.expectedUiCases=[720,800].flatMap(height=>cases.map(c=>height+'-'+c.kind+'-'+c.source+'-to-'+c.target+(c.fault?'-'+c.fault:'')+(c.kind==='field-win5'&&c.custom?'-custom-'+c.custom:'')));report.notRunCases=report.expectedUiCases.filter(name=>!report.assertions.some(row=>row.name===name));report.counts={scenarios:report.assertions.length,passed:report.assertions.filter(x=>x.pass).length,failed:report.assertions.filter(x=>!x.pass).length,policyFailures:report.policyFailures.length,navigationFailures:report.navigationFailures.length,storageAndStartupPassed:report.assertions.filter(x=>x.storageAndStartupPass).length};if(compactEvidence&&report.pass){
+ try{
+  report.uiEvidenceBundle=bundleUiEvidence(out,report,pendingArchives);
+  report.nativeEvidenceBundle=bundleNativeEvidence(out,report,pendingArchives);
+  if(ownedStorage&&report.storageWorkspaceCleanup==='REMOVED')
+   report.touchHeaders=touchProfilePreparation.packTouchHeaders(out,pendingArchives);
+ }
+ catch(error){report.pass=false;report.evidenceFailure=String(error.stack||error);}
+}
+report.timing.totalMs=performance.now()-started;publishDiskReport(out,reportName,report,pendingArchives,writeBootFixtureFile);}
 console.log(JSON.stringify({pass:report.pass,counts:report.counts,totalMs:report.timing.totalMs,failures:report.assertions.filter(x=>!x.pass).map(x=>({name:x.name,error:x.error?.split('\n')[0]})),policyFailures:report.policyFailures,navigationFailures:report.navigationFailures},null,2));if(!report.pass)process.exitCode=1;
 }
 }

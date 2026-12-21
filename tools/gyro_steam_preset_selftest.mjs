@@ -17,7 +17,7 @@ async function check(name, run) { await run(); checks++; console.log('PASS ' + n
 function evaluate(source, imports = {}, globals = {}) {
   const module = { exports: {} };
   vm.runInNewContext(transformSync(source, { loader: 'ts', format: 'cjs' }).code, {
-    module, exports: module.exports, console, structuredClone, performance: { now: () => 100 },
+    module, exports: module.exports, console, structuredClone, AbortController, performance: { now: () => 100 },
     require(name) { if (name in imports) return imports[name]; throw Error('Unexpected import ' + name); },
     ...globals,
   });
@@ -25,6 +25,23 @@ function evaluate(source, imports = {}, globals = {}) {
 }
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const model = evaluate(read('src/bridge/gyroPresetModel.ts'));
+await check('stored tuning preserves device calibration after a sensor change', () => {
+  for (const kind of ['fps','racing','custom','steam']) {
+    const device = {provider:'controller', calibrationId:'current', calibration:{offset:1},
+      controllerSensorIndex:1, revision:8, closure:'CLOSED', unit:'deg/s', virtualPadLink:false};
+    const stale = {provider:'old', calibrationId:'old', calibration:{offset:9},
+      controllerSensorIndex:0, revision:1, closure:'UNENCLOSED', unit:null, virtualPadLink:true, gyroWeight:1.8};
+    const presets = {[kind]:stale};
+    const params = model.gyroMotionParamsForPreset(kind,presets);
+    const next = model.gyroMotionForEnable({...device,activePreset:kind,presets});
+    for (const key of Object.keys(device)) {
+      assert.equal(Object.hasOwn(params,key),false);
+      assert.deepEqual(next[key],device[key]);
+    }
+    assert.equal(next.gyroWeight,1.8);
+    assert.equal(stale.provider,'old');
+  }
+});
 const personas = evaluate(read('src/bridge/controllerPersona.ts'));
 const targetPolicy = evaluate(read('src/bridge/virtualTargetPolicy.ts'));
 const virtualOutputStatus = evaluate(read('src/bridge/virtualOutputStatus.ts'), { './virtualTargetPolicy': targetPolicy });
@@ -99,8 +116,8 @@ function fixture(input, { power = readyPower(), cached } = {}) {
   let receive;
   window.chrome = { webview: { postMessage() { throw Error('Unexpected native IPC'); }, addEventListener(_, fn) { receive = fn; } } };
   const ipc = evaluate(read('src/bridge/ipc.ts'), {}, { window, CustomEvent, queueMicrotask });
-  const push = (output, receiptScope = [1, 0, 0]) => receive({ data: { event: 'gamepad.state',
-    data: { connected: true, inputReceiptPowerScope: receiptScope, virtualOutput: output },
+  const push = (output, receiptScope = [1, 0, 0], publication) => receive({ data: { event: 'gamepad.state',
+    data: { connected: true, inputReceiptPowerScope: receiptScope, inputReceiptPowerPublicationRevision:publication, virtualOutput: output },
   } });
   if (cached) push(...cached);
   const scope = vue.effectScope();
@@ -118,6 +135,7 @@ function fixture(input, { power = readyPower(), cached } = {}) {
     '@/bridge/virtualOutputStatus': virtualOutputStatus,
     '@/bridge/inputShortcutRuntimeState': { useInputShortcutRuntime: () => shortcut },
     '@/bridge/powerLifecycleState': { ...powerHelpers,
+      getSharedPowerLifecycle: () => power,
       onSharedPowerLifecycle(fn) { powerListeners.add(fn); if (power) fn(power); return () => powerListeners.delete(fn); },
       requestSharedPowerLifecycleScopedReadback(scope) {
         readbacks.push(plain(scope));
@@ -270,6 +288,10 @@ await check('Resuming stamp can precede receipt and Ready without a duplicate re
     page.setPower(resumed);
     assert.equal(page.state.virtualControllerReady.value, true);
     page.setPower({ ...resumed, publicationRevision: 12 });
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.push(withRequest(9), [1, 1, 3], 11);
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.push(withRequest(10), [1, 1, 3], 12);
     assert.equal(page.state.virtualControllerReady.value, true);
     assert.equal(page.readbacks.length, 0);
     assert.equal(page.timers.size, 0);
@@ -332,6 +354,7 @@ for (const motionMode of ['on', 'off', 'toggle', 'suppress']) {
       assert.equal(page.state.motionMode.value, 'off');
       assert.equal(page.state.motionTrigger.value, '');
       assert.equal(page.state.aimingSightsTrigger.value, '');
+      page.state.queueSave(true);
       await page.state.saveNow();
       assert.equal(page.writes.length, 1);
       canonical(page.writes[0].gyroMotion);

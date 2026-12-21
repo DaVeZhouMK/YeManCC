@@ -8,6 +8,7 @@ using System.Text;
 namespace YeMan.Setup {
  // Internal OS boundary. The public EXE always creates this production platform;
  // isolated diagnostics compile the same engine with explicit inert OS ports.
+#if !YMCC_MAINTENANCE_ONLY
  internal class InstallPlatform {
   internal virtual string Root {get{return Plan.InstallRoot;}}
   internal string CssBackend {get{return Path.Combine(Path.GetDirectoryName(Root),@"CSSLoader Desktop\CssLoader-Standalone-Headless.exe");}}
@@ -57,6 +58,7 @@ namespace YeMan.Setup {
   internal virtual void Space(string path,long required){RequireSpace(new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))).AvailableFreeSpace,required);}
   internal static void RequireSpace(long available,long required){if(available<required)throw new IOException("磁盘可用空间不足：本阶段至少需要 "+Math.Ceiling(required/1048576d)+" MiB，可用 "+Math.Floor(available/1048576d)+" MiB。请释放空间后重试");}
  }
+#endif
  internal sealed class InstallTargetBusyException : IOException {
   internal InstallTargetBusyException(string name,Exception cause=null):base("正在使用："+name,cause){}
  }

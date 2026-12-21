@@ -27,6 +27,7 @@ assert.ok(ownsCue, 'persona buttons must suppress the generic A cue');
 
 const fragment = ts.transpileModule([
   variable(view, 'personaPresentation'), variable(engine, 'CONFIRMABLE'),
+  variable(view, 'deckMotionCurrent'), ...fn(view, 'clearDeckMotion'),
   ...fn(view, 'selectControllerPage', 'targetRequestCurrent', 'applyInputSnapshot', 'loadTarget', 'publishInputEditor', 'saveControllerOwnership', 'saveTarget', 'onPersona'),
   find(view, s => ts.isExpressionStatement(s) && s.getText(view).startsWith('onDeactivated(') &&
     s.getText(view).includes('controllerActive=false')),

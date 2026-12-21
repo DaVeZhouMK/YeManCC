@@ -262,6 +262,19 @@ int wmain(int argc,wchar_t** argv){
             afterGate.back()["reason"]=="FAN_DEVICE_GATE_DENIED"&&afterGate.back()["generation"]==2&&
             afterGate.back()["caller"]=="fanHost-lifecycle"&&afterGate.back()["writerProcessCreation100ns"]==expected&&
             !afterGate.back().contains("error"));
+        const json heartbeat={{"event","lifecycle.heartbeat-failure-window"},{"details",{
+            {"action","first"},{"reason","busy"},{"generation",7},{"failureCount",2},
+            {"elapsedMs",-1},{"error","detail-only"},{"leaseId","private"}}}};
+        const auto unchanged=heartbeat;
+        const auto heartbeatAck=fanLogWrite(heartbeat);
+        const auto afterHeartbeat=readRows();
+        check("heartbeat-only-fixed-fields-with-original-request-intact",
+            heartbeatAck==true&&heartbeat==unchanged&&fixtureDetailedWrites==0&&fixtureCoordinatorWrites==0&&
+            afterHeartbeat.size()==afterGate.size()+1&&afterHeartbeat.back()["event"]=="lifecycle.heartbeat-failure-window"&&
+            afterHeartbeat.back()["action"]=="first"&&afterHeartbeat.back()["reason"]=="busy"&&
+            afterHeartbeat.back()["generation"]==7&&afterHeartbeat.back()["failureCount"]==2&&
+            !afterHeartbeat.back().contains("elapsedMs")&&!afterHeartbeat.back().contains("error")&&
+            !afterHeartbeat.back().contains("leaseId"));
         fixtureRoot=previousRoot;
     }
     unsigned failures=0;for(const auto& row:checks)failures+=!row["pass"].get<bool>();

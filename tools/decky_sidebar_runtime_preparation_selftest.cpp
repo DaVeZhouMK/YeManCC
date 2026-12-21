@@ -80,11 +80,41 @@ int wmain(int argc,wchar_t** argv){
    std::ofstream(scope/L"uncooperative-boundary.json")<<"{\"ownedChildExitedBeforeRelease\":"<<(childExited?"true":"false")<<",\"workerJoinedBeforeRelease\":"<<(joined?"true":"false")<<",\"fullShutdownAcceptance\":false,\"revocationMs\":"<<revocationMs<<",\"fixtureReleaseWasCleanupOnly\":true}";
   }
   {
-   SetEnvironmentVariableW(L"YMCC_RUNTIME_PREPARATION_CHILD",L"crash");Runtime r;std::atomic<unsigned> prep{0},launches{0};auto c=inert();c.executable=image;c.home=(scope/L"crash-home").wstring();std::filesystem::create_directories(c.home);
+   using namespace ymcc::sleeppower;
+   static SharedPowerV1 live{};live.generation=12;live.suspendSerial=9;live.observedNotificationSequence=6;live.publicationRevision=44;live.flags=kKnown|kHardwareAllowed;
+   const Reader read=+[](SharedPowerV1* out,std::uint32_t bytes){if(bytes!=sizeof(live))return 0;*out=live;return 1;};
+   for(const char* reason:{"resource-upgrade-required","resource-package-invalid"}){
+    Runtime runtime;auto cfg=inert();std::atomic<unsigned> warm{0},cold{0},reads{0},pages{0};std::atomic<bool> fixed{false};
+    cfg.healthPowerReader=read;
+    cfg.prepareEnvironment=[&](const auto&){++warm;return std::string(fixed?"":reason);};
+    cfg.preflight=[&]{++cold;return std::string("test-no-launch");};
+    cfg.launchAdmission=[&]{++reads;return LaunchAdmission{true};};
+    cfg.connectionRecovery=[&]{++pages;};
+    runtime.initialize(std::move(cfg));runtime.observeSteam(1,true);runtime.setEnabled(true);
+    need(waitFor([&]{return runtime.snapshot().reason==reason;}),"bad manifest must park");
+    for(int i=0;i<24;++i){
+        need(!runtime.requestLaunchAdmissionRefresh(),"parked state ignores unrelated admission hints");
+        runtime.observeSteam(0);need(waitFor([&]{return runtime.snapshot().phase=="waiting-steam";}),"parked offline");
+        runtime.observeSteam(1);need(waitFor([&]{return runtime.snapshot().reason==reason;}),"same session remains parked");
+    }
+    need(warm==1&&cold==0&&pages==0&&runtime.snapshot().enabled,"same bytes cannot consume another preflight or UI repair");
+    fixed=true;
+    need(runtime.requestConnectionCheck(false,&live,GetTickCount64()),"key after repair is accepted");
+    need(waitFor([&]{return cold==1;}),"one fresh preflight after revalidation");
+    runtime.shutdown();
+   }
+   SetEnvironmentVariableW(L"YMCC_RUNTIME_PREPARATION_CHILD",L"crash");Runtime r;std::atomic<unsigned> prep{0},launches{0};auto c=inert();c.executable=image;c.home=(scope/L"crash-home").wstring();c.healthPowerReader=read;std::filesystem::create_directories(c.home);
    c.preflight=[]{return std::string{};};c.prepareEnvironment=[&](const auto&){++prep;return std::string{};};c.changed=[&](const State& s){if(s.phase=="loader-started")++launches;};r.initialize(std::move(c));r.observeSteam(1,true);r.setEnabled(true);
    need(waitFor([&]{return r.snapshot().reason=="loader-crash-loop";},25000),"original five-crash breaker reached");need(launches==5,"exact original five-crash launch budget");
    const auto count=prep.load();for(unsigned i=1;i<=30;++i){r.requestPreparationRefresh(i);r.requestBindingRefresh(i);r.requestTransportRecovery();r.requestLaunchAdmissionRefresh();}
-   need(waitFor([&]{return prep>count;}),"Ready can prepare at crash limit");Sleep(350);need(launches==5&&r.snapshot().reason=="loader-crash-loop","preparation and recovery cannot renew crash budget");r.shutdown();SetEnvironmentVariableW(L"YMCC_RUNTIME_PREPARATION_CHILD",nullptr);
+   need(waitFor([&]{return prep>count;}),"Ready can prepare at crash limit");Sleep(350);need(launches==5&&r.snapshot().reason=="loader-crash-loop","preparation and recovery cannot renew crash budget");
+   auto stale=live;--stale.observedNotificationSequence;
+   need(!r.requestConnectionCheck(false,&stale,GetTickCount64())&&!r.requestConnectionCheck(false,&live,GetTickCount64()-16000),"expired or revoked receipt rejected");
+   need(r.snapshot().enabled&&r.requestConnectionCheck(false,&live,GetTickCount64()),"crash fuse keeps ON and permits a fresh key");
+   need(waitFor([&]{return launches==6&&r.snapshot().reason=="loader-crash-loop";},4000),"one additional crashing child reopens the fuse");
+   for(unsigned n=0;n<80;++n)need(!r.requestConnectionCheck(false,&live,GetTickCount64()),"key storm cannot refund the crash budget");
+   need(launches==6&&r.snapshot().enabled,"crash storm keeps ON without restart loop");
+   r.shutdown();SetEnvironmentVariableW(L"YMCC_RUNTIME_PREPARATION_CHILD",nullptr);
   }
   std::ofstream(scope/L"result.json")<<"{\"passed\":true,\"checks\":"<<checks<<",\"realSteamActions\":0,\"officialLoaderExecuted\":false,\"fullUncooperativeShutdownAccepted\":false}";
   std::cout<<"RUNTIME_PREPARATION_OK checks="<<checks<<" fullUncooperativeShutdownAccepted=false\n";return 0;

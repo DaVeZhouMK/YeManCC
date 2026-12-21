@@ -14,11 +14,10 @@ import { ensurePcieLinkSavings, pcieWriteAdmission, type PcieWriteAdmission } fr
 //
 // 程序控制配置由本桥统一记录，TDP/FPS 的用户值不再依赖 PowerControl 下的 txt。
 // 通用任务旧路径仍看是否存在；两个 SYSTEM 登录任务由 Native 核对固定定义。
-import { fs, shell, registry, proc, rtss, tdpDaemon, powerLifecycle, systemHibernate, type RunResult, type ShellIntentAdmission, type RtssReloadResult, type HibernateState, type PowerLifecycleState } from './api';
+import { fs, shell, registry, proc, rtss, tdpDaemon, powerLifecycle, systemHibernate, type RunResult, type ShellIntentAdmission, type HibernateState, type PowerLifecycleState } from './api';
 import { invoke, on, isNativeRuntime } from './ipc';
 import { NATIVE_DEFAULT_SHORTCUTS, readControllerShortcutRules } from './controllerShortcutRules';
-import { inspectRtssSharedFlags, readRtssSharedFlags, RTSS_OSD_VISIBLE, rtssIniValue, setRtssIniValue } from './rtssOverlay';
-import { beginRtssOsdEnable } from './rtssOsdIntent';
+import { rtssIniValue, setRtssIniValue } from './rtssOverlay';
 import { getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState, readSettingsSection, saveSettingsSection, setSettingsDirectory, updateSettings, loadSettings, loadScopedSettings, cachedSleepPowerPlanOptimizationEnabled } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, type BootPreferenceContext, type BootPreferenceWrite } from './bootModeGlobalPreferences';
 import { runTdpHardwareWrite, reconcileTdpPowerReady, reconcileTdpCapabilityReady, getTdpCapabilityState, resetTdpCapabilityState } from './tdpCircuitBreaker';
@@ -1591,6 +1590,9 @@ export async function detectPerformanceTemplate(): Promise<'portable' | 'desktop
   if (powerSourceBatteryPresent.value === null) await refreshPowerSourceSnapshot();
   // Unknown handheld telemetry stays portable. Only explicit absence chooses
   // desktop defaults; no extra sys.info query or permanent unknown cache.
+  return cachedPerformanceTemplate();
+}
+export function cachedPerformanceTemplate(): 'portable' | 'desktop' {
   return powerSourceBatteryPresent.value === false ? 'desktop' : 'portable';
 }
 // proc.running：原生唯一进程列表（支持 "RTSS*" 前缀通配），失败或缺字段返回 null
@@ -4167,102 +4169,12 @@ export async function adjustRtssLimit(delta: number): Promise<number | null> {
   }, () => true, undefined, undefined, false, undefined, false);
   return result === 'confirmed' ? next : null;
 }
-// RTSS OSD 缩放（HTA 无此功能；RTSS 用 Profiles\Global [OSD] 段的 ZoomRatio 整数控制，每步 ±1）。
-// RTSS 官方无百分比概念（Unwinder 确认），故派生 缩放% = ZoomRatio × 20（5→100%，步长即 20%）。
-// 该值为 RTSS 运行中实时读取，写入后重载配置即可即时生效（无需重启 RTSS，优于样式切换）。
-export const RTSS_ZOOM_MIN = 1; // ≈20%
-export const RTSS_ZOOM_MAX = 12; // ≈240%
-export async function readRtssZoom(): Promise<number> {
-  const permit = captureSharedPowerPublicationPermit();
-  if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
-  const isCurrent = () => permit.current();
-  const dir = await resolveRtssDir(isCurrent).catch(error => { if (error instanceof RtssNotInstalledError) return null; throw error; });
-  requireRtssReadCurrent(isCurrent);
-  if (dir === null) return 5;
-  const global = rtssFilePath(dir, 'Profiles\\Global');
-  const attributes = await fs.stat(global, { allowMissing: true }).catch(() => undefined);
-  requireRtssReadCurrent(isCurrent);
-  if (attributes === null) return 5;
-  if (attributes?.isFile !== true) throw new Error('RTSS Global 配置状态待确认');
-  const text = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
-  requireRtssReadCurrent(isCurrent);
-  if (hasAmbiguousRtssSections(text, 'osd')) throw new Error('RTSS Global OSD 段不明确');
-  const raw = rtssIniValue(text, 'OSD', 'ZoomRatio', true);
-  return raw !== null && /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : 5;
-}
-async function requireRtssOsdHost(dir: string, current: RtssOverlayCurrent, expectedHost?: string): Promise<string> {
-  const host = await observeRtssFrameHost(dir);
-  await requireRtssOutputCurrent(current);
-  if (expectedHost !== undefined && host !== expectedHost) throw new Error('RTSS 进程身份已变化，实时 OSD 配置未确认。');
-  if (!host) throw new Error('RTSS 进程身份待确认，未应用 OSD 配置。');
-  return host;
-}
-async function writeRtssOsdProfile(dir: string, enabled: boolean | undefined, ratio: number | undefined, live: boolean,current:RtssOverlayCurrent, expectedHost?: string): Promise<string | undefined> {
-  const global = rtssFilePath(dir, 'Profiles\\Global');
-  const raw = Number(ratio);
-  const zoom = Number.isFinite(raw) ? Math.max(RTSS_ZOOM_MIN, Math.min(RTSS_ZOOM_MAX, Math.round(raw))) : 5;
-  const values: Array<[string, string]> = [];
-  if (enabled !== undefined) values.push(['EnableOSD', enabled ? '1' : '0']);
-  if (ratio !== undefined) values.push(['ZoomRatio', String(zoom)]);
-  if(current)await requireRtssOutputCurrent(current);
-  const attributes = await fs.stat(global, { allowMissing: true }).catch(() => undefined);
-  if(current)await requireRtssOutputCurrent(current);
-  if (attributes === null) throw new Error('RTSS Global 配置不存在');
-  if (attributes?.isFile !== true) throw new Error('RTSS Global 配置状态待确认');
-  const original = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
-  if(current)await requireRtssOutputCurrent(current);
-  if (hasAmbiguousRtssSections(original, 'osd')) throw new Error('RTSS Global OSD 段不明确，未改写配置。');
-  let updated = original;
-  for (const [key, value] of values) {
-    if (rtssIniValue(updated, 'OSD', key, true) !== value) updated = setRtssIniValue(updated, 'OSD', key, value);
-  }
-  const host = live ? await requireRtssOsdHost(dir, current, expectedHost) : undefined;
-  if (updated !== original) {
-    if (!live) {
-      const nowRunning = await rtssRunning();
-      await requireRtssOutputCurrent(current);
-      if (nowRunning) throw new Error('RTSS 已启动，未写入离线 Global 配置。');
-    }
-    await fs.writeTextFileAtomic(global, updated, undefined, { expectedContent: original,...rtssOverlayOptions(current) });
-    if(current)await requireRtssOutputCurrent(current);
-  }
-  const requireSavedValues = async () => {
-    const persisted = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
-    if(current)await requireRtssOutputCurrent(current);
-    if (hasAmbiguousRtssSections(persisted, 'osd') || values.some(([key, value]) => rtssIniValue(persisted, 'OSD', key, true) !== value))
-      throw new Error('RTSS OSD 配置读回未确认；请检查配置是否被其他程序修改。');
-    if (host) await requireRtssOsdHost(dir, current, host);
-  };
-  // A matching file may follow an earlier failed reload. Confirm the SDK
-  // on every explicit apply, even when no durable write was needed.
-  // Reload only after durable write succeeds. Never use SaveProfile here:
-  // it would overwrite the selected disk values with stale in-memory state.
-  if (live) {
-    await requireSavedValues();
-    await reloadRtssProfiles(dir,current,current.power.powerScope,rtssPowerPublication(current.power));
-  }
-  await requireSavedValues();
-  return host;
-}
-export async function setRtssZoom(ratio: number, power = captureRtssOverlayPower()): Promise<{mode: 'live' | 'saved'}> {
-  const current = rtssOverlayCurrent(power);
-  const run = rtssConfigWriteQueue.then(async (): Promise<{mode: 'live' | 'saved'}> => {
-    await requireRtssOutputCurrent(current);
-    const dir = await resolveRtssDir();
-    // An offline appearance edit must never launch RTSS or call its live
-    // profile helper. A running backend still requires reload and readback.
-    const host = await writeRtssOsdProfile(dir, undefined, ratio, await rtssRunning(), current);
-    await current.power.confirm();
-    if (host) await requireRtssOsdHost(dir, current, host);
-    else {
-      const startedDuringSave = await rtssRunning();
-      await requireRtssOutputCurrent(current);
-      if (startedDuringSave) throw Error('RTSS 已在保存期间启动，缩放设置已保存，实时应用未确认。');
-    }
-    return {mode: host ? 'live' : 'saved'};
-  });
-  rtssConfigWriteQueue = run.then(() => {}, () => {});
-  return run;
+// Compatibility for the unmounted legacy view. Never access external OSD files.
+export const RTSS_ZOOM_MIN = 1;
+export const RTSS_ZOOM_MAX = 12;
+export async function readRtssZoom(): Promise<number> { return 5; }
+export async function setRtssZoom(_ratio:number, _power?:TaskPower): Promise<{mode:'live'|'saved'}> {
+  throw Error('RTSS_OSD_RETIRED');
 }
 
 const rtssHostReadyListeners = new Set<() => void>();
@@ -4276,7 +4188,7 @@ function notifyRtssHostReady(): void {
   }
 }
 
-export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireNoGame = false,power=rtssOutputPower(current)): Promise<void> {
+export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,_requireNoGame = true,power=rtssOutputPower(current)): Promise<void> {
   const overlayCurrent=rtssOverlayCurrent(power,current);
   await requireRtssOutputCurrent(overlayCurrent);
   if (on) {
@@ -4292,7 +4204,6 @@ export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireN
         const host = await observeRtssFrameHost(dir);
         await requireRtssOutputCurrent(overlayCurrent);
         if (!host) throw Error('RTSS_START_HOST_UNCONFIRMED');
-        await prepareRtssOverlay(dir,overlayCurrent);
         await ensureRtssExclusions(dir,true,overlayCurrent,host);
         await overlayCurrent.power.confirm();
         await requireRtssOutputCurrent(overlayCurrent);
@@ -4307,7 +4218,6 @@ export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireN
     // Do not spawn a PowerShell script which could independently launch RTSS
     // or reach the standalone reload helper after this request retires.
     const run = rtssConfigWriteQueue.then(async () => {
-      await prepareRtssOverlay(dir,overlayCurrent);
       await ensureRtssExclusions(dir,false,overlayCurrent);
       await requireRtssOutputCurrent(overlayCurrent);
       const launched=await rtss.start(dir,rtssOverlayOptions(overlayCurrent));
@@ -4336,7 +4246,7 @@ export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireN
       await requireRtssOutputCurrent(overlayCurrent);
     }
     throw new Error(`RTSS 启动失败：${rtssFilePath(dir, 'RTSS.exe')} 未运行`);
-  } else if (requireNoGame) {
+  } else {
     const {powerScope,powerPublicationRevision}=rtssOverlayOptions(overlayCurrent);
     const result = await rtss.stopIfNoGame(powerScope,powerPublicationRevision);
     if (result?.ok !== true ||
@@ -4353,56 +4263,19 @@ export async function toggleRtss(on: boolean,current?:RtssOutputCurrent,requireN
     }
     await power.confirm();
     await requireRtssOutputCurrent(overlayCurrent);
-  } else {
-    // 关监控 = 结束整个 RTSS 家族（主程序 + 钩子加载器 64/32 + 编码服务），避免 RTSSHooksLoader64.exe 残留
-    await shell.run('cmd', [
-      '/c',
-      'taskkill /F /IM RTSS.exe /IM RTSSHooksLoader64.exe /IM RTSSHooksLoader32.exe /IM EncoderServer64.exe /IM EncoderServer.exe',
-    ],30000,undefined,{...taskShellAdmission(power.powerScope),expectedPowerPublicationRevision:rtssOverlayOptions(overlayCurrent).powerPublicationRevision},current?.bootContext);
-    await power.confirm();
-    await requireRtssOutputCurrent(overlayCurrent);
   }
 }
 export type OverlayLayout = 'W' | 'L' | 'J' | 'off';
-const OVL_W = 'YeManOBS-W-1.ovl';
-const OVL_L = 'YeManOBS-L-1.ovl';
-const OVL_J = 'YeManOBS-JJ-1.ovl';
-const OVL_EMPTY = 'Empty.ovl';
-export interface OverlaySwitchResult { mode: 'live' | 'saved' | 'absent' | 'hidden' }
-function rtssFailureDetail(result: RtssReloadResult | undefined, fallback: string): string {
-  let detail = result?.error || fallback;
-  // Keep the native distinction between preparation, persistence/readback and
-  // bridge rejection. These fields already belong to this one request; no new
-  // IO or recurring logging is needed to show a diagnosable failure.
-  if (result?.errorCode) detail += ` [${result.errorCode}]`;
-  if (result?.bridgeCode !== undefined && Number.isSafeInteger(result.bridgeCode)) detail += `（桥接 ${result.bridgeCode}）`;
-  if (result?.win32Error) detail += `（Win32 ${result.win32Error}）`;
-  if (result?.path) detail += `；文件：${result.path}`;
-  return detail;
-}
-async function prepareRtssOverlay(dir: string, current: RtssOverlayCurrent, offlineLayout?: string): Promise<void> {
-  if(current)await requireRtssOutputCurrent(current);
-  current.power.check();
-  const options = rtssOverlayOptions(current);
-  const result = await rtss.prepareOverlay(dir, PC_DIR, options, offlineLayout);
-  if(current)await requireRtssOutputCurrent(current);
-  if (!result?.ok) {
-    throw new Error(rtssFailureDetail(result, 'RTSS 模板桥准备失败'));
-  }
-}
-// Called once by the main renderer after PowerControl has been resolved.
-// Repair a missing bridge even if the user never opens the RTSS page. Do not
-// start RTSS, change Layout, inject the DLL, or wait for a live bridge here.
-// The queue also serializes this file/config repair with template/FPS edits.
-export async function ensureRtssOverlayInstalled(signal?:AbortSignal): Promise<boolean> {
-  if (!signal) return installRtssOverlay(captureRtssOverlayPower());
+// Startup provisions only the host exclusions needed for frame limiting.
+export async function ensureRtssStartupExclusions(signal?:AbortSignal): Promise<boolean> {
+  if (!signal) return provisionRtssExclusions(captureRtssOverlayPower());
   let installed = false;
   await withStartupTaskPower(signal, async (power, beforeProvisioning) => {
-    installed = await installRtssOverlay(power, beforeProvisioning);
+    installed = await provisionRtssExclusions(power, beforeProvisioning);
   });
   return installed;
 }
-function installRtssOverlay(power: TaskPower, beforeProvisioning?: () => void): Promise<boolean> {
+function provisionRtssExclusions(power: TaskPower, beforeProvisioning?: () => void): Promise<boolean> {
   const current=rtssOverlayCurrent(power);
   const run = rtssConfigWriteQueue.then(async () => {
     power.check();
@@ -4420,235 +4293,21 @@ function installRtssOverlay(power: TaskPower, beforeProvisioning?: () => void): 
     if (host === undefined) throw Error('RTSS_START_HOST_UNCONFIRMED');
     beforeProvisioning?.();
     await ensureRtssExclusions(dir, !!host, current, host ?? undefined);
-    await prepareRtssOverlay(dir, current);
     await power.confirm();
     return true;
   });
   rtssConfigWriteQueue = run.then(() => {}, () => {});
   return run;
 }
-export async function readOverlayLayout(ownerCurrent?: () => boolean): Promise<string> {
-  requireRtssReadCurrent(ownerCurrent);
-  const permit = captureSharedPowerPublicationPermit();
-  if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
-  const isCurrent = () => permit.current() && (!ownerCurrent || ownerCurrent());
-  const dir = await resolveRtssDir(isCurrent).catch(error => { if (error instanceof RtssNotInstalledError) return null; throw error; });
-  requireRtssReadCurrent(isCurrent);
-  if (dir === null) return '';
-  return readRtssLayoutInDirectory(dir, isCurrent);
+export interface OverlaySwitchResult { mode: 'live' | 'saved' | 'absent' | 'hidden' }
+export async function readOverlayLayout(_current?:()=>boolean) { return ''; }
+export async function setOverlayLayout(_layout:OverlayLayout, _zoom?:number, _owner?:RtssOutputCurrent,
+  _power?:TaskPower, _options?:{visibilityOnly?:true}):Promise<OverlaySwitchResult> {
+  throw Error('RTSS_OSD_RETIRED');
 }
-async function readRtssLayoutInDirectory(dir: string, isCurrent: () => boolean): Promise<string> {
-  const cfg = rtssFilePath(dir, 'Plugins\\Client\\OverlayEditor.cfg');
-  const attributes = await fs.stat(cfg, { allowMissing: true }).catch(() => undefined);
-  requireRtssReadCurrent(isCurrent);
-  if (attributes === null) return '';
-  if (attributes?.isFile !== true) throw new Error('RTSS 布局配置状态待确认');
-  const text = await fs.readTextFile(cfg, 1 << 20, { textEncoding: 'windows-config' });
-  requireRtssReadCurrent(isCurrent);
-  const layout = rtssIniValue(text, 'Settings', 'Layout', 'reject-duplicates');
-  if (hasAmbiguousRtssSections(text, 'settings')) throw new Error('RTSS 布局配置 Settings 段不明确。');
-  return layout ?? '';
-}
-async function setRtssOsdVisibility(dir: string, visible: boolean, running: boolean, current: RtssOverlayCurrent, expectedHost?: string): Promise<void> {
-  const config = rtssFilePath(dir, 'Profiles\\Config');
-  const encoding = {textEncoding: 'windows-config' as const};
-  if(current)await requireRtssOutputCurrent(current);
-  if (running) {
-    // The RTSS host confirms the already-saved Global OSD support on enable,
-    // then applies the separate visibility bit and refreshes the RTSS UI.
-    // Don't replace its Config from outside while it owns the live state.
-    if (expectedHost) await requireRtssOsdHost(dir, current, expectedHost);
-    const result = await rtss.setOsdVisible(dir, visible, rtssOverlayOptions(current));
-    if(current)await requireRtssOutputCurrent(current);
-    if (!result?.ok) throw new Error(rtssFailureDetail(result, 'RTSS 实时 OSD 显示开关未确认'));
-  } else {
-    const attributes = await fs.stat(config, { allowMissing: true }).catch(() => undefined);
-    if(current)await requireRtssOutputCurrent(current);
-    if (attributes !== null && attributes?.isFile !== true) throw new Error('RTSS Config 配置状态待确认');
-    const original = attributes === null ? null : await fs.readTextFile(config, 1 << 20, encoding);
-    if(current)await requireRtssOutputCurrent(current);
-    const flags = inspectRtssSharedFlags(original ?? '');
-    if (flags === 'invalid')
-      throw new Error('RTSS Shared Flags 格式无效或存在重复，未覆盖原配置。');
-    const desired = (((flags ?? 0) & ~RTSS_OSD_VISIBLE) | (visible ? RTSS_OSD_VISIBLE : 0)) >>> 0;
-    if (desired !== flags) {
-      const value = desired.toString(16).toUpperCase().padStart(8, '0');
-      const nowRunning = await rtssRunning();
-      await requireRtssOutputCurrent(current);
-      if (nowRunning) throw new Error('RTSS 已启动，未写入离线 OSD 可见性配置。');
-      await fs.writeTextFileAtomic(config, setRtssIniValue(original ?? '', 'Shared', 'Flags', value), undefined,
-        {expectedContent: original, ...rtssOverlayOptions(current)});
-      if(current)await requireRtssOutputCurrent(current);
-    }
-  }
-  const flags = readRtssSharedFlags(await fs.readTextFile(config, 1 << 20, encoding));
-  if(current)await requireRtssOutputCurrent(current);
-  if (flags === null || Boolean(flags & RTSS_OSD_VISIBLE) !== visible)
-    throw new Error('RTSS OSD 显示开关保存读回未确认。');
-  if (expectedHost) await requireRtssOsdHost(dir, current, expectedHost);
-}
-export async function setOverlayLayout(layout: OverlayLayout, zoom?: number,owner?:RtssOutputCurrent,power=rtssOutputPower(owner),options?:{visibilityOnly?:true}): Promise<OverlaySwitchResult> {
-  const current=rtssOverlayCurrent(power,owner);
-  if(layout!=='off')beginRtssOsdEnable();
-  const run = rtssConfigWriteQueue.then(async (): Promise<OverlaySwitchResult> => {
-    if(current)await requireRtssOutputCurrent(current);
-    let dir: string;
-    try { dir = await resolveRtssDir(); }
-    catch (error) {
-      if(current)await requireRtssOutputCurrent(current);
-      if (layout === 'off' && error instanceof RtssNotInstalledError && !await rtssRunning()) {
-        if(current)await requireRtssOutputCurrent(current);
-        return {mode: 'absent'};
-      }
-      throw error;
-    }
-    if(current)await requireRtssOutputCurrent(current);
-    const target = layout === 'W' ? OVL_W : layout === 'L' ? OVL_L : layout === 'J' ? OVL_J : OVL_EMPTY;
-    const cfg = rtssFilePath(dir, 'Plugins\\Client\\OverlayEditor.cfg');
-    const running=await rtssRunning();if(current)await requireRtssOutputCurrent(current);
-    const liveHost = running ? await requireRtssOsdHost(dir, current) : undefined;
-    if (layout === 'off') {
-      // Empty.ovl is cleanup, not a gate. A failure on one gate must not
-      // prevent closing the other while the request is still current.
-      const failures: string[] = [];
-      for (const close of [() => writeRtssOsdProfile(dir, false, undefined, running,current,liveHost),
-        () => setRtssOsdVisibility(dir, false, running,current,liveHost)]) {
-        try { await close(); }
-        catch (error) {
-          if(current)await requireRtssOutputCurrent(current);
-          failures.push(error instanceof Error ? error.message : String(error));
-        }
-      }
-      if (failures.length) throw new Error(failures.join('；'));
-      if (options?.visibilityOnly) {
-        // Custom HUDs need proof the OSD is off, not a working OverlayEditor
-        // or a change to its saved layout. A live host still needs both ACKs.
-        await requireRtssOutputCurrent(current);
-        await current.power.confirm();
-        if (liveHost) await requireRtssOsdHost(dir, current, liveHost);
-        else {
-          const nowRunning = await rtssRunning();
-          await requireRtssOutputCurrent(current);
-          if (nowRunning) throw Error('RTSS 在保存 OSD 关闭设置时启动，实时隐藏未确认。');
-        }
-        return { mode: 'hidden' };
-      }
-    }
-    // Closing OSD must not depend on being able to create exclusions. For an
-    // enable request, only a live SDK receipt for this specific host can skip
-    // the extra reload before Load; disk verification alone is not that receipt.
-    if (!running) rtssExclusionAppliedHost = undefined;
-    if (layout !== 'off') await ensureRtssExclusions(dir,running,current,liveHost);
-    await prepareRtssOverlay(dir, current, running ? undefined : target);
-    if (!running) {
-      const attributes = await fs.stat(cfg, { allowMissing: true }).catch(() => undefined);
-      if(current)await requireRtssOutputCurrent(current);
-      if (attributes !== null && attributes?.isFile !== true) throw new Error('RTSS 布局配置状态待确认');
-      const original = attributes === null ? null : await fs.readTextFile(cfg, 1 << 20, { textEncoding: 'windows-config' });
-      await requireRtssOutputCurrent(current);
-      if (original !== null && hasAmbiguousRtssSections(original, 'settings'))
-        throw new Error('RTSS 布局配置 Settings 段不明确，未改写配置。');
-      const nowRunning = await rtssRunning();
-      await requireRtssOutputCurrent(current);
-      if (nowRunning) throw new Error('RTSS 已启动，未写入离线布局配置。');
-      await fs.writeTextFileAtomic(cfg, setRtssIniValue(original ?? '', 'Settings', 'Layout', target), undefined, { expectedContent: original,...rtssOverlayOptions(current) });
-      if(current)await requireRtssOutputCurrent(current);
-      // Confirm this write against its own destination, not a fresh RTSS discovery.
-      const saved = await fs.readTextFile(cfg, 1 << 20, { textEncoding: 'windows-config' });
-      if(current)await requireRtssOutputCurrent(current);
-      if (hasAmbiguousRtssSections(saved, 'settings') || rtssIniValue(saved, 'Settings', 'Layout', true) !== target)
-        throw new Error('RTSS 模板保存读回未确认；未将请求当作保存成功。');
-      if (layout !== 'off') {
-        await writeRtssOsdProfile(dir, true, zoom, false,current);
-        await setRtssOsdVisibility(dir, true, false,current);
-      }
-      await current.power.confirm();
-      const startedDuringSave = await rtssRunning();
-      await requireRtssOutputCurrent(current);
-      if (startedDuringSave) throw new Error('RTSS 已在保存期间启动，布局已保存，实时应用未确认。');
-      return { mode: 'saved' };
-    }
-    // The RTSS-owned plugin invokes the official Load message and only ACKs
-    // AFTER OverlayEditor has recreated layers, polled sources, rebuilt the
-    // full hypertext/embedded objects and reset its timer. No synthetic keys,
-    // no partial shared-memory rewrites and no in-process hook DLL in YMCC.
-    const loadHost = await requireRtssOsdHost(dir, current, liveHost);
-    const result = await rtss.loadOverlay(dir, target,rtssOverlayOptions(current));
-    if(current)await requireRtssOutputCurrent(current);
-    if (!result?.ok) throw new Error(rtssFailureDetail(result, 'RTSS 未确认模板完整加载'));
-    await requireRtssOsdHost(dir, current, loadHost);
-    // Do not enable OSD until the bridge has finished loading the target.
-    if (layout !== 'off') {
-      await writeRtssOsdProfile(dir, true, zoom, true,current,loadHost);
-      await setRtssOsdVisibility(dir, true, true,current,loadHost);
-    }
-    // The plugin persists Layout only after completion, so failure does not
-    // turn a merely requested template into a falsely successful UI state.
-    await current.power.confirm();
-    await requireRtssOutputCurrent(current);
-    await requireRtssOsdHost(dir, current, loadHost);
-    return { mode: 'live' };
-  });
-  rtssConfigWriteQueue = run.then(() => {}, () => {});
-  return run;
-}
-
-export function monitorOn(layout?: string): Promise<boolean>;
-export function monitorOn(layout: string, distinguishUnknown: true): Promise<boolean | null>;
-export async function monitorOn(layout?: string, distinguishUnknown = false): Promise<boolean | null> {
-  if (layout !== undefined && (!layout || layout === OVL_EMPTY)) return false;
-  const permit = captureSharedPowerPublicationPermit();
-  if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
-  const isCurrent = () => permit.current();
-  const dir = await resolveRtssDir(isCurrent).catch(error => {
-    if (layout === undefined && error instanceof RtssNotInstalledError) return null;
-    throw error;
-  });
-  requireRtssReadCurrent(isCurrent);
-  if (dir === null) return false;
-  const l = layout ?? await readRtssLayoutInDirectory(dir, isCurrent);
-  requireRtssReadCurrent(isCurrent);
-  if (!l || l === OVL_EMPTY) return false;
-  return readRtssVisibilityInDirectory(dir, isCurrent, distinguishUnknown);
-}
-
-export async function readRtssMonitorState(shouldReadVisibility?: (layout: string) => boolean): Promise<{layout: string; visible: boolean | null}> {
-  const permit = captureSharedPowerPublicationPermit();
-  if (!permit) throw Error('RTSS_LIMIT_READ_RETIRED');
-  const isCurrent = () => permit.current();
-  const dir = await resolveRtssDir(isCurrent).catch(error => {
-    if (error instanceof RtssNotInstalledError) return null;
-    throw error;
-  });
-  requireRtssReadCurrent(isCurrent);
-  if (dir === null) return {layout: '', visible: false};
-  const layout = await readRtssLayoutInDirectory(dir, isCurrent);
-  if (!layout || layout === OVL_EMPTY) return {layout, visible: false};
-  if (shouldReadVisibility?.(layout) === false) return {layout, visible: null};
-  const visible = await readRtssVisibilityInDirectory(dir, isCurrent, true).catch(() => null);
-  requireRtssReadCurrent(isCurrent);
-  return {layout, visible};
-}
-
-async function readRtssVisibilityInDirectory(dir: string, isCurrent: () => boolean, distinguishUnknown: boolean): Promise<boolean | null> {
-  requireRtssReadCurrent(isCurrent);
-  const profiles = rtssFilePath(dir, 'Profiles');
-  const global = `${profiles}\\Global`;
-  const text = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
-  requireRtssReadCurrent(isCurrent);
-  if (hasAmbiguousRtssSections(text, 'osd')) return distinguishUnknown ? null : false;
-  const globalOsd = rtssIniValue(text, 'OSD', 'EnableOSD', true);
-  if (globalOsd === '0') return false;
-  if (globalOsd !== '1') return distinguishUnknown ? null : false;
-  const config = `${profiles}\\Config`;
-  const attributes = await fs.stat(config, { allowMissing: true }).catch(() => undefined);
-  requireRtssReadCurrent(isCurrent);
-  if (attributes === null) return distinguishUnknown ? null : false;
-  if (attributes?.isFile !== true) throw new Error('RTSS Config 配置状态待确认');
-  const configText = await fs.readTextFile(config, 1 << 20, {textEncoding: 'windows-config'});
-  requireRtssReadCurrent(isCurrent);
-  const flags = readRtssSharedFlags(configText);
-  return flags === null ? (distinguishUnknown ? null : false) : Boolean(flags & RTSS_OSD_VISIBLE);
+export async function monitorOn(_layout?:string, _distinguishUnknown=false) { return false; }
+export async function readRtssMonitorState(_check?:(layout:string)=>boolean) {
+  return {layout:'',visible:false};
 }
 
 /* =========================================================================
@@ -4662,6 +4321,7 @@ export interface SleepGuardStatus {
   enabled: boolean;             // 总开关
   mode: SleepGuardMode;         // 总开关模式：关闭 / 自选
   suspended: number;            // 当前被冻结任务数
+  sleepBluetooth: 'temporary' | 'off' | 'keep';
   pauseGameOnSleep: boolean;    // 睡眠事务中暂停游戏，按唤醒分类后恢复
   retryOnEntryFailure: boolean; // 明确入睡失败时启动原有重试事务，保留原重试上限，唤醒优先
   retryOnSleepTimeout: boolean; // 电源键 Sleep 意图满240秒仍在运行时启动原有重试事务，默认开启
@@ -4684,6 +4344,7 @@ export async function sleepGuardGet(requireExplicitOptions = false): Promise<Sle
     enabled: !!r.enabled,
     mode: r.mode === 'custom' ? 'custom' : 'off',
     suspended: Number(r.suspended) || 0,
+    sleepBluetooth: r.sleepBluetooth === 'keep' || r.sleepBluetooth === 'off' ? r.sleepBluetooth : 'temporary',
     pauseGameOnSleep: r.pauseGameOnSleep ?? r.pauseResume !== false,
     retryOnEntryFailure: r.retryOnEntryFailure !== false,
     retryOnSleepTimeout: r.retryOnSleepTimeout !== false,

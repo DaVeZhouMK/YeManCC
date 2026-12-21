@@ -14,6 +14,7 @@ internal sealed class MsiFixture(string mode="direct") : IMsiWmi
     internal int Templates,Reads,Writes,ParameterCalls,DisposeCalls;
     internal Action<string>? BeforeReturn;
     internal byte Raw=0xd0;
+    internal int ReplyLength=32;
     internal bool BrokenTemplate,FailedRead,ThrowAfterWrite,IgnoreWrite;
     internal readonly List<MsiBag> Bags=[];
     MsiBag? expected;
@@ -41,7 +42,12 @@ internal sealed class MsiFixture(string mode="direct") : IMsiWmi
         if(!ReferenceEquals(input,expected))throw new Exception("entire WMI template container was not preserved");
         var packet=input?.Data?.Bytes??throw new Exception("missing packet");
         if(packet.Length!=32||packet[0]!=215)throw new Exception("unexpected MSI charge packet");
-        if(method=="Get_Data"){Reads++;var reply=Bag(Bag(bytes:[FailedRead?(byte)0:(byte)1,Raw]));BeforeReturn?.Invoke("read");return reply;}
+        if(method=="Get_Data")
+        {
+            Reads++;
+            var data=new byte[ReplyLength];data[0]=FailedRead?(byte)0:(byte)1;data[1]=Raw;
+            var reply=Bag(Bag(bytes:data));BeforeReturn?.Invoke("read");return reply;
+        }
         if(method!="Set_Data")throw new Exception("unexpected method");
         Writes++;if(!IgnoreWrite)Raw=packet[1];
         if(ThrowAfterWrite)throw new IOException("write acknowledgement lost");

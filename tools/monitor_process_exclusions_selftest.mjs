@@ -14,7 +14,7 @@ const literalRuleFile=path.join(root,'native/game_rule_literal.h'),literalRuleBy
 function extract(start){const i=source.indexOf(start);assert(i>=0,start);let depth=0,opened=false;for(let j=source.indexOf('{',i);j<source.length;++j){if(source[j]==='{'){depth++;opened=true}else if(source[j]==='}'&&--depth===0&&opened)return source.slice(i,j+1)}throw Error('Unclosed function '+start)}
 const matcher=extract('static bool sgNamePatternMatches('),excludes=extract('static bool sgNameExcludedBy(');
 const monitorRules=extract('static constexpr std::wstring_view nativeMonitorBlacklist[]');
-const builtin='#include <array>\n'+monitorRules+';\n'+extract('static bool nativeMonitorExcluded(');
+const builtin='#include "game_application_catalog.h"\n#include <array>\n'+monitorRules+';\n'+extract('static bool nativeMonitorExcluded(');
 const exclusion='(nativeMonitorExcluded(name) || sgNameExcludedBy(name, userExcludes))';
 assert(source.replace(/\s+/g,' ').includes('whitelistMatch == whitelist.end() && '+exclusion));
 const predicate='(!isWhitelisted && '+exclusion+')';
@@ -31,7 +31,7 @@ assert.equal(thresholds.length,2);
 const functions=['sgBaseName','sgNormalizeGameRule','sgExcludesFromText','sgExcludes','nativeIsConfiguredGameExe','nativeValveTargetStillValid','nativeValveReadCurrentTarget'];
 const bodies=functions.map(symbol=>extractNative(source,symbol));
 const structs=['NativeDetectedGame','NativeGameValveSnapshot'].map(symbol=>extractNative(source,symbol,'struct'));
-const policyFiles=['native/game_detection_blacklist_entries.h','native/game_library_blacklist_entries.h','native/monitor_identity.h','native/game_process_inventory.h','native/process_inventory.h'];
+const policyFiles=['native/game_application_catalog.h','native/game_detection_blacklist_entries.h','native/game_library_blacklist_entries.h','native/monitor_identity.h','native/game_process_inventory.h','native/process_inventory.h'];
 const policyPins=Object.fromEntries(policyFiles.map(p=>[p,crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')]));
 const nativeRoot=path.join(root,'native').split(path.sep).join('/');
 const workingSetBodies=['nativeGameDiscoveryReadWorkingSet','nativeGameDiscoveryWorkingSetHint','nativeGameDiscoveryWorkingSetBatch'].map(symbol=>extractNative(source,symbol));
@@ -69,7 +69,14 @@ namespace workingSetFixture {
    birth->dwLowDateTime=fault==ev::FailureStage::Birth&&uintptr_t(h)==failAt?0:DWORD(uintptr_t(h))+50;
    return TRUE;
  }
- DWORD WaitForSingleObject(HANDLE,DWORD timeout){assert(!timeout);return WAIT_TIMEOUT;}
+ DWORD WaitForSingleObject(HANDLE h,DWORD timeout){
+   assert(!timeout);
+   if(fault==ev::FailureStage::Wait&&uintptr_t(h)==failAt){
+     if(!failCode)return WAIT_OBJECT_0;
+     SetLastError(failCode);return WAIT_FAILED;
+   }
+   return WAIT_TIMEOUT;
+ }
  DWORD WaitForMultipleObjects(DWORD n,const HANDLE*,BOOL all,DWORD timeout){
    assert(!all&&!timeout&&n&&n<=16&&n==opened-closed);++waits;
    if(fault==ev::FailureStage::Wait&&opened==failAt){SetLastError(failCode);return WAIT_FAILED;}
@@ -116,6 +123,42 @@ namespace workingSetFixture {
    OwnedEntry single{};
    assert(nativeGameDiscoveryWorkingSetHint(topology.front(),single)==WorkingSetRead::Read);
    assert(single.name==topology.front().name&&single.processCreated==51&&opened==closed);
+   // Fail before the live topology check. The foreground reader retains
+   // neither partial rows nor a pointer to an earlier diagnostic owner.
+   for(const auto stage:{S::Open,S::Memory,S::Times,S::Birth,S::Wait}){
+     for(const DWORD code:{DWORD(0),DWORD(ERROR_ACCESS_DENIED)}){
+       if(!code&&stage!=S::Wait&&stage!=S::Birth)continue;
+       if(code&&stage==S::Birth)continue;
+       for(const bool enabled:{false,true}){
+         ev::Capture capture;ev::Failure outer{},failure{};
+         capture.pendingFailure=&outer;
+         ev::Scope observation(enabled?&capture:nullptr);
+         fault=stage;failAt=5;failCode=code;
+         opened=closed=waits=memoryCalls=timeCalls=0;g_gameValveDetailQueries=0;
+         std::vector<OwnedEntry> result{{99,L"untouched",7,8,9}};
+         ymcc::processInventory::Snapshot before;
+         std::vector<OwnedEntry> previous;
+         SetLastError(1234);
+         {
+           ev::FailureScope target(ev::current,failure);
+           assert(!refreshForegroundWorkingSets(topology,previous,nativeGameDiscoveryWorkingSetHint,before,result));
+           assert(GetLastError()==1234);
+           if(enabled)ev::fail(S::Name,0,12,112);
+         }
+         assert(capture.pendingFailure==&outer&&outer.stage==S::None);
+         assert(failure.stage==(enabled?stage:S::None));
+         if(enabled)assert(failure.code==code&&failure.pid==5&&failure.sequence==105);
+         assert(result.size()==1&&result[0].pid==99&&opened==closed&&opened==5-(stage==S::Open));
+         assert(memoryCalls==opened&&timeCalls==memoryCalls-(stage==S::Memory));
+         assert(g_gameValveDetailQueries==memoryCalls);
+       }
+     }
+   }
+   ev::Capture capture;ev::Failure outer{},inner{};
+   capture.pendingFailure=&outer;
+   try{ev::FailureScope nested(&capture,inner);throw 1;}catch(int){}
+   assert(capture.pendingFailure==&outer);
+   fault=S::None;
  }
 }
 ${rulesArray};
@@ -213,7 +256,7 @@ static void checkShortlist(){
  assert(lengths.possible(L"AB.eXe"));
  assert(lengths.possible(std::wstring(66,L'y'))); // mask collision never authorizes
  assert(!nativeIsConfiguredGameExe(std::wstring(66,L'y'),names));
- const std::vector<std::wstring> whitelist{L"yes",L"steam"}, configuredGameExes{L"cfg",L"ban",L"steam"}, userExcludes{L"ban",L"yes"};
+ const std::vector<std::wstring> whitelist{L"yes",L"steam",L"msi center *",L"externalcontroller*",L"commandcenter"}, configuredGameExes{L"cfg",L"ban",L"steam"}, userExcludes{L"ban",L"yes"};
  const RuleKeyView rules{userExcludes,whitelist,configuredGameExes};
  Memo memo;
  const auto add=[&](DWORD id,const wchar_t* name,SIZE_T ws){memo.rows.push_back({id,name,ws,id+100ULL,id+200ULL});};
@@ -228,6 +271,10 @@ static void checkShortlist(){
  add(70009,L"FOO.EXE",SG_MIN_WS+1);
  add(70010,L"noo.exe",SG_MIN_WS-1);
  add(70011,L"yes.exe",SG_CAPTURE_MIN_WS);
+ add(70012,L"MSI Center M.exe",SG_MIN_WS*10);
+ add(70013,L"ArmouryCrateSE.exe",SG_MIN_WS*10);
+ add(70015,L"ExternalControllerHelper.exe",SG_MIN_WS*10);
+ add(70014,L"CommandCenter.exe",SG_MIN_WS*10);
  auto verify=[&](){
  {
  Candidates candidates;
@@ -313,6 +360,15 @@ static void publishSyntheticTarget(const wchar_t* path){
 static json storePauseAdmissions(){
  json result=json::array();
  const auto check=[&](const char* name,bool pass){result.push_back({{"name",name},{"pass",pass}});};
+ publishSyntheticTarget(L"C:/Program Files/WindowsApps/B9ECED6F.ASUSCommandCenter_3.1.8.0_x64__qmba6cd70vzyy/CommandCenter.exe");
+ check("ROG Command Center cannot be a sleep pause target",!fakeOs::nativeValveReadCurrentTarget());
+ explicitWhitelist={L"commandcenter"};
+ check("a saved whitelist cannot revive the ROG frontend",!fakeOs::nativeValveReadCurrentTarget());
+ explicitWhitelist.clear();
+ publishSyntheticTarget(L"D:/GAME/LittleKittyBigCity/Little Kitty, Big City.exe");
+ check("ROG foreground game remains eligible for sleep pause",fakeOs::nativeValveReadCurrentTarget());
+ publishSyntheticTarget(L"D:/Games/CommandCenter-Racing.exe");
+ check("ROG exclusion is an exact basename",fakeOs::nativeValveReadCurrentTarget());
  publishSyntheticTarget(L"C:/Program Files/WindowsApps/Microsoft.GamingApp_2701.1001.26.0_x64__8wekyb3d8bbwe/XboxPcApp.Exe");
  check("stock game rules reject the retained Xbox store target",!fakeOs::nativeValveReadCurrentTarget());
  explicitWhitelist={L"xboxpcapp"};
@@ -346,6 +402,12 @@ const code=`#include <algorithm>\n#include <string>\n#include <vector>\n#include
  const auto denied=[&](const std::wstring&name,bool isWhitelisted,const std::vector<std::wstring>&userExcludes){return ${predicate};};
  for(const auto*name:{L"cl",L"clang",L"clang-cl",L"clang++",L"gcc",L"g++",L"cc1",L"cc1plus",L"link",L"lld",L"lld-link",L"ld",L"rustc",L"msbuild",L"cmake",L"ninja",L"python3",L"python3.13",L"python3.13t",L"python3.14",L"pythonw3.13",L"python",L"pythonw",L"node",L"dotnet"}){assert(denied(name,false,{}));assert(!denied(name,true,{}));}
  checks.push_back("Known build/interpreter processes are rejected by the actual shared predicate; explicit whitelist keeps precedence");
+ for(auto name:ymcc::gameApplications::kOemFrontendIndex.first){
+   assert(denied(std::wstring(name),false,{}));
+   assert(std::count(std::begin(SG_BLACKLIST),std::end(SG_BLACKLIST),name)==1);
+ }
+ assert(!denied(L"ayaspace-racing",false,{}));
+ checks.push_back("OEM UI cannot outrank games including with an old MSI Center wildcard, similar games remain eligible");
  const auto accelerator=sgBaseName(L"Steam++.EXE");
  assert(accelerator==L"steam++" && denied(accelerator,false,{}) && !denied(accelerator,true,{}) && !denied(L"metaphor",false,{}));
  assert(std::count(std::begin(SG_BLACKLIST),std::end(SG_BLACKLIST),accelerator)==1);

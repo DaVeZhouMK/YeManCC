@@ -25,7 +25,7 @@ if(process.argv.includes('--deck-proof-only')){
 }
 const functions=['sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
   'desktopMouseSetCursorDemand','desktopMouseRecordRouteFact','desktopMouseRecordMoveSubmission',
-  'desktopMouseFocusBoundary','desktopMouseNoteForeground','desktopMouseBoundary','desktopMouseVirtualOwnerChanged','desktopMouseUpdateVirtualOwnerLocked',
+  'desktopMouseFseChanged','desktopMouseFocusBoundary','desktopMouseNoteForeground','desktopMouseBoundary','desktopMouseVirtualOwnerChanged','desktopMouseUpdateVirtualOwnerLocked',
   'inputHostBeginBuildPersona','inputHostEndBuildPersona','inputHostSetBoundPersona','inputHostClearBoundPersona',
   'revokeSharedPowerMirrors','desktopMouseXboxSampleBinding','nativeDesktopMouseSameRoute','desktopMouseChooseXbox','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm','desktopMouseStopAndReturn',
   ...deckProof,'desktopMouseRefreshDeckProof','desktopMouseFocusCanResume','desktopMouseResumePointer',
@@ -35,7 +35,7 @@ const functions=['sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeI
   'desktopMouseAuthorityCurrent','desktopMouseCurrent','desktopMouseRetainExclusiveFeed','desktopMouseCanBridgeFocus',
   'desktopMouseObserveFocusVerdict','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot',
   'desktopMouseSourceCurrent','desktopMouseNoteDisplayRelit','desktopMouseCursorVisibility','desktopMousePrepareCursorWake',
-  'desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch','desktopMouseDispatchUnbound',
+  'desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch','desktopMouseActivationCurrent','desktopMousePrimeCursor','desktopMouseDispatchUnbound',
   'desktopMouseSilenceRemainingMs','desktopMouseDeadline','desktopMouseRetireUnselectedLeaseLocked','desktopMouseRetireUnselectedLease','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));
 const frameDeclaration=text.match(/^static void desktopMousePhysicalFrame\([^\r\n]+\) noexcept;$/m);
@@ -56,7 +56,12 @@ if (!/^ipc_on\("shell\.execute",\s*\[executeShellProgram\][\s\S]*?return execute
 }
 const shellExecutors=[...text.matchAll(/^    const auto executeShellProgram = \[\]\(const json& a, const PowerPolicyWriteScope\* power\) -> json \{[\s\S]*?\r?\n    \};$/gm)];
 assert.equal(shellExecutors.length,1,'Expected one shared shell executor');
-assert.match(shellExecutors[0][0],/desktopMouseWithExecutableLaunch\(executable,\[&\]\(\) -> INT_PTR \{[^{}]*?return isDirectSteamShellTarget\(program\)\s*\? dispatchGenericSteamShell\([^;]*?\s*:\s*\(INT_PTR\)ymcc::processEfficiency::shellExecute\([^;]*?\);\s*\},intent\)/);
+// The owner-only pinned shortcut guard is nested inside the launch fence.
+// Match that exact scope, not an arbitrary brace or a dispatch after the fence.
+const launchGuard = /std::vector<ymcc::steamlinks::File> commonPins;\s*if\(owner\) \{\s*const ymcc::steamlinks::Store links\(POWER_CONTROL_DIR\);\s*const bool admitted=a\.contains\("commonStartup"\)\s*\? links\.pinStartup\(a\.at\("commonStartup"\),executable,commonPins\)\s*:\s*links\.pinLibraryStartup\(executable,commonPins\);\s*if\(!admitted\|\|!bootCurrent\(\)\)throw std::runtime_error\("COMMON_STARTUP_SELECTION_CHANGED"\);\s*\}/;
+const executor=shellExecutors[0][0];
+if(executor.includes('commonPins'))assert.match(executor,launchGuard);
+assert.match(executor.replace(launchGuard,''),/desktopMouseWithExecutableLaunch\(executable,\[&\]\(\) -> INT_PTR \{[^{}]*?return isDirectSteamShellTarget\(program\)\s*\? dispatchGenericSteamShell\([^;]*?\s*:\s*\(INT_PTR\)ymcc::processEfficiency::shellExecute\([^;]*?\);\s*\},intent\)/);
 definitions.unshift(inventoryDefinition,extract(text,'DesktopCursorObservation','struct'));
 const inputRead=extract(text,'gamepadReadStateUnlocked').code;
 const samplerSession=[...inputRead.matchAll(/^    const auto desktopSession = g_desktopMouseFeeding[^\r\n]+\r?\n        \? g_desktopMouseFeedSession[^\r\n]+;$/gm)];

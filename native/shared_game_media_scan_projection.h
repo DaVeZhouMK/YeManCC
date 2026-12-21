@@ -58,7 +58,7 @@ public:
         } else if(frame.view==View::Game){
             // Keep tool-classification fields, including its nested identity records.
             static constexpr std::string_view fields[]={
-                "primaryExecutable","contentType","status","gameDirectory","primaryProductName","directoryName",
+                "primaryExecutable","contentType","status","gameDirectory","alternateGameDirectories","primaryProductName","directoryName",
                 "primaryRole","scanComplete","uniquePrimaryInvariant",
                 "nativeSteamAppId","steamStoreAppId","storefrontAppId","appId","steamAppId","steamId","steam_appid",
                 "formalName","displayName","name","manifestName","manualName","query",

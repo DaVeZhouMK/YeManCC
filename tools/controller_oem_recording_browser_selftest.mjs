@@ -4,8 +4,8 @@ import {launchBootBrowser,writeBootFixtureFile} from './boot_modes_fixture/harne
 import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
 const requested=process.argv[2]&&!process.argv[2].startsWith('--')?process.argv[2]:process.env.YMCC_UI_BROWSER_OUT;
 await withBrowserFixtureOutput(requested,async out=>{
-const definitionCase=process.argv.includes('--case')?process.argv[process.argv.indexOf('--case')+1]:'';assert(['','definitions'].includes(definitionCase),'Unknown recording browser selection');
-const catalogReport=definitionCase?JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf('--native-catalog-report')+1],'utf8')):null;if(definitionCase)assert(catalogReport?.pass&&catalogReport.selection==='definitions','Verified native definition report required');
+const definitionCase=process.argv.includes('--case')?process.argv[process.argv.indexOf('--case')+1]:'';assert(['','definitions','rog-front'].includes(definitionCase),'Unknown recording browser selection');
+const catalogReport=definitionCase==='definitions'?JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf('--native-catalog-report')+1],'utf8')):null;if(definitionCase==='definitions')assert(catalogReport?.pass&&catalogReport.selection==='definitions','Verified native definition report required');
 const profiles=catalogReport?structuredClone(catalogReport.modelCatalogs):{};if(catalogReport){profiles.legacy=structuredClone(profiles['HandheldCompanion.Devices.GPDWin5']);for(const key of profiles.legacy.keys)delete key.keyboardContributions;}
 const memorySettings={input:{virtualEnabled:false,outputTarget:{persona:'disabled',buttonMappingEnabled:false,gyroEnabled:false}},gamepad:{enabled:false},quickApps:{apps:[]}};
 const {html}=await buildEditorPreview({memorySettings,catalogProfiles:profiles,withGamepadEngine:!!definitionCase});
@@ -26,7 +26,105 @@ const rawKey=async(code,down)=>page.evaluate(({code,down})=>window.dispatchEvent
 const apply=async name=>{const n=await writes();await page.locator('[data-editor-action=apply]').click();await page.waitForFunction(n=>window.__editorPreview.writes>n,n);await page.waitForFunction(()=>document.querySelector('[data-editor-action=apply]')?.disabled);const input=await state();receipts.push({name,input});return input.buttonMapping.rules.shortcutRules.at(-1)};
 const manual=()=>page.getByRole('button',{name:'专用键 / 背键',exact:true});const recorder=()=>page.getByRole('button',{name:'录制输入',exact:true});
 
-if(definitionCase){
+if(definitionCase==='rog-front'){
+ await page.evaluate(()=>{
+  const profiles=window.__editorPreview.profiles;
+  profiles.rogXbox=structuredClone(profiles.rog);
+  profiles.rogXbox.familyId='asus-rog-ally-x';
+  profiles.rogXbox.keys.push({keyId:'rog-xbox-guide',label:'Xbox',backIndex:null,physicalForm:'embedded',triggerCapability:'click-only',captureImplemented:true});
+  profiles.win5={familyId:'gpd',supported:true,deviceClass:'HandheldCompanion.Devices.GPDWin5',
+   keys:[['gamepad','Gamepad'],['keyboard','Keyboard'],['home','Home'],['gpd-menu','GPD Menu']].map(([keyId,label])=>({
+    keyId,label,backIndex:null,physicalForm:keyId==='gpd-menu'?'embedded':'keyboard-vk',
+    triggerCapability:keyId==='gpd-menu'?'click-only':'full',captureImplemented:true,
+   }))};
+ });
+ const panels={
+  rogXbox:[['cc','控制中心按键','command-center'],['lib','媒体库按键','library'],['rog-xbox-guide','Xbox 按键','xbox']],
+  win5:[['gamepad','手柄键鼠切换','gamepad-mouse'],['keyboard','屏幕键盘','keyboard'],['home','返回桌面','home'],['gpd-menu','Menu','menu']],
+ };
+ for(const [profile,keys] of Object.entries(panels)){
+  for(const [id,label,icon] of keys){
+   await reset(profile);
+   await manual().click();
+   for(const selector of ['.oem-special-exterior .oem-capsule','.oem-input-group:first-child button']){
+    const rows=await page.locator(selector).evaluateAll(items=>items.map(item=>[
+     item.dataset.oemKey,item.textContent.trim(),item.querySelector('svg[aria-hidden=true]')?.dataset.icon]));
+    check(same(rows,keys),profile+' '+selector+' physical IDs, names and glyphs '+JSON.stringify(rows));
+   }
+   await page.locator('.oem-input-keys [data-oem-key="'+id+'"]').click();
+   const chip=page.locator('.combo-chip[data-input-source=oem]').filter({hasText:label});
+   check(await chip.locator('svg[data-icon="'+icon+'"]').count()===1,id+' selected chip icon and name');
+   if(id===keys[0][0]){
+    for(const width of [1152,1280]){
+     await page.setViewportSize({width,height:720});
+     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+     const fit=await page.locator('.oem-capsule,.oem-input-keys,.combo-chip,.oem-special-exterior,.oem-choice').evaluateAll(items=>items.every(item=>{
+      const rect=item.getBoundingClientRect();
+      return item.scrollWidth<=item.clientWidth+1&&item.scrollHeight<=item.clientHeight+1&&rect.left>=0&&rect.right<=innerWidth+1&&rect.top>=0&&rect.bottom<=innerHeight+1;
+     }));
+     check(fit,profile+' '+width+' labels fit');
+     if(requested)writeBootFixtureFile(out,profile+'-'+width+'-keys.png',await page.screenshot({animations:'disabled'}));
+    }
+   }
+   await page.locator('.confirm-oem-input').click();
+   const saved=await apply(profile+' '+id);
+   check(same(saved.inputs,[{source:'oem',code:id}]),id+' localized choice preserves key identity');
+  }
+ }
+ for(const [code,key] of [['cc','F19'],['lib','F20']]){
+  for(const order of ['only','keyboard-first','native-first','hid-and-keyboard','external','wrong-session','unverified-hid']){
+   await reset('rogXbox');await start();
+   await page.evaluate(({code,key,order})=>{
+    const record=window.__editorPreview;
+    const keyboard=down=>window.dispatchEvent(new KeyboardEvent(down?'keydown':'keyup',{code:key,key,bubbles:true}));
+    const press={inputs:[{source:'oem',code}],released:true};
+    const send=p=>record.emit('shortcut.recording.gamepad',p);
+    if(order==='hid-and-keyboard'||order==='unverified-hid')send(press);
+    if(order!=='only'&&order!=='native-first'&&order!=='unverified-hid')keyboard(true);
+    if(order==='wrong-session')send({...press,session:'previous',rogSourceKey:key});
+    if(!['wrong-session','external','unverified-hid'].includes(order))send({...press,rogSourceKey:key});
+    if(order==='native-first')keyboard(true);
+    if(order!=='only'&&order!=='unverified-hid')keyboard(false);
+   },{code,key,order});
+   await page.waitForFunction(()=>!window.__editorPreview.recording);
+   const saved=await apply(code+' '+order);
+   const external=order==='external'||order==='wrong-session';
+   check(same(saved.inputs,external?[{source:'keyboard',code:key}]:[{source:'oem',code}]),code+' '+order+' canonical source');
+   check(saved.params.rogSourceKey===(external||order==='unverified-hid'?undefined:key),code+' '+order+' preserves device qualification');
+   check(saved.params.future.keep===31&&saved.actionId==='window.summon'&&saved.metadata.keep===91,code+' '+order+' preserves action and extensions');
+  }
+ }
+ for(const shared of [false,true])for(const kind of ['record','manual']){
+  const source=shared?'SharedVolumeDown':'VolumeDown';
+  await page.evaluate(({shared,source})=>{
+   const profiles=window.__editorPreview.profiles;
+   profiles.vol=structuredClone(profiles.rogXbox);
+   profiles.vol.deviceClass='HandheldCompanion.Devices.XboxROGAllyX';
+   for(const k of profiles.vol.keys)if(k.keyId==='cc'||(shared&&k.keyId==='lib'))k.rogVolumeKey=source;
+  },{shared,source});
+  await reset('vol');
+  if(kind==='manual'){
+   await manual().click();
+   await page.locator('.oem-input-keys [data-oem-key="cc"]').click();
+   await page.locator('.confirm-oem-input').click();
+  }else{
+   await start();
+   await page.evaluate(({shared,source})=>{
+    const emit=p=>window.__editorPreview.emit('shortcut.recording.gamepad',p);
+    const row={released:true,inputs:shared?[]:[{source:'oem',code:'cc'}],rogSourceKey:source};
+    emit({...row,session:'stale'});emit({...row,released:false});emit(row);
+   },{shared,source});
+   await page.waitForFunction(()=>!window.__editorPreview.recording);
+  }
+  const saved=await apply(kind+' '+source);
+  check(same(saved.inputs,[{source:'oem',code:'cc'}])&&saved.params.rogSourceKey===(kind==='manual'?undefined:source),kind+' '+source+' persisted');
+  check(saved.params.future.keep===31&&saved.actionId==='window.summon',kind+' '+source+' action intact');
+  check(await page.locator('.action-trigger-bubble').getByText(shared?'两键共用音量减':'音量减',{exact:true}).count()===1,kind+' '+source+' visible');
+ }
+ check(errors.length===0,'no ROG editor exceptions');
+ if(requested)writeBootFixtureFile(out,'ACCEPTANCE.json',JSON.stringify({pass:true,selection:definitionCase,checks,receipts,errors},null,2));
+ console.log('ROG front recorder checks:',checks.length);
+}else if(definitionCase){
  for(const height of [720,800]){await page.setViewportSize({width:1280,height});
   await reset('HandheldCompanion.Devices.GPDWin5');await start();await rawKey('F13',true);await rawKey('F13',false);await page.waitForFunction(()=>!window.__editorPreview.recording);
   check((await page.locator('.combo-chip').innerText()).includes('F13')&&(await page.locator('.combo-chip').innerText()).includes('Gamepad'),height+' raw F13 explains native Gamepad contribution');

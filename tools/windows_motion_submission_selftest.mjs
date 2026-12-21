@@ -36,7 +36,18 @@ try{
    const submit=extract(source,'inputHostSubmitPad').code;
    if(!submit.includes('if (!inputHostWindowsMotionSubmissionCurrent(frameSubmission))'))throw Error('Pre-assembly Windows guard missing');
    if(!submit.includes('InputFrameSubmissionScope submissionScope((t_commonFrameSource || t_windowsMotionSubmission)?&frameSubmission:nullptr)'))throw Error('Window-only source must still establish final frame scope');
-   if(source.includes('static WindowsSensorView inputCaptureWindowsSensorViewSnapshot()')){if(!producer.includes('windowsSensorView.submission')||!source.includes('result.capture=ymcc::windows_motion::retain(owner,generation);'))throw Error('Producer not tied to coherent source snapshot');}
+   if(source.includes('static WindowsSensorView& inputCaptureWindowsSensorViewSnapshot(WindowsSensorView& suppliedDefault,')){
+     const snapshot=extractOne('inputCaptureWindowsDefaultViewSnapshot');
+     const bus=extractOne('inputCaptureOnGamepad');
+     if(!snapshot.includes('const auto owner=g_inputCaptureSink;')||
+        !snapshot.includes('const auto generation=owner->activeBindingGeneration.load(std::memory_order_acquire);')||
+        !snapshot.includes('result.capture.activeBinding=ymcc::windows_motion::retainCounter(owner);')||
+        !snapshot.includes('result.capture.bindingGeneration=generation;')||
+        !snapshot.includes('ymcc::windows_motion::guarded(result.capture,result.choice)')||
+        !bus.includes('auto windowsDefaultView=inputCaptureWindowsDefaultViewSnapshot(false);')||
+        !bus.includes('auto& windowsSensorView=inputCaptureWindowsSensorViewSnapshot(windowsDefaultView,windowsPrivateView);')||
+        !bus.includes(producer)||!producer.includes('windowsSensorView.submission'))throw Error('Producer missing retained default generation or selected view');
+   }else if(source.includes('static WindowsSensorView inputCaptureWindowsSensorViewSnapshot()')){if(!producer.includes('windowsSensorView.submission')||!source.includes('result.capture=ymcc::windows_motion::retain(owner,generation);'))throw Error('Producer not tied to coherent source snapshot');}
    else if(!source.includes('const auto windowsMotionSensorOwner = g_inputCaptureSink;')||!source.includes('if (windowsMotionSensorOwner->gyroOk)'))throw Error('Stamp source not tied to actual retained snapshot owner');
    report.sourceBindings.push({symbol:'WindowsMotionProducer',code:undefined,sha256:sha(producer)},{symbol:'WindowsMotionFrameCopy',sha256:sha(copy)});
  }
@@ -44,7 +55,7 @@ try{
  const assembly=wired?source.slice(assemblyStart,closeBrace(source,source.indexOf('{',assemblyStart))+1):'';
  if(wired)report.sourceBindings.push({symbol:'WindowsMotionBeforeAssembly',sha256:sha(assembly)});
  const fixture=path.join(repo,'tools/fixtures/windows_motion_submission'),template=fs.readFileSync(path.join(fixture,'harness.cpp'),'utf8');
- const headers=['windows_motion_submission.h','input_frame_submission.h','virtual_output_status.h','legion_motion_source.h'];
+ const headers=['windows_motion_submission.h','sleep_power_state.h','game_feedback_receipt.h','touch_haptic_dispatch.h','input_frame_submission.h','virtual_output_status.h','legion_motion_source.h'];
  const inputs=[path.join(repo,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'),runner,path.join(fixture,'harness.cpp'),path.join(fixture,'README.md'),...headers.map(n=>path.join(repo,'native',n)),path.join(repo,'deps/json/json.hpp')];
  report.inputs=inputs.map(p=>({path:p,sha256:sha(fs.readFileSync(p))}));
  report.source={path:sourcePath,normalizedSha256:sha(source),sourceLineEndingsNormalizedOnly:true};report.producerWired=wired;
@@ -74,7 +85,7 @@ try{
    const variants=[
     ['no-final-issue-guard',()=>({code:once(generated,'if (verdict==ymcc::input::frameSubmission::Verdict::Allowed &&\n        !inputHostWindowsMotionSubmissionCurrent(*frame)) return false;','if (false) return false;'),headers:headerBytes})],
     ['no-request-guard',()=>({code:once(generated,'if (verdict==ymcc::input::frameSubmission::Verdict::Allowed &&\n        !inputHostWindowsMotionSubmissionCurrent(frame)) {','if (false) {'),headers:headerBytes})],
-    ['recapture-binding-at-submit',()=>({code:once(generated,'ymcc::windows_motion::retain(windowsMotionSensorOwner,gyroBindingGeneration)','ymcc::windows_motion::retain(windowsMotionSensorOwner,windowsMotionSensorOwner ? windowsMotionSensorOwner->activeBindingGeneration.load() : 0)'),headers:headerBytes})],
+    ['recapture-binding-at-submit',()=>({code:once(generated,'retain(windowsMotionSensorOwner,gyroBindingGeneration)','retain(windowsMotionSensorOwner,windowsMotionSensorOwner ? windowsMotionSensorOwner->activeBindingGeneration.load() : 0)'),headers:headerBytes})],
    ];
    for(const[name,make]of variants){const v=make();const configurations=execute('mutations/'+name,v.code,v.headers,true,true);report.mutations.push({name,detected:configurations.every(c=>c.accepted),configurations});save();}
  }

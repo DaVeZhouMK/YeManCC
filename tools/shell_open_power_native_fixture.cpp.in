@@ -38,17 +38,40 @@ struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::
 /* PRODUCTION_EXECUTE_BINDER */
 /* PRODUCTION_TARGET_BINDER */
 unsigned batteryEffects=0,batteryPrefs=0;
+enum class YmccFamily { Unknown, MsiClaw };
+struct {std::string deviceClass;YmccFamily family=YmccFamily::Unknown;} g_machineIdentity;
+namespace ymcc::powerSource {
+struct Sample {
+  struct {int BatteryFlag=128,BatteryLifePercent=255;} status;
+  bool readable=true,batteryKnown=true,hasBattery=false;
+  unsigned sampleSequence=1;
+  int ac=1;
+};
+Sample sample;
+bool revokeOnRefresh=false;
+Sample snapshot(){return sample;}
+Sample refresh(bool event){assert(event);if(revokeOnRefresh)++revocation;++sample.sampleSequence;return sample;}
+}
+unsigned batteryRechecks=0;
+void appendNativeLifecycleLog(const char* name,const json& row){
+  if(std::string_view(name)!="battery-settings-recheck")return;
+  assert(row.at("sampleChanged")==true);
+  ++batteryRechecks;
+}
+json submittedCharge;
 namespace ymcc::batterycharge {
 json failure(const char*){return {{"ok",false},{"reason","invalid"}};}
 json powerRequestExpired(bool read){return {{"ok",false},{"reason",read?"stale-read":"stale-action"}};}
 bool validSetRequest(const json& args){return args.contains("target")&&args.contains("fence");}
-const char* readSourceTag(const json&){return "fixture-read";}
+const char* readSourceTag(const json& args){
+  return args.value("readSource","")=="settings-edge"?"settings-edge":"fixture-read";
+}
 json request(int,int,const json& req,const std::function<bool()>& owner,const char* source,const std::function<bool()>& current){
   const bool reading=req.at("op")=="get",writing=req.at("op")=="set"||req.at("op")=="release";
   assert((source!=nullptr)==reading);
   if(retire==7)++revocation;
   if(!current()||(owner&&!owner()))return powerRequestExpired(reading);
-  ++batteryEffects;
+  ++batteryEffects;submittedCharge=req;
   if(retire==8)++revocation;
   if(reading&&!current())return powerRequestExpired(true);
   if(!writing)return {{"ok",true}};
@@ -58,8 +81,7 @@ json request(int,int,const json& req,const std::function<bool()>& owner,const ch
 }
 }
 namespace ymcc::bootPreferences {
-enum class WriteOrigin{Runtime,Ordinary};
-WriteOrigin readOrigin(const json&){return WriteOrigin::Ordinary;}
+/* PRODUCTION_CHARGE_ORIGIN */
 bool rememberCharge(json& all,bool managed,int limit){all["extensions"]={{"managed",managed},{"limit",limit}};return true;}
 }
 std::function<bool()> monitorHudBootOwnerCheck(const json&){return {};}
@@ -86,7 +108,20 @@ constexpr int CSIDL_LOCAL_APPDATA=0;
 struct SettingsFileGuard{SettingsFileGuard(){if(retire==1)++live.publicationRevision;}};
 std::string ymSettingsReadRaw(const std::wstring&){return "{}";}
 bool bootSelectedSteamSettingsMatch(const json&,const json&,const std::wstring&){return true;}
-namespace ymcc::settingsBaseline {json parseDocument(const std::string& text){return json::parse(text);}}
+// Common-startup ownership is outside this inert dispatch fixture. Refuse it.
+namespace ymcc::settingsBaseline {
+json parseDocument(const std::string& text){return json::parse(text);}
+bool supported(const json&){return false;}
+}
+bool ymSettingsBootWriteMatches(const json&,const json*,const json&,bool,bool){return false;}
+namespace ymcc::steamlinks {
+struct File {};
+struct Store {
+    explicit Store(const std::wstring&) {}
+    bool pinStartup(const json&,const std::wstring&,std::vector<File>&)const{return false;}
+    bool pinLibraryStartup(const std::wstring& exe,std::vector<File>&)const{return exe==L"owned.exe";}
+};
+}
 namespace ymcc::steaminfo {
 template<class Current> int bindLaunchFacts(const Source&,const Source&,Current){return 0;}
 }
@@ -108,7 +143,8 @@ template<class Current,class Admit> Result run(WindowsPorts& io,Origin,std::wstr
 }
 std::wstring quote_windows_arg(const std::wstring& v){return v;}
 bool ownerCurrent=true;
-std::function<bool()> mouseModeBootOwnerCheck(const json& a){
+std::function<bool()> mouseModeBootOwnerCheck(const json& a,const std::function<bool(const json&,const json&)>& matches={}){
+  if(matches)throw std::runtime_error("unexpected library owner in shell power fixture");
   if(!a.contains("bootContext"))return {};
   return []{return ownerCurrent;};
 }
@@ -120,7 +156,6 @@ void CoUninitialize(){}
 bool SUCCEEDED(int value){return value>=0;}
 unsigned currentPowerGeneration(){return live.generation;}
 std::string W2U(const std::wstring& s){return {s.begin(),s.end()};}
-void appendNativeLifecycleLog(const char*,const json&){}
 namespace ymcc::fxsound {
 struct ControlState{bool known=false,installed=false,running=false,enabled=false,selected=false;std::wstring preset,output,reason;};
 ControlState observe(unsigned maxAge,const std::function<bool()>& allowed){assert(maxAge==250&&allowed());++fxReads;ControlState s;s.known=true;if(retire==3)++revocation;return s;}
@@ -165,6 +200,49 @@ void ipc_on(const char*,std::function<json(const json&)> f){open=std::move(f);}
 int main(){
   const int powerRoot=0,stateRoot=0;
 /* PRODUCTION_BATTERY_HANDLER */
+  {
+    json args={{"fence",std::string(64,'a')},{"target",80},{"settingsApply",true},
+      {"powerScope",json::array({3,2,10})},{"powerPublicationRevision",live.publicationRevision}};
+    const auto dispatch=[&](const char* op){return bindBatteryChargeRequest(op,args)(args);};
+    assert(dispatch("set").at("ok")==true&&!submittedCharge.contains("settingsApply"));
+    g_machineIdentity.family=YmccFamily::MsiClaw;
+    for(const char* model:{"ClawA1M","ClawA2VM","ClawBZ2EM","ClawCG3EM"}){
+      g_machineIdentity.deviceClass=std::string("HandheldCompanion.Devices.")+model;
+      for(const char* origin:{"boot-mode","runtime","ordinary"}){
+        args["origin"]=origin;
+        assert(dispatch("set").at("ok")==true);
+        assert(submittedCharge.value("settingsApply",false)==(std::string_view(origin)=="ordinary"));
+      }
+      args.erase("origin");
+      assert(dispatch("set").at("ok")==true&&submittedCharge.at("settingsApply")==true);
+      assert(dispatch("get").at("ok")==true&&!submittedCharge.contains("settingsApply")&&!batteryRechecks);
+    }
+    std::cout<<"MSI Claw x4 manual settings and boot/runtime refusal passed (inert ports)\n";
+    g_machineIdentity.family=YmccFamily::Unknown;
+    g_machineIdentity.deviceClass="HandheldCompanion.Devices.OneXPlayerX2MiniPro";
+    for(const char* origin:{"boot-mode","runtime","ordinary"}){
+      args["origin"]=origin;
+      assert(dispatch("set").at("ok")==true);
+      assert(submittedCharge.value("settingsApply",false)==(std::string_view(origin)=="ordinary"));
+    }
+    args.erase("origin");
+    assert(dispatch("set").at("ok")==true&&submittedCharge.at("settingsApply")==true);
+    assert(dispatch("get").at("ok")==true&&!submittedCharge.contains("settingsApply")&&!batteryRechecks);
+    assert(!submittedCharge.contains("settingsObservation"));
+    args["readSource"]="settings-edge";
+    assert(dispatch("get").at("ok")==true&&batteryRechecks==1);
+    assert(submittedCharge.at("settingsObservation")==true);
+    ymcc::powerSource::sample.hasBattery=true;
+    assert(dispatch("get").at("ok")==true&&batteryRechecks==1);
+    ymcc::powerSource::sample.hasBattery=false;
+    ymcc::powerSource::revokeOnRefresh=true;
+    const auto previous=batteryEffects;
+    assert(dispatch("get")==ymcc::batterycharge::powerRequestExpired(true)&&batteryEffects==previous);
+    ymcc::powerSource::revokeOnRefresh=false;
+    g_machineIdentity.deviceClass.clear();
+    assert(dispatch("get").at("ok")==true&&batteryRechecks==2);
+    std::cout<<"X2 Mini Pro native settings, boot origin and battery recheck passed (inert ports)\n";
+  }
   for(const std::string op:{"get","refresh","set","release"}){
     json args={{"target",80},{"fence","test"},{"powerScope",json::array({3,2,10})},{"powerPublicationRevision",live.publicationRevision}};
     const auto expired=ymcc::batterycharge::powerRequestExpired(op=="get");

@@ -496,6 +496,36 @@ foreach($case in 'ambiguous','legacy','missing','rotated','after'){
     $expected=@{ambiguous='AMBIGUOUS';legacy='RETRY_SUBMITTED';missing='RETRY_SUBMITTED';rotated='OUTPUT_WITHOUT_VERIFIED_CLAIM';after='OUTPUT_AFTER_EXPORT_START'}
     Check ($episode.status -ceq $expected[$case]) "external recovery $case"
 }
+$early=$gap.Clone();$early.event='desktop-mouse-early-topology-recovery'
+$wrongBirth=$early.Clone();$wrongBirth.writerProcessCreation100ns='123'
+$earlyManual=$manualMove.Clone();$earlyManual.requestPowerGeneration=9
+$changedRefresh=Claim-Context 11;$changedRefresh.desktopIsolationRefreshTick+=1
+$invalidClaim=Claim-Context 11;$invalidClaim.producerPowerGeneration=8
+foreach($case in 'confirmed','manual','no-output','duplicate','other-power','conflict','stale','external-only','no-claim'){
+    $rows=@($gap,$wrongBirth)
+    if($case -ne 'external-only'){$rows+=$early}
+    if($case -eq 'duplicate'){$rows+=$early}
+    if($case -eq 'manual'){$rows+=$manualContext}
+    elseif($case -eq 'other-power'){$rows+=(Claim-Context 10 10)}
+    elseif($case -ne 'no-claim'){$rows+=$match}
+    if($case -eq 'conflict'){$rows+=$changedRefresh}
+    if($case -eq 'stale'){$rows+=$invalidClaim}
+    if($case -eq 'no-output'){$rows+=$again}
+    $sampleRoute=if($case -eq 'manual'){New-Route @($earlyManual)}
+        elseif($case -in 'confirmed','duplicate','external-only','no-claim'){New-Route @($directMove)}
+    $archive=New-Log "early-$case.zip" $build -MoreContexts $rows -Route $sampleRoute
+    $report=& $reader -LogZip $archive -PackageZip $package -IncludeEarlyTopologyRecovery -IncludeExternalGapRecovery | ConvertFrom-Json
+    $result=$report.earlyTopologyRecovery
+    Check ($result.foreignRows -eq 1 -and $report.externalGapRecovery.episodes.Count -eq 1) "separate writer and recovery cause $case"
+    if($case -eq 'external-only'){
+        Check ($result.status -ceq 'NO_MATCHED_MARKERS') 'an external gap alone cannot imply early topology recovery'
+        continue
+    }
+    $expected=@{confirmed='OUTPUT_WITH_CLAIM';manual='RETRY_SUBMITTED';'no-output'='CLAIM_WITHOUT_VERIFIED_OUTPUT';
+        duplicate='AMBIGUOUS';'other-power'='RETRY_SUBMITTED';conflict='AMBIGUOUS';stale='UNQUALIFIED_CLAIM';
+        'no-claim'='OUTPUT_WITHOUT_VERIFIED_CLAIM'}
+    Check ($result.episodes.Count -eq 1 -and $result.episodes[0].status -ceq $expected[$case]) "early topology recovery $case"
+}
 $wrongDirectPower=$directMove.Clone();$wrongDirectPower.requestPowerGeneration='9'
 $zeroDirectPower=$directMove.Clone();$zeroDirectPower.requestPowerGeneration=0
 $missingPower=Claim-Context 10;$missingPower.Remove('desktopIsolationRequestPower')
@@ -652,4 +682,17 @@ $counts=$pendingReport.pendingWithoutRequestCounts
 Check ($counts.auto.'external-priority-owner' -eq 1 -and $counts.on.'initial-route-not-ready' -eq 1) 'preserve pending causes and separate Auto from On'
 Check ($counts.auto.NOT_RECORDED -eq 1 -and $counts.auto.UNQUALIFIED -eq 1) 'keep legacy and malformed pending causes distinct'
 Check (($pendingReport.observations | Where-Object noRequestStage).Count -eq 4) 'exclude actual requests, other writers, other power generations and false-like pending flags'
+$changes=@('request-context-changed','power-context-changed','policy-context-changed','request-replaced','source-binding-changed')
+$changedRows=@(foreach($stage in ($changes+'unknown-context-change')){
+    $row=$pendingRows[0].Clone()
+    $row.sequence=20+[array]::IndexOf(($changes+'unknown-context-change'),$stage)
+    $row.desktopMouseNoRequestStageV1=$stage
+    $row
+})
+$changedLog=New-Log 'changed-admission.zip' $build -MoreContexts $changedRows
+$changedReport=(& $reader -LogZip $changedLog -PackageZip $package -MouseContextPowerGeneration 9 | ConvertFrom-Json).mouseContext
+foreach($stage in $changes){
+    Check ($changedReport.pendingWithoutRequestCounts.auto.$stage -eq 1) "preserve exact pending admission stage $stage"
+}
+Check ($changedReport.pendingWithoutRequestCounts.auto.UNQUALIFIED -eq 1) 'unrecognized admission stage stays unqualified'
 [ordered]@{status='PASS';checks=$checks;hardwareAccess=$false;productionStarted=$false} | ConvertTo-Json

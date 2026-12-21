@@ -49,7 +49,11 @@ internal static class Program
         var metadata = root.GetProperty("msiCostWindowDeferred");
         if (observer == 0) Check(metadata.GetProperty("runtimeObserverNativeThreadId").ValueKind == JsonValueKind.Null, "unknown observer stays null");
         else Check(metadata.GetProperty("runtimeObserverNativeThreadId").GetUInt32() == observer, "all observer DWORD bits retained");
-        Check(!metadata.GetProperty("pipeWrites").GetBoolean() && !metadata.GetProperty("controllerWrites").GetBoolean(), "diagnostic-only authority unchanged");
+        if (metadata.GetProperty("version").GetInt32() == 4)
+            Check(!metadata.TryGetProperty("pipeWrites", out _) && !metadata.TryGetProperty("controllerWrites", out _)
+                && root.GetProperty("usbipTransport").ValueKind == JsonValueKind.Null, "v4 fixed diagnostic-only scope and no SDK");
+        else
+            Check(!metadata.GetProperty("pipeWrites").GetBoolean() && !metadata.GetProperty("controllerWrites").GetBoolean(), "diagnostic-only authority unchanged");
     }
     private static void Disabled()
     {
@@ -60,6 +64,24 @@ internal static class Program
         Until(() => diagnostics.QueueCounters.Completed == 1, "disabled flag read completed");
         diagnostics.Dispose(); Until(() => diagnostics.QueueCounters.Stopped, "disabled observer stopped");
         Check(calls == 0 && rows.IsEmpty, "disabled flag does not read runtime or emit a row");
+    }
+    private static void SelfThreadSnapshot()
+    {
+        var read = typeof(MsiCostWindowDiagnostics).GetMethod("TryReadOwnThreads",
+            BindingFlags.NonPublic | BindingFlags.Static)!
+            .CreateDelegate<Func<List<MsiCostWindowDiagnostics.ThreadCpu>, uint, bool>>();
+        var tid = GetCurrentThreadId();
+        var rows = new List<MsiCostWindowDiagnostics.ThreadCpu>();
+        Check(!read(rows, 0), "walk missing its observer must not be accepted");
+        rows.Clear();
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        using var thread = self.Threads.Cast<System.Diagnostics.ProcessThread>().Single(t => (uint)t.Id == tid);
+        var before = thread.TotalProcessorTime.TotalMilliseconds;
+        Check(read(rows, tid), "thread-only snapshot of self");
+        var after = thread.TotalProcessorTime.TotalMilliseconds;
+        var observed = rows.Single(t => (uint)t.Id == tid).TotalMs;
+        Check(before <= observed && observed <= after, "native thread CPU is in milliseconds");
+        Check(rows.Select(t => t.Id).Distinct().Count() == rows.Count, "thread IDs are unique");
     }
     private static void RealSelfSampler()
     {
@@ -91,6 +113,7 @@ internal static class Program
             Group("unmatched non-observer stays unlabeled", () => Role(9, 8, "unlabeled"));
             Group("DWORD native identity high bits preserved", () => Role(unchecked((int)0xFFFFFFF0u), 0xFFFFFFF0u, "msi-cost-diagnostic"));
             Group("disabled diagnostics have no runtime side effect", Disabled);
+            Group("bounded snapshot of current thread", SelfThreadSnapshot);
             Group("actual runtime sampler queries this fixture process only", RealSelfSampler);
             var result = new { pass = true, groups = _groups, checks = _checks,
                 productionHelpersCompiledDirectly = true, realRuntimeQueriesSelfProcessOnly = true,

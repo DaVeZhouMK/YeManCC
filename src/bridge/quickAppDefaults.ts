@@ -15,6 +15,17 @@ export function createDefaultQuickApps(): { apps: Array<{ name: string; path: st
   };
 }
 
+/** Separate legacy records for one executable must not grant independent launches. */
+export function duplicateStartupPaths(rows: readonly { exe: string }[]): Set<string> {
+  const seen = new Set<string>(), duplicates = new Set<string>();
+  for (const row of rows) {
+    const path = quickAppPathKey(row.exe);
+    if (seen.has(path)) duplicates.add(path);
+    seen.add(path);
+  }
+  return duplicates;
+}
+
 /** Compare shared-list paths without changing their stored spelling. */
 export function quickAppPathKey(path: string): string {
   return path.trim().replace(/\//g, '\\').toLowerCase();

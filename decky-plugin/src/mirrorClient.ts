@@ -16,7 +16,7 @@ export interface MirrorSnapshot {
   performancePowerRevision?: number;
   trainer?: {available:boolean;pending:boolean;notice:string};
   monitor?: {enabled:boolean};
-  global?: {fields:Record<string,MirrorField>};
+  global?: {fields:Record<string,MirrorField>;tuning?:{revision:number;preset:string;values:Record<string,string>}};
   frames?: {pair:Record<'ac'|'dc',MirrorFrameSetting>;dedicated:boolean};
   touchpads?: {persona:string;fields:Record<string,MirrorField>};
   powerSource?: 'ac' | 'dc' | null;
@@ -78,7 +78,7 @@ export type MirrorFanIntentState = Pick<ClientState,'connected'|'busy'> & {
     fan:Pick<MirrorSnapshot['fan'],'enabled'|'preset'|'canToggle'> & {choices:Pick<Choice,'data'|'disabled'>[]};
   });
 };
-export interface Bootstrap { revoked?: boolean; endpoint: string; token: string; runId: string; hudProtocol?: number; wallpaperProtocol?: number; wallpaperPrefetchProtocol?: number; updaterProtocol?:number; frontendBuildId?: string; }
+export interface Bootstrap { revoked?: boolean; endpoint: string; token: string; runId: string; hudProtocol?: number; wallpaperProtocol?: number; wallpaperPrefetchProtocol?: number; updaterProtocol?:number; controlsProtocol?:number; frontendBuildId?: string; }
 function validBootstrap(value: Bootstrap | undefined): value is Bootstrap {
   const port=typeof value?.endpoint==='string'?/^ws:\/\/127\.0\.0\.1:(\d{1,5})\/mirror$/.exec(value.endpoint)?.[1]:undefined;
   return !!value&&!!port&&Number(port)>=1&&Number(port)<=65535&&typeof value.token==='string'&&!!value.token&&value.token.length<=128&&
@@ -90,6 +90,7 @@ function sameBootstrap(current:Bootstrap|undefined,previous:Bootstrap|null):bool
   return !!current&&!!previous&&current.endpoint===previous.endpoint&&current.runId===previous.runId&&current.token===previous.token&&
     (current.hudProtocol===1)===(previous.hudProtocol===1)&&
     (current.wallpaperProtocol===1)===(previous.wallpaperProtocol===1)&&
+    (current.controlsProtocol===1)===(previous.controlsProtocol===1)&&
     (current.updaterProtocol===1)===(previous.updaterProtocol===1);
 }
 export interface ConnectionTestResult { pid:number;revision:number;elapsedMs:number; }
@@ -146,6 +147,11 @@ function validSnapshot(value: any, runId: string): value is MirrorSnapshot {
     if (fields.length > 16 || !fields.every(field => field && typeof field.value === 'string' && typeof field.supported === 'boolean' && (field.nextValue===undefined||field.nextValue==='on'||field.nextValue==='off') && (field.inherited === undefined || typeof field.inherited === 'boolean') && (field.excludeOnRemove === undefined || typeof field.excludeOnRemove === 'boolean') && (field.sourceRevision===undefined||typeof field.sourceRevision==='string'&&field.sourceRevision.length>0&&field.sourceRevision.length<=128) && validChoices(field.choices))) return false;
   }
   if(value.global!==undefined&&(!value.global||!value.global.fields||typeof value.global.fields!=='object'||Array.isArray(value.global.fields)||Object.keys(value.global.fields).length>8||!Object.values(value.global.fields).every((f:any)=>f&&typeof f.value==='string'&&typeof f.supported==='boolean'&&validChoices(f.choices))))return false;
+  const tuning=value.global?.tuning;
+  if(tuning!==undefined && (!tuning || !Number.isSafeInteger(tuning.revision) || tuning.revision<0 ||
+      !['fps','racing','custom'].includes(tuning.preset) || !tuning.values || typeof tuning.values!=='object' ||
+      Array.isArray(tuning.values) || Object.keys(tuning.values).length>12 ||
+      !Object.entries(tuning.values).every(([k,v])=>k.length<=32 && typeof v==='string' && v.length<=32)))return false;
   if (value.performancePowerRevision !== undefined &&
       (!Number.isSafeInteger(value.performancePowerRevision) || value.performancePowerRevision < 0)) return false;
   if(value.powerSource !== undefined && value.powerSource !== null && !['ac', 'dc'].includes(value.powerSource)) return false;
@@ -220,16 +226,16 @@ export class MirrorClient {
   private connectedAt: number | null = null;
   private nativeSnapshotDiagnosticLevel=0;
   private failedOpeningRun: string | null = null;
-  private openingProbe: {runId:string|undefined;acknowledged:boolean;preparing:boolean;started:number|null} | null = null;
+  private openingProbe: {runId:string|undefined;acknowledged:boolean;preparing:boolean;recheck:boolean;started:number|null} | null = null;
   private openingDeferred=false;
   private sequence = 0;
   private binding: Bootstrap | null = null;
   private waitingForBootstrap = false;
   private socket: WebSocket | null = null;
   private retry: ReturnType<typeof setTimeout> | null = null;
-  private retryLease: {openingRequested:boolean} | null = null;
+  private retryLease: {openingRequested:boolean;expiresAt:number} | null = null;
   private bootstrapWaiters = new Map<object,{active:boolean;queued:boolean;notify:()=>void;stop:()=>void}>();
-  private connectDeadline: {timer:ReturnType<typeof setTimeout>; expiresAt:number} | null = null;
+  private connectDeadline: {expire:()=>void;timer:ReturnType<typeof setTimeout>; expiresAt:number} | null = null;
   private snapshotDeadline: {timer:ReturnType<typeof setTimeout>; expiresAt:number} | null = null;
   private wallpaperDeadline: null | {socket:WebSocket;runId:string;seq:number;appId?:string;timer:ReturnType<typeof setTimeout>;expiresAt:number;expire:()=>void;probeAtSend?:string;proven:WallpaperProof;retried:boolean} = null;
   private wallpaperRetry: ((seq:number)=>void)|null=null;
@@ -381,16 +387,49 @@ export class MirrorClient {
   // original fresh snapshot probe; it never sends/replays a settings operation.
   async checkConnectionOnOpen(): Promise<boolean> {
     if(this.disposed)return false;
+    // Resume can deliver the first QAM event before any overdue timer. Drain
+    // only an expired lease, through its original owner (never resend a write).
+    const lease=this.pending??this.connectDeadline;
+    if(lease&&this.now()>=lease.expiresAt){
+      if(lease===this.pending)this.openingDeferred=true;
+      lease.expire();
+      if(this.retryLease)this.retryLease.openingRequested=true;
+      return false;
+    }
     if(this.probe||this.openingProbe){
       // Coalesce on the current binding only. A missed publication event
       // must not let a retired read block the next real opening until timeout.
       // Do not retire a write just to replace an opening probe.
-      if(this.pending||!this.socket||!this.reconcilePublishedBinding())return false;
+      if(this.pending||!this.socket)return false;
+      const probing=this.socket;
+      if(!this.reconcilePublishedBinding()){
+        if(this.socket!==probing||this.pending)return false;
+        // Both a queued close event and a silent OPEN socket can outlive
+        // the old read. Keep the single shared retry and its spent backoff.
+        const writable=this.canSend(probing);
+        if(!writable||(this.snapshotDeadline&&this.now()>=this.snapshotDeadline.expiresAt)){
+          if(writable)this.expireSnapshotDeadline();
+          if(this.retryLease)this.retryLease.openingRequested=true;
+          return false;
+        }
+        // A timely untagged push kept this transport healthy. Hand the new
+        // opening to a fresh probe without tearing down the socket or view.
+        const opening=this.openingProbe;
+        if(opening&&this.openingTimedOut(opening.runId))opening.recheck=true;
+        if(!this.probe||this.now()-this.probe.started<connectionProbeTimeoutMs)return false;
+        this.finishProbe(undefined,connectionProbeTimeoutNotice);
+        if(opening||this.socket!==probing)return false;
+      }
       if(this.disposed||!this.socket||this.probe||this.openingProbe)return false;
     }
     const retry=this.retryLease;
     if(this.keepQueuedTransportRetry()){
-      if(retry&&this.retryLease===retry)retry.openingRequested=true;
+      if(retry&&this.retryLease===retry){
+        retry.openingRequested=true;
+        // A sleeping renderer can resume before its queued retry callback.
+        // connect retires this exact timer. Never advance an unspent delay.
+        if(this.now()>=retry.expiresAt)this.connect(this.binding);
+      }
       return false;
     }
     if(this.pending){this.openingDeferred=true;return false;}
@@ -400,7 +439,7 @@ export class MirrorClient {
       if(this.disposed||!this.socket||this.probe||this.openingProbe)return false;
       if(this.pending){this.openingDeferred=true;return false;}
     }
-    const runId=this.deps.bootstrap()?.runId,opening={runId,acknowledged:false,preparing:true,started:null as number|null};
+    const runId=this.deps.bootstrap()?.runId,opening={runId,acknowledged:false,preparing:true,recheck:false,started:null as number|null};
     this.openingProbe=opening;
     try { this.setVisible(true,opening);opening.preparing=false;await this.testConnection(); } catch {} finally {
       // Only a correlated current-native reply certifies the link. A valid
@@ -411,8 +450,9 @@ export class MirrorClient {
         if(!this.disposed&&runId&&this.binding?.runId===runId)this.failedOpeningRun=opening.acknowledged?null:runId;
         this.openingProbe=null;
       }
+      if(current&&opening.recheck)void this.checkConnectionOnOpen();
       this.setVisible(false,opening);
-      if(current)this.notifyConnectionCheckCompleted();
+      if(current&&!opening.recheck)this.notifyConnectionCheckCompleted();
     }
     return true;
   }
@@ -608,6 +648,13 @@ export class MirrorClient {
       else if(visible===false&&this.wallpaperDeadline&&seq>=this.wallpaperDeadline.seq)this.clearWallpaperDeadline();
     });
   }
+  private controlsChannel(kind:unknown){
+    return kind==='display'||kind==='quick'||kind==='monitorMenu'||kind==='musicMenu'||kind==='rumbleMenu'?kind:'controls';
+  }
+  sendControls(data:Record<string,unknown>){
+    if(!this.passiveConsumers.has(this.controlsChannel(data.kind))||!this.state.connected||!this.socket||this.binding?.controlsProtocol!==1)return false;
+    return this.sendPassive({...data,command:'controls.request',runId:this.binding.runId});
+  }
   sendUpdater(command:'updater.status'|'updater.request',data:Record<string,unknown>):boolean {
     if(!this.passiveConsumers.has('updater')||!this.state.connected||!this.socket||this.binding?.updaterProtocol!==1)return false;
     return this.sendPassive({...data,command,runId:this.binding.runId});
@@ -617,7 +664,7 @@ export class MirrorClient {
   private snapshotWanted(){return this.visible||this.intentOwners.size>0||this.pending!==null;}
   private transportWanted(){return this.snapshotWanted()||this.passive;}
   private wanted(){return this.transportWanted()||this.bootstrapWaiters.size>0;}
-  private passiveRecoveryWanted(){return this.passiveConsumers.has('connection')||this.passiveConsumers.has('hud')&&this.binding?.hudProtocol===1||this.passiveConsumers.has('wallpaper')&&this.binding?.wallpaperProtocol===1||this.passiveConsumers.has('updater')&&this.binding?.updaterProtocol===1;}
+  private passiveRecoveryWanted(){return (this.passiveConsumers.has('controls')||this.passiveConsumers.has('display'))&&this.binding?.controlsProtocol===1||this.passiveConsumers.has('connection')||this.passiveConsumers.has('hud')&&this.binding?.hudProtocol===1||this.passiveConsumers.has('wallpaper')&&this.binding?.wallpaperProtocol===1||this.passiveConsumers.has('updater')&&this.binding?.updaterProtocol===1;}
   // Stable-connection age and probe duration must not follow system clock corrections.
   private now(){return this.deps.now?.()??globalThis.performance?.now?.()??Date.now();}
   sendHud(command:'hud.status'|'hud.ack',status:unknown,ok?:boolean):boolean {
@@ -809,7 +856,7 @@ export class MirrorClient {
     const delay=delays[Math.min(this.attempt,delays.length-1)],recoveryEpoch=this.epoch;
     this.attempt=Math.min(this.attempt+1,delays.length);
     if(this.startup){this.startup.retryCount=Math.min(1000000,this.startup.retryCount+1);this.startup.scheduledRetryMs=Math.min(3600000,this.startup.scheduledRetryMs+delay);}
-    const lease={openingRequested:false};this.retryLease=lease;
+    const lease={openingRequested:false,expiresAt:this.now()+delay};this.retryLease=lease;
     this.retry=this.deps.schedule(()=>{
       if(recoveryEpoch!==this.epoch||this.retryLease!==lease)return;
       this.retry=null;this.retryLease=null;this.connect(lease.openingRequested?this.binding:null);
@@ -848,6 +895,26 @@ export class MirrorClient {
       this.publish({...(withdrawn?{snapshot:null}:{}),connectionTest:{pending:false,elapsedMs,notice}});probe.reject(new Error(notice));
     }
   }
+  private expireProbe(elapsedMs:number,lateReply=false):void {
+    // A late tagged reply and the timer can arrive in either order after
+    // resume. The last hidden reader must not cancel silent-socket recovery.
+    // Independent panel deadlines and timely untagged pushes stay intact.
+    const opening=this.openingProbe;
+    if(opening&&this.probe?.dispatched&&this.passiveConsumers.has('connection')&&
+       this.visibleOwners.size===1&&this.visibleOwners.has(opening)&&!this.intentOwners.size&&!this.pending&&
+       this.snapshotDeadline&&elapsedMs>=connectionProbeTimeoutMs){
+      // An overdue echo is traffic, not proof. Give the retained socket one
+      // fresh read. A second miss still takes the ordinary outage backoff.
+      if(lateReply&&this.failedOpeningRun!==opening.runId){
+        this.clearSnapshotDeadline();
+        opening.recheck=true;
+      }else{
+        this.expireSnapshotDeadline();
+        return;
+      }
+    }
+    this.finishProbe(undefined,connectionProbeTimeoutNotice,elapsedMs);
+  }
   // A fresh authenticated snapshot round trip; no settings write or device action.
   testConnection():Promise<ConnectionTestResult> {
     if(this.disposed||!this.visible)return Promise.reject(new Error('请先打开侧栏再实测连接'));
@@ -859,7 +926,7 @@ export class MirrorClient {
     return new Promise((resolve,reject)=>{
       const timer=this.deps.schedule(()=>{
         if(this.probe?.id!==id)return;
-        this.finishProbe(undefined,connectionProbeTimeoutNotice);
+        this.expireProbe(Math.max(0,this.now()-started));
       },connectionProbeTimeoutMs);
       const probe={id,started,timer,resolve,reject};this.probe=probe;
       this.publish({connectionTest:{pending:true,notice:'正在向 YMCC 请求最新状态…'}});
@@ -1020,7 +1087,7 @@ export class MirrorClient {
       if(this.startup.bootstrapReadyMs===null&&socketStarted!==null&&socketStarted>=this.startup.at)this.startup.bootstrapReadyMs=Math.min(3600000,Math.round(socketStarted-this.startup.at));
       this.startup.socketAttempts=Math.min(1000000,this.startup.socketAttempts+1);
     }
-    const boot = { endpoint:raw.endpoint,token:raw.token,runId:raw.runId,...(raw.hudProtocol===1?{hudProtocol:1}:{}),...(raw.wallpaperProtocol===1?{wallpaperProtocol:1}:{}),...(raw.updaterProtocol===1?{updaterProtocol:1}:{}) };
+    const boot = { endpoint:raw.endpoint,token:raw.token,runId:raw.runId,...(raw.hudProtocol===1?{hudProtocol:1}:{}),...(raw.wallpaperProtocol===1?{wallpaperProtocol:1}:{}),...(raw.controlsProtocol===1?{controlsProtocol:1}:{}),...(raw.updaterProtocol===1?{updaterProtocol:1}:{}) };
     this.binding = boot;
     const epoch = ++this.epoch;
     let socket: WebSocket;
@@ -1028,8 +1095,7 @@ export class MirrorClient {
     catch { this.publish({connected:false,snapshot:null,notice:'镜像连接创建失败'});this.recoverConnection();return; }
     this.socket = socket;
     const connectTimeoutMs=10000;
-    const pending={timer:null as unknown as ReturnType<typeof setTimeout>,expiresAt:this.now()+connectTimeoutMs};
-    const expireConnect=()=>{
+    const expireConnect=():void=>{
       if(this.connectDeadline!==pending||epoch!==this.epoch||lost)return;
       if(this.reconcilePublishedBinding())return;
       this.deps.cancel(pending.timer);
@@ -1038,6 +1104,7 @@ export class MirrorClient {
       try { socket.close(); } catch {}
       closed();
     };
+    const pending={timer:null as unknown as ReturnType<typeof setTimeout>,expiresAt:this.now()+connectTimeoutMs,expire:expireConnect};
     const connectExpired=()=>{
       if(this.connectDeadline!==pending||this.now()<pending.expiresAt)return false;
       expireConnect();
@@ -1124,7 +1191,7 @@ export class MirrorClient {
         const exactAt=exactProbe?this.now():undefined;
         const exactElapsed=exactAt!==undefined&&probe?Math.max(0,exactAt-probe.started):undefined;
         if(exactElapsed!==undefined&&exactElapsed>=connectionProbeTimeoutMs){
-          this.finishProbe(undefined,connectionProbeTimeoutNotice,exactElapsed);
+          this.expireProbe(exactElapsed,true);
           return;
         }
         // A delayed timer callback does not extend the current read lease.
@@ -1243,6 +1310,8 @@ export class MirrorClient {
         // A transport receipt is neither a readiness update nor a frame.
         if(transportReceipt)return;
         for(const listener of this.extraListeners){try{listener(message);}catch{}}
+      } else if(message.type==='ymcc-controls'&&this.passiveConsumers.has(this.controlsChannel(message.kind))&&boot.controlsProtocol===1){
+        for(const listener of this.extraListeners){try{listener(message);}catch{}}
       } else if((message.type==='ymcc-updater'||message.type==='ymcc-updater-result'||message.type==='ymcc-updater-ready')&&this.passiveConsumers.has('updater')&&boot.updaterProtocol===1){
         for(const listener of this.extraListeners){try{listener(message);}catch{}}
       } else if (operationReply && this.pending) {
@@ -1307,7 +1376,7 @@ export class MirrorClient {
     if(command === 'audioOptimization.setEnabled'&&(!snap.actions?.audioOptimization||!snap.audioOptimization?.known||Object.keys(args).length!==1||typeof args.enabled!=='boolean'))return Promise.reject(new Error('音质优化状态待确认'));
     if(command === 'monitor.setEnabled' && (!snap.monitor || !snap.actions?.monitor || Object.keys(args).length!==1 || typeof args.enabled!=='boolean'))return Promise.reject(new Error('监控总开关当前不可用'));
     if(command==='performance.setControls'&&(!snap.performance||!snap.actions?.performance||Object.keys(args).length!==1||!performancePatchAllowed(args.patch as Record<string,unknown>,snap.performance)))return Promise.reject(new Error('性能调度当前不可修改'));
-    if((command==='game.setField'||command==='global.setField')&&['padPersona','gyroEnabled','gyroPreset'].includes(String(args.field))&&snap.virtualController?.locked)return Promise.reject(new Error('手柄切换处理中，请稍候'));
+    if((command==='game.setField'||command==='global.setField')&&(['padPersona','gyroEnabled','gyroPreset'].includes(String(args.field))||String(args.field).startsWith('gyro.'))&&snap.virtualController?.locked)return Promise.reject(new Error('手柄切换处理中，请稍候'));
     const speedRequest = command === 'game.setField' && args.field === 'speedFactor';
     const transport=this.socket,transportEpoch=this.epoch,transportBinding=this.binding;
     const unsent='连接已中断；本次操作未发送，请重连后重试';
@@ -1342,7 +1411,16 @@ export class MirrorClient {
           const retained=command==='game.setField'&&args.field==='losslessScaling'?structuredClone(current):null;
           if(retained?.game?.fields.losslessScaling)retained.game.fields.losslessScaling={...retained.game.fields.losslessScaling,value:'unknown',supported:false};
           this.publish({ busy: false, snapshot:retained, notice: speedRequest ? '游戏变速结果未确认（等待已达 2 秒）；正在重新读取状态，不自动重试' : '结果未确认；正在重新读取状态，不重发操作' });
-          try { if(ownsTransport()&&this.snapshotWanted()&&this.pending===null)this.requestSnapshot(transport,snap.runId,'operation-timeout'); } catch {}
+          // Share only a dispatched QAM read. Slow Steam observation can
+          // expire the probe before send; keep the original fallback then.
+          const canShare=this.openingDeferred&&!this.openingProbe&&!this.probe;
+          const view=this.state.snapshot;
+          if(canShare&&ownsTransport())this.resumeDeferredOpening(transportEpoch);
+          const shared=canShare&&(this.probe?.dispatched||this.state.snapshot!==view);
+          try {
+            if(!shared&&ownsTransport()&&this.snapshotWanted()&&!this.pending)
+              this.requestSnapshot(transport,snap.runId,'operation-timeout');
+          } catch {} // A read failure must not prevent settling the expired write.
         }
         reject(new Error('操作结果未确认'));
         if(expired.tdp)this.noteTdp(expired.tdp,'reply-timeout');

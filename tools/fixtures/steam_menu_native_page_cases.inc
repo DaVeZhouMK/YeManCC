@@ -1,4 +1,5 @@
 #include <iostream>
+#include <mutex>
 #include <array>
 #include "sleep_steam_tracking.h"
 #include "steam_game_tracker_observation.h"
@@ -55,7 +56,9 @@ struct PageState {
     ULONGLONG helperCreated=0;
     PageShortcutRegistration heldRegistration=PageShortcutRegistration::Full, helperRegistration=PageShortcutRegistration::Full;
     std::weak_ptr<const int> olderPin;
-    json olderWire;
+    json olderWire,otherWire;
+    std::weak_ptr<const int> otherPin;
+    bool otherPinnedAtDispatch=false;
     bool olderPinnedAtDispatch=false;
     unsigned olderPinsProduced=0;
     std::wstring_view image=L"D:\\Game\\game.exe";
@@ -70,6 +73,10 @@ struct PageState {
     bool floatRecheckAccount=false;
     json foreignRecheckDiagnostic;
     bool foreignRecheckDiagnosticPresent=false;
+    bool home=false,stopped=false,listed=false,skipDeadline=false;
+    unsigned wakeHints=0;
+    ULONGLONG wakeEdge=0;
+    unsigned contact=0,refreshes=0;
 };
 static constexpr unsigned pageNativeApp=1643320u,pageShortcutApp=4064044731u,pageOtherNativeApp=730u,pageOtherShortcutApp=3109003312u;
 static constexpr std::uint64_t pageType2(unsigned app){return (std::uint64_t{app}<<32)|0x02000000ULL;}
@@ -160,7 +167,7 @@ struct HostInspection {
     std::optional<Arguments> parsedArguments;
     struct Witness {DWORD pid=0;ULONGLONG created=0;};
     Witness hostWitness{};
-    std::shared_ptr<const int> olderInstance;
+    std::shared_ptr<const int> olderInstance,otherInstance;
 };
 template<class Process> static int projectHostInspection(const HostInspection&,const Process&,DWORD){return 0;}
 }
@@ -197,8 +204,11 @@ static bool requestWindowForegroundAsync(HWND w,const std::function<bool()>& cur
 struct PageProcess {
     facts::HostInspection::Lease lease;
     bool current()const{return lease.current();}
-    struct Steam {DWORD pid=999;};
+    struct Steam {DWORD pid=999;ULONGLONG created=8;};
     Steam steamWitness()const{return {};}
+    struct Selected {DWORD pid=500;ULONGLONG created=9;std::wstring image=L"game.exe";};
+    Selected selectedGameWitness()const{return {};}
+    bool registryAccountCurrent()const{return pageState->contact!=33;}
     facts::HostInspection inspectHost(DWORD pid,const facts::TrackerIdentity&,facts::ReportedRegistration reported,bool,bool pinOlder){
         auto& s=*pageState;
         ++s.hostInspections;
@@ -216,6 +226,12 @@ struct PageProcess {
             if(pin){s.olderPin=pin;++s.olderPinsProduced;}
             return {nullptr,facts::RegistrationFact::Unknown,facts::HostRejection::HostBirthMismatch,std::nullopt,
                 {pid,s.helperCreated},std::move(pin)};
+        }
+        if(s.contact==39&&pid==1600u&&pageInitialOverlap(s.initial)){
+            auto pin=pinOlder?std::make_shared<const int>(0):std::shared_ptr<const int>{};
+            s.otherPin=pin;
+            return {nullptr,facts::RegistrationFact::Unknown,facts::HostRejection::RegistrationUnknown,
+                facts::Arguments{501u,999u,reported.gameId},{pid,12u},{},std::move(pin)};
         }
         if(s.browser==PageBrowser::MatchingShortcutHelper&&pid==1600u)return {nullptr,facts::RegistrationFact::Unknown,
             facts::HostRejection::RegistrationUnknown,facts::Arguments{501u,999u,reported.gameId}};
@@ -282,11 +298,28 @@ static json steamLiveRequest(DWORD account,const json& request,const std::functi
     s.touchFollowupWire=request.contains("qamFollowup");
     s.wire=request.value("qamEdge",json());
     s.olderWire=request.value("menuGameOlderBrowser",json());
+    s.otherWire=request.value("menuGameOtherBrowser",json());
+    s.otherPinnedAtDispatch=!s.otherPin.expired();
     s.olderPinnedAtDispatch=!s.olderPin.expired();
     if(s.focus==PageChange::AtDispatch)s.foreground=s.foreign;
     if(s.selection==PageChange::AtDispatch)s.selected=false;
     if(s.thread==PageChange::AtDispatch)++s.windowThread;
     if(!admitted()||!owner())return {{"ok",false},{"mutated",false},{"requestDispatched",false},{"reason","transport-gate-revoked"}};
+    if(s.contact==39&&s.home&&request.contains("homeOverlayEdge")){
+        s.wire=request.at("homeOverlayEdge");
+        ++s.keys;
+        return {{"ok",true},{"keyDelivered",true},{"runtimeAccepted",true},{"before",0},{"menu",1},
+            {"menuTarget",{{"buttonDispatch","returned"},{"routing",{{"identity","active-shortcut-overlay-only"}}}}}};
+    }
+    if(s.contact&&s.contact!=2&&s.contact!=3&&!s.home){
+        ++s.keys;
+        return {{"ok",true},{"keyDelivered",true},{"runtimeAccepted",s.contact!=5},
+            {"before",s.contact==4?2:0},{"menu",s.contact==4?0:2},
+            {"menuTarget",{{"buttonDispatch","returned"},{"routing",{{"identity",s.contact==6?
+                "exact-gameid-confirmed":"active-shortcut-overlay-only"}}}}}};
+    }
+    if(s.stopped)return {{"ok",false},{"mutated",false},{"keyDelivered",false},
+        {"reason","steam-menu-game-running-unpublished"},{"menuTarget",{{"buttonDispatch","not-invoked"}}}};
     // Model the separate final Steam owner check, not permission from a hint.
     if(s.pending&&!s.splitTracker)return {{"ok",false},{"mutated",false},{"requestDispatched",false},{"reason","publication-still-pending"}};
     ++s.keys;
@@ -309,6 +342,80 @@ static json menuNativeMainExercise(PageState& s,NativeSteamQamOrigin::Source sou
     ++s.otherCalls;
     return earlyRefusal("unexpected-fallback");
 }
+namespace GameSteamContext { constexpr ULONGLONG consumerWaitCapMs=750; }
+static constexpr ULONGLONG recoveryEpoch=1,rules=2,power=3;
+static const char* steamOriginalRecoveryRunningLost(DWORD pid,ULONGLONG birth,DWORD steam,ULONGLONG steamBirth,
+    const std::string& id,unsigned app,ULONGLONG config,ULONGLONG rule,ULONGLONG generation,ULONGLONG edge){
+    ++pageState->wakeHints;
+    if(pid==500&&birth==9&&steam==999&&steamBirth==8&&app==pageShortcutApp&&id==std::to_string(pageType2(app))&&
+       config==1&&rule==2&&generation==3)pageState->wakeEdge=edge;
+    if(pageState->contact>=28&&pageState->contact<=34)return "wake-not-admitted";
+    if(pageState->contact==35)return "binding-refused";
+    return pageState->contact&&pageState->contact!=7?"no-deferred-wake":"fixture-observation-only";
+}
+namespace SleepSteamRecovery {
+struct Instance {DWORD pid;ULONGLONG created;DWORD account=42;};
+struct Game {DWORD pid;ULONGLONG created;std::wstring path;};
+static Instance session(){return {999,8,pageState->contact==30?43u:42u};}
+struct Capture {
+    bool request=true,selectedProcess=true;
+    ULONGLONG configEpoch=1;
+    Instance client{999,8};Game game{500,9,L"game.exe"};
+    json targetSelection={{"jointBindingVerified",true},{"sharedCandidateMatched",true}};
+};
+static Capture capturedFor(ULONGLONG){
+    Capture original;
+    if(pageState->contact>=28&&pageState->contact!=34)original.request=false;
+    if(pageState->contact==8)++original.game.created;
+    if(pageState->contact==9)++original.client.created;
+    if(pageState->contact==10)++original.client.account;
+    if(pageState->contact==11)original.targetSelection["sharedCandidateMatched"]=false;
+    return original;
+}
+using ymcc::sleepsteam::flag;
+static bool originalTargetCurrent(const Capture&){return pageState->contact!=12;}
+static bool sameSession(const Instance&){return pageState->contact!=13;}
+static bool nativePrimaryAllowsOriginal(const Instance&,const Game&,DWORD app,bool verified,
+    const std::function<bool()>& current,bool held){
+    return pageState->contact!=14&&pageState->contact!=31&&app==pageShortcutApp&&current()&&verified&&held;
+}
+static json liveRequest(const Instance&,const json& request,const std::function<bool()>& admit,
+    std::nullptr_t,std::nullptr_t,const std::function<bool()>& current){
+    if(!current()||!admit())return {{"ok",false}};
+    if(request.at("operation")=="sleep.reconcile"&&request.at("appids")==json::array({pageShortcutApp})&&
+       request.at("contactRecovery")==true&&request.at("manualCardRefresh")==true&&
+       request.value("steamButtonRefresh",false)==pageState->home&&request.at("contactProof").at("pid")==500&&
+       request.at("contactProof").at("created")=="9"&&request.at("contactProof").at("power")=="3")++pageState->refreshes;
+    json contact={{"requested",true},{"proofAccepted",true},{"accepted",pageState->contact!=15}};
+    if(pageState->contact==18)contact.erase("requested");
+    if(pageState->contact==19)contact["proofAccepted"]=false;
+    if(pageState->contact==20)contact["accepted"]=1;
+    if(pageState->contact==21)contact=nullptr;
+    json card={{"appid",pageShortcutApp},{"appType",0x40000000},{"gameidString",std::to_string(pageType2(pageShortcutApp))},
+        {"overviewAvailable",true},{"localDisplayStatus",4},{"localRunning",true},{"inRunningList",true}};
+    if(pageState->contact==22||pageState->contact==37)card["localDisplayStatus"]=1;
+    if(pageState->contact==38){
+        card["localDisplayStatus"]=11;card["localRunning"]=false;card["inRunningList"]=false;
+    }
+    if(pageState->contact==23)card["gameidString"]=std::to_string(pageShortcutApp);
+    if(pageState->contact==24)card["inRunningList"]=false;
+    if(pageState->contact==25)card["runningAliasMismatch"]=true;
+    json after={{"overviews",json::array({card})}};
+    if(pageState->contact==26)after=nullptr;
+    if(pageState->contact==27)after["overviews"].push_back(card);
+    return {{"ok",true},{"runtimeAccepted",true},{"contactRecovery",contact},{"after",after}};
+}
+}
+static bool sleepSteamRecoveryAllows(ULONGLONG generation,ULONGLONG config){
+    return generation==3&&config==1&&pageState->contact!=32;
+}
+static bool sharedSleepWakeClassified(ULONGLONG generation){return generation==3&&pageState->contact!=29;}
+enum class PowerLifecycle { Ready };
+static const std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+static bool sleepSteamWakeOperationAllows(ULONGLONG generation,ULONGLONG config){
+    return pageState->contact!=16&&generation==3&&config==1;
+}
+#include "page-contact-refresh.inc"
 static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source source){
     pageState=&s;
     const struct {DWORD pid=500;ULONGLONG created=9;} game;
@@ -316,8 +423,9 @@ static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source sou
     const NativeSteamQamOrigin ticket{.window=s.foreground,.windowPid=source==NativeSteamQamOrigin::Source::Foreground?500u:600u,
         .windowThread=source==NativeSteamQamOrigin::Source::Foreground?22u:21u,.gamePid=game.pid,.edgeTime=pageEdgeWall+(s.edgeTick-100)*10000,.edgeTick=s.edgeTick,
         .gameBirth=game.created,.source=source,.pageQuickAccessTick=s.gesture?s.edgeTick:0u};
-    const auto* origin=&ticket;
-    DWORD account=42;json request={{"operation","menu.button"},{"menu","quick-access"}};
+    const auto* origin=s.home?nullptr:&ticket;
+    const auto coldDeadline=s.skipDeadline?0:s.edgeTick+GameSteamContext::consumerWaitCapMs;
+    DWORD account=42;json request={{"operation","menu.button"},{"menu",s.home?"main":"quick-access"}};
     if(s.negativeProof!=PageNegative::NoProof)request["qamFollowup"]={{"fixture",true}};
     json presentation;
     PageProcess lease;auto* process=&lease;
@@ -409,6 +517,8 @@ static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source sou
     if(s.negativeProof==PageNegative::Missing&&s.browser==PageBrowser::Empty)initialRows=json::array();
     auto& initialReply=s.firstReply;
     initialReply={{"ok",true},{"mutated",false},{"observedAccount",account},{"menuGameBrowsers",initialRows}};
+    if(s.stopped)initialReply["menuGamePublication"]={{"overviewState","complete"},{"runningListed",s.listed},
+        {"displayStatus",11u},{"pending",true}};
     if(s.missingOverviewStore||s.unpublishedUi)initialReply["menuGamePublication"]={{"overviewState","missing"},
         {"runningListed",s.unpublishedUi?json(nullptr):json(true)},{"displayStatus",nullptr},{"pending",true}};
     const bool partialOverview=s.partialOverview!=PagePartialOverview::No;
@@ -463,7 +573,7 @@ static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source sou
 #include "page-first-read.inc"
 #include "page-publication.inc"
 #include "page-negative.inc"
-    if(!s.missingOverviewStore&&!s.unpublishedUi&&!partialOverview&&!s.runningBeforeBrowser&&!s.statusUnpublished){
+    if(!s.stopped&&!s.missingOverviewStore&&!s.unpublishedUi&&!partialOverview&&!s.runningBeforeBrowser&&!s.statusUnpublished){
         publicationPending=probePublication&&s.pending;
         publication={{"overviewState",s.browser==PageBrowser::NoEvidence?"missing":"complete"},
             {"runningListed",s.browser==PageBrowser::NoEvidence?json(nullptr):json(s.pending||s.browser!=PageBrowser::Stopped&&s.browser!=PageBrowser::Arrives)},
@@ -477,7 +587,7 @@ static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source sou
 #include "page-host-select.inc"
 #include "page-browser-recheck.inc"
     s.locked=lockedNativeQam;
-    if(matches!=1||!host)return refused("steam-menu-game-overlay-not-unique");
+#include "page-no-host.inc"
     if((s.initial==PageInitial::SameCardHelper||pageInitialOverlap(s.initial))&&chosen.value("hostPid",0u)!=1000u)
         return refused("wrong-held-overlay-host");
 #include "page-older-wire.inc"
@@ -561,6 +671,117 @@ static int menuNativePageFixture(int argc,char**argv){
     struct Owner{HANDLE h;~Owner(){::CloseHandle(h);}} owner{output};
     using Source=NativeSteamQamOrigin::Source;
     json rows=json::array();bool ok=true;
+    for(unsigned variant=1;variant<=27;++variant){
+        PageState s;s.home=variant==3||(variant>=22&&variant%2==0);s.native=false;s.shortcut=false;s.stopped=true;
+        s.contact=variant;s.foreground=s.window;s.edgeTick=s.now=variant==17?150001:variant*10000;
+        const auto result=menuNativePageExercise(s,Source::Foreground);
+        const auto target=result.value("menuTarget",json::object());
+        const bool send=variant<=3||variant==15||variant>=18;
+        const bool pass=s.firstReads==1&&s.buttonCalls==1&&s.keys==unsigned(variant!=2&&!s.home)&&
+            s.refreshes==unsigned(send)&&(target.value("cardRefresh","")=="running-confirmed")==(variant<=3)&&
+            ((variant!=15&&variant<18)||target.value("cardRefresh","")=="not-confirmed")&&
+            (variant!=17||target.value("cardRefresh","")=="coalesced")&&
+            (variant<4||variant>6||!s.wakeHints);
+        rows.push_back({{"name","win5-contact-"+std::to_string(variant)},{"ok",pass},{"keys",s.keys},
+            {"refreshes",s.refreshes},{"result",result}});
+        ok=ok&&pass;
+    }
+    for(bool home:{false,true})for(unsigned variant=0;variant<6;++variant){
+        PageState s;s.home=home;s.native=false;s.shortcut=false;s.stopped=true;s.foreground=s.window;
+        s.browser=PageBrowser::Empty;
+        s.contact=variant==1?7:variant==2?8:variant==3?22:1;
+        s.edgeTick=s.now=(home?500000:400000)+variant*10000;
+        if(variant==4)s.listed=true;
+        if(variant==5)s.firstReadDelay=ymcc::screenpads::kMenuSignalMaxMs+1;
+        const auto result=menuNativePageExercise(s,Source::Foreground);
+        const auto refresh=result.value("menuTarget",json::object()).value("cardRefresh","");
+        const auto expected=variant==0?"running-confirmed":variant==2?"capture-mismatch":variant==3?"not-confirmed":"";
+        const bool pass=s.firstReads==1&&!s.buttonCalls&&!s.keys&&!s.focusCalls&&s.otherCalls==unsigned(home)&&
+            s.refreshes==unsigned(variant==0||variant==3)&&refresh==expected&&
+            s.wakeHints==unsigned(variant<4)&&!result.value("ok",false);
+        rows.push_back({{"name",std::string(home?"home":"qam")+"-no-host-contact-"+std::to_string(variant)},
+            {"ok",pass},{"hints",s.wakeHints},{"refreshes",s.refreshes},{"result",result}});
+        ok=ok&&pass;
+    }
+    for(bool home:{false,true})for(bool old:{false,true})for(bool stopped:{false,true}){
+        PageState s;s.home=home;s.native=false;s.shortcut=false;s.foreground=s.window;
+        s.stopped=stopped;s.runningBeforeBrowser=!stopped;s.initial=PageInitial::HeldAndOld;
+        s.helperCreated=old?8:0;s.alias=PageAlias::Foreign;s.contact=39;s.edgeTick=s.now=2680000;
+        const auto result=menuNativePageExercise(s,Source::Foreground);
+        const bool pass=s.keys==1&&s.firstReads==1&&s.hostInspections==2&&
+            (old?s.olderPinnedAtDispatch&&s.olderWire.value("hostPid",0u)==1600u&&s.otherWire.is_null():
+                s.otherPinnedAtDispatch&&s.otherPin.expired()&&s.otherWire==json{{"hostPid",1600u},{"browserId",1612u},{"gamePid",501u}}&&s.olderWire.is_null());
+        rows.push_back({{"name",std::string("rog-two-instances-")+(home?"home":"qam")+(old?"-older":"-foreign")+(stopped?"-stopped":"-running")},
+            {"ok",pass},{"keys",s.keys},{"inspections",s.hostInspections},{"older",s.olderWire},{"other",s.otherWire},{"result",result}});
+        ok=ok&&pass;
+    }
+    // ROG 22:31:03: the original inventory was running, but the same host
+    // observed status 11 before dispatch. Never require a second press.
+    for(bool changeAtDispatch:{false,true})for(const auto delay:{250u,3100u}){
+        PageState s;s.home=true;s.native=false;s.shortcut=false;s.stopped=true;s.foreground=s.window;
+        s.edgeTick=s.now=2600000+delay*10+(changeAtDispatch?40000:0);s.contact=39;s.firstReadDelay=delay;
+        if(changeAtDispatch){s.stopped=false;s.runningBeforeBrowser=true;}
+        const auto result=menuNativePageExercise(s,Source::Foreground);
+        const auto target=result.value("menuTarget",json::object());
+        const bool send=delay<3000;
+        const bool pass=s.buttonCalls==unsigned(send)&&s.keys==unsigned(send)&&s.refreshes==unsigned(send)&&
+            (!send||(s.wire.at("deadline").get<ULONGLONG>()-s.wire.at("issuedAt").get<ULONGLONG>()<=3000-delay&&
+              target.contains("cardRefresh")&&result.value("keyDelivered",false)));
+        rows.push_back({{"name",(changeAtDispatch?"rog-home-running-to-stopped-":"rog-home-edge-")+std::to_string(delay)},{"ok",pass},{"keys",s.keys},
+            {"wire",s.wire},{"refreshes",s.refreshes},{"result",result}});
+        ok=ok&&pass;
+    }
+    // ROG 195227: no capture, both keys, with or without an overlay.
+    for(bool home:{false,true})for(bool empty:{false,true})for(unsigned variant=28;variant<=38;++variant){
+        PageState s;s.home=home;s.stopped=true;s.foreground=s.window;s.native=false;s.shortcut=false;
+        s.edgeTick=s.now=1000000+(home?400000:0)+(empty?200000:0)+variant*10000;s.contact=variant;
+        if(empty)s.browser=PageBrowser::Empty;
+        const auto result=menuNativePageExercise(s,Source::Foreground);
+        const auto refresh=result.value("menuTarget",json::object()).value("cardRefresh","");
+        const bool send=variant==28||variant>=36;
+        const bool pass=s.firstReads==1&&s.wakeHints==1&&s.refreshes==unsigned(send)&&
+            (refresh=="running-confirmed")==bool(variant==28||variant==36)&&
+            (variant<37||refresh=="not-confirmed")&&s.keys==unsigned(!empty&&!home)&&s.buttonCalls==unsigned(!empty);
+        rows.push_back({{"name",std::string("rog-live-")+(home?"home-":"qam-")+(empty?"empty-":"held-")+std::to_string(variant)},
+            {"ok",pass},{"refreshes",s.refreshes},{"result",result}});
+        ok=ok&&pass;
+    }
+    // Win5: Home follows QAM by 2125 ms. A held Home or alternating keys
+    // must not keep spending the priority read after the first press.
+    for(bool empty:{false,true}){
+        const ULONGLONG start=empty?830000:810000;
+        for(const auto& [ms,home,send]:std::array<std::tuple<unsigned,bool,bool>,7>{{
+            {0,false,true},{2125,true,true},{2200,true,false},{3474,false,false},
+            {5000,false,false},{7124,true,false},{7125,true,true}}}){
+            PageState s;s.home=home;s.stopped=true;s.foreground=s.window;s.native=false;s.shortcut=false;
+            s.edgeTick=s.now=start+ms;s.contact=15;
+            if(empty)s.browser=PageBrowser::Empty;
+            const auto result=menuNativePageExercise(s,Source::Foreground);
+            const auto target=result.value("menuTarget",json::object());
+            const bool pass=s.firstReads==1&&s.wakeHints==1&&s.refreshes==unsigned(send)&&
+                target.value("cardRefresh","")==(send?"not-confirmed":"coalesced")&&
+                s.keys==unsigned(!empty&&!home)&&s.buttonCalls==unsigned(!empty);
+            rows.push_back({{"name",std::string("win5-priority-")+(empty?"empty-":"held-")+std::to_string(ms)},
+                {"ok",pass},{"refreshes",s.refreshes},{"result",result}});
+            ok=ok&&pass;
+        }
+    }
+    for(bool home:{false,true})for(bool held:{false,true})for(unsigned variant=0;variant<6;++variant){
+        PageState s;s.home=home;s.native=variant==1;s.shortcut=false;s.stopped=true;
+        s.foreground=s.window;s.browser=held?PageBrowser::Ready:PageBrowser::Empty;
+        s.listed=variant==2;
+        if(variant==3)s.firstReadDelay=ymcc::screenpads::kMenuSignalMaxMs+1;
+        if(variant==4)s.malformedFirstReply=4;
+        if(variant==5)s.skipDeadline=true;
+        const auto result=menuNativePageExercise(s,Source::Foreground);
+        const bool hint=variant==0||(!home&&(variant==5||(held&&variant==2)));
+        const bool pass=s.wakeHints==unsigned(hint)&&s.wakeEdge==(hint?s.edgeTick:0)&&
+            s.firstReads==1&&!s.keys&&!s.focusCalls&&s.buttonCalls<=1&&
+            (!home||(!s.browserReads&&!s.publicationWaits&&s.probe==(variant!=1&&variant!=5)));
+        rows.push_back({{"name",std::string(home?"home":"qam")+"-wake-"+(held?"held-":"empty-")+std::to_string(variant)},
+            {"ok",pass},{"hints",s.wakeHints},{"edge",s.wakeEdge},{"result",result}});
+        ok=ok&&pass;
+    }
     const auto homeSelection=[](PageState& s)->json{
         pageState=&s;
         using Source=NativeSteamQamOrigin::Source;
@@ -569,6 +790,8 @@ static int menuNativePageFixture(int argc,char**argv){
             publicationPaused=false,freshAssociation=false;
         const auto pageGestureFresh=[](){return false;};
         const unsigned relativeApp=0;
+        constexpr DWORD active=42,account=42;
+        constexpr ULONGLONG homeEdge=0;
         const struct {DWORD pid=500;ULONGLONG created=9;} game;
         facts::TrackerIdentity tracker{pageNativeApp,pageNativeApp};
         PageProcess lease;auto* process=&lease;

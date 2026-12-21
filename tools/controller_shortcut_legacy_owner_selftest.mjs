@@ -138,7 +138,8 @@ enum class GameOverlayAttempt {Ordinary,Begun,Refused};
 static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot&,bool,bool& rogFse,const std::function<bool()>*){rogFse=false;return GameOverlayAttempt::Ordinary;}
 static bool focusSummonExcludesSteamLight(const FocusTargetSnapshot&,bool){return false;}
 static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot&,ULONGLONG,const ymcc::sleeppower::SharedPowerV1&){return json::object();}
-static void ipc_emit(const char*,const json& = json::object()){}
+static int clickEvents=0;
+static void ipc_emit(const char* event,const json& = json::object()){if(std::string_view(event)=="tray.click")++clickEvents;}
 static void queueSummonGameRegistration(const FocusTargetSnapshot&,ULONGLONG,const ymcc::sleeppower::SharedPowerV1&){}
 static void focusEndIsolationOnUi(){}
 static bool focusLightNoGameQualified(ULONGLONG){return false;}
@@ -179,9 +180,16 @@ static HWND g_menuHwnd=nullptr;
 static std::atomic<bool> g_exitRequested{false},g_webviewDegraded{false};
 static int trayShows=0,trayHides=0,trayMenus=0,trayExits=0,trayReloads=0,lastTrayShow=0,g_firstShowCmd=SW_SHOW;
 static bool fixtureForeground=false,fixtureActivate=true;
+static std::atomic<uint64_t> g_webviewGeneration{1},g_sharedPowerSuspendSerial{0};
+static uint64_t g_webviewExplicitHideRevision=0;
+static void (*duringTrayShow)()=nullptr;
+static int failActivationOnce=0;
 static bool focusMainWindowIsForeground(){return fixtureForeground;}
 static void showWindowAnimated(HWND,int cmd){++trayShows;lastTrayShow=cmd;if(!g_webviewReady){g_deferFirstShow=true;return;}
- fixtureVisible=true;fixtureIconic=false;if(fixtureActivate){fixtureForeground=true;fixtureCloak=0;}}
+ if(duringTrayShow){auto fn=duringTrayShow;duringTrayShow=nullptr;fn();}
+ fixtureVisible=true;fixtureIconic=false;
+ if(failActivationOnce){--failActivationOnce;return;}
+ if(fixtureActivate){fixtureForeground=true;fixtureCloak=0;}}
 static void hideWindowAnimated(HWND){++trayHides;fixtureVisible=fixtureForeground=g_deferFirstShow=false;}
 static void closeTrayMenu(){g_menuHwnd=nullptr;}
 static void showTrayMenu(){g_menuHwnd=g_hwnd;++trayMenus;}
@@ -300,6 +308,28 @@ int main(){try{
  overlayActive=true;
  check(nativeDefaultSummonTry({true},{})&&overlayStops==1&&cloakReads==beforeMinimized,"game overlay toggles without inspecting the ordinary window");
 
+ {
+  const auto pair=[&](unsigned code,void (*nested)(),int expected,bool firstFails=false){
+   fixtureVisible=fixtureIconic=fixtureForeground=false;fixtureCloak=0;
+   const int before=trayShows,events=clickEvents;
+   duringTrayShow=nested;failActivationOnce=firstFails?1:0;
+   actualTrayDispatch(WM_TRAYICON,0,MAKELPARAM(code,1));
+   check(!duringTrayShow&&trayShows==before+expected&&clickEvents==events+2,
+         "in-flight tray pair keeps both click events and only skips a satisfied show");
+   if(firstFails&&expected==2)check(fixtureForeground,"failed activation keeps its second attempt");
+  };
+  const auto select=[](){actualTrayDispatch(WM_TRAYICON,0,MAKELPARAM(NIN_SELECT,1));};
+  const auto up=[](){actualTrayDispatch(WM_TRAYICON,0,MAKELPARAM(WM_LBUTTONUP,1));};
+  pair(WM_LBUTTONUP,select,1);pair(NIN_SELECT,up,1);
+  pair(WM_LBUTTONUP,select,2,true);pair(WM_LBUTTONUP,up,2);
+  pair(WM_LBUTTONUP,[](){actualTrayDispatch(WM_TRAYICON,4,MAKELPARAM(NIN_SELECT,1));},2);
+  pair(WM_LBUTTONUP,[](){actualTrayDispatch(WM_TRAYICON,0,MAKELPARAM(NIN_SELECT,2));},2);
+  pair(WM_LBUTTONUP,[](){actualTrayDispatch(WM_TRAYICON,0,MAKELPARAM(NIN_KEYSELECT,1));},2);
+  pair(WM_LBUTTONUP,[](){++g_webviewGeneration;actualTrayDispatch(WM_TRAYICON,0,MAKELPARAM(NIN_SELECT,1));},2);
+  pair(WM_LBUTTONUP,[](){actualTrayDispatch(WM_TRAYICON,0,MAKELPARAM(NIN_SELECT,1));++g_webviewExplicitHideRevision;},1,true);
+  pair(WM_LBUTTONUP,[](){actualTrayDispatch(WM_TRAYICON,0,MAKELPARAM(NIN_SELECT,1));++g_sharedPowerSuspendSerial;},1,true);
+  trayShows=0;
+ }
  fixtureVisible=fixtureIconic=fixtureForeground=false;fixtureCloak=0;
  actualTrayDispatch(WM_TRAYICON,0,WM_LBUTTONUP);
  actualTrayDispatch(WM_TRAYICON,0,WM_LBUTTONDBLCLK);

@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from '@/components/AppIcon.vue';
 import { keyboard, windowApi } from '@/bridge/api';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { currentOverlaySession, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { detectedGameName } from '@/bridge/gamedetect';
 import type { LockedGameTarget } from '@/bridge/gameQuickSession';
 import { startGameValueSession, subscribeGameValueState, gameValueCommand, cancelGameValueScan, stopGameValueSession, getGameValueDraft, saveGameValueDraft, getGameValueState, type GameValueState } from '@/bridge/gameValueScan';
@@ -82,6 +82,25 @@ async function returnToGame(): Promise<void> {
   } catch (cause) { if (mounted) error.value = (cause as Error).message; }
   finally { if (mounted) returning.value = false; }
 }
+const overlay = ref(currentOverlaySession());
+const switchingWindow = ref(false);
+function syncOverlay() { overlay.value = currentOverlaySession(); }
+async function usePhysicalKeyboard(event: MouseEvent): Promise<void> {
+  const session = overlay.value;
+  const input = panel.value?.querySelector<HTMLInputElement>('.value-input-row input:not(:disabled)');
+  if (!event.isTrusted || !session || session !== currentOverlaySession() || !input ||
+      busy.value || switchingWindow.value || !ownsDialog()) return;
+  const { pid, processCreated } = props.target;
+  switchingWindow.value = true;
+  const ok = await windowApi.focusGameValue(session, pid, processCreated).catch(() => false);
+  switchingWindow.value = false;
+  syncOverlay();
+  if (!mounted || !ownsDialog() || busy.value || !input.isConnected || input.disabled ||
+      props.target.pid !== pid || props.target.processCreated !== processCreated ||
+      (overlay.value && overlay.value !== session)) return;
+  if (ok) input.focus({ preventScroll: true });
+  else error.value = '未取得键盘焦点，请确认游戏仍在前台，或使用旁边的「键盘」。';
+}
 async function inputKeyboard(selector: string): Promise<void> {
   panel.value?.querySelector<HTMLInputElement>(selector)?.focus({ preventScroll: true });
   try { await keyboard.open(); } catch (cause) { error.value = (cause as Error).message; }
@@ -117,6 +136,7 @@ function keydown(event: KeyboardEvent): void { if (event.key === 'Escape') back(
 watch([firstValue, nextValue, desiredValue], saveDraft, { flush: 'sync' });
 watch(screen, () => { void nextTick(() => focusGamepadElement(panel.value?.querySelector<HTMLElement>('input:not(:disabled), button:not(:disabled)') || null)); });
 onMounted(() => {
+  window.addEventListener('ipc:window.overlayPresentation', syncOverlay);
   unsub = subscribeGameValueState(receive);
   // Claim B before the enclosing game menu reserves the legacy back event.
   window.addEventListener('gp:page-command', pageCommand);
@@ -125,6 +145,7 @@ onMounted(() => {
   void initialize();
 });
 onBeforeUnmount(() => {
+  window.removeEventListener('ipc:window.overlayPresentation', syncOverlay);
   feedback.close(false); saveDraft(); mounted = false; unsub?.(); void stopGameValueSession().catch(() => {});
   window.removeEventListener('gp:page-command', pageCommand);
   window.removeEventListener('ipc:gamepad-back', back, true);
@@ -165,6 +186,8 @@ onBeforeUnmount(() => {
           <template v-else>
             <h3>{{ screen === 'empty' ? '这次没对上' : screen === 'retry' ? '这次没有完成' : '暂时无法连接游戏' }}</h3><p class="value-hint">{{ screen === 'empty' ? '核对游戏里当前的数字，再开始一次。' : state?.message || '确认游戏还在运行，再试一次。' }}</p><button type="button" class="value-primary" :disabled="busy" @click="restart">重新开始</button>
           </template>
+          <button v-if="overlay && ['first', 'change', 'modify'].includes(screen)" type="button"
+            data-value-physical :disabled="busy || switchingWindow" @click="usePhysicalKeyboard">切到窗口用实体键盘</button>
           <p v-if="error" class="value-error" role="alert">{{ error }}</p>
         </div>
         <footer class="value-buttons" :class="{ single: screen === 'done' }"><button v-if="screen !== 'done'" type="button" data-value-return data-key-feedback-own-cue :disabled="busy" @click="returnToGame">返回游戏</button><button type="button" class="value-close" :disabled="screen === 'writing'" data-key-feedback-own-cue @click="dismiss"><span class="controller-key" data-controller-key="B">B</span>关闭页面</button></footer>

@@ -119,6 +119,16 @@ struct Machine { YmccFamily family = YmccFamily::LenovoLegionGo;
     std::string deviceClass = "HandheldCompanion.Devices.LegionGoTablet";
     bool attempted = false, resolved = true; };
 static Machine g_machineIdentity;
+// Only Legion and Deck registration are modeled. The OEM volume port must
+// never be invoked by either family, even on gamepad-only resume retries.
+namespace ymcc::win5Menu { enum class Route { None, Gpd, XboxAlly, OneX2 }; }
+static ymcc::win5Menu::Route embeddedGuideRoute() noexcept {
+    return g_machineIdentity.family == YmccFamily::RogAlly
+        ? ymcc::win5Menu::Route::XboxAlly : ymcc::win5Menu::Route::None;
+}
+static void registerRogVolumeInput() {
+    throw std::runtime_error("Unexpected ROG volume registration in motion fixture");
+}
 namespace ymcc::neptune_source {
     static unsigned resumeInvalidations=0;
     static bool testingDeckResume=false;

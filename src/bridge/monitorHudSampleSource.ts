@@ -18,7 +18,7 @@ export function createHudSampleSource(deps:HudSampleSourceDeps){
   let users=0,epoch=0,snapshotEpoch=0,revision=0,snapshot:MonitorSnapshotView|null=null,tdp:TdpRuntimeSnapshot|null=null;
   let off:(()=>void)|null=null,offTdp:(()=>void)|null=null,release:(()=>void)|null=null;
   let demand:HudNativeDemand={top:true,fps:true};
-  let logoEnabled=false,logo='',offLogo:(()=>void)|null=null,clockEnabled=true;
+  let logoEnabled=false,logo='',offLogo:(()=>void)|null=null,clockEnabled=true,clockSeconds=false;
   // Both carriers share one pure projection while the admitted inputs remain
   // immutable and before their earliest real deadline. No proof is renewed.
   let cachedUntil=-Infinity,cachedReusable=false;
@@ -65,9 +65,10 @@ export function createHudSampleSource(deps:HudSampleSourceDeps){
         (cachedAt===now||(cachedReusable&&Number.isFinite(now)&&now>=cachedAt&&now<cachedUntil))&&cachedLogo===logo&&cachedLogoEnabled===logoEnabled&&cachedClockEnabled===clockEnabled)return cachedData;
       cachedTdpStatus=tdp?.status;cachedTdpProof=tdp?.proof;cachedTdpMode=tdp?.mode;cachedTdpWatts=tdp?.watts;
       cachedCpuName=cpuName;cachedSnapshot=snapshot;cachedTdp=tdp;cachedAt=now;cachedLogo=logo;cachedLogoEnabled=logoEnabled;cachedClockEnabled=clockEnabled;
-      cachedData={...hudFromUniformSnapshot(snapshot,now,tdp,clockEnabled,cpuName),...(logoEnabled&&logo?{gameLogo:logo}:{})};
+      cachedData={...hudFromUniformSnapshot(snapshot,now,tdp,clockEnabled,cpuName,clockSeconds),...(logoEnabled&&logo?{gameLogo:logo}:{})};
       cachedReusable=Number.isFinite(now)&&deps.canReuseSnapshot?.(snapshot)===true;
-      cachedUntil=clockEnabled?now-now%60000+60000:Infinity;
+      const period=clockSeconds?1000:60000;
+      cachedUntil=clockEnabled?now-now%period+period:Infinity;
       if(cachedReusable){
         for(const family of HUD_FRESH_FAMILIES){const end=cachedData.freshUntil?.[family];if(typeof end==='number'&&end>now&&end<cachedUntil)cachedUntil=end;}
         // The result is shared beyond one call. Freeze only our projection and
@@ -101,7 +102,7 @@ export function createHudSampleSource(deps:HudSampleSourceDeps){
         if (addingHardware) readInitialHardware();
       }else demand=wanted;
     },
-    setClockEnabled(enabled:boolean){clockEnabled=enabled;},
+    setClockEnabled(enabled:boolean,seconds=false){if(clockSeconds!==seconds)cachedData=null;clockSeconds=seconds;clockEnabled=enabled;},
     setGameLogoEnabled(enabled:boolean){logoEnabled=enabled;syncLogo();},
     acquire(){
       if(users++===0){

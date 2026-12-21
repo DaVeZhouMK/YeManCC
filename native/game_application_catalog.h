@@ -94,6 +94,16 @@ inline bool matchesIndexedGameLibraryName(std::wstring_view name,
   std::any_of(wildcard,rules.end(),[&](std::wstring_view rule){return patternMatches(name,rule);});
 }
 inline constexpr auto kGameLibraryIndex=makeGameLibraryIndex(kGameLibraryRules);
+// OEM frontends cannot opt back into game detection via a saved whitelist.
+inline constexpr auto kOemFrontendIndex=makeGameLibraryIndex(std::to_array<std::wstring_view>({
+#define YMCC_OEM_FRONTENDS_ONLY
+#include "game_library_blacklist_entries.h"
+#undef YMCC_OEM_FRONTENDS_ONLY
+}));
+static_assert(kOemFrontendIndex.second==kOemFrontendIndex.first.size());
+inline bool isOemFrontend(std::wstring_view name){
+ return std::binary_search(kOemFrontendIndex.first.begin(),kOemFrontendIndex.first.end(),name);
+}
 inline bool matchesGameLibraryName(std::wstring_view name){
  // Preserve the original first-entry fast path for the common Steam case.
  constexpr auto first=kGameLibraryRules.front();

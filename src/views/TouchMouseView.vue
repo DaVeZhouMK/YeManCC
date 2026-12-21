@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MouseStatusIcon from '@/components/MouseStatusIcon.vue';
 import { feedbackOnChange, feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
 // [AI:USER:TOUCH-MOUSE] Independent resident page; entering selects the mouse
 // tab only. Page navigation must never change the persisted mouse policy.
@@ -33,7 +34,7 @@ onBeforeUnmount(()=>window.removeEventListener('ipc:gamepad-back',back));
 <template>
   <IntegratedPage title="触控鼠标" hide-heading>
     <div ref="root" class="page touch-mouse-page" data-gp-scope="touch-mouse-page" data-gp-spatial="nearest" :data-touch-mouse-panel="section">
-      <header class="console-heading touch-mouse-header"><h1><AppIcon name="mouse-solid"/>触控鼠标</h1><span class="touch-mouse-persona" aria-label="当前手柄，只读"><AppIcon name="gamepad"/>{{personaLabel}}</span></header>
+      <header class="console-heading touch-mouse-header"><h1><MouseStatusIcon plain/>触控鼠标</h1><span class="touch-mouse-persona" aria-label="当前手柄，只读"><AppIcon name="gamepad"/>{{personaLabel}}</span></header>
       <nav class="touch-mouse-tabs" aria-label="触控鼠标分区">
         <button v-for="item in [{id:'mouse',icon:'mouse-solid',label:'鼠标'}, {id:'touch',icon:'touch-steam',label:'触控'}, {id:'custom',icon:'custom-touch',label:'自定义触控'}] as const" :key="item.id" type="button" :data-touch-mouse-section="item.id" :aria-pressed="section===item.id" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', item.id, () => section, () => select(item.id))"><AppIcon :name="item.icon"/>{{item.label}}</button>
       </nav>

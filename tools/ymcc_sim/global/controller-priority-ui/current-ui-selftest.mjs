@@ -13,7 +13,8 @@ assert(root && path.isAbsolute(root), 'Explicit current source root required');
 const require = createRequire(path.join(root, 'package.json'));
 const { build } = require('esbuild');
 const { parse, compileScript, compileStyle } = require('vue/compiler-sfc');
-const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR;
+assert(runtime && path.isAbsolute(runtime),'Browser module directory required');
 const { chromium } = createRequire(path.join(runtime, '_external-priority-test.cjs'))('playwright');
 const styles = [];
 const shortcutPowerOnly = process.argv.includes('--shortcut-power-only');
@@ -123,6 +124,10 @@ for (const component of ['SteamDeckMouseSensitivity', 'ScreenTouchpadsSettings',
 mocks['@/views/ControllerShortcutEditorView.vue'] = 'export default { render() { return null; } };';
 
 mocks['@/bridge/performanceSchedule'] = `
+ export function allowsGameCustomAutoMemory(config){
+  if(config.autoMemory===true)throw Error('Per-game automatic writes outside this suite');
+  return false;
+ }
  export async function loadGameCustomConfig(){return {schemaVersion:1,entries:{}};}
  export function onGameCustomConfigChanged(){return ()=>{};}
  export function gameProfileInputRevision(){return 0;}
@@ -150,10 +155,12 @@ const focusDeclaration = signature => {
 const focusSelector = controllerEngine.match(/const FOCUSABLE =\s*('[^']+');/);
 assert(focusSelector, 'Production focus selector required');
 const initialFocusSource = [
+  "import { GAMEPAD_DROPDOWN_MENU, isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from './src/gamepad/controlScope';",
   "import { focusGamepadElement } from './src/gamepad/focus';",
   "import type { SpatialMeasurements } from './src/gamepad/spatial';",
-  'let sliderEditMode = false; const FOCUSABLE = ' + focusSelector[1] + ';',
+  'let sliderEditMode = null; const FOCUSABLE = ' + focusSelector[1] + ';',
   focusDeclaration('function focusables('),
+  focusDeclaration('function cancelPerformanceSliderEdit(): boolean {'),
   focusDeclaration('function focusFirst(): boolean {'),
   'window.__controllerInitialFocus = focusFirst;',
 ].join('\n');
@@ -168,6 +175,8 @@ const entry = `
   import { notifyOverride } from '@/bridge/gameInputOverride';
   ${shortcutPowerOnly || priorityPowerOnly ? `import { onInputShortcutRuntime } from './src/bridge/inputShortcutRuntimeState';
   import { getSharedPowerLifecycleDiagnostics, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile } from './src/bridge/powerLifecycleState';
+  import { setNativeWindowVisible } from './src/bridge/uiLifecycle';
+  window.__setWindowVisible = setNativeWindowVisible;
   window.__observeShortcut = listener => onInputShortcutRuntime(value => { window.__fixture.observedShortcut = value; listener?.(value); });
   window.__sharedPowerReads = () => getSharedPowerLifecycleDiagnostics().counters.readStarted ?? 0;
   window.__confirmPower = () => requestSharedPowerLifecycleReconcile('shortcut-foreground');` : ''}
@@ -281,7 +290,8 @@ try {
       familyId: 'onexplayer', deviceClass: 'HandheldCompanion.Devices.OneXPlayerApex',
       keys: [{keyId:'turbo',label:'Turbo',backIndex:null,captureImplemented:true,triggerCapability:'full'}] }; });
     await publish({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:14,publicationRevision:16});
-    const dedicated = page.locator('[data-feature="dedicated"] strong');
+    const dedicated = page.locator('[data-feature="dedicated"]');
+    const keyCount = dedicated.locator('.channel-count');
     await page.waitForFunction(() => typeof window.__fixture.expireOemStatus === 'function');
     const readCount = method => page.evaluate(method => window.__fixture.requests.filter(value => value === method).length, method);
     const heldOemReads = await readCount('oem.keys.status'), beforeConfirmation = await readCount('power.lifecycle');
@@ -289,16 +299,19 @@ try {
     await page.waitForFunction(count => window.__fixture.requests.filter(value => value === 'power.lifecycle').length > count, beforeConfirmation);
     assert.equal(await readCount('oem.keys.status'), heldOemReads, 'Ready confirmation must not overlap the held OEM read');
     await page.evaluate(() => window.__fixture.expireOemStatus());
-    await page.waitForFunction(() => document.querySelector('[data-feature="dedicated"] strong')?.textContent === '待按键确认', null, {timeout:2000})
+    await page.waitForFunction(() => document.querySelector('[data-feature="dedicated"] .channel-count')?.textContent === '0/1', null, {timeout:2000})
       .catch(() => assert.fail('Lost OEM status must expire and use the retained same-scope Ready confirmation'));
     assert.equal(await readCount('oem.keys.status'), heldOemReads + 1, 'the expired OEM read resumes once');
-    await page.waitForFunction(() => document.querySelector('[data-feature="dedicated"] strong')?.textContent === '待按键确认', null, {timeout:3000});
+    await page.waitForFunction(() => document.querySelector('[data-feature="dedicated"] .channel-count')?.textContent === '0/1', null, {timeout:3000});
     await emit({inputReceiptPowerScope:[3,3,12],oemPressedKeys:['turbo']});
-    assert.equal(await dedicated.textContent(),'待按键确认','prior-round sampled OEM press cannot confirm a key in the new round');
+    assert.equal(await keyCount.textContent(),'0/1','prior-round sampled OEM press cannot confirm a key in the new round');
+    assert((await dedicated.getAttribute('title')).startsWith('待按键确认'));
     await emit({inputReceiptPowerScope:undefined,oemPressedKeys:['turbo']});
-    assert.equal(await dedicated.textContent(),'待按键确认','unscoped sampled OEM press cannot confirm a key');
+    assert.equal(await keyCount.textContent(),'0/1','unscoped sampled OEM press cannot confirm a key');
+    assert((await dedicated.getAttribute('title')).startsWith('待按键确认'));
     await emit({inputReceiptPowerScope:[3,4,14],oemPressedKeys:['turbo']});
-    assert.equal(await dedicated.textContent(),'已收到 1/1','current sampled OEM press still confirms the key');
+    assert.equal(await keyCount.textContent(),'1/1','current sampled OEM press still confirms the key');
+    assert((await dedicated.getAttribute('title')).startsWith('已收到 1/1'));
     assert.match(await toggle.getAttribute('title'),/^已开启，状态待确认/,'new Ready cannot reuse the previous receipt');
     await notice([3,4,14]);assert.match(await toggle.getAttribute('title'),/^外接手柄直通/);
     const switchTarget=page.getByRole('button',{name:'PS5',exact:true});
@@ -328,9 +341,51 @@ try {
     assert.equal(await status.textContent(),'待确认','a new suspend retires the receipt held for an unconfirmed Ready');
     await notice([3,8,19],priority,{...paused,startProtection:{requestId:12,phase:'success',locked:false}});
     assert.equal(await status.textContent(),'外接优先暂停','current receipt can still confirm after the next suspend');
+    // Inspecting status requests a fresh object. It must not erase the same
+    // device's physical receipts or mix them with another catalog or mode.
+    const identity={familyId:'asus-rog-ally-x',deviceClass:'HandheldCompanion.Devices.XboxROGAllyX'};
+    await page.evaluate(identity => {
+      window.__fixture.oemCatalog={...identity,schemaVersion:1,supported:true,
+        keys:['cc','ac','lib','rog-xbox-guide'].map(keyId=>({keyId,label:keyId,backIndex:0,captureImplemented:true,triggerCapability:'click-only'}))};
+    },identity);
+    const inspect=async()=>{
+      const before=await readCount('oem.keys.status');
+      if(await dedicated.getAttribute('aria-expanded')==='true')await dedicated.click();
+      await dedicated.click();
+      await page.waitForFunction(before=>window.__fixture.requests.filter(m=>m==='oem.keys.status').length>before,before);
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+    };
+    const click=async(key,revision=25)=>page.evaluate(receipt=>window.__emit('oem.keys.observed',receipt),
+      {...identity,schemaVersion:1,route:key==='rog-xbox-guide'?'rog-embedded-guide':'rog-hid-click',
+       observedKeys:[key],inputReceiptPowerScope:[3,8,19],inputReceiptPowerPublicationRevision:revision});
+    await inspect();
+    assert.equal(await keyCount.textContent(),'0/3','catalog replacement resets keys');
+    await click('cc',24);await click('ac');
+    assert.equal(await keyCount.textContent(),'0/3','stale receipts and legacy actions do not count');
+    await click('rog-xbox-guide');await click('rog-xbox-guide');
+    assert.equal(await keyCount.textContent(),'1/3','Guide is one physical key');
+    await inspect();
+    assert.equal(await keyCount.textContent(),'1/3','opening details preserves the Guide receipt');
+    const beforeShow=await readCount('oem.keys.status');
+    await page.evaluate(()=>{window.__setWindowVisible(false);window.__setWindowVisible(true);});
+    await page.waitForFunction(before=>window.__fixture.requests.filter(m=>m==='oem.keys.status').length>before,beforeShow);
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+    assert.equal(await keyCount.textContent(),'1/3','showing the same window preserves the Guide receipt');
+    await emit({inputReceiptPowerScope:[3,8,19],inputReceiptPowerPublicationRevision:25,oemPressedKeys:['cc']});
+    assert.equal(await keyCount.textContent(),'2/3','the held key joins the Guide receipt');
+    await click('cc');
+    assert.equal(await keyCount.textContent(),'2/3','held and click reports for one key count once');
+    await click('lib');await inspect();
+    assert.equal(await keyCount.textContent(),'3/3','same-channel refreshed catalog preserves all distinct physical keys');
+    await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:9,observedNotificationSequence:20,publicationRevision:26});
+    await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:27});
+    await page.waitForFunction(()=>document.querySelector('[data-feature="dedicated"] .channel-count')?.textContent==='0/3',null,{timeout:2000});
+    await click('rog-xbox-guide');
+    assert.equal(await keyCount.textContent(),'0/3','a retired Guide edge cannot confirm input after resume');
     assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
     assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({status:'PASS',cases:['unscoped-receipt-cannot-confirm-priority-or-output','suspend-retires-priority-and-output','late-receipt-cannot-replace-status-or-lock-switch','same-scope-resuming-receipt-replayed-after-matching-ready','metadata-preserves-current-priority','next-ready-requires-its-own-receipt','current-protection-locks-and-releases-switch','withdrawn-ready-receipt-not-replayed','receipt-before-matching-phase-retained','pending-ready-retains-exact-scope-receipt','new-suspend-retires-pending-ready-receipt'],hardwareCalls:0}));
+    console.log(JSON.stringify({status:'PASS',cases:['unscoped-receipt-cannot-confirm-priority-or-output','suspend-retires-priority-and-output','late-receipt-cannot-replace-status-or-lock-switch','same-scope-resuming-receipt-replayed-after-matching-ready','metadata-preserves-current-priority','next-ready-requires-its-own-receipt','current-protection-locks-and-releases-switch','withdrawn-ready-receipt-not-replayed','receipt-before-matching-phase-retained','pending-ready-retains-exact-scope-receipt','new-suspend-retires-pending-ready-receipt',
+      'rog-same-device-inspection-keeps-distinct-keys','rog-window-show-keeps-guide','rog-held-and-click-count-once','rog-suspend-retires-guide-receipt'],hardwareCalls:0}));
   } else if (shortcutPowerOnly) {
     const reads=()=>page.evaluate(()=>window.__fixture.requests.filter(method=>method==='input.shortcutRuntime.get').length);
     const activePersona=()=>page.locator('.persona-btn.active').textContent();
@@ -544,12 +599,24 @@ try {
     await page.setViewportSize({ width, height });
     const control = await isolation.boundingBox(), row = await page.locator('.persona-actions').boundingBox();
     const buttons = await page.locator('.persona-btn').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().width));
-    assert(control && row && control.y + control.height <= row.y + 1 && control.x >= row.x && control.x < row.x + 160);
+    const heading = page.locator('.controller-unified-header .controller-heading-actions');
+    const switches = heading.locator('[role="switch"]');
+    assert.deepEqual(await switches.evaluateAll(items=>items.map(item=>item.getAttribute('aria-label'))),
+      ['\u547c\u51fa\u9694\u79bb','\u5916\u7f6e\u4f18\u5148']);
+    const priority = await switches.nth(1).boundingBox();
+    assert(control && row && priority && control.x >= 0 && control.x+control.width <= priority.x+1 &&
+      priority.x+priority.width <= width && [control,priority].every(box=>
+       box.y>=0 && box.height>0 && box.width>0 && box.y+box.height<=row.y+1 && box.y+box.height<=height),
+      JSON.stringify({width,height,control,row,priority}));
+    assert(await switches.evaluateAll(nodes=>nodes.every(node=>{
+      const box=node.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
+    })));
     assert.equal(buttons.length, 4); assert(Math.max(...buttons) - Math.min(...buttons) <= 1);
     assert.equal(await page.evaluate(() => window.__controllerInitialFocus()), true);
     assert.equal(await page.evaluate(() => document.activeElement?.textContent.trim()), '关闭虚拟手柄');
   }
-  cases.push('isolation hydrates enabled without writes; compact control sits left above four equal-width persona buttons at both handheld sizes; production initial focus remains close virtual controller');
+  cases.push('isolation hydrates enabled without writes; both header switches precede four equal-width persona buttons at both handheld sizes; production initial focus remains close virtual controller');
   const beforeIsolation = await saved();
   await isolation.click(); await isolationIdle();
   assert.equal(await isolation.getAttribute('aria-checked'), 'false');

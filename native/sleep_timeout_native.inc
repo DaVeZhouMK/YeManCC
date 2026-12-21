@@ -63,6 +63,11 @@ struct SgSleepTimeoutOriginalJob {
 struct SgSleepTimeoutObservation {
     ULONGLONG generation=0,origin=0,lastGeneration=0;
     ULONGLONG latestCheck=0;
+    // UI-only evidence. The same timer ID also handles source completions and
+    // stale messages. A handler visit alone cannot prove a deadline or a wake.
+    struct Delivery {
+        ULONGLONG visits=0,firstTick=0,lastTick=0,expired506=0;
+    } delivery;
     // Only for expiry vetoes. Never advance a timer or authorize dispatch.
     ULONGLONG noteCheck(ULONGLONG now) noexcept {
         latestCheck=(std::max)(latestCheck,now);
@@ -596,6 +601,11 @@ static void sgSleepTimeoutStop(const char* reason,const char* handoffVetoAtStop)
     const bool active=g_sgSleepTimeoutWindow.active()||g_sgSleepTimeoutObservation.waiting;
     const auto origin=g_sgSleepTimeoutWindow.active()?g_sgSleepTimeoutWindow.origin:g_sgSleepTimeoutObservation.origin;
     const auto originGeneration=g_sgSleepTimeoutWindow.active()?g_sgSleepTimeoutGeneration:settledGeneration;
+    const auto delivery=g_sgSleepTimeoutObservation.delivery;
+    const auto expiryCheck=g_sgSleepTimeoutObservation.latestCheck;
+    const char* phase=g_sgSleepTimeoutWindow.requested?"requested":
+        g_sgSleepTimeoutWindow.waiting?"armed":"observation";
+    g_sgSleepTimeoutObservation.delivery={};
     const auto buttonWake=g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire);
     const auto systemCompletion=sgSleepTimeoutSuccessfulExitTime();
     g_sgSleepTimeoutObservation.waiting=false;g_sgSleepTimeoutObservation.joined=false;g_sgSleepTimeoutObservation.classificationSettled=false;
@@ -606,6 +616,12 @@ static void sgSleepTimeoutStop(const char* reason,const char* handoffVetoAtStop)
     if(active)try {sgRecordFact("sleep-timeout-stopped",{{"reason",reason?reason:"unknown"},
         {"originalHumanIntent100ns",origin},{"detailLogsRequired",false},{"mandatoryEvidence",true},
         {"handoffVetoAtStop",handoffVetoAtStop?json(handoffVetoAtStop):json(nullptr)},
+        {"timerDeliveryV1",{
+            {"phaseAtStop",phase},{"handlerVisits",delivery.visits},
+            {"firstHandlerTickMs",delivery.visits?json(delivery.firstTick):json(nullptr)},
+            {"lastHandlerTickMs",delivery.visits?json(delivery.lastTick):json(nullptr)},
+            {"expiredEntryFileTime100ns",delivery.expired506?json(std::to_string(delivery.expired506)):json(nullptr)},
+            {"expiryCheck100ns",delivery.expired506?json(std::to_string(expiryCheck)):json(nullptr)}}},
         {"retirementEvidence",{
             {"originGeneration",originGeneration},{"currentGeneration",currentGeneration},
             {"buttonWake100ns",sgUserWakeCancelsSleepIntent(origin,buttonWake)?json(buttonWake):json(nullptr)},
@@ -724,8 +740,10 @@ static void sgSleepTimeoutArm(int reason,ULONGLONG original) {
     if(sgSleepTimeoutObservationDeadlineExpired(original,deadlineCheck)){
         // Exact 506 evidence can disqualify the inferred timeout without
         // retiring the independent wake classifier or its original intent.
-        if(joinsObservation&&!g_sgSleepTimeoutWindow.active())
+        if(joinsObservation&&!g_sgSleepTimeoutWindow.active()){
+            g_sgSleepTimeoutObservation.delivery.expired506=original;
             sgSleepTimeoutStop("observed-original-dispatch-window-expired");
+        }
         return;
     }
     // Once the one-shot read starts, only its timer can consume the batch.
@@ -738,6 +756,7 @@ static void sgSleepTimeoutArm(int reason,ULONGLONG original) {
         identity=job->admitted.identity;
     }
     if(g_sgKernelCycles.conflictsWithButton(original,identity)||!g_sgSleepTimeoutWindow.arm(original,now))return;
+    if(!joinsObservation)g_sgSleepTimeoutObservation.delivery={};
     g_sgSleepTimeoutButtonIdentity=identity;
     sgSleepTimeoutClearReentry();
     g_sgSleepTimeoutGeneration=generation;
@@ -838,6 +857,12 @@ static bool sgSleepTimeoutWaitForContinuationEvidence(ULONGLONG now) {
     return true;
 }
 static void sgSleepTimeoutTick() {
+    if(g_sgSleepTimeoutObservation.waiting||g_sgSleepTimeoutWindow.active()){
+        auto& delivery=g_sgSleepTimeoutObservation.delivery;
+        delivery.lastTick=GetTickCount64();
+        if(!delivery.visits)delivery.firstTick=delivery.lastTick;
+        ++delivery.visits;
+    }
     if(g_sgSleepTimeoutEvidenceEndTick){
         const auto origin=g_sgSleepTimeoutWindow.origin;
         const auto generation=g_sgSleepTimeoutGeneration;

@@ -19,7 +19,7 @@ if(!baseline){
   const bundle=await build({entryPoints:[path.join(root,'decky-plugin/src/index.tsx')],bundle:true,write:false,format:'cjs',platform:'browser',target:'es2020',jsxFactory:'SP_REACT.createElement',jsxFragment:'SP_REACT.Fragment',define:{__YMCC_DECKY_BUILD_ID__:JSON.stringify('a'.repeat(64))},plugins});
   code=bundle.outputFiles[0].text;
 }
-function harness({navPresent=false,documentHidden=false,visible=false,apiMissing=false,apiOneOnly=false,panelNode=null,now=()=>0}={}){
+function harness({navPresent=false,documentHidden=false,visible=false,apiMissing=false,apiOneOnly=false,panelNode=null,now=()=>0,onHost}={}){
   const primary={slots:[],effects:[],node:panelNode},mounted=new Set([primary]);
   let {slots,effects}=primary;
   const contexts=[],events=new Map(),sockets=[],timers=new Map(),connectCalls=[],errors=[];
@@ -49,6 +49,7 @@ function harness({navPresent=false,documentHidden=false,visible=false,apiMissing
   assert.equal(contexts.length,1);contexts[0].value=visible;
   const window={setTimeout:(action,delay)=>{const id=++timerId;timers.set(id,{action,delay});return id;},clearTimeout:id=>timers.delete(id),__YMCC_DECKY_MIRROR__:{endpoint:'ws://127.0.0.1:12345/mirror',token:'UI-TEST-ONLY',runId:'run-1'},addEventListener:(name,fn)=>events.set(name,fn),removeEventListener:(name,fn)=>{if(events.get(name)===fn)events.delete(name);}};
   window.dispatchEvent=event=>{events.get(event.type)?.(event);return true;};
+  onHost?.(window);
   if(!apiMissing)window.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit={connect:(version,name)=>{connectCalls.push({version,name});if(apiOneOnly&&version===2)throw Error('Version2 unavailable');return {_version:apiOneOnly?1:2,useQuickAccessVisible:apiOneOnly?undefined:modern.useQuickAccessVisible};}};
   class Socket{
     listeners=new Map();sent=[];closed=false;readyState=0;
@@ -80,6 +81,12 @@ function harness({navPresent=false,documentHidden=false,visible=false,apiMissing
     const modeGet=vm.runInContext(script,context);
     return {read:()=>modeGet({operation:'ui.mode.get'}),observe:value=>modeChanged(value),setReply:value=>{nextRead=value;},registrations:()=>registrations};
   }
+  // Render the gear projection against the same received state without
+  // mounting a third subscriber or counting it as a native Y commit.
+  function gear(panel=primary){
+    ({slots,effects}=panel);cursor=0;
+    return plugin.content.type({gear:true});
+  }
   function render(panel=primary,beforeCommit){
     assert.ok(plugin,error?.message);assert(mounted.has(panel));
     ({slots,effects}=panel);cursor=0;
@@ -92,11 +99,11 @@ function harness({navPresent=false,documentHidden=false,visible=false,apiMissing
   function retire(panel){if(mounted.delete(panel))for(const effect of panel.effects)effect?.cleanup?.();}
   function secondPanel(node){
     const panel={slots:[],effects:[],node};mounted.add(panel);
-    return {render:beforeCommit=>render(panel,beforeCommit),clones:()=>businessClones,unmount:()=>retire(panel)};
+    return {gear:()=>gear(panel),render:beforeCommit=>render(panel,beforeCommit),clones:()=>businessClones,unmount:()=>retire(panel)};
   }
   function unmount(){for(const panel of mounted)retire(panel);plugin?.onDismount();}
   function replaceBootstrap(fields){window.__YMCC_DECKY_MIRROR__={...window.__YMCC_DECKY_MIRROR__,...fields};}
-  return {render:()=>render(),unmount,secondPanel,unmountPrimary:()=>retire(primary),plugin,error,sockets,timers,events,connectCalls,errors,steamModeReader,replaceBootstrap,panelState:()=>window.__YMCC_DECKY_FRONTEND__?.qamPanelState,setVisible:value=>contexts[0].value=value,bootstrapEvent:()=>events.get('ymcc-decky-bootstrap')?.(),navCalls:()=>navCalls,documentListeners:()=>documentListeners,fireDelay:delay=>{for(const [id,timer] of [...timers])if(timer.delay===delay){timers.delete(id);timer.action();}},seed:(facts={})=>{const socket=sockets.at(-1);if(socket.readyState===0)socket.emit('open',{});socket.emit('message',{type:'snapshot',runId:'run-1',snapshot:{powerSource:'ac',runId:'run-1',generation:1,revision:1,ready:true,game:{label:'Test',identity:'fixture-exe',fields:{acMode:{value:'default',choices:[{data:'default',label:'Global'},{data:'performance',label:'Performance'}],supported:true},padPersona:{value:'follow',choices:[{data:'follow',label:'Follow'},{data:'elite',label:'Xbox'}],supported:true}}},fan:{enabled:false,supported:true,preset:'balanced',choices:[{data:'soft',label:'Soft'}],canToggle:true},actions:{fan:true,game:true},...facts}});}};
+  return {gear,render:()=>render(),unmount,secondPanel,unmountPrimary:()=>retire(primary),plugin,error,sockets,timers,events,connectCalls,errors,steamModeReader,replaceBootstrap,panelState:()=>window.__YMCC_DECKY_FRONTEND__?.qamPanelState,setVisible:value=>contexts[0].value=value,bootstrapEvent:()=>events.get('ymcc-decky-bootstrap')?.(),navCalls:()=>navCalls,documentListeners:()=>documentListeners,fireDelay:delay=>{for(const [id,timer] of [...timers])if(timer.delay===delay){timers.delete(id);timer.action();}},seed:(facts={})=>{const socket=sockets.at(-1);if(socket.readyState===0)socket.emit('open',{});socket.emit('message',{type:'snapshot',runId:'run-1',snapshot:{powerSource:'ac',runId:'run-1',generation:1,revision:1,ready:true,game:{label:'Test',identity:'fixture-exe',fields:{acMode:{value:'default',choices:[{data:'default',label:'Global'},{data:'performance',label:'Performance'}],supported:true},padPersona:{value:'follow',choices:[{data:'follow',label:'Follow'},{data:'elite',label:'Xbox'}],supported:true}}},fan:{enabled:false,supported:true,preset:'balanced',choices:[{data:'soft',label:'Soft'}],canToggle:true},actions:{fan:true,game:true},...facts}});}};
 }
 const cases=[];async function check(name,fn){await fn();cases.push(name);}
 if(baseline){
@@ -362,11 +369,11 @@ await check('power renewal during QAM replacement requires the attached panel to
 await check('a snapshot arriving between QAM render and subscription reaches the successor',()=>{
   const h=harness({visible:true,panelNode:{isConnected:true}});
   try{
-    h.render();h.seed();seedMonitor(h);h.render();
+    h.render();h.seed();seedGyro(h);h.render();
     const successor=h.secondPanel({isConnected:true});
-    const first=successor.render(()=>seedMonitor(h,{enabled:false,revision:3}));
-    assert.equal(monitorToggles(first)[0].props.checked,true);
-    assert.equal(monitorToggles(successor.render())[0].props.checked,false,'layout subscription must catch a newer publication');
+    const first=successor.render(()=>seedGyro(h,{enabled:false,revision:3}));
+    assert.equal(gyroToggles(first)[0].props.checked,true);
+    assert.equal(gyroToggles(successor.render())[0].props.checked,false,'layout subscription must catch a newer publication');
     successor.unmount();
   }finally{h.unmount();}
 });
@@ -390,10 +397,11 @@ await check('unmounting the old QAM Content keeps the successor commit and subsc
     const lampClones=successor.clones()-beforeDisplay-metadataClones;
     console.log(JSON.stringify({displayCost:{panels:2,updatesPerKind:20,metadataClones,lampClones}}));
     patch('pending',false,0);
-    assert.equal(label(h.render()),'小黄鸭已运行');
-    assert.equal(label(successor.render()),'小黄鸭已运行');
+    assert.equal(label(h.render()),undefined,'the moved lamp no longer renders on Y');
+    assert.equal(label(h.gear()),'小黄鸭已运行');
+    assert.equal(label(successor.gear()),'小黄鸭已运行');
     patch('pending',false);
-    assert.equal(label(successor.render()),'小黄鸭未运行');
+    assert.equal(label(successor.gear()),'小黄鸭未运行');
     assert.equal(h.panelState(),'native-ready-commit');
     assert.deepEqual([metadataClones,lampClones],[0,0],'only display facts changed, no complete business copy');
     firstNode.isConnected=false;
@@ -506,6 +514,73 @@ await check('verified hidden connection does not imply a QAM commit before or af
   }finally{h.events.delete('ymcc-decky-connection-result');h.unmount();}
   assert.equal(h.sockets[0].closed,true);assert.equal(h.timers.size,0);
 });
+await check('wake recheck needs a fresh native generation and its own visible panel commit',async()=>{
+  let now=0,completed=0;
+  const h=harness({now:()=>now,panelNode:{isConnected:true}});
+  const mode=h.steamModeReader(fs.readFileSync(path.join(root,'native/steam_live.js'),'utf8'),{backendOpen:true});
+  const provenance={kind:'ymcc-native',pid:123};
+  try{
+    h.events.set('ymcc-decky-connection-result',()=>{completed++;});
+    const [socket]=h.sockets;socket.emit('open');
+    const old=socket.sent[0].probeId,queued=[...h.timers.values()];
+    now=12*3600000;
+    settleConnectionProbe(socket);await new Promise(setImmediate);
+    const fresh=socket.sent.at(-1).probeId;
+    assert(fresh&&fresh!==old);assert.equal(completed,0);
+    h.setVisible(true);h.render();
+    for(let i=0;i<100;i++)h.events.get('ymcc-decky-connection-check')();
+    for(const t of queued)t.action();
+    assert.equal(socket.sent.length,2);assert.equal(h.sockets.length,1);
+    const deliver=(probeId,generation,ready)=>socket.emit('message',{type:'snapshot',runId:'run-1',probeId,
+      snapshot:{runId:'run-1',generation,revision:generation,ready,powerSource:'ac',game:null,provenance,
+        fan:{enabled:false,supported:false,preset:'balanced',choices:[],canToggle:false}}});
+    deliver(old,1,true);h.render();
+    assert.equal((await mode.read()).deckyClientVerified,false);
+    assert.equal(h.panelState(),'committed');
+    deliver(fresh,2,false);await new Promise(setImmediate);h.render();
+    assert.equal((await mode.read()).deckyClientVerified,true);
+    assert.equal(completed,1);assert.equal(h.panelState(),'committed');
+    for(const generation of [2,3,4]){
+      const revision=generation*2;
+      h.seed({revision,generation,ready:false,provenance});h.render();
+      assert.equal(h.panelState(),'committed');
+      h.seed({revision:revision+1,generation,ready:true,provenance});
+      assert.equal(h.panelState(),'committed');
+      h.render();assert.equal((await mode.read()).deckyQamPanelState,'native-ready-commit');
+    }
+    assert.equal(h.timers.size,0);assert.equal(socket.sent.length,2);
+    assert(socket.sent.every(m=>m.command==='snapshot'));
+  }finally{h.events.delete('ymcc-decky-connection-result');h.unmount();}
+  assert.equal(h.timers.size,0);
+});
+await check('replaced v4 frontend cannot borrow the next opening while unload is delayed',async()=>{
+  let host;
+  const h=harness({onHost:value=>host=value});
+  try{
+    const [old]=h.sockets;old.emit('open');settleConnectionProbe(old);
+    await new Promise(setImmediate);
+    const sent=old.sent.length,successor={active:true};
+    Object.defineProperty(host,'__YMCC_DECKY_FRONTEND__',{value:successor,configurable:true});
+    for(let i=0;i<100;i++)h.events.get('ymcc-decky-connection-check')();
+    assert.equal(old.sent.length,sent,'the retired plugin must not send a probe');
+    assert.equal(h.timers.size,0);
+  }finally{h.unmount();}
+  assert.equal(host.__YMCC_DECKY_FRONTEND__?.active,true);
+});
+await check('an old opening reply does not complete a v4 successor check',async()=>{
+  let host,completed=0;
+  const h=harness({onHost:value=>host=value});
+  const successor={active:true};
+  try{
+    h.events.set('ymcc-decky-connection-result',()=>{++completed;});
+    const [old]=h.sockets;old.emit('open');
+    Object.defineProperty(host,'__YMCC_DECKY_FRONTEND__',{value:successor,configurable:true});
+    settleConnectionProbe(old);
+    await new Promise(setImmediate);
+    assert.equal(completed,0);assert.equal(h.timers.size,0);
+  }finally{h.events.delete('ymcc-decky-connection-result');h.unmount();}
+  assert.equal(host.__YMCC_DECKY_FRONTEND__,successor);
+});
 await check('native QAM event and delayed panel mount share the replacement binding without mistaking its probe for readiness',async()=>{
   const h=harness({panelNode:{isConnected:true}}),native={kind:'ymcc-native',pid:123};
   const mode=h.steamModeReader(fs.readFileSync(path.join(root,'native/steam_live.js'),'utf8'),{backendOpen:true});
@@ -610,38 +685,39 @@ await check('live QAM snapshots refresh or revoke the selected controller menu w
   }
 });
 
-function monitorToggles(tree,result=[]){if(Array.isArray(tree))for(const item of tree)monitorToggles(item,result);else if(tree&&typeof tree==='object'){if(tree.type==='ToggleField'&&String(tree.props.key).startsWith('monitor:'))result.push(tree);monitorToggles(tree.children,result);}return result;}
-function seedMonitor(h,{state=true,permission=true,enabled=true,revision=2}={}){const socket=h.sockets.at(-1);socket.emit('message',{type:'snapshot',runId:'run-1',snapshot:{powerSource:'ac',runId:'run-1',generation:1,revision,ready:true,game:null,fan:{enabled:false,supported:false,preset:'balanced',choices:[],canToggle:false},...(state?{monitor:{enabled}}:{}),actions:{fan:false,game:false,monitor:permission}}});}
-await check('rendered production monitor toggle sends the formal monitor command and reflects confirmed readback',async()=>{const h=harness({visible:true});try{h.render();h.seed();seedMonitor(h);const toggle=monitorToggles(h.render())[0];assert(toggle);assert.equal(toggle.props.checked,true);assert.equal(toggle.props.disabled,false);toggle.props.onChange(false);const request=h.sockets[0].sent.at(-1);assert.equal(request.command,'monitor.setEnabled');assert.deepEqual(request.args,{enabled:false});h.sockets[0].emit('message',{type:'reply',runId:'run-1',id:request.id,ok:true,result:{saved:true,applied:true}});for(let i=0;i<10;i++)await Promise.resolve();seedMonitor(h,{enabled:false,revision:3});assert.equal(monitorToggles(h.render())[0].props.checked,false);assert.equal(h.sockets[0].sent.filter(p=>p.command==='monitor.setEnabled').length,1);}finally{h.unmount();}});
-await check('rendered monitor switch stays unavailable when the host lacks state or admission',()=>{for(const mode of ['state','permission']){const h=harness({visible:true});try{h.render();h.seed();seedMonitor(h,{state:mode!=='state',permission:mode!=='permission'});const toggle=monitorToggles(h.render())[0];assert(toggle);assert.equal(toggle.props.disabled,true);const before=h.sockets[0].sent.length;toggle.props.onChange(false);assert.equal(h.sockets[0].sent.length,before);}finally{h.unmount();}}});
-await check('a stale monitor callback cannot save preferences after QAM is hidden',async()=>{const h=harness({visible:true});try{h.render();h.seed();seedMonitor(h);const toggle=monitorToggles(h.render())[0];h.setVisible(false);h.render();const before=h.sockets[0].sent.length;toggle.props.onChange(false);for(let i=0;i<10;i++)await Promise.resolve();assert.equal(h.sockets[0].sent.length,before);assert.equal(h.sockets.length,1);assert.equal(h.timers.size,0);}finally{h.unmount();}});
-await check('visible QAM waits for monitor readback after a late write receipt',async()=>{
+function gyroState(enabled){return ({fields:{gyroEnabled:{value:enabled?'on':'off',supported:true,choices:[{data:'on',label:'开启'},{data:'off',label:'关闭'}]}}});}
+function gyroToggles(tree,result=[]){if(Array.isArray(tree))for(const item of tree)gyroToggles(item,result);else if(tree&&typeof tree==='object'){if(tree.type==='ToggleField'&&String(tree.props.key).startsWith('gyroEnabled:'))result.push(tree);gyroToggles(tree.children,result);}return result;}
+function seedGyro(h,{state=true,permission=true,enabled=true,revision=2}={}){const socket=h.sockets.at(-1);socket.emit('message',{type:'snapshot',runId:'run-1',snapshot:{powerSource:'ac',runId:'run-1',generation:1,revision,ready:true,game:null,fan:{enabled:false,supported:false,preset:'balanced',choices:[],canToggle:false},...(state?{global:gyroState(enabled)}:{}),actions:{fan:false,game:false,global:permission}}});}
+await check('rendered production gyro toggle sends the formal gyro command and reflects confirmed readback',async()=>{const h=harness({visible:true});try{h.render();h.seed();seedGyro(h);const toggle=gyroToggles(h.render())[0];assert(toggle);assert.equal(toggle.props.checked,true);assert.equal(toggle.props.disabled,false);toggle.props.onChange(false);const request=h.sockets[0].sent.at(-1);assert.equal(request.command,'global.setField');assert.deepEqual(request.args,{field:'gyroEnabled',value:'off'});h.sockets[0].emit('message',{type:'reply',runId:'run-1',id:request.id,ok:true,result:{saved:true,applied:true}});for(let i=0;i<10;i++)await Promise.resolve();seedGyro(h,{enabled:false,revision:3});assert.equal(gyroToggles(h.render())[0].props.checked,false);assert.equal(h.sockets[0].sent.filter(p=>p.command==='global.setField').length,1);}finally{h.unmount();}});
+await check('rendered gyro switch stays unavailable when the host lacks state or admission',()=>{for(const mode of ['state','permission']){const h=harness({visible:true});try{h.render();h.seed();seedGyro(h,{state:mode!=='state',permission:mode!=='permission'});const toggle=gyroToggles(h.render())[0];assert(toggle);assert.equal(toggle.props.disabled,true);const before=h.sockets[0].sent.length;toggle.props.onChange(false);assert.equal(h.sockets[0].sent.length,before);}finally{h.unmount();}}});
+await check('a stale gyro callback cannot save preferences after QAM is hidden',async()=>{const h=harness({visible:true});try{h.render();h.seed();seedGyro(h);const toggle=gyroToggles(h.render())[0];h.setVisible(false);h.render();const before=h.sockets[0].sent.length;toggle.props.onChange(false);for(let i=0;i<10;i++)await Promise.resolve();assert.equal(h.sockets[0].sent.length,before);assert.equal(h.sockets.length,1);assert.equal(h.timers.size,0);}finally{h.unmount();}});
+await check('visible QAM waits for gyro readback after a late write receipt',async()=>{
   let now=0;
   const h=harness({visible:true,now:()=>now,panelNode:{isConnected:true}});
-  const provenance={kind:'ymcc-native',pid:123},actions={fan:false,game:false,monitor:true};
+  const provenance={kind:'ymcc-native',pid:123},actions={fan:false,game:false,global:true};
   try{
-    h.render();h.seed({monitor:{enabled:true},actions,provenance});
-    const toggle=monitorToggles(h.render())[0];
+    h.render();h.seed({game:null,global:gyroState(true),actions,provenance});
+    const toggle=gyroToggles(h.render())[0];
     assert.equal(toggle.props.checked,true);assert.equal(toggle.props.disabled,false);
     assert.equal(h.panelState(),'native-ready-commit');
     toggle.props.onChange(false);
     const [socket]=h.sockets,request=socket.sent.at(-1),[deadline]=h.timers.values();
-    assert.equal(request.command,'monitor.setEnabled');assert.equal(deadline.delay,30000);
-    assert.equal(monitorToggles(h.render())[0].props.disabled,true);
-    now=30000;
+    assert.equal(request.command,'global.setField');assert.equal(deadline.delay,4000);
+    assert.equal(gyroToggles(h.render())[0].props.disabled,true);
+    now=4000;
     const late={type:'reply',runId:'run-1',id:request.id,ok:true,result:{saved:true,applied:true}};
     socket.emit('message',late);
     await new Promise(setImmediate);
     const waiting=h.render();
-    assert.equal(monitorToggles(waiting)[0].props.disabled,true);
+    assert.equal(gyroToggles(waiting)[0].props.disabled,true);
     assert.match(JSON.stringify(waiting),/结果未确认/);
     assert.equal(h.panelState(),'committed');
     assert.equal(socket.sent.at(-1).requestSource,'operation-timeout');
     assert.deepEqual([...h.timers.values()].map(t=>t.delay),[15000]);
     deadline.action();socket.emit('message',late);
     assert.equal(socket.sent.filter(p=>p.requestSource==='operation-timeout').length,1);
-    h.seed({revision:2,monitor:{enabled:false},actions,provenance});
-    const refreshed=monitorToggles(h.render())[0];
+    h.seed({revision:2,game:null,global:gyroState(false),actions,provenance});
+    const refreshed=gyroToggles(h.render())[0];
     assert.equal(refreshed.props.checked,false);assert.equal(refreshed.props.disabled,false);
     assert.equal(h.panelState(),'native-ready-commit');
     assert.deepEqual(socket.sent.filter(p=>p.command!=='snapshot'),[request]);
@@ -649,24 +725,24 @@ await check('visible QAM waits for monitor readback after a late write receipt',
   }finally{h.unmount();}
   assert(h.sockets.every(socket=>socket.closed));assert.equal(h.timers.size,0);
 });
-await check('hidden QAM settles or loses one pending monitor write without replay on reopen',async()=>{
+await check('hidden QAM settles or loses one pending gyro write without replay on reopen',async()=>{
   for(const outcome of ['success','declined','timeout','disconnect']){
     const h=harness({visible:true,panelNode:{isConnected:true}});
-    const provenance={kind:'ymcc-native',pid:123},actions={fan:false,game:false,monitor:true};
+    const provenance={kind:'ymcc-native',pid:123},actions={fan:false,game:false,global:true};
     const ok=outcome==='success',disconnected=outcome==='disconnect';
     try{
-      h.render();h.seed({monitor:{enabled:true},actions,provenance});
-      const toggle=monitorToggles(h.render())[0];assert.equal(toggle.props.disabled,false);assert.equal(h.panelState(),'native-ready-commit');
+      h.render();h.seed({game:null,global:gyroState(true),actions,provenance});
+      const toggle=gyroToggles(h.render())[0];assert.equal(toggle.props.disabled,false);assert.equal(h.panelState(),'native-ready-commit');
       toggle.props.onChange(false);
       const [socket]=h.sockets,request=socket.sent.at(-1);
-      assert.equal(request.command,'monitor.setEnabled');assert.deepEqual(request.args,{enabled:false});
+      assert.equal(request.command,'global.setField');assert.deepEqual(request.args,{field:'gyroEnabled',value:'off'});
       const sent=socket.sent.length;
       h.setVisible(false);h.render();assert.equal(h.panelState(),'unobserved');
       assert.equal(socket.sent.length,sent,'The pending write still owns business demand');
       socket.emit('message',{type:'reply',runId:'run-1',id:request.id+'-other',ok:true});
       toggle.props.onChange(false);assert.equal(socket.sent.length,sent);
       if(disconnected)socket.close();
-      else if(outcome==='timeout')h.fireDelay(30000);
+      else if(outcome==='timeout')h.fireDelay(4000);
       else socket.emit('message',{type:'reply',runId:'run-1',id:request.id,ok,...(ok?{result:{saved:true,applied:true}}:{error:'fixture declined'})});
       await new Promise(setImmediate);
       if(disconnected){
@@ -678,7 +754,7 @@ await check('hidden QAM settles or loses one pending monitor write without repla
       }
       const before=socket.sent.length;
       h.setVisible(true);
-      const reopened=monitorToggles(h.render())[0];assert.equal(reopened.props.disabled,true);assert.equal(h.panelState(),'committed');
+      const reopened=gyroToggles(h.render())[0];assert.equal(reopened.props.disabled,true);assert.equal(h.panelState(),'committed');
       if(disconnected){
         assert.equal(h.sockets.length,1);h.fireDelay(250);
         assert.equal(h.sockets.length,2);h.sockets[1].emit('open',{});
@@ -686,10 +762,10 @@ await check('hidden QAM settles or loses one pending monitor write without repla
       }else assert.deepEqual(socket.sent.slice(before).map(p=>p.requestSource),['demand-start']);
       if(outcome==='timeout'||disconnected){
         socket.emit('message',{type:'reply',runId:'run-1',id:request.id,ok:true,result:{saved:true,applied:true}});
-        assert.equal(monitorToggles(h.render())[0].props.disabled,true);assert.equal(h.panelState(),'committed');
+        assert.equal(gyroToggles(h.render())[0].props.disabled,true);assert.equal(h.panelState(),'committed');
       }
-      h.seed({revision:2,monitor:{enabled:!ok},actions,provenance});
-      const refreshed=monitorToggles(h.render())[0];assert.equal(refreshed.props.checked,!ok);assert.equal(refreshed.props.disabled,false);
+      h.seed({revision:2,game:null,global:gyroState(!ok),actions,provenance});
+      const refreshed=gyroToggles(h.render())[0];assert.equal(refreshed.props.checked,!ok);assert.equal(refreshed.props.disabled,false);
       assert.equal(h.panelState(),'native-ready-commit');
       toggle.props.onChange(false);await new Promise(setImmediate);
       assert.deepEqual(h.sockets.flatMap(s=>s.sent.filter(p=>p.command!=='snapshot')),[request]);

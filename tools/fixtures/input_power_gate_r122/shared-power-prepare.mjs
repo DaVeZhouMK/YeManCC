@@ -99,7 +99,8 @@ export async function prepareSharedPowerFixture({repo,mainFile,headerRoot,out,
  for(const name of ['HcControllerInputCapabilityCatalog.h','HcControllerInputCapabilityCatalog.generated.h'])
   header(path.join(repo,'capabilities',name));
  header(path.join(repo,'deps/json/json.hpp'));
- fs.mkdirSync(out,{recursive:true});
+ const {withFrameOutput}=await import('../hwinfo_fixture_output.mjs');
+ return withFrameOutput(out,async ()=>{
  const save=(name,value)=>{
   const destination=path.join(out,name);fs.mkdirSync(path.dirname(destination),{recursive:true});
   const bytes=Buffer.isBuffer(value)?value:Buffer.from(typeof value==='string'?value:JSON.stringify(value,null,2)+'\n');
@@ -150,4 +151,5 @@ export async function prepareSharedPowerFixture({repo,mainFile,headerRoot,out,
  save('PREPARED.json',metadata);
  if(changedDuringPreparation)throw Error('SOURCE_CHANGED_DURING_PREPARATION_FIXED_EPOCH_RETAINED');
  return metadata;
+ },'power');
 }

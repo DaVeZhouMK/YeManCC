@@ -28,8 +28,14 @@ const op3 = {...mini, boardProduct: 'Intel OP3 board', systemProduct: 'ONEXPLAYE
 const yes = 'policy-predicate-matches', no = 'policy-predicate-rejects', unknown = 'missing-or-invalid-fields';
 const cases = [
   ['mini-exact', mini, yes],
+  ['mini-020', {...mini,bios:'0.20',ecMajor:3,ecMinor:15},'threshold-probe-required'],
+  ['mini-025', {...mini,bios:'0.25',ecMinor:13},'threshold-probe-required'],
+  ['mini-cross', {...mini,bios:'0.25',ecMajor:3,ecMinor:15},no],
   ['mini-trim-case', {...mini, systemProduct: '\u0085onexplayer x2mini pro\u00a0', bios: ' 0.22 '}, yes],
-  ['mini-bios-reject', {...mini, bios: '0.23'}, no],
+  ['mini-bios-near', {...mini, bios: '0.23'}, 'same-ec-probe-required'],
+  ['mini-ec-next', {...mini, bios: '0.26',ecMinor:14}, 'external-change-required'],
+  ['mini-mixed-cpu', {...mini,bios:'0.26',ecMinor:14,processor:'Intel(R) Arc(TM) G3'},no],
+  ['mini-bios-reject', {...mini, bios: '0.99'}, no],
   ['mini-ec-reject', {...mini, ecMinor: 11}, no],
   ['mini-system-reject', {...mini, systemProduct: 'other'}, no],
   ['mini-missing-system', {...mini, systemProduct: ''}, unknown],
@@ -37,7 +43,7 @@ const cases = [
   ['mini-non-ascii-system', {...mini, systemProduct: 'ONEXPLAYER X2Min\u0131 PRO'}, 'text-engine-unverified'],
   ['mini-op3-mixed', {...mini, systemProduct: 'ONEXPLAYER 3'}, 'static-selection-unresolved'],
   ['no-sibling-firmware-a', {...mini, ecMinor: 11}, no],
-  ['no-sibling-firmware-b', {...mini, bios: '0.23'}, no],
+  ['no-sibling-firmware-b', {...mini, bios: '0.23',ecMajor:3}, no],
   ['apex-same-ec-as-mini', apex, no],
   ['x1-two-components', x1, yes],
   ['x1-not-a-version-sort', {...x1, ecMajor: 2, ecMinor: 2}, no],
@@ -48,7 +54,8 @@ const cases = [
   ['gpd-wrong-bios', {...gpd, bios: '12.10'}, no],
   ['op3-provider-only', op3, 'provider-probe-required'],
   ['deck-pair-only', {...mini, manufacturer: 'VALVE', boardProduct: 'Galileo', systemProduct: 'Galileo'}, 'provider-board-firmware-pair-required'],
-  ['win5-unregistered', {...gpd, boardProduct: 'G1618-05', systemProduct: 'G1618-05'}, 'static-selection-unresolved'],
+  ['win5-gpdtool', {...gpd, boardProduct: 'G1618-05', systemProduct: 'G1618-05'}, 'provider-probe-required'],
+  ['unknown-board', {...gpd, boardProduct: 'UnknownBoard', systemProduct: 'UnknownBoard'}, 'static-selection-unresolved'],
   ['legacy-unlinked', mini, 'no-linked-identity'],
   ['future-parent', mini, 'no-linked-identity'],
   ['apex-conflicting-rejection', apex, 'conflicting-historical-identity'],
@@ -81,6 +88,7 @@ for (const [index, [name, , expected]] of cases.entries()) {
 assert.equal(observations.find(row => row.sample.archive === 'mini-op3-mixed').selection.status, 'ambiguous');
 assert.deepEqual(observations.find(row => row.sample.archive === 'mini-missing-system').currentFirmwareProjection.fields, ['systemProduct']);
 const mutations = [
+  ['probe-change', policy, 'id.EcMinor==pair.EcMinor', 'id.EcMinor>=pair.EcMinor', 'battery firmware source requires review'],
   ['policy-change', policy, 'id.EcMajor<255', 'id.EcMajor<=255', 'battery firmware source requires review'],
   ['norm-change', policy, 'value.Trim().ToUpperInvariant()', 'value.ToUpperInvariant()', 'battery firmware source requires review'],
   ['route-constant-change', providers, 'X2MiniProRouteId="oxp-x2-mini-pro-direct-ec"', 'X2MiniProRouteId="changed"', 'battery firmware source requires review'],

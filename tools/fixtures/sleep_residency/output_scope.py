@@ -3,7 +3,7 @@ from pathlib import Path,PureWindowsPath
 import hashlib,ntpath,os,re,shutil,stat,subprocess,sys,tempfile,weakref
 
 windows_reserved=getattr(ntpath,'isreserved',lambda part:PureWindowsPath(part).is_reserved())
-def checked_output(parser,workspace,raw,*,new_file=False):
+def checked_output(parser,workspace,raw,*,new_file=False,allow_leaf=False):
     # Check Win32 spelling before Path/resolve can erase aliases or follow links.
     raw=os.fspath(raw)
     drive,tail=os.path.splitdrive(raw)
@@ -25,6 +25,7 @@ def checked_output(parser,workspace,raw,*,new_file=False):
         if stat.S_ISLNK(info.st_mode) or getattr(info,'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT:
             parser.error('output path must not contain a symlink or reparse point')
         if new_file and part==target:parser.error('output file already exists')
+        if allow_leaf and part==target and stat.S_ISREG(info.st_mode):continue
         if not stat.S_ISDIR(info.st_mode):parser.error('output path must use directories')
     return target
 
@@ -161,6 +162,22 @@ def run_ephemeral(parser,workspace,args,script,prefix,*,output_flag='--output-di
                 not os.path.samestat(identity,owned.lstat())):
             raise RuntimeError(f'refusing to clean relocated or replaced scratch: {owned}')
         shutil.rmtree(owned)
+
+
+def private_output(workspace,script,args):
+    # The outer writer owns the scratch directory, even when the worker exits
+    # without running Python's context manager finalizers.
+    if workspace!=Path('G:/YeManCC-Work') or os.environ.get('YMCC_SIM_MANAGED_RUN'):
+        return
+    if script.name not in ('tdp_parent_static_selftest.py','inputhost_shared_gate_mutation_selftest.py'):
+        raise ValueError('unsupported private output')
+    if os.environ.get('YMCC_RESIDENCY_RESERVED_OUTPUT') is not None:
+        raise ValueError('missing reserved output argument')
+    node=workspace/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+    launcher=Path(__file__).with_name('standalone.mjs')
+    env=os.environ.copy()
+    bind_output_environment(workspace/'Testing/YMCC/Evidence/Build/Sim/Temp',env)
+    raise SystemExit(subprocess.call([node,launcher,script.name,'scratch','-',sys.executable,*args],env=env))
 
 
 def standalone_output(parser,workspace,target,script,*,allow_empty=False):

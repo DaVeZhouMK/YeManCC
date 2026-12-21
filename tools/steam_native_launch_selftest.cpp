@@ -52,7 +52,7 @@ int main(int argc,char** argv){
  check("selected primary definite failure has one plain fallback",[&]{Memory f;f.spawnOk=false;need(run(f,Origin::Manual,{},f.executable).dispatched,"fallback absent");need(f.primaryCalls==1&&f.fallbackCalls==1&&f.arguments.empty(),"fallback changed semantics");need(!f.addonReads,"fallback cascade");});
  check("selected uncertain primary never replays",[&]{Memory f;f.primaryOutcome=SteamSpawnOutcome::Uncertain;need(!run(f,Origin::Manual,{},f.executable).ok,"uncertain accepted");need(!f.fallbackCalls&&!f.addonReads,"uncertain replay");});
  check("selected fallback keeps final absence guard",[&]{Memory f;f.spawnOk=false;f.fallbackAbsent=false;need(!run(f,Origin::Manual,{},f.executable).ok,"fallback absence ignored");need(!f.fallbackCalls,"fallback issued");});
- check("ordinary manual default keeps flags and addons",[&]{Memory f;need(run(f,Origin::Manual).dispatched,"default rejected");need(f.arguments==startupArguments&&f.spawns==3&&f.addonReads==1,"default semantics changed");});
+ check("ordinary manual default keeps flags without addons",[&]{Memory f;need(run(f,Origin::Manual).dispatched,"default rejected");need(f.arguments==startupArguments&&f.spawns==1&&f.addonReads==0,"default semantics changed");});
  check("manual terminal still rejects arbitrary arguments",[&]{Memory f;need(!dispatchManualSteam(f,f.executable,L" -silent"),"arbitrary arguments accepted");need(!f.primaryCalls&&!f.fallbackCalls,"arbitrary terminal");});
  check("typed selected request validates before any environment IO",[&]{
   need(selectedManualExecutable({{"userInitiated",true}}).empty(),"old request invalid");
@@ -100,7 +100,7 @@ check("consumed logon never repeats overlay preparation",[]{Memory f;f.ledger.bo
 check("unauthorized logon never applies overlay preparation",[]{Memory f;f.authorized=false;unsigned calls=0;return !run(f,Origin::Logon,[&]{++calls;}).ok&&calls==0&&!f.spawns;});
 check("overlay preparation failure cannot block Steam launch",[]{Memory f;return run(f,Origin::Logon,[]{throw std::runtime_error("controlled overlay failure");}).dispatched;});
 check("Steam appearing during overlay preparation is observed before dispatch",[]{Memory f;const auto result=run(f,Origin::Logon,[&]{f.finalPresence=1;});return result.alreadyRunning&&!f.steamStarts;});
-check("cold manual once fixed offline flags",[]{Memory f;auto r=run(f,Origin::Manual);return r.ok&&r.dispatched&&f.steamStarts==1&&f.spawns==3&&f.arguments==startupArguments&&!f.locked;});
+check("cold manual once fixed offline flags",[]{Memory f;auto r=run(f,Origin::Manual);return r.ok&&r.dispatched&&f.steamStarts==1&&f.spawns==1&&f.arguments==startupArguments&&!f.locked;});
 check("running Steam has no startup args/addons/mode URI",[]{Memory f;f.presence=1;auto r=run(f,Origin::Manual);return r.ok&&r.alreadyRunning&&!f.spawns;});
 check("unknown state fails closed",[]{Memory f;f.presence=-1;return !run(f,Origin::Manual).ok&&!f.spawns;});
 check("Steam appeared during launch validation cancels second dispatch",[]{Memory f;f.finalPresence=1;auto r=run(f,Origin::Manual);return r.ok&&r.alreadyRunning&&!f.steamStarts;});
@@ -122,8 +122,8 @@ check("failed Shell acceptance is not retried by the transaction",[]{Memory f;f.
 check("logon never receives manual Shell fallback",[]{Memory f;f.spawnOk=false;auto r=run(f,Origin::Logon);return !r.ok&&!f.primaryCalls&&!f.fallbackCalls&&f.ledger.bootConsumed;});
 check("manual fallback rejects changed arguments before any terminal",[]{Memory f;return !dispatchManualSteam(f,f.executable,L" -silent")&&!f.primaryCalls&&!f.fallbackCalls;});
 check("Steam refusal preserves primary and fallback diagnostics",[]{Memory f;f.spawnOk=false;f.shellOk=false;const auto r=run(f,Origin::Manual);return !r.ok&&r.reason=="steam-launch-refused: memory-primary/5;fallback/5";});
-check("linked read failure preserves actual Steam dispatch receipt",[]{Memory f;f.addonReadFails=true;auto r=run(f,Origin::Manual);return r.ok&&r.dispatched&&f.spawns==1&&r.addonsFailed==1;});
-check("unknown linked app census cannot invalidate Steam dispatch or start addons",[]{Memory f;f.linkedPresence=-1;auto r=run(f,Origin::Manual);return r.ok&&r.dispatched&&f.spawns==1&&r.addonsFailed==2;});
+check("linked read failure preserves actual Steam dispatch receipt",[]{Memory f;f.addonReadFails=true;auto r=run(f,Origin::Manual);return r.ok&&r.dispatched&&f.spawns==1&&!f.addonReads&&!r.addonsFailed;});
+check("unknown linked app census cannot invalidate Steam dispatch or start addons",[]{Memory f;f.linkedPresence=-1;auto r=run(f,Origin::Manual);return r.ok&&r.dispatched&&f.spawns==1&&!f.addonReads&&!r.addonsFailed;});
 check("locked by another caller fails with no IO dispatch",[]{Memory f;f.available=false;return !run(f,Origin::Manual).ok&&!f.spawns&&!f.snapshots;});
 check("unreadable receipt fails closed",[]{Memory f;f.readable=false;return !run(f,Origin::Manual).ok&&!f.spawns&&!f.locked;});
 check("unwritable receipt fails before any child",[]{Memory f;f.writable=false;return !run(f,Origin::Manual).ok&&!f.spawns;});

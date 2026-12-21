@@ -23,7 +23,12 @@ const editorInputsBytes=editorInputsPath?fs.readFileSync(editorInputsPath):null;
 const editorInputs=editorInputsBytes?JSON.parse(editorInputsBytes):null;
 if(editorInputs){const prefix=actionCases==='onex-editor-actions'?'HandheldCompanion.Devices.OneXPlayer':'HandheldCompanion.Devices.AYANEO';assert(Array.isArray(editorInputs)&&editorInputs.length,'Empty editor rule evidence');for(const row of editorInputs)assert(row.model?.startsWith(prefix)&&row.keyId&&row.ruleId&&row.input?.buttonMapping?.rules?.shortcutRules?.length,'Malformed editor snapshot');}
 const oemHeaders=captureOemInputHeaders({repo:root,out,source});
+const guideSourceFile=path.join(path.dirname(sourceFile),'win5_menu_shortcut_source.h');
+const guideSourceBytes=fs.readFileSync(guideSourceFile);
+const embeddedRoute=guideSourceBytes.toString('utf8').match(/^static ymcc::win5Menu::Route embeddedGuideRoute\(\) noexcept \{[\s\S]*?^\}/m)?.[0];
+assert(embeddedRoute,'missing physical Guide model route');
 const sourceInputs=['native/main.cpp','capabilities/OneXRearRoute.h','native/onex_x2_protocol.h','native/touch_haptic_dispatch.h','native/input_frame_submission.h','native/win5_menu_shortcut_policy.h','native/msi_qs_keyboard_mirror.h','native/keyboard_shortcut_sequence.h','native/gyro_telemetry_record.h',...(actionCases?['native/log_snapshot_state.h','native/log_frequency_policy.h','native/keyboard_shortcut_sequence_runtime.h','native/shortcut_action_protocol.h','native/shortcut_action_runtime.h']:[]),'deps/json/json.hpp','tools/controller_oem_recording_native_selftest.mjs','tools/lib/hc_oem_input_fixture.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'].map(file=>{const sourcePath=file==='native/main.cpp'?sourceFile:file.startsWith('tools/')?path.join(path.dirname(fileURLToPath(import.meta.url)),path.relative('tools',file)):path.join(root,file);return{file,sourcePath,sha256:createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex')}});
+sourceInputs.push({file:'native/win5_menu_shortcut_source.h',sourcePath:guideSourceFile,sha256:createHash('sha256').update(guideSourceBytes).digest('hex')});
 if(hasDesktopFunction)for(const file of ['desktop_function_shortcut.h','sleep_power_state.h']){const sourcePath=path.join(path.dirname(sourceFile),file);sourceInputs.push({file:'native/'+file,sourcePath,sha256:createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex')});}
 if(vendorActions){const file='tools/fixtures/unified_oem_input/onex_vendor_actions.cpp';sourceInputs.push({file,sourcePath:path.join(root,file),sha256:createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')});}
 
@@ -94,7 +99,10 @@ ${source.match(/struct GamepadSerialEvent \{[\s\S]*?\n\};/)[0]}
 ${declaration('YmccFamily')}
 ${fn('ymccFamilyName')}
 ${declaration('OemChordProfileId')}
-static struct {YmccFamily family=YmccFamily::Unknown;std::string deviceClass;bool resolved=false;}g_machineIdentity;
+static struct {YmccFamily family=YmccFamily::Unknown;std::string deviceClass;bool resolved=false;std::string manufacturer,product,systemVersion;}g_machineIdentity;
+static std::atomic<uint64_t> g_keyboardModifierDeviceGeneration{1};
+static std::array<std::atomic<uint64_t>,2> g_rogFrontObservedRevision{};
+${embeddedRoute}
 ${catalog}
 ${fn('oemKeyCaptureImplemented')}
 ${fn('oemChordProfileIdFor')}
@@ -244,6 +252,7 @@ ${recordingSessions?String.raw`
 }
 static void ipc_on(const std::string& name,std::function<json(const json&)>handler){ipc[name]=handler;}
 static bool domainLogEnabled(const char*){return false;}
+static unsigned rogVolumeSlots(){return 0;}
 static void registerIpc(){${recordIpc}
 ${oemGetIpc}}
 static void focusTick(WORD w=0){const auto suspendDefaultSummon=[]{};const bool customSessionSuppressed=custom;
@@ -274,6 +283,26 @@ const bool knownG1NoChords=g_machineIdentity.family==YmccFamily::OneXPlayer&&mod
 const bool knownWin2NoChords=g_machineIdentity.family==YmccFamily::Gpd&&model=="HandheldCompanion.Devices.GPDWin2";
 check(knownG1NoChords||knownWin2NoChords?catalog.count==0:(g_machineIdentity.family==YmccFamily::Unknown||catalog.count>0),"test model has its actual catalog or source-declared empty G1/Win2 chord support "+model);
 const auto apiCatalog=ipc["oem.keys.get"](json::object());modelCatalogs[model]=apiCatalog;
+if(model=="HandheldCompanion.Devices.XboxROGAllyX"){
+ const auto prior=g_machineIdentity;
+ const auto observed=[&](const char* id){const auto response=ipc["oem.keys.get"](json::object());
+  for(const auto& row:response.at("keys")) if(row.at("keyId")==id)return row.value("rogObservedKey",std::string{});
+  return std::string("missing");};
+ g_machineIdentity.resolved=true;g_machineIdentity.manufacturer="ASUSTEK COMPUTER INC.";g_machineIdentity.product="RC73XA";
+ g_oemRawPathActive=true;
+ check(observed("cc").empty()&&observed("lib").empty(),"ROG no fabricated keyboard sources");
+ g_rogFrontObservedRevision[0]=g_keyboardModifierDeviceGeneration.load();
+ check(observed("cc")=="F19"&&observed("lib").empty(),"ROG only CC observed");
+ g_rogFrontObservedRevision[1]=g_keyboardModifierDeviceGeneration.load();
+ check(observed("cc")=="F19"&&observed("lib")=="F20"&&observed("rog-xbox-guide").empty(),"ROG two independent options, no Guide alias");
+ g_machineIdentity.product="RC72LA";
+ check(observed("cc").empty()&&observed("lib").empty(),"ROG reject wrong board");
+ g_machineIdentity.product="RC73XA";g_oemRawPathActive=false;
+ check(observed("cc").empty()&&observed("lib").empty(),"ROG no Raw owner");
+ g_oemRawPathActive=true;++g_keyboardModifierDeviceGeneration;
+ check(observed("cc").empty()&&observed("lib").empty(),"ROG replug revokes both options");
+ g_oemRawPathActive=false;g_machineIdentity=prior;
+}
 check(apiCatalog.contains("deviceClass")&&apiCatalog["deviceClass"]==model,"actual OEM preview API carries exact observation identity "+model);
 check(apiCatalog["keys"].size()==static_cast<size_t>(catalog.count),"actual OEM preview API preserves complete model catalog "+model);
 physicalAuthority=~0ull;g_oemBackProfileId=int(OemChordProfileId::AyaneoCec);g_nativeKeyboardShortcuts.clear();vendorApplied=false;eligible=true;custom=false;displayMask=0;g_curW=0;g_exitRequested=false;
@@ -514,6 +543,16 @@ int main(){registerIpc();
  }
  auto key=[&](const char* cls,const char* id){for(const auto& k:modelCatalogs[std::string("HandheldCompanion.Devices.")+cls]["keys"])if(k["keyId"]==id)return k;return json();};
  auto contribution=[&](const char* cls,const char* id){return key(cls,id).at("keyboardContributions");};
+ const auto& deckCatalog=modelCatalogs.at("HandheldCompanion.Devices.SteamDeck");
+ check(deckCatalog.at("familyId")=="valve-steam-deck"&&deckCatalog.at("supported")==true&&
+       deckCatalog.at("keys").size()==2,"SteamDeck embedded key catalog identity and count");
+ for(const char* id:{"special","special2"}){
+  const auto deckKey=key("SteamDeck",id);
+  check(deckKey.is_object()&&deckKey.at("physicalForm")=="embedded"&&deckKey.at("backIndex")==0,
+        std::string("SteamDeck embedded key form ")+id);
+  check(deckKey.is_object()&&deckKey.contains("captureImplemented")&&deckKey.at("captureImplemented")==true&&
+    deckKey.contains("captureRoute")&&deckKey.at("captureRoute")=="neptune-hid",std::string("SteamDeck Neptune capture route ")+id);
+ }
  check(contribution("GPDWin5","gamepad")[0]["keyGroups"]==json::array({json::array({"F13"})}),"Win5 F13 contributes Gamepad without renaming raw input");
  check(contribution("GPDWin5","gamepad")[0]["requiresBoundInterface"]==false,"Gamepad does not borrow rear interface gate");
  check(contribution("GPDWin5","l4")[0]["requiresBoundInterface"]==true&&contribution("GPDWin5","r4")[0]["requiresBoundInterface"]==true,"Win5 F14 and F15 retain their interface requirement");
@@ -661,7 +700,7 @@ static void keyFeedbackRequest(const wchar_t*,const ymcc::sleeppower::SharedPowe
 static bool gamepadSerialTryPostEvent(const std::string& name,const json& data,uint64_t,uint64_t){ipc_emit(name,data);return true;}
 static void gamepadSerialPostEvent(const std::string& name,const json& data){ipc_emit(name,data);}
 static void nativeInputShortcutToggle(const std::string&,const std::string&,const json&){throw std::runtime_error("unselected input action");}
-static bool nativeYmccShortcutEmit(const std::string&,int,uint64_t,uint64_t,uint64_t,bool,OemProducerTokens,bool,const WindowKeyIntent&){throw std::runtime_error("unselected own action");}
+static bool nativeYmccShortcutEmit(const std::string&,int,uint64_t,uint64_t,uint64_t,bool,OemProducerTokens,bool,const WindowKeyIntent&,const char**){throw std::runtime_error("unselected own action");}
 static SHORT actionAsyncKeyState(int){return 0;}
 static HWND actionForeground(){return reinterpret_cast<HWND>(uintptr_t(fixtureWindow.load()));}
 #define GetAsyncKeyState actionAsyncKeyState

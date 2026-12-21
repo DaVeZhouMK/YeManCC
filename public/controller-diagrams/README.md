@@ -20,3 +20,5 @@ Valve 另公开提供 Steam Deck 正面、背面、顶面 SVG 图包（本次主
 `https://partner.steamgames.com/doc/steamhardware/steamdeck/svg`
 
 可运行 `python tools/controller_diagram_assets.py` 校验三套数据并导出供检查的无状态 SVG。它不读取、启动或修改 Steam。
+
+Legion Go S 灯光震动示意使用本机 Steam steamui/chunk~2dcc5aaf7.js 的 LegionGoS 静态几何。仅保留轮廓，不执行 Steam 代码。灯环与波形由 YMCC 设置值绘制。

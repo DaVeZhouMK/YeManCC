@@ -126,6 +126,17 @@ struct Machine { YmccFamily family = YmccFamily::LenovoLegionGo;
     std::string deviceClass = "HandheldCompanion.Devices.LegionGoTablet";
     bool attempted = false, resolved = true; };
 static Machine g_machineIdentity;
+// This fixture only models Legion and Deck raw registration. Do not silently
+// permit an Xbox Ally case or invoke the real volume-key registration port.
+namespace ymcc::win5Menu { enum class Route { None, Gpd, XboxAlly, OneX2 }; }
+static ymcc::win5Menu::Route embeddedGuideRoute() {
+    if (g_machineIdentity.family == YmccFamily::RogAlly)
+        throw std::runtime_error("ROG Guide route outside motion fixture");
+    return ymcc::win5Menu::Route::None;
+}
+static void registerRogVolumeInput() {
+    throw std::runtime_error("ROG volume registration outside motion fixture");
+}
 namespace ymcc::neptune_source {
     static bool chassis(){return g_machineIdentity.family==YmccFamily::ValveSteamDeck;}
     static void invalidate(){

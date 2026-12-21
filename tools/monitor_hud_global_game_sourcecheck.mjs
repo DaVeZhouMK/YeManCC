@@ -15,6 +15,14 @@ check('own HUD feedback events excluded',s.includes('hwnd==s->hwnd||IsChild(s->h
 check('event changes coalesced into one window message',s.includes('if(!s->queued){s->queued=true;if(!PostMessageW'));
 check('same-geometry foreground switch stays non-activating',stack.includes('SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE')&&s.includes('hudstack::raise(s->hwnd)')&&mapping.includes('hudstack::raise(display,false)'));
 check('same-geometry monitor raise is event or confirmed late global occlusion only',s.includes('hudplacement::needsRaise(s->global,raise,!raise&&s->global&&hudstack::foregroundOccludes(s->hwnd,foreground))')&&s.includes('s->queuedRaise=false;'));
+check('a separate Lossless renderer is checked once per global monitor frame before a non-activating repair',
+  s.includes('!geometryChanged&&!raise&&s->global&&!s->notice&&config.coveringLosslessOutput&&s->losslessCheckSeq!=sequence')&&
+  /s->losslessCheckSeq=sequence;\s*coveringOutput=config\.coveringLosslessOutput\(s->hwnd,foreground\);\s*if\(!placementCurrent\(\)\|\|GetForegroundWindow\(\)!=foreground\)return;/.test(s)&&
+  s.includes('if(coveringOutput||hudplacement::needsRaise(')&&
+  s.includes('hudstack::foregroundOccludes(s->hwnd,coveringOutput?coveringOutput:foreground)')&&
+  main.includes('live->identityGeneration==target->identityGeneration')&&
+  main.includes('ymcc::monitorlossless::coveringOutput(foreground,target->game.pid,target->game.processCreated,current,')&&
+  main.includes('ymcc::hudstack::foregroundOccludes(display,output)'));
 check('repair checks both topmost styles, foreground overlap and bounded native Z-order',stack.includes('GetWindowLongPtrW(root,GWL_EXSTYLE)&WS_EX_TOPMOST')&&stack.includes('GetWindowLongPtrW(display,GWL_EXSTYLE)&WS_EX_TOPMOST')&&stack.includes('IntersectRect(&intersection,&hud,&game)')&&stack.includes('before&&count<128')&&stack.includes('GW_HWNDPREV'));
 check('window geometry never becomes a new telemetry collector',!s.includes('HWiNFO')&&!s.includes('GetSystemTimes')&&!s.includes('PdhCollectQueryData'));
 check('native timers are only the existing contact, radial fade and lease timers',

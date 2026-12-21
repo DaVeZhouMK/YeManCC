@@ -40,7 +40,7 @@ const disabledCount = computed(() => rules.value.filter(rule => !rule.enabled).l
 const mappingText = computed(() => {
   if (state.value === 'loading') return '正在读取三点键映射…';
   if (state.value === 'failed') return '三点键映射暂未读取，点击重试';
-  if (!mappedRules.value.length) return disabledCount.value ? `三点键映射已停用（${disabledCount.value} 条）` : 'Steam 三点键：尚未映射';
+  if (!mappedRules.value.length) return disabledCount.value ? `三点键映射已停用（${disabledCount.value} 条）` : '尚未映射';
   return mappedRules.value.map(rule => {
     const trigger = CONTROLLER_TRIGGER_OPTIONS.find(item => item.value === rule.trigger)?.label ?? rule.trigger;
     const timing = rule.trigger === 'hold' ? ` ${rule.holdMs}ms` : '';
@@ -172,7 +172,7 @@ onBeforeUnmount(stop);
       <button v-if="state === 'failed'" type="button" class="mapping-button" data-gp-row="0" data-gp-col="3" :disabled="reading || !mappingReady()" data-key-feedback-own-cue @click="retryMapping">重试</button>
       <button type="button" class="mapping-button" data-gp-row="0" data-gp-col="4" :disabled="!mappingReady()" data-key-feedback-own-cue @click="openEditor">设置映射</button>
     </div>
-    <p class="mapping-hint">在“前端呼出按钮”中选择“Steam 三点键”，用于呼出大屏快捷菜单和插件入口。{{ props.enabled ? '' : '插件商店已关闭，按键映射仍保留。' }}</p>
+    <p class="mapping-hint">在“前端呼出”中选择“Steam 三点键”，用于呼出大屏快捷菜单和插件入口。{{ props.enabled ? '' : '插件商店已关闭，按键映射仍保留。' }}</p>
     <p v-if="receipt" class="mapping-receipt" role="status" aria-live="polite">{{ receipt }}</p>
     <ShortcutEditor v-if="editorOpen" :feedback-origin="editorOrigin" @close="closeEditor" />
   </div>

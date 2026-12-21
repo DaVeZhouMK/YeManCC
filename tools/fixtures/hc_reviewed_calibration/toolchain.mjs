@@ -56,10 +56,19 @@ export async function withMotionOutput(workspace, requested, run) {
 // can be retired here, even when setup fails before the fixture's try block.
 export async function withCalibrationRun(workspace,temporary,run){
  if(!temporary)return run();
- const {withStandaloneOutputWriter,checkContents}=await import('../hwinfo_fixture_output.mjs');
+ const {withStandaloneOutputWriter,checkContents,withFinalCheck}=await import('../hwinfo_fixture_output.mjs');
  const {fixtureScratchParent}=await import('../../boot_modes_fixture/harness.mjs');
- return withStandaloneOutputWriter(async limits=>{
+ return withStandaloneOutputWriter(async (limits,writer)=>{
    const parent=fixtureScratchParent();
+   const relative=path.relative(path.resolve(workspace),parent);
+   assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep),
+     'FIXTURE_STORAGE_WORKSPACE_MISMATCH: '+parent);
+   // Under the standalone lock, a previous interrupted run may still own files.
+   // Never infer ownership from a name or erase a directory from a prior process.
+   if(limits){
+     const prior=fs.readdirSync(parent).find(name=>/^lc-[a-z0-9]{6}$/i.test(name));
+     if(prior)throw Error('FIXTURE_STORAGE_PENDING_SCRATCH: '+path.join(parent,prior));
+   }
    const out=fs.mkdtempSync(path.join(parent,'lc-'));
    const identity=fs.lstatSync(out,{bigint:true});
    let attempted=false;
@@ -78,13 +87,13 @@ export async function withCalibrationRun(workspace,temporary,run){
    };
    const keys=['TMP','TEMP','TMPDIR','ESBUILD_TEMP_DIR','DOTNET_CLI_HOME','NUGET_PACKAGES','NUGET_HTTP_CACHE_PATH'];
    const prior=keys.map(key=>process.env[key]);
-   try{
+   return withFinalCheck(async ()=>{
      for(const key of keys)process.env[key]=key.startsWith('NUGET_')?path.join(out,key):out;
-     return await run(out,retire);
-   }finally{
+     return run(out,retire,writer);
+   },()=>{
      keys.forEach((key,i)=>{if(prior[i]===undefined)delete process.env[key];else process.env[key]=prior[i];});
      if(!attempted)retire();
-   }
+   });
  },{nativeScratch:true});
 }
 // This fixed slot is reserved by an exclusive mkdir in the directed Win5

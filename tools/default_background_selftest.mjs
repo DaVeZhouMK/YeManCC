@@ -67,29 +67,32 @@ if(exportGate){runExportGate();process.exit(0);}
 if(stormOnly){generateConfigStorm();process.exit(0);}
 const bridge = fs.readFileSync(path.join(root, 'src/bridge/background.ts'), 'utf8');
 const settings = fs.readFileSync(uiSourceOnly&&process.env.YMCC_BACKGROUND_UI_SOURCE?process.env.YMCC_BACKGROUND_UI_SOURCE:path.join(root, 'src/views/SettingsView.vue'), 'utf8');
-assert(main.includes('L"C:\\\\SOFT\\\\YeMan\\\\Demo\\\\MP4"'));
-assert(bridge.includes("'C:\\\\SOFT\\\\YeMan\\\\Demo\\\\MP4\\\\SteamDeck.mp4'"));
+assert(main.includes('L"client_login_bg_grid.jpg"'));
+assert(fs.existsSync(path.join(root,'src/assets/steam-library-grid.jpg')));
 if(!nativeOnly){
   // The current UI names the actual native selection, including the factory
   // MP4. Keep the source contract tied to the load/choose/clear data flow.
-  assert(settings.includes(':title="backgroundFileLabel"'));
-  assert(settings.includes("{{bgEnabled?backgroundFileLabel:'未选择壁纸'}}"));
+  assert(settings.includes(':caption="wallTitle"') && settings.includes(':media-url="fixedMedia.url"'));
+  assert(settings.includes('customMedia.value?.file') && settings.includes('gameImage.value'));
   const uiFunction=name=>{const start=settings.indexOf('function '+name+'(');assert(start>=0);const end=settings.indexOf('\n}',start);assert(end>start);return settings.slice(start,end+2);};
   const load=uiFunction('loadBackgroundState'), change=uiFunction('changeBackground'), apply=uiFunction('applyBackgroundSelection');
   assert(load.includes('await backgroundReadSelection(permit.wire)')&&load.includes('applyBackgroundSelection(state)'));
-  assert(apply.includes(String.raw`state.file?.split(/[\\/]/).pop()`));
-  assert(apply.includes('未选择背景文件'));
+  assert(apply.includes('receiveFixed(state,getDynamicBackgroundConfig().enabled)'));
+  const modes=fs.readFileSync(path.join(root,'src/bridge/wallpaperModes.ts'),'utf8');
+  assert(modes.includes('item?.alternate') && modes.includes('a.kind===wallMode.value'));
+  assert(settings.includes("wallMode.value==='video'?'Steam 壁纸':'图片壁纸'"));
   assert(change.includes('await backgroundInstall(picked, expected, permit.wire)'));
   assert.match(change, /await dialog\.openFile\(\[[\s\S]*?\], undefined, permit\.wire\)/);
-  assert(change.includes('await backgroundClear(expected, permit.wire)'));
+  assert(change.includes('await backgroundClear(expected, permit.wire, kind)'));
   assert(change.includes('notifyBackgroundChanged(state);'));
   assert(bridge.includes("invoke<BackgroundState>('background.get')"));
   assert(bridge.includes("invoke<BackgroundState>('background.install', { source, expectedSelector, ...power }"));
+  assert(bridge.includes("invoke<BackgroundState>('background.clear', { expectedSelector, clearKind, ...power })"));
   assert(bridge.includes("invoke<BackgroundState>('background.clear', { expectedSelector, ...power })"));
 }
 assert(settings.includes('overflow-wrap: anywhere;'));
 const mapping = main.slice(main.indexOf('static bool configureUserAssetsHost('), main.indexOf('static std::wstring webViewFallbackMimeType('));
-assert(mapping.includes('DEFAULT_BACKGROUND_VIDEO_HOST, DEFAULT_BACKGROUND_VIDEO_DIR.c_str()'));
+assert(mapping.includes('L"steam-grid.localhost",gridFolder.c_str()'));
 assert(mapping.includes('return SUCCEEDED(userAssetsView->SetVirtualHostNameToFolderMapping('));
 assert(mapping.includes('L"user-assets.localhost"'));
 if(uiSourceOnly){console.log('PASS original background source guards: default path, mapping, current label binding and load/choose/clear; native12 NOT_RUN');process.exit(0);}
@@ -105,12 +108,10 @@ function backgroundIpcBody(name) {
   return main.slice(brace + 1, end);
 }
 
-let production = main.slice(main.indexOf('static const std::wstring DEFAULT_BACKGROUND_VIDEO_DIR ='), main.indexOf('// Dynamic Steam media is a consumer'));
-assert(production.includes('static json default_background_state()'));
+let production = main.slice(main.indexOf('static json default_background_state()'),main.indexOf('// Dynamic Steam media is a consumer'));
 assert(production.includes('static json background_state('));
-if(main.includes('static bool backgroundAssetValid('))production=['startupParseJson','startupReadJsonFile'].map(backgroundProductionFunction).join('\n\n')+'\n'+production;
-production = production.replace(/static const std::wstring DEFAULT_BACKGROUND_VIDEO_DIR = [^;]+;/,
-  'static const std::wstring DEFAULT_BACKGROUND_VIDEO_DIR = (fspath::current_path() / L"demo-mp4").wstring();');
+production = ['startupParseJson','startupReadJsonFile'].map(backgroundProductionFunction).join('\n\n')+'\n'+
+  'static const std::wstring STEAM_GRID_DIR=(fspath::current_path()/L"images").wstring();\nstatic const std::wstring& steamGridFolder(){return STEAM_GRID_DIR;}\n'+production;
 const clearBody = backgroundIpcBody('background.clear');
 const selectorStart = main.indexOf('class BackgroundSelectionConflict :');
 const selectorEnd = main.indexOf('template<class Operation>', selectorStart);
@@ -162,28 +163,28 @@ static void put(const fspath::path& file, const std::string& contents) { std::of
 int main() {
     try {
         // The runner supplies a unique cwd; all fixture files stay there.
-        const auto demo = fspath::path(DEFAULT_BACKGROUND_VIDEO_DIR);
-        const auto file = demo / "SteamDeck.mp4";
+        const auto demo = fspath::path(STEAM_GRID_DIR);
+        const auto file = demo / "client_login_bg_grid.jpg";
         // The runner gives this executable a fresh cwd, so demo is absent on every invocation.
         check(disabled(background_state()) && !fspath::exists(demo) && writes == 0, "missing demo directory silently disables background without writes");
         fspath::create_directories(demo);
-        check(disabled(background_state()) && writes == 0, "missing MP4 is optional and never errors");
+        check(disabled(background_state()) && writes == 0, "missing JPEG is optional and never errors");
         fspath::create_directory(file);
-        check(disabled(background_state()), "directory named MP4 is not accepted as media");
+        check(disabled(background_state()), "directory named JPEG is not accepted as media");
         fspath::remove(file);
         put(file, "");
-        check(disabled(background_state()), "empty MP4 quietly falls back to normal UI");
+        check(disabled(background_state()), "empty JPEG quietly falls back to normal UI");
         put(file, "this is not a valid mp4");
-        check(disabled(background_state()), "invalid MP4 quietly falls back to normal UI");
-        put(file, std::string("\0\0\0\x10" "ftypisom\0\0\0\0", 16));
+        check(disabled(background_state()), "invalid JPEG quietly falls back to normal UI");
+        put(file, std::string("\xff\xd8\xff\xe0",4));
         const auto factory = background_state();
-        check(factory.at("enabled") == true && factory.at("kind") == "video" && factory.at("file") == W2U(file.wstring()) && factory.at("url").get<std::string>().find("https://default-background.localhost/SteamDeck.mp4") == 0 && writes == 0,
-              "valid default MP4 is served read-only from the requested path");
+        check(factory.at("enabled") == true && factory.at("kind") == "image" && factory.at("file") == "client_login_bg_grid.jpg" && factory.at("factory")==true && factory.at("url").get<std::string>().find("https://steam-grid.localhost/client_login_bg_grid.jpg") == 0 && writes == 0,
+              "valid default JPEG is served read-only from the requested path");
         fspath::create_directories(fspath::path(background_assets_dir()));
         put(fspath::path(background_assets_dir()) / "background.png", "custom-image");
         settings["asset"] = {{"file", "background.png"}, {"kind", "image"}, {"stamp", 42}};
-        check(background_state().at("url") == "https://user-assets.localhost/background.png?v=42", "custom background takes precedence over default MP4");
-        check(disabled(clear_background()) && disabled(background_state()) && disabled(background_state()) && fspath::exists(file), "explicit clear survives reload and never deletes the factory video");
+        check(background_state().at("url") == "https://user-assets.localhost/background.png?v=42", "custom background takes precedence over default JPEG");
+        check(disabled(clear_background()) && disabled(background_state()) && disabled(background_state()) && fspath::exists(file), "explicit clear survives reload and never deletes the factory JPEG");
         settings["asset"] = {{"file", "missing.png"}, {"kind", "image"}};
         check(disabled(background_state()), "missing configured custom background does not silently switch to default");
         put(fspath::path(background_assets_dir()) / "background.png", "custom-image");
@@ -285,7 +286,8 @@ static json settings=json::object();
 static int settingsWriteMode=0;
 static unsigned settingsWriteCalls=0;
 static std::mutex g_backgroundMtx;
-static std::wstring assetRoot,DEFAULT_BACKGROUND_VIDEO_DIR,YM_SETTINGS_FILE,YM_SETTINGS_BACKUP_FILE;
+static std::wstring assetRoot,STEAM_GRID_DIR,YM_SETTINGS_FILE,YM_SETTINGS_BACKUP_FILE;
+static const std::wstring& steamGridFolder(){return STEAM_GRID_DIR;}
 static json settingsBackup=json();
 static bool selectorMainOverride=false,selectorBackupOverride=false,selectorMainFault=false,selectorBackupFault=false;
 static std::string selectorMainRaw,selectorBackupRaw;
@@ -328,7 +330,7 @@ static BOOL fixtureBackgroundWrite(HANDLE file,LPCVOID bytes,DWORD count,LPDWORD
  return ok;
 }
 
-static const wchar_t* DEFAULT_BACKGROUND_VIDEO_HOST=L"default-background.localhost";
+static const wchar_t* DEFAULT_BACKGROUND_VIDEO_HOST=L"steam-grid.localhost";
 static std::wstring background_assets_dir(){return assetRoot;}
 static std::wstring background_assets_path(){return assetRoot;}
 static std::wstring background_config_path(){return assetRoot+L"\\background.json";}
@@ -342,11 +344,11 @@ static std::string bytes(const fspath::path& path){std::ifstream in(path,std::io
 static bool off(const json& result){return result.is_object()&&result.value("enabled",true)==false&&result.value("url",std::string{})=="";}
 int wmain(int argc,wchar_t** argv){try{
  if(argc<2||argc>3)return 2;const fspath::path root=argv[1];fspath::create_directories(root);const std::string selected=argc==3?W2U(argv[2]):"";json cases=json::array();
- auto check=[&](const std::string& name,const std::function<void(const fspath::path&)>& run){if(!selected.empty()&&selected!=name&&!(selected=="@install"&&(name.rfind("background install ",0)==0||name.rfind("background clear ",0)==0)))return;const auto dir=root/std::to_wstring(cases.size());assetRoot=(dir/L"assets").wstring();DEFAULT_BACKGROUND_VIDEO_DIR=(dir/L"demo").wstring();settings=json::object();settingsLockAttempts=0;settingsLockTimeoutAttempts.clear();settingsWriteMode=0;settingsWriteCalls=0;settingsBackup=json();selectorMainOverride=selectorBackupOverride=selectorMainFault=selectorBackupFault=false;selectorMainRaw.clear();selectorBackupRaw.clear();mediaMoveConflict=corruptMediaWrite=corruptSlotRecord=false;mediaConflictPath.clear();YM_SETTINGS_FILE=(dir/L"settings.json").wstring();YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";fspath::create_directories(assetRoot);put(fspath::path(assetRoot)/L"background.png","owned-png");try{run(dir);cases.push_back({{"name",name},{"ok",true}});}catch(const std::exception& error){cases.push_back({{"name",name},{"ok",false},{"error",error.what()}});}};
+ auto check=[&](const std::string& name,const std::function<void(const fspath::path&)>& run){if(!selected.empty()&&selected!=name&&!(selected=="@install"&&(name.rfind("background install ",0)==0||name.rfind("background clear ",0)==0)))return;const auto dir=root/std::to_wstring(cases.size());assetRoot=(dir/L"assets").wstring();STEAM_GRID_DIR=(dir/L"demo").wstring();settings=json::object();settingsLockAttempts=0;settingsLockTimeoutAttempts.clear();settingsWriteMode=0;settingsWriteCalls=0;settingsBackup=json();selectorMainOverride=selectorBackupOverride=selectorMainFault=selectorBackupFault=false;selectorMainRaw.clear();selectorBackupRaw.clear();mediaMoveConflict=corruptMediaWrite=corruptSlotRecord=false;mediaConflictPath.clear();YM_SETTINGS_FILE=(dir/L"settings.json").wstring();YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";fspath::create_directories(assetRoot);put(fspath::path(assetRoot)/L"background.png","owned-png");try{run(dir);cases.push_back({{"name",name},{"ok",true}});}catch(const std::exception& error){cases.push_back({{"name",name},{"ok",false},{"error",error.what()}});}};
  const json good={{"file","background.png"},{"kind","image"},{"stamp",42}};
  check("background healthy unified asset and legacy source preserve preferences",[&](const auto&){settings["asset"]=good;need(background_state()["url"]=="https://user-assets.localhost/background.png?v=42","healthy asset changed");settings=json::object();put(background_config_path(),good.dump());need(background_state()["url"]=="https://user-assets.localhost/background.png?v=42"&&bytes(background_config_path())==good.dump(),"healthy legacy changed");});
- check("background missing configuration retains optional factory MP4",[&](const auto&){need(off(background_state()),"missing factory should disable");put(fspath::path(DEFAULT_BACKGROUND_VIDEO_DIR)/L"SteamDeck.mp4",std::string("\0\0\0\x10" "ftypisom\0\0\0\0",16));const auto state=background_state();need(state["enabled"]==true&&state["kind"]=="video"&&state["url"].get<std::string>().rfind("https://default-background.localhost/SteamDeck.mp4",0)==0,"factory fallback lost");});
- check("background explicit disabled always wins over legacy and factory",[&](const auto&){put(fspath::path(DEFAULT_BACKGROUND_VIDEO_DIR)/L"SteamDeck.mp4",std::string("\0\0\0\x10" "ftypisom\0\0\0\0",16));put(background_config_path(),good.dump());settings["asset"]={{"disabled",true}};need(off(background_state()),"clear reenabled old media");});
+ check("background missing configuration retains optional factory JPEG",[&](const auto&){need(off(background_state()),"missing factory should disable");put(fspath::path(STEAM_GRID_DIR)/L"client_login_bg_grid.jpg",std::string("\xff\xd8\xff\xe0",4));const auto state=background_state();need(state["enabled"]==true&&state["kind"]=="image"&&state["url"].get<std::string>().rfind("https://steam-grid.localhost/client_login_bg_grid.jpg",0)==0,"factory fallback lost");});
+ check("background explicit disabled always wins over legacy and factory",[&](const auto&){put(fspath::path(STEAM_GRID_DIR)/L"client_login_bg_grid.jpg",std::string("\xff\xd8\xff\xe0",4));put(background_config_path(),good.dump());settings["asset"]={{"disabled",true}};need(off(background_state()),"clear reenabled old media");});
  for(const auto& value:std::vector<json>{nullptr,true,12,"bad",json::array()})check("background bad unified asset container "+value.dump(),[&,value](const auto&){put(background_config_path(),good.dump());settings["asset"]=value;need(off(background_state())&&bytes(background_config_path())==good.dump(),"bad unified asset resurrected old file or threw");});
  for(const auto& value:std::vector<json>{nullptr,true,12,"bad",json::array()})check("background bad legacy root "+value.dump(),[&,value](const auto&){put(background_config_path(),value.dump());need(off(background_state())&&bytes(background_config_path())==value.dump(),"bad legacy root accepted or modified");});
  for(const auto& key:std::vector<std::string>{"file","kind","stamp","disabled"})for(const auto& value:std::vector<json>{nullptr,json::array()})check("background bad known field "+key+" "+value.dump(),[&,key,value](const auto&){auto bad=good;bad[key]=value;settings["asset"]=bad;need(off(background_state()),"bad typed known field accepted");settings=json::object();put(background_config_path(),bad.dump());need(off(background_state())&&bytes(background_config_path())==bad.dump(),"bad legacy known field accepted or changed");});
@@ -356,8 +358,8 @@ int wmain(int argc,wchar_t** argv){try{
  check("background future legacy source remains inert",[&](const auto&){auto future=good;future["schemaVersion"]=2;put(background_config_path(),future.dump());need(off(background_state())&&bytes(background_config_path())==future.dump(),"future source consumed");});
  check("background oversized source defaults without rewriting",[&](const auto&){auto value=good;value["extension"]=std::string((1u<<20)+1,'x');put(background_config_path(),value.dump());need(off(background_state())&&bytes(background_config_path())==value.dump(),"oversized config consumed or changed");});
  check("background excessive nesting defaults without rewriting",[&](const auto&){json value=json::object();for(int i=0;i<70;++i)value={{"n",value}};auto cfg=good;cfg["extension"]=value;put(background_config_path(),cfg.dump());need(off(background_state())&&bytes(background_config_path())==cfg.dump(),"overdeep source consumed");});
- check("background corrupt source does not revive factory",[&](const auto&){put(fspath::path(DEFAULT_BACKGROUND_VIDEO_DIR)/L"SteamDeck.mp4",std::string("\0\0\0\x10" "ftypisom\0\0\0\0",16));for(const auto& raw:std::vector<std::string>{"", "{bad", "{} tail", std::string("{\"file\":\"")+char(0xff)+"\"}"}){put(background_config_path(),raw);need(off(background_state())&&bytes(background_config_path())==raw,"bad source fell through to factory or changed");}});
- check("background locked legacy source defaults then explicit reload heals",[&](const auto&){put(fspath::path(DEFAULT_BACKGROUND_VIDEO_DIR)/L"SteamDeck.mp4",std::string("\0\0\0\x10" "ftypisom\0\0\0\0",16));put(background_config_path(),good.dump());HANDLE held=CreateFileW(background_config_path().c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);need(held!=INVALID_HANDLE_VALUE,"fixture lock failed");json state;try{state=background_state();}catch(...){CloseHandle(held);throw;}CloseHandle(held);need(off(state)&&background_state()["enabled"]==true,"locked source was treated as absent or retry stuck");});
+ check("background corrupt source does not revive factory",[&](const auto&){put(fspath::path(STEAM_GRID_DIR)/L"client_login_bg_grid.jpg",std::string("\xff\xd8\xff\xe0",4));for(const auto& raw:std::vector<std::string>{"", "{bad", "{} tail", std::string("{\"file\":\"")+char(0xff)+"\"}"}){put(background_config_path(),raw);need(off(background_state())&&bytes(background_config_path())==raw,"bad source fell through to factory or changed");}});
+ check("background locked legacy source defaults then explicit reload heals",[&](const auto&){put(fspath::path(STEAM_GRID_DIR)/L"client_login_bg_grid.jpg",std::string("\xff\xd8\xff\xe0",4));put(background_config_path(),good.dump());HANDLE held=CreateFileW(background_config_path().c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);need(held!=INVALID_HANDLE_VALUE,"fixture lock failed");json state;try{state=background_state();}catch(...){CloseHandle(held);throw;}CloseHandle(held);need(off(state)&&background_state()["enabled"]==true,"locked source was treated as absent or retry stuck");});
  check("background corrupt and repaired read storm stays available",[&](const auto&){for(int i=0;i<16;++i){put(background_config_path(),"{partial");need(off(background_state())&&bytes(background_config_path())=="{partial","corrupt storm changed source");put(background_config_path(),good.dump());need(background_state()["enabled"]==true,"read recovery stuck");}});
  check("background BOM unknown and Unicode values stay read-only",[&](const auto&){auto cfg=good;cfg["extension"]={{"note","中文"}};const auto raw=std::string("\xef\xbb\xbf")+cfg.dump();put(background_config_path(),raw);need(background_state()["enabled"]==true&&bytes(background_config_path())==raw,"valid BOM/extension rejected or changed");});
  check("background empty asset remains legacy compatibility marker",[&](const auto&){settings["asset"]=json::object();put(background_config_path(),good.dump());need(background_state()["enabled"]==true,"empty legacy compatibility changed");});
@@ -406,6 +408,25 @@ int wmain(int argc,wchar_t** argv){try{
  check("background install slot ownership commit requires exact readback",[&](const auto& dir){const auto source=installSource(dir,newPng);settings["asset"]=good;corruptSlotRecord=true;expectRefusal(source);corruptSlotRecord=false;need(settingsWriteCalls==0&&managedFiles()==0,"unconfirmed slot ownership reached copy or selector commit");need(assetBytes(installFile(source))==newPng,"unknown corrupted slot did not leave another usable slot");});
  check("background install fixed unknown record staging remains untouched and bounded",[&](const auto& dir){const auto source=installSource(dir,newPng);for(int i=0;i<3;i++)put(fspath::path(assetRoot)/(L".ymcc-static-background-slot"+std::to_wstring(i)+L".json.new"),"unknown metadata staging");expectRefusal(source);need(settingsWriteCalls==0&&managedFiles()==0,"unknown metadata staging reached a large copy");for(int i=0;i<3;i++){const auto file=fspath::path(assetRoot)/(L".ymcc-static-background-slot"+std::to_wstring(i)+L".json.new");need(bytes(file)=="unknown metadata staging","unknown metadata staging overwritten");fspath::remove(file);}need(assetBytes(installFile(source))==newPng,"explicit metadata staging release did not recover");});
  check("background install wrong slot types never authorize owned file reclamation",[&](const auto& dir){const auto source=installSource(dir,newPng);const auto first=installFile(source);const auto metadata=fspath::path(assetRoot)/L".ymcc-static-background-slot0.json";const auto original=json::parse(bytes(metadata));settings["asset"]=good;settingsBackup=json();for(const auto& bad:std::vector<json>{json(4294967296ULL),json(0.0),json("0"),json(false)}){auto record=original;record["slot"]=bad;put(metadata,record.dump());installFile(source);need(assetBytes(first)==newPng&&bytes(metadata)==record.dump(),"wrong slot type authorized media or metadata replacement");settings["asset"]=good;settingsBackup=json();}});
+ check("background install alternating image and video keeps both until scoped clear",[&](const auto& dir){
+    const auto picture=installSource(dir,newPng);
+    const auto movie=dir/L"movie.mp4";
+    const auto data=std::string("0000ftypisom0000");
+    put(movie,data);
+    const auto select=[&](const auto& path){
+        return fixtureInstallBackground({{"source",W2U(path.wstring())},{"expectedSelector",background_state(true).at("selector")}});
+    };
+    for(int i=0;i<8;++i){
+        const auto state=select(i%2?movie:picture);
+        need(assetBytes(state)==(i%2?data:newPng),"wrong primary");
+        if(i)need(assetBytes(state.at("alternate"))==(i%2?newPng:data),"lost alternate");
+        need(managedFiles()<=5,"unbounded pair");
+    }
+    const auto after=fixtureClearBackground({{"clearKind","image"},{"expectedSelector",background_state(true).at("selector")}});
+    need(off(after)&&assetBytes(after.at("alternate"))==data,"scoped clear removed video");
+    const auto restored=select(picture);
+    need(assetBytes(restored.at("alternate"))==data,"video not preserved after image replacement");
+ });
  check("background install missing ownership records do not accumulate orphan generations",[&](const auto& dir){const auto source=installSource(dir,newPng);std::vector<json> retained;for(int i=0;i<3;i++){const auto state=installFile(source);retained.push_back(state);bool removed=false;for(int slot=0;slot<3;slot++){const auto metadata=fspath::path(assetRoot)/(L".ymcc-static-background-slot"+std::to_wstring(slot)+L".json");if(fspath::exists(metadata)){const auto record=json::parse(bytes(metadata));if(record["file"]==state["file"]){fspath::remove(metadata);removed=true;}}}need(removed,"fixture failed to remove exact owned metadata");settings["asset"]=good;settingsBackup=json();}expectRefusal(source);need(managedFiles()==3,"lost metadata allowed unbounded orphan generations");for(const auto& state:retained)need(assetBytes(state)==newPng,"lost ownership caused deletion of an unknown generation");});
  check("background install recorded interrupted pending is reclaimed only by file identity",[&](const auto& dir){const auto source=installSource(dir,newPng);const auto first=installFile(source);const auto file=fspath::path(assetRoot)/U2W(first["file"].template get<std::string>());const auto pending=fspath::path(assetRoot)/L".ymcc-static-background-slot0.pending";fspath::rename(file,pending);fspath::resize_file(pending,8);settings["asset"]=good;settingsBackup=json();need(assetBytes(installFile(source))==newPng&&!fspath::exists(pending)&&managedFiles()==1,"recorded interrupted pending was not safely reclaimed");});
  check("background install Windows selector aliases retain selected owned media",[&](const auto& dir){const auto source=installSource(dir,newPng);const auto first=installFile(source);const auto original=settings["asset"];auto upper=first["file"].template get<std::string>();std::transform(upper.begin(),upper.end(),upper.begin(),::toupper);const auto file=first["file"].template get<std::string>();settingsBackup=json();settingsWriteMode=1;for(const auto& alias:std::vector<std::string>{upper,file+".",file+" "}){settings["asset"]=original;settings["asset"]["file"]=alias;need(background_state()["enabled"]==true&&assetBytes(background_state())==newPng,"fixture alias did not select the actual Windows media");for(int i=0;i<4;i++)expectRefusal(source);need(assetBytes(first)==newPng&&background_state()["enabled"]==true,"Windows selector alias authorized deletion of selected media");}settings["asset"]=original;settingsWriteMode=0;need(assetBytes(installFile(source))==newPng,"explicit canonical selector retry did not recover");});

@@ -28,6 +28,9 @@ inline constexpr bool winMax3HidMatches(unsigned vid, unsigned pid, unsigned pag
 }
 } // namespace gpd
 
+namespace variant {
+inline constexpr std::string_view airKeys="YeManCC.Keyboard.Air";
+}
 namespace onex {
 // YMCC-owned chassis; not an alias for the HC AMD Apex or a vendor-HID admission.
 inline constexpr Device apexAir{
@@ -42,7 +45,7 @@ inline constexpr bool isApexAir(std::string_view cls) noexcept {
 // Enroll a chassis only after both the interface and the split keyboard edges
 // are qualified; existing OneX HID/keyboard routes are not aliases for this signal.
 inline constexpr bool usesCommonKeyboardSignal(std::string_view cls) noexcept {
-    return isApexAir(cls);
+    return isApexAir(cls) || cls == variant::airKeys;
 }
 inline constexpr bool commonKeyboardInterfaceMatches(std::wstring_view path) noexcept {
     constexpr std::wstring_view prefix = LR"(\\?\hid#vid_1a86&pid_fe00&mi_00#)";
@@ -126,6 +129,68 @@ inline constexpr std::string_view resolveOneXDeviceClass(std::string_view manufa
     for (const auto& rule : rules) if (product == rule.product) return rule.deviceClass;
     return {};
 }
+
+// Qualified naming variants only select a keyboard profile. They never
+// return a factory class, motion matrix, HID initialization or EC address.
+namespace variant {
+inline constexpr std::string_view flyKeys="YeManCC.Keyboard.Fly";
+inline constexpr std::string_view aokKeys="YeManCC.Keyboard.Aok";
+inline constexpr bool keyboardOnly(std::string_view cls) noexcept {
+    return cls==flyKeys||cls==airKeys||cls==aokKeys;
+}
+struct Match { std::string_view keyboard, reason; };
+inline constexpr std::string_view aokClass(std::string_view board) noexcept {
+    if(board=="AOKZOE A1 AR07")return "HandheldCompanion.Devices.AOKZOEA1";
+    if(board=="AOKZOE A1 PRO")return "HandheldCompanion.Devices.AOKZOEA1Pro";
+    if(board=="AOKZOE A1X")return "HandheldCompanion.Devices.AOKZOEA1X";
+    if(board=="AOKZOE A2 PRO")return "HandheldCompanion.Devices.AOKZOEA2";
+    return {};
+}
+inline std::string label(std::string_view text) {
+    if(text.empty()||text.size()>96)return {};
+    std::string result;
+    bool separator=false;
+    for(char c:text){
+        if(c==' '||c=='-'||c=='_'){separator=!result.empty();continue;}
+        if(!((c>='A'&&c<='Z')||(c>='0'&&c<='9')))return {};
+        if(separator)result+=' ';
+        separator=false;
+        result+=c;
+    }
+    // Strip only a complete engineering suffix. SKU tokens remain significant.
+    for(std::string_view suffix:{" ENGINEERING SAMPLE"," ES"," EVT"," DVT"," PVT"}){
+        if(result.size()>suffix.size()&&result.compare(result.size()-suffix.size(),suffix.size(),suffix)==0){
+            result.resize(result.size()-suffix.size());
+            break;
+        }
+    }
+    return result;
+}
+inline Match match(std::string_view manufacturer,std::string_view board,
+                   std::string_view system,std::string_view processor) {
+    const bool aok=manufacturer=="AOKZOE";
+    if(!aok&&!oneXManufacturerMatches(manufacturer))return {{},"other-manufacturer"};
+    const auto key=label(board);
+    if(key.empty()||key!=label(system))return {{},"missing-or-conflicting-model"};
+    if(aok){
+        if(key=="AOKZOE A1 AR07"||key=="AOKZOE A1 PRO"||key=="AOKZOE A1X"||key=="AOKZOE A2 PRO")
+            return {aokKeys,"aok-keyboard"};
+        return {{},"unreviewed-aok-model"};
+    }
+    // OneXConsole 0.10.4-fix3 uses the same F1 profile for F1 EVA-01.
+    if(key=="ONEXPLAYER F1"||key=="ONEXPLAYER F1 EVA 01"){
+        if(processor.find("AMD RYZEN ")!=0||processor.find("INTEL")!=std::string_view::npos)
+            return {{},"cpu-conflict"};
+        return {flyKeys,"fly-keyboard"};
+    }
+    if(key=="ONEXPLAYER APEX AIR"){
+        if(processor.find("INTEL")!=0||processor.find("AMD")!=std::string_view::npos)
+            return {{},"cpu-conflict"};
+        return {airKeys,"air-keyboard"};
+    }
+    return {{},"unreviewed-onex-model"};
+}
+} // namespace variant
 
 // Only immutable model/profile/catalog selection is retained here. Live hook,
 // ownership, interface, generation, key state and release guards stay with the

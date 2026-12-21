@@ -80,9 +80,28 @@ static bool sameTyped(const json&a,const json&b){
     if(a.is_array()){if(a.size()!=b.size())return false;for(std::size_t k=0;k<a.size();++k)if(!sameTyped(a[k],b[k]))return false;return true;}
     return a==b;
 }
+// Compare the original default call with the documented additional fields.
+static std::string expectedSchema(const std::string& original,const Input& i){
+#ifdef YMCC_CURRENT_SCHEMA
+    auto value=json::parse(original);
+    check(!value.contains("displayedFramerate")&&!value.contains("hwLifetimeMs")&&!value.contains("thermalThrottleNow"),"frozen schema");
+    value["displayedFramerate"]=nullptr;
+    value["hwLifetimeMs"]=5000;
+    value["thermalThrottleNow"]=i.hw.thermalThrottleNow;
+    if(value.at("gpuName").is_string() && static_cast<unsigned char>(i.hw.gpuName[0])==0xff){
+        char utf8[512];
+        const auto label=ymcc::monitorhwtext::display(std::string_view(i.hw.gpuName.data()),utf8);
+        value["gpuName"]=label.empty()?json(nullptr):json(label);
+    }
+    return value.dump();
+#else
+    return original;
+#endif
+}
 static void compare(const Input&i,const json&c){
     json owned=c,unchanged=c,other="another caller's buffer";
-    const auto expected=oldCall(i,c),moved=newCall(i,owned,&owned),legacy=legacyCall(i,c),wrong=newCall(i,unchanged,&other);
+    const auto expected=expectedSchema(oldCall(i,c),i),moved=newCall(i,owned,&owned),legacy=legacyCall(i,c),wrong=newCall(i,unchanged,&other);
+    if(expected!=moved)std::cerr<<"Payload diff "<<json::diff(json::parse(expected),json::parse(moved)).dump()<<'\n';
     check(expected==moved&&expected==legacy&&expected==wrong,"all complete payload bytes match old production function");
     check(sameTyped(json::parse(expected),json::parse(moved)),"complete nested output types remain identical");
     const bool included=c.is_array()&&!c.empty()&&i.coreTs>0;
@@ -101,8 +120,10 @@ static Work observe(unsigned mode,const Input&i,json&c){
 int main(int argc,char**argv){
     check(argc==2,"output path supplied");
     auto i=seed();
-    check(before::nativeMonitorTopPayloadText(i.hw,true,false,-1,-1,0,i.ts,false)==
-          after::nativeMonitorTopPayloadText(i.hw,true,false,-1,-1,0,i.ts,false),
+    const auto oldDefault=expectedSchema(before::nativeMonitorTopPayloadText(i.hw,true,false,-1,-1,0,i.ts,false),i);
+    const auto newDefault=after::nativeMonitorTopPayloadText(i.hw,true,false,-1,-1,0,i.ts,false);
+    if(oldDefault!=newDefault)std::cerr<<"Default diff "<<json::diff(json::parse(oldDefault),json::parse(newDefault)).dump()<<'\n';
+    check(oldDefault==newDefault,
           "legacy caller omitting all new optional proofs keeps exact bytes");
     for(std::size_t n:{0U,1U,2U,16U,32U,64U,128U})for(long long stamp:{-1LL,0LL,i.ts}){
         i.coreTs=stamp;compare(i,core(n));
@@ -130,7 +151,7 @@ int main(int argc,char**argv){
         std::size_t ac=0,ab=0,bc=0,bb=0,lc=0,lb=0;
         for(unsigned k=0;k<300;++k){
             auto a=core(n),b=a,c=a;const auto old=observe(0,i,a),next=observe(1,i,b),legacy=observe(2,i,c);
-            check(old.output==next.output&&old.output==legacy.output,"measured full serialized payloads are byte-identical");
+            check(expectedSchema(old.output,i)==next.output&&next.output==legacy.output,"measured full serialized payloads are byte-identical");
             ac+=old.count;ab+=old.bytes;bc+=next.count;bb+=next.bytes;lc+=legacy.count;lb+=legacy.bytes;
         }
         check(lc<=ac&&lb<=ab,"legacy caller allocation costs do not regress against original publisher");
@@ -139,5 +160,11 @@ int main(int argc,char**argv){
         work.push_back({{"coreSlots",n},{"included",included},{"calls",300},{"before",{{"allocations",ac},{"bytes",ab}}},{"after",{{"allocations",bc},{"bytes",bb}}},{"legacy",{{"allocations",lc},{"bytes",lb}}}});
     }
     json result={{"ok",true},{"checks",checks},{"payloadComparisons",comparisons},{"work",work},{"scope","Actual full old/current native top payload function; deterministic receipt/core inputs. Matching production handoff retains original caller-independent bytes and types. Allocation counter covers complete payload construction/serialization, not input generation, JSON parse, CPU APIs, runtime CPU percentage or timing."}};
+#ifdef YMCC_CURRENT_SCHEMA
+    result["scope"]="Frozen payload projected to current fields and GPU label policy. Allocation counts use the original unprojected calls.";
+    result["currentSchema"]=true;
+#else
+    result["currentSchema"]=false;
+#endif
     std::ofstream(argv[1])<<result.dump(2);std::cout<<"PASS "<<checks<<" checks / "<<comparisons<<" payloads\n";
 }

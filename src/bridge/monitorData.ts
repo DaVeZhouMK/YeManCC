@@ -245,6 +245,7 @@ function parseTopPayload(raw: string): TopMonData | null {
       ...optionalTopNumbers(r),
       ...(r.gpuMemorySource===undefined?{}:{gpuMemorySource:r.gpuSelectionPresent===true&&(r.gpuMemorySource==='hwinfo'||r.gpuMemorySource==='hwinfo-d3d-dedicated'||r.gpuMemorySource==='hwinfo-d3d-deck'||r.gpuMemorySource==='hwinfo-deck-usage'||r.gpuMemorySource==='hwinfo-d3d-shared')?r.gpuMemorySource:'unavailable'}),
       ...(selectedGpuPacket ? { gpuUsagePct: r.gpuSelectionPresent !== false && typeof r.gpuUsagePct === 'number' && Number.isFinite(r.gpuUsagePct) && r.gpuUsagePct >= 0 && r.gpuUsagePct <= 100 ? r.gpuUsagePct : null, gpuName: typeof r.gpuName === 'string' ? r.gpuName.slice(0, 128) : null, gpuSelectionPinned: r.gpuSelectionPinned === true, gpuSelectionPresent: r.gpuSelectionPresent === true } : {}),
+      thermalThrottleNow: typeof r.thermalThrottleNow === "number" ? r.thermalThrottleNow : -1,
       thermalThrottleFound: r.thermalThrottleFound === true,
       thermalThrottleMax: Number(r.thermalThrottleMax) || 0,
       virtualMemoryCommittedFound: r.virtualMemoryCommittedFound === true,

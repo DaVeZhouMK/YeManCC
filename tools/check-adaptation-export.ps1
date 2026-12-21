@@ -63,5 +63,5 @@ try {
         }
         [ordered]@{file=$name;rows=$end.writtenFacts;copiedJournalBudgetOmitted=$omitted}
     }
-    [ordered]@{id=$op.id;deviceClass=$summary.machine.deviceClass;binding=if($index){'export-operation'}else{'legacy-process-only'};streams=$result}|ConvertTo-Json -Depth 4
+    [ordered]@{id=$op.id;deviceClass=$summary.machine.deviceClass;compatibility=$summary.compatibility;binding=if($index){'export-operation'}else{'legacy-process-only'};streams=$result}|ConvertTo-Json -Depth 4
 } finally {$zip.Dispose()}

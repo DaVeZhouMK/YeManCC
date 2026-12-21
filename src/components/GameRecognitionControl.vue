@@ -50,6 +50,7 @@ let requested = false;
 const width = createSimulationEditorWidth(
   () => requested ? captureSharedPowerPublicationPermit() : null,
   async permit => {
+    if(gameBaseWidth.value)return {ok:false};
     const scale=pinGameLayout(owner);
     if((scale-1)*gameBaseWidth.value<319.5){releaseGameLayout(owner);return {ok:false};}
     try{
@@ -213,6 +214,18 @@ watch(gameRuleMenu, (menu, _previous, onCleanup) => {
   const openingPower = menuOpeningPower;
   menuOpeningPower = null;
   if (!menu) return;
+  // Listen on the main stage only. The dock is its sibling on either side.
+  // Wait for a click so scrolling or dragging won't move the window mid-gesture.
+  const stage = gameRuleTriggerEl.value?.closest<HTMLElement>('.app-stage');
+  const onStageClick = (event: MouseEvent) => {
+    if (!event.isTrusted || event.button !== 0 || !event.detail) return;
+    const target = event.target;
+    if (!(target instanceof Element) || gameRuleTriggerEl.value?.contains(target) ||
+        gameRulePanelEl.value?.contains(target) || target.closest('[data-gp-modal],[data-gp-dropdown-menu]')) return;
+    closeQuickMenu();
+  };
+  stage?.addEventListener('click', onStageClick, true);
+  onCleanup(() => stage?.removeEventListener('click', onStageClick, true));
   let current = true;
   onCleanup(() => { current = false; quickRefreshPending = null; gameMenuFeedback.close(false); });
   quickLoadFailed.value = false;

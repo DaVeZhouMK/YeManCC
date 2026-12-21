@@ -918,7 +918,7 @@ try{
  // Queue one read just before hiding the panel; then send independent events through both other tabs.
  await sections.page.evaluate(()=>{
   window.dispatchEvent(new Event('ipc:steamAppearance.backendChanged'));
-  document.querySelector('[data-settings-section="wallpaper"]').click();
+  document.querySelector('[data-settings-section="library"]').click();
  });
  assert.equal(await card.isVisible(),false);
  await sections.advance();
@@ -934,7 +934,7 @@ try{
  cases.push('Hidden appearance section reads nothing after queued work, CSS completion, Steam replacement or window show');
 
  await sections.page.evaluate(()=>{window.__fixture.snapshot.themes.find(row=>row.name==='Round').configured=false;});
- await tab('library').click();
+ await tab('theme').click();
  await sections.advance();await sections.advance();
  assert.equal(await countSectionReads(),beforeTabs+1);
  assert.equal(await card.locator('.appearance-count').textContent(),'6 / 7');
@@ -942,14 +942,14 @@ try{
 
  await sections.page.locator('.appearance-edit').click();
  assert.equal(await sections.page.locator('.appearance-editor').isVisible(),true);
- await sections.page.evaluate(()=>document.querySelector('[data-settings-section="wallpaper"]').click());
+ await sections.page.evaluate(()=>document.querySelector('[data-settings-section="library"]').click());
  assert.equal(await sections.page.locator('.appearance-editor').count(),0,'teleported editor must not outlive the selected section');
  cases.push('Switching away retires a teleported editor without unmounting the draft');
- await tab('library').click();await sections.advance();
+ await tab('theme').click();await sections.advance();
  const beforeSaveRead=await countSectionReads();
  await card.locator('.appearance-master').click();
  await sections.page.waitForFunction(()=>window.__draft.getState().pendingCount>0);
- await tab('wallpaper').click();
+ await tab('integration').click();
  await backendNotice();
  await sections.advance();
  await sections.page.waitForFunction(()=>window.__fixture.applyRequests.length===1&&!window.__draft.getState().saving);

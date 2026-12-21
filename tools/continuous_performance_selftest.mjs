@@ -432,6 +432,26 @@ if(process.argv.includes('--wake-admission-only')) {
  assert.equal(cpuReceipt.activationReceipt,'command-ack');
 
  writes.length=0;
+ const priorWriteMode=tdpWriteMode;
+ try {
+  tdpWriteMode='none';
+  assert.equal(await schedule.restorePerformanceScheduleAfterWake('ac',false,()=>admitted),'unconfirmed');
+  const partialWake=performanceReceipts.at(-1).detail;
+  assert.equal(partialWake.outcome,'unconfirmed');
+  assert.equal(partialWake.cpuReceipt,'applied');
+  assert.equal(partialWake.verificationScope,'unconfirmed');
+  assert.equal(partialWake.acceptedW,null);
+  assert.equal(writes.filter(row=>row.kind==='tdp').length,1);
+  assert.equal(writes.filter(row=>row.kind==='cpu').length,1);
+  writes.length=0;
+  side=source.value='dc';tdpWriteMode=priorWriteMode;
+  assert.equal(await schedule.restorePerformanceScheduleAfterWake('dc',false,()=>admitted),'settled');
+  const recovered=performanceReceipts.at(-1).detail;
+  assert.equal(recovered.observedMode,'dc');
+  assert.equal(recovered.verificationScope,'write-ack');
+  assert.equal(recovered.acceptedW,settings.performanceSchedule.controls.dc.tdp);
+  assert.equal(writes.filter(row=>row.kind==='tdp').length,1);
+ }finally{side=source.value='ac';tdpWriteMode=priorWriteMode;writes.length=0;}
  const tdpEntered=defer(),tdpRelease=defer(),setTdp=yeman.setTdp;
  yeman.setTdp=async(...args)=>{const result=await setTdp(...args);tdpEntered.resolve();await tdpRelease.promise;return result;};
  let partialResult;
@@ -613,6 +633,8 @@ if(process.argv.includes('--wake-admission-only')) {
   yeman.setActiveScheme=activate;yeman.setActiveSchemeForPowerScope=activateScoped;
  }
  const rows=['revoked before actions; current wake can reapply once','revoked after TDP dispatch; later CPU phase stopped and original TDP not replayed','unconfirmed non-Steam identity returns a zero-action retry and the confirmed target can resume','duplicate Ready retains a held core read; a new publication, notification or readmission retires it before dispatch','resident core update cannot activate on a newer sleep boundary; a rebuilt owner completes once'];
+ rows.push('unconfirmed TDP keeps the confirmed CPU receipt without replay or a settled result');
+ rows.push('next battery wake confirms its own DC target after an unconfirmed AC request');
  rows.push('retired final settings checkpoint releases the queue before its reply and cannot replay writes');
  rows.push('retired final custom file checkpoint releases both queues before its reply and cannot replay writes');
  rows.push('retired post-write architecture read releases the queue without replaying the settled writes');

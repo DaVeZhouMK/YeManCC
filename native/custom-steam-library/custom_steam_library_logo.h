@@ -1,6 +1,7 @@
 #pragma once
 // Read-only shared library resource lookup. No Steam/network/process acquisition.
 #include "custom_steam_library_paths.h"
+#include "../current_game_artwork.h"
 #include "json.hpp"
 #include <fstream>
 #include <iterator>
@@ -226,7 +227,19 @@ inline json resolveAtRoot(const fs::path& root, const std::string& executable, c
 inline json resolve(const fs::path& appRoot, const std::string& executable, const auto& checkPower, const std::string& type="logo") {
     checkPower();
     json result = nullptr;
-    try { result = resolveAtRoot(defaultDataRoot(appRoot, checkPower), executable, checkPower,type); }
+    try {
+        const auto root=defaultDataRoot(appRoot,checkPower);
+        result=resolveAtRoot(root,executable,checkPower,type);
+        if(result.is_null()&&type=="banner"){
+            Reader reader;
+            const auto scan=reader.read(root/L"state"/L"library-scan.json",checkPower);
+            const auto games=scan.find("games");
+            if(games!=scan.end()){
+                const auto primary=ymcc::artwork::primaryForRuntime(*games,executable,checkPower);
+                if(!primary.empty())result=resolveAtRoot(root,primary,checkPower,type);
+            }
+        }
+    }
     catch (...) { /* Preserve the existing read failure fallback. */ }
     // A retired permit is sticky. Do not report revocation as a missing asset.
     checkPower();

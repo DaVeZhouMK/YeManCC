@@ -15,6 +15,7 @@ private:
     std::uint64_t shared_=1, generation_=1, sharedBound_=1;
     std::uint64_t sleep_=0, wake_=0, lastFact_=0, cutoff_=0, published_=0, unpairedWake_=0, finalWakeAt_=0, confirmedAt_=0;
     SharedWake finalWake_=SharedWake::None;
+    std::uint64_t hibernateAt_=0, previousPublishedS4_=0, sharedOnlyGeneration_=0;
     std::uint64_t closeOwner_=0, closePending_=0, closed_=0, closeUnstarted_=0;
     std::string closePendingReason_;
     std::uint64_t startupWake_=0, startupUntil_=0, unpairedStartupUntil_=0, startupSuspend_=0, startupIntent_=0;
@@ -30,7 +31,11 @@ private:
         startupSerial_=startupPbt_=startupBoundaryAt_=0;
     }
     void syncLocked(std::uint64_t shared) {
-        if(shared>shared_){shared_=shared;generation_=(generation_>=shared?generation_+1:shared);
+        if(shared>shared_){
+            previousPublishedS4_=(shared-shared_==1 && published_==generation_ &&
+                lastFact_==hibernateAt_ && !closeOwner_ && !closePending_) ? hibernateAt_ : 0;
+            hibernateAt_=0;
+            shared_=shared;generation_=(generation_>=shared?generation_+1:shared);
             sharedBound_=generation_;boundary_=false;firstRaw_=false;sharedAwake_=true;
             sleep_=wake_=cutoff_=published_=unpairedWake_=finalWakeAt_=confirmedAt_=0;
             clearStartupLocked();unpairedStartupUntil_=0;
@@ -115,12 +120,29 @@ public:
         // the watermark never manufactures a sleep, Close or physical wake.
         if(!shared || shared<shared_ || !at || at<=lastFact_ || at<=cutoff_)return false;
         syncLocked(shared);
+        // A second exit cannot pair with a 506 from the preceding generation.
+        if(generation_==sharedOnlyGeneration_)return false;
         if(!sleep_){if(at>unpairedWake_){unpairedWake_=at;unpairedStartupUntil_=startupUntil;
             unpairedStartupSerial_=startupSerial;unpairedStartupPbt_=startupPbt;}return false;}
         if(at<=sleep_)return false;
         if(startupUntil&&!startupWake_){startupWake_=at;startupUntil_=startupUntil;
             startupSerial_=startupSerial;startupPbt_=startupPbt;}
         wake_=lastFact_=at;return true;
+    }
+    // A PBT can advance the public generation between the kernel callbacks
+    // and window delivery. Only recover the missing Close. The unpaired 507
+    // is never a physical grant and cannot open the startup path.
+    std::uint64_t claimMissedS4Close(std::uint64_t shared,std::uint64_t entry,std::uint64_t exitAt) {
+        std::lock_guard<std::mutex> l(mutex_);
+        syncLocked(shared);
+        if(shared!=shared_ || !previousPublishedS4_ || entry<=previousPublishedS4_ ||
+           entry<=lastFact_ || entry<=unpairedWake_ || exitAt<=entry || boundary_ || cutoff_ ||
+           closeOwner_ || closePending_ || closed_==generation_)return 0;
+        previousPublishedS4_=0;
+        sharedOnlyGeneration_=generation_;
+        boundary_=true;sharedAwake_=false;
+        sleep_=entry;lastFact_=exitAt;
+        return generation_;
     }
     std::uint64_t sharedResume(std::uint64_t shared, std::uint64_t latestEntry=0) {
         std::lock_guard<std::mutex> l(mutex_);syncLocked(shared);
@@ -137,6 +159,7 @@ public:
         if(source==SharedWake::None || at<=cutoff_ || at<=unpairedWake_ || finalWakeAt_)return false;
         // Fence a delayed raw 506 even if the public owner already handles Close.
         lastFact_=at;
+        if(source==SharedWake::Hibernate)hibernateAt_=at;
         firstRaw_=false;
         if(sharedBound_==generation_ || !sleep_ || physicalLocked())return false;
         finalWake_=source;finalWakeAt_=at;

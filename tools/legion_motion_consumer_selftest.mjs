@@ -6,33 +6,26 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {freeze, verify} from './fixtures/legion_motion_consumer/extract_main.mjs';
-import {calibrationFixtureChildEnvironment, calibrationToolchainPreamble, makeFreshCalibrationFixtureOutput, withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {calibrationFixtureChildEnvironment, calibrationToolchainPreamble, withMotionOutput, withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const runner = fileURLToPath(import.meta.url), repo = path.resolve(path.dirname(runner), '..');
 const workspace = path.resolve(repo, '../../..');
-const roots = {
-  runtime: path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/LegionRuntime/Consumer'),
-  families: path.join(workspace, 'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/LegionFamilies/ConsumerTests'),
-  consumer: path.join(workspace, 'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/LegionConsumer/Tests'),
-};
 if(process.argv.includes('--raw-packet-only')) {
   const {runRawPacket}=await import('./fixtures/legion_motion_consumer/raw_packet.mjs');
-  runRawPacket(repo);process.exit(0);
+  await runRawPacket(repo);process.exit(0);
 }
 const options = {};
 for (let i=2; i<process.argv.length; ++i) {
   const arg=process.argv[i];
-  assert(['--out','--vcvars','--root'].includes(arg) && process.argv[i+1], `Invalid option ${arg}`);
+  assert(['--out','--vcvars'].includes(arg) && !Object.hasOwn(options,arg.slice(2)) &&
+    process.argv[i+1] && !process.argv[i+1].startsWith('--'), 'Expected [--out fresh-Sim-child] [--vcvars file]');
   options[arg.slice(2)]=process.argv[++i];
 }
-assert(options.root === undefined || Object.hasOwn(roots, options.root), 'Use --root runtime, families or consumer');
-const inferred = options.out && Object.entries(roots).find(([,p]) => path.dirname(path.resolve(options.out)).toLowerCase() === p.toLowerCase());
-const root = roots[options.root || inferred?.[0] || 'runtime'];
 const retained=Boolean(options.out);
-assert(options.root===undefined || retained, '--root selects where to retain an explicit --out');
-await withCalibrationRun(workspace,!retained,async (ownedScratch,retireScratch)=>{
-const out=path.resolve(options.out || ownedScratch);
-if(retained) assert.equal(path.dirname(out).toLowerCase(),root.toLowerCase(),'Use a fresh direct child of the selected approved evidence root');
-if(!ownedScratch)makeFreshCalibrationFixtureOutput(workspace,out);
+const allocate=run=>retained
+  ?withMotionOutput(workspace,options.out,out=>run(out))
+  :withCalibrationRun(workspace,true,run);
+await allocate(async (out,retireScratch)=>{
+const root=path.dirname(out);
 const childEnv=calibrationFixtureChildEnvironment(out);
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const relative=f=>path.relative(out,f).replaceAll('\\','/');
@@ -71,7 +64,7 @@ try {
     fs.mkdirSync(path.dirname(snapshot),{recursive:true});fs.writeFileSync(snapshot,bytes);
     receipt.inputs.push({path:p.replaceAll('\\','/'),snapshot:relative(snapshot),bytes:bytes.length,sha256:sha(bytes)});
   }
-  const binding=freeze(repo,out);
+  const binding=freeze(repo,out,{memoryMain:!retained});
   receipt.production={sourceSha256:binding.binding.sourceSha256,
     methods:binding.entries.filter(e=>e.kind==='function').length,structures:binding.entries.filter(e=>e.kind==='struct').length,
     sourceOnlyAnchors:binding.anchors.length,sourceOnlyChecks:binding.binding.checks.length,

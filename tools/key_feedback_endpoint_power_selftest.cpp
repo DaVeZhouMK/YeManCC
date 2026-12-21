@@ -93,6 +93,27 @@ struct EndpointFixture {
         endpoint.voices_[0] = {&clip,0};
         endpoint.count_ = 1;
     }
+    bool menuBurst(const Cue& cue) {
+        const auto lead = Endpoint::coldLead(cue.protectAttack);
+        if (lead != rate*18/1000) return false;
+        prime(false,lead);
+        std::vector<int16_t> rendered;
+        for (unsigned i=0; i<=lead/4+1; ++i) {
+            driver.buffer.fill(-1);
+            if (service()!=S_OK) return false;
+            rendered.insert(rendered.end(), driver.buffer.begin(), driver.buffer.begin()+driver.released.back()*channels);
+            if (!i && start()!=S_OK) return false;
+            if (!endpoint.count_) break;
+        }
+        std::vector<int16_t> expected(lead*channels,0);
+        expected.insert(expected.end(),clip.begin(),clip.end());
+        if (rendered!=expected || receipt.frames!=2 || driver.started!=1) return false;
+        std::optional<OutputFault> fault;
+        bool began=false;
+        if (!endpoint.submit(clip,100,cue.protectAttack,[]{return true;},fault,began)) return false;
+        return began && !fault && driver.started==1 && driver.released.back()==2 &&
+            receipt.frames==4 && std::equal(clip.begin(),clip.end(),driver.buffer.begin());
+    }
     using Registration = sleeppower::RevocationMirrors::Registration;
     auto current(const Registration& registered, sleeppower::SharedPowerV1 submitted) {
         return [this, &registered, submitted] {
@@ -135,6 +156,14 @@ int main() {
         if (!run(f)) { ++failures; std::cerr << "FAIL " << name << '\n'; }
         else std::cout << "PASS " << name << '\n';
     };
+    test("menu cold start primes once across packets and warm click plays immediately", [](auto&) {
+        for (const auto name : {L"ChangeTabs",L"InnerTabs",L"DefaultOk",L"BasicNav",L"OpenSideMenu",L"CloseSideMenu"}) {
+            const auto cue=std::find_if(cues.begin(),cues.end(),[&](const Cue& c){return c.name==name;});
+            EndpointFixture burst;
+            if (cue==cues.end() || !burst.menuBurst(*cue)) return false;
+        }
+        return true;
+    });
     test("current power renders the expected PCM and leaves the stream live", [](auto& f) {
         f.prime(true,1);
         return f.service() == S_OK && f.endpoint.playing() && f.driver.released == std::vector<UINT32>{3} &&

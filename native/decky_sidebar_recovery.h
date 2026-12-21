@@ -50,6 +50,12 @@ public:
     static constexpr ULONGLONG stableUptimeMs = 30000;
     static constexpr unsigned maxUnstableExits = 5;
     bool blocked() const { return unstableExits_ >= maxUnstableExits; }
+    // One user-requested attempt, never a new five-exit budget.
+    bool retryOnce() {
+        if(!blocked())return false;
+        unstableExits_=maxUnstableExits-1;
+        return true;
+    }
     unsigned failures() const { return unstableExits_; }
     void healthy(ULONGLONG uptime) { if(uptime >= stableUptimeMs) unstableExits_ = 0; }
     bool exited(ULONGLONG uptime, bool wasHealthy = false) {
@@ -75,6 +81,15 @@ struct ConnectionHealth { bool required=false,connected=false; std::string reaso
     ULONGLONG healthyReadDue=0; // Existing idle deadline, anchored to a reused shared publication.
     ULONGLONG powerGeneration=0; // Presentation scope only.
     ULONGLONG initialBackendReadDue=0; // One faster shared read; never an action deadline.
+    bool explicitQuickAccess=false; // Current YMCC key receipt, never a background hint.
+    // Populated only for a verified, current peer with an isolated official fault.
+    struct OfficialFault {
+        std::string scope,document;
+        std::uint64_t peer,publication;
+        ULONGLONG observedAt;
+        bool backendOnly;
+    };
+    std::optional<OfficialFault> officialFault;
 };
 // Calibrated from the 2026-11-03 archive review, not 30-second retry counts.
 // 189 completed rebinds <=5128ms, with none in (7s,90s]; retain the native
@@ -99,10 +114,11 @@ public:
     static constexpr DWORD evidenceIntervalMs=5000,transportGraceMs=7000,settleGraceMs=20000,coldStartGraceMs=37000;
 private:
     Action waiting_=Action::none;
+    ULONGLONG nextExplicitRepair_=0;
     DWORD budget()const{return cold_?coldStartGraceMs:waiting_==Action::reconnect||retainedHandoff_?transportGraceMs:settleGraceMs;}
     Action issue(Action action,ULONGLONG now){
         waiting_=action;failed_=started_=cold_=retainedHandoff_=missingOwnedTransport_=false;rebuildConfirmedAt_=rebuildLoaderStartedAt_=rebuildIdentityRefusedAt_=commandRetryAt_=0;
-        if(action==Action::exhausted){due_=0;check_=now+intervalMs;return action;}
+        if(action==Action::exhausted){due_=0;check_=now+intervalMs;nextExplicitRepair_=now;return action;}
         ++attempts_;due_=now+budget();check_=now+evidenceIntervalMs;return action;
     }
 public:
@@ -138,7 +154,19 @@ public:
             else if(action==Action::reconnect&&initialBinding)started(action,health.freshBindingStarted);
             return action;
         }
-        if(waiting_==Action::exhausted){if(now>=check_)check_=now+intervalMs;return Action::none;}
+        if(waiting_==Action::exhausted){
+            if(now>=check_)check_=now+intervalMs;
+            // A new physical request gets one local repair. Keep the automatic
+            // ladder exhausted, including the durable page/reopen limits.
+            if(health.explicitQuickAccess&&!health.identity.empty()&&now>=nextExplicitRepair_&&
+               health.reason!="official-backend-unavailable"&&!health.freshBindingStarted&&
+               (!health.coldLoaderStarted||(now>=health.coldLoaderStarted&&now-health.coldLoaderStarted>=coldStartGraceMs))){
+                nextExplicitRepair_=now+intervalMs;
+                trigger_="explicit-quick-access-after-exhaustion";
+                return health.transportConnected?Action::recycle:Action::reconnect;
+            }
+            return Action::none;
+        }
         if(!check_||now>=check_||check_>now+evidenceIntervalMs)check_=now+evidenceIntervalMs;
         // Consume the elapsed command backoff even when a live replacement
         // Loader or a retained handshake still defers the next page action.
@@ -248,6 +276,42 @@ public:
     unsigned long long episode()const{return episode_;}
     ULONGLONG elapsed(ULONGLONG now)const{return now>=opened_?now-opened_:0;}
 };
+
+// A live game can defer disruptive work, never authorize actions or certify
+// that the official store is online. No new timer: use the existing health reads.
+class InGameConnectionGuard {
+    std::optional<ConnectionHealth::OfficialFault> firstMiss_;
+    std::uint64_t game_=0;
+public:
+    using GameReader=std::uint64_t(*)() noexcept;
+    void apply(ConnectionHealth& health,GameReader readGame,ULONGLONG now){
+        const auto* fault=health.officialFault?&*health.officialFault:nullptr;
+        if(!fault||!readGame||!health.required||health.paused||health.connected||!health.transportConnected){
+            firstMiss_.reset();return;
+        }
+        const auto game=readGame();
+        if(!game){firstMiss_.reset();return;}
+        if(fault->backendOnly){
+            firstMiss_.reset();
+            health.paused=true;
+            health.pausedReadDue=now+ConnectionRecoveryWindow::intervalMs;
+            health.reason="in-game-official-backend-deferred";
+            return;
+        }
+        // Win5: one missing QAM commit caused an otherwise connected Loader
+        // to be stopped. A cache hit cannot corroborate the first miss.
+        if(!firstMiss_||game_!=game||fault->scope!=firstMiss_->scope||fault->document!=firstMiss_->document||
+           fault->peer!=firstMiss_->peer){
+            firstMiss_=*fault;game_=game;
+        }else if(fault->publication>firstMiss_->publication&&fault->observedAt>firstMiss_->observedAt&&
+                 fault->observedAt-firstMiss_->observedAt>=ConnectionRecoveryWindow::evidenceIntervalMs){
+            return;
+        }
+        health.paused=true;
+        health.reason="in-game-hook-confirmation-pending";
+    }
+};
+
 // This is evidence on the existing Runtime owner, not a second monitor.
 // A verified mirror may survive the official service. A definite close starts
 // the transport grace; a retained page can also confirm an outage with two

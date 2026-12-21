@@ -244,7 +244,11 @@ internal static class UsbipMaintenanceState
             if (next is null) throw new InvalidDataException("USB/IP output is not an object");
             var owned = new HashSet<string>(new[] { "schemaVersion", "operation", "session", "coreSha256", "targetVersion", "installedVersion", "mutationStarted", "uptimeMs", "bootIdentifier", "bootSequence", "bootSessionIdentity", "bootSessionEvidence", "hostPid", "reservation", "startedAt", "scope", "batch", "installRoot", "ownerPid", "usbipUpgrade", "usbipLifecycle" }, StringComparer.OrdinalIgnoreCase);
             foreach (var field in before.Value.EnumerateObject()) if (!owned.Contains(field.Name) && !next.ContainsKey(field.Name)) next[field.Name] = System.Text.Json.Nodes.JsonNode.Parse(field.Value.GetRawText());
-            payload = JsonSerializer.SerializeToUtf8Bytes(next);
+            // Only optional annotations may yield. The unmerged new record
+            // must still fit and validate, and the old bytes are backed up
+            // by the same atomic publication path below.
+            var annotated = JsonSerializer.SerializeToUtf8Bytes(next);
+            if (annotated.Length <= maximum) payload = annotated;
         }
         if (payload.Length == 0 || payload.Length > maximum) throw new InvalidDataException("USB/IP record exceeds its storage budget");
         using var generated = JsonDocument.Parse(payload, new JsonDocumentOptions { MaxDepth = 16 });

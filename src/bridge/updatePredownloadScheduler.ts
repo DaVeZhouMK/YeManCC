@@ -124,8 +124,13 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
           typeof saved.lastNotifiedBoot !== 'string' || !Number.isFinite(saved.failureCount) ||
           !Number.isFinite(saved.nextCheckAt)) throw Error('后台更新策略回读无效');
       if (ended || ticket !== revision) return;
+      // Match native admission. Capping a corrupt deadline relative to every
+      // restart can keep postponing downloads forever on short sessions.
+      const readAt = deps.now();
+      const deadline = (time: number | undefined, limit: number) =>
+        time !== undefined && Number.isSafeInteger(time) && time > 0 && time <= readAt + limit ? time : 0;
       const next = { ...saved, failureCount: Math.max(0, Math.min(32, Math.floor(saved.failureCount))),
-        nextCheckAt: Math.max(0, Math.min(deps.now() + CHECK_INTERVAL, Number(saved.nextCheckAt) || 0)) };
+        nextCheckAt: deadline(saved.nextCheckAt, CHECK_INTERVAL) };
 
       if (!managerInitialized && deps.canInitialize?.() !== false) {
         const initialized = await deps.initialize();
@@ -133,7 +138,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
         if (ended || ticket !== revision) return;
         managerInitialized = initialized !== false;
       }
-      quietUntil = Math.max(quietUntil, Math.min(deps.now() + 600000, Number(saved.cacheQuietUntil) || 0));
+      quietUntil = Math.max(quietUntil, deadline(saved.cacheQuietUntil, 600000));
       next.nextCheckAt = Math.max(next.nextCheckAt, quietUntil);
       policy = next;
       policyReadbackOwed = false;

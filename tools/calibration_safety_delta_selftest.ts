@@ -118,8 +118,8 @@ const physicalSourceNoWriteGate = hcController.includes('if (!HasTargetControlle
   native.includes('if (live && g_gm && g_gmProcess && g_gmGetCal && gyro && accel && pairProven)');
 const coherentPhysicalSourceSnapshot = native.includes('struct InputCaptureGamepadSnapshot') &&
   native.includes('std::mutex g_inputCaptureGamepadSnapshotMx') &&
-  native.includes('sourceSnapshot = g_inputCaptureGamepadSnapshot;') &&
-  native.includes('g_inputCaptureGamepadSnapshot = {live, pad, g_xinputPrimarySlot, admittedMask, inputSource};') &&
+  native.replaceAll('\r\n', '\n').includes('    const auto sourceSnapshot = [] {\n        std::lock_guard<std::mutex> lock(g_inputCaptureGamepadSnapshotMx);\n        return g_inputCaptureGamepadSnapshot;\n    }();') &&
+  native.includes('g_inputCaptureGamepadSnapshot = {live, pad, g_xinputPrimarySlot, admittedMask, std::string(inputSource)};') &&
   native.includes('inputCaptureOnGamepad(sourceSnapshot.live, sourceSnapshot.pad,') &&
   native.includes('g_inputCaptureGamepadSnapshot = {};');
 // HC ControllerManager.XUsbDeviceArrived re-hides a reconnected selected

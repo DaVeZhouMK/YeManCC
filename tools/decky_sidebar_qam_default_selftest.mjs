@@ -6,10 +6,25 @@ const require=createRequire(path.join(root,'package.json')),{transformSync}=requ
 const archive='G:/YeManCC-Work/Archives/Steam-QAM-YMCC-Wishlist-20261009';
 // --steam-sp <steamui/sp.js> replays the installed class without running the Steam bundle.
 const hash=text=>crypto.createHash('sha256').update(text).digest('hex');
-let installedClassHash,installedButton;
+let installedClassHash,installedButton,buttonDelay=300;
 function readMenuSource(){
  if(process.argv[2]!=='--steam-sp')return fs.readFileSync(process.argv[2]||path.join(validation,'valve-menu-class.js'),'utf8');
  const bundle=fs.readFileSync(process.argv[3],'utf8');
+ // The December client moved the same actions into an anonymous chunk class.
+ // Pin both complete bodies before evaluating them with inert local imports.
+ const modern='PF=class{m_cSuppressRequests=0;m_eOpenSideMenu=0;';
+ if(bundle.includes(modern)){
+  const start=bundle.indexOf(modern),action='OnQuickAccessButtonPressed(){',offset=bundle.indexOf(action);
+  assert(start===bundle.lastIndexOf(modern)&&offset>=0&&offset===bundle.lastIndexOf(action));
+  const body=bundle.slice(start,start+2667);
+  installedButton=bundle.slice(offset,offset+384);
+  installedClassHash=hash(body);
+  assert.equal(installedClassHash,'17146781d229da1a7344f57848198114f2b1f10160dc954a4f7be0b97a6be912');
+  assert.equal(hash(installedButton),'deebed5dff6afde1a449513fb8622a7cfee5e70f799df69d1ebfbcdb1b36bcb3');
+  assert.equal(bundle.split('n8i=230,').length,2);
+  buttonDelay=230;
+  return 'const h=((he,ot,SF,$,sc,jF,t_,NF)=>{let PF;'+body+';return PF})(a.Gn,a.fm,m.Pf,p.oy,c.PN,g.LN,d.y,n)';
+ }
  const marker='class w{m_cSuppressRequests=0;m_eOpenSideMenu=0;',start=bundle.indexOf(marker);
  assert(start>=0&&start===bundle.lastIndexOf(marker),'Expected one supported Steam MenuStore class');
  const body=bundle.slice(start,start+2721);
@@ -261,7 +276,7 @@ check('revoked console registration disables automatic selection immediately',()
 check('unload restores the verified prototype and Navigation wrapper without touching state',()=>{const f=fixture();const original=f.dfl.Navigation.OpenSideMenu.__deckyPatch.original,protoOriginal=f.Menu.prototype.ToggleSideMenu.__deckyPatch.original;f.h.dispose();f.h.dispose();assert.equal(f.Menu.prototype.ToggleSideMenu,protoOriginal);assert.equal(f.dfl.Navigation.OpenSideMenu,original);f.menu.ToggleSideMenu(2);assert.equal(f.menu.GetQuickAccessTab(),4);});
 check('patches added after ours remain active when our plugin is unloaded',()=>{const f=fixture();let called=0;const other=patcher.beforePatch(f.Menu.prototype,'ToggleSideMenu',()=>called++);f.h.dispose();f.menu.ToggleSideMenu(2);assert.equal(called,1);assert.equal(f.menu.GetQuickAccessTab(),4);assert.equal(other.hasUnpatched,false);other.unpatch();});
 check('unrecognized enum or Steam class safely retains existing behavior',()=>{const f=fixture();f.h.dispose();for(const dfl of [{...f.dfl,SideMenu:{None:0,QuickAccess:10}},{...f.dfl,Router:{WindowStore:{}}},{...f.dfl,beforePatch:undefined}]){assert.equal(helper.installConsoleDefault(dfl,f.host,id,()=>true).active,false);}assert.equal(f.menu.GetQuickAccessTab(),4);});
-check('installation sends no connection check; every real QAM toggle opening checks after Steam opens',()=>{const f=fixture();assert.equal(f.connectionChecks.length,0);for(let i=0;i<3;i++){f.menu.ToggleSideMenu(2);assert.equal(f.connectionChecks.length,i+1);const {event,menu}=f.connectionChecks[i];assert.equal(menu,2);assert.equal(event.type,'ymcc-decky-connection-check');assert.deepEqual(Object.keys(event),['type']);assert.equal('detail' in event,false);f.menu.ToggleSideMenu(2);assert.equal(f.connectionChecks.length,i+1);}assert.equal(f.events.length,6);f.h.dispose();});
+check('installation sends no connection check; every real QAM toggle opening checks after Steam opens',()=>{const f=fixture();assert.equal(f.connectionChecks.length,0);for(let i=0;i<3;i++){f.menu.ToggleSideMenu(2);assert.equal(f.connectionChecks.length,i+1);const {event,menu}=f.connectionChecks[i];assert.equal(menu,2);assert.equal(event.type,'ymcc-decky-connection-check');assert.deepEqual(Object.keys(event),['type','ymccMainMenu']);assert.equal(event.ymccMainMenu,true);assert.equal('detail' in event,false);f.menu.ToggleSideMenu(2);assert.equal(f.connectionChecks.length,i+1);}assert.equal(f.events.length,6);f.h.dispose();});
 check('Navigation and direct MenuStore opening paths each send one check without changing selection',()=>{const f=fixture();const paths=[()=>f.dfl.Navigation.OpenSideMenu(2),()=>f.dfl.Navigation.OpenQuickAccessMenu(999),()=>f.menu.OpenSideMenu(2),()=>f.menu.OpenQuickAccessMenu(5)];for(let i=0;i<paths.length;i++){f.menu.CloseSideMenus();f.menu.OpenQuickAccessMenu(4,false);paths[i]();assert.equal(f.connectionChecks.length,i+1);assert.equal(f.connectionChecks[i].menu,2);assert.equal(f.menu.GetQuickAccessTab(),[id,id,4,5][i]);}f.h.dispose();});
 check('revoked console ownership still checks a real opening without selecting the console',()=>{const f=fixture();f.revoke();assert.equal(f.h.active,false);f.menu.ToggleSideMenu(2);assert.equal(f.menu.GetQuickAccessTab(),4);assert.equal(f.connectionChecks.length,1);f.menu.CloseSideMenus();f.dfl.Navigation.OpenQuickAccessMenu(999);assert.equal(f.menu.GetQuickAccessTab(),999);assert.equal(f.connectionChecks.length,2);f.h.dispose();});
 check('closing, non-QAM actions and repeated already-open requests send no connection check',()=>{const f=fixture();f.menu.ToggleSideMenu(2,false);f.menu.OpenSideMenu(1);f.menu.OpenSideMenu(0);assert.equal(f.connectionChecks.length,0);f.menu.ToggleSideMenu(2,true);assert.equal(f.connectionChecks.length,1);f.menu.ToggleSideMenu(2,true);f.menu.OpenSideMenu(2);f.dfl.Navigation.OpenSideMenu(2);f.menu.OpenQuickAccessMenu(999,false);assert.equal(f.connectionChecks.length,1);f.menu.ToggleSideMenu(2,false);assert.equal(f.connectionChecks.length,1);f.h.dispose();});
@@ -288,7 +303,8 @@ if(installedButton)check('installed Steam QAM button follows its game overlay, i
  let now=1000,enabled=false,keyboard=false;
  const button=vm.runInNewContext('({'+installedButton+'}).OnQuickAccessButtonPressed',{
   l:{oy:{BHomeAndQuickAccessButtonsEnabled:()=>enabled,WindowStore:{BHasStandaloneKeyboard:()=>keyboard}}},
-  performance:{now:()=>now},O:300,u:{Ez:{QuickAccess:2}}
+  $:{BHomeAndQuickAccessButtonsEnabled:()=>enabled,WindowStore:{BHasStandaloneKeyboard:()=>keyboard}},
+  performance:{now:()=>now},O:300,u:{Ez:{QuickAccess:2}},n8i:buttonDelay,MF:{QuickAccess:2}
  });
  const receiver={m_MenuStore:overlay.MenuStore,m_flLastQuickAccessPressMS:0,m_VirtualKeyboardManager:{IsShowingVirtualKeyboard:{Value:false}}};
  const press=()=>button.call(receiver);
@@ -296,7 +312,7 @@ if(installedButton)check('installed Steam QAM button follows its game overlay, i
   press();enabled=true;keyboard=true;press();keyboard=false;
   assert.deepEqual(f.selections,[]);assert.equal(receiver.m_flLastQuickAccessPressMS,0);
   press();assert.equal(overlay.MenuStore.GetQuickAccessTab(),id);assert.equal(overlay.MenuStore.GetOpenSideMenu(),2);
-  now+=299;press();assert.equal(overlay.MenuStore.GetOpenSideMenu(),2);
+  now+=buttonDelay-1;press();assert.equal(overlay.MenuStore.GetOpenSideMenu(),2);
   now+=1;press();assert.equal(overlay.MenuStore.GetOpenSideMenu(),0);
   overlay.MenuStore.m_cSuppressRequests=1;now+=300;press();assert.equal(overlay.MenuStore.GetOpenSideMenu(),0);
   overlay.MenuStore.m_cSuppressRequests=0;now+=300;press();assert.equal(overlay.MenuStore.GetOpenSideMenu(),2);
@@ -305,6 +321,108 @@ if(installedButton)check('installed Steam QAM button follows its game overlay, i
  }finally{f.h.dispose();}
 });
 const dispatchMenuSource=fs.readFileSync(path.join(root,'native/steam_live.js'),'utf8');
+for(const kind of ['reopen','already-open','navigation','blur','standalone','suppress','locked','vr','pagehide','expired','overrun','revoked','replaced','next-run','new-button','new-tab','new-window','new-store','new-home','short-edge','old-close']){
+ const f=fixture(),w=f.main,s=f.host.SteamUIStore,m=f.menu;
+ let mono=1000,wall=5000,presses=0,waits=0,hide=null;
+ try{
+  const clock={now:()=>mono};
+  const host=f.host;
+  s.WindowStore=f.dfl.Router.WindowStore;s.ActiveWindowInstance=w;
+  s.BHomeAndQuickAccessButtonsEnabled=()=>true;
+  s.WindowStore.BHasStandaloneKeyboard=()=>false;
+  s.GetShowingLockScreen=()=>false;
+  host.__YMCC_DECKY_MIRROR__={runId:'same'};
+  host.__YMCC_DECKY_FRONTEND__={active:true};
+  host.addEventListener=(type,fn)=>{if(type==='pagehide')hide=fn;};
+  host.removeEventListener=(type,fn)=>{if(hide===fn)hide=null;};
+  Object.assign(w,{WindowType:0,BHasMenus:()=>true,IsOverlayWindow:()=>false,m_flLastQuickAccessPressMS:0,
+   m_flLastHomePressMS:0,m_locationPathname:'/library/home',
+   OnQuickAccessButtonPressed(){++presses;if(mono-w.m_flLastQuickAccessPressMS>=230){w.m_flLastQuickAccessPressMS=mono;m.ToggleSideMenu(2);}}});
+  const timer=(fn,ms)=>{
+    if(ms>=1000)return 0;
+    ++waits;mono+=ms;wall+=ms;
+    if(kind==='already-open')m.ToggleSideMenu(2);
+    if(kind==='navigation')w.m_locationPathname='/library/app/1';
+    if(kind==='blur')s.ActiveWindowInstance=null;
+    if(kind==='standalone')s.WindowStore.BHasStandaloneKeyboard=()=>true;
+    if(kind==='suppress')m.m_cSuppressRequests=1;
+    if(kind==='locked')s.GetShowingLockScreen=()=>true;
+    if(kind==='vr')w.IsAnyVRWindow=()=>true;
+    if(kind==='pagehide')hide?.();
+    if(kind==='expired')wall+=5000;
+    if(kind==='overrun')mono+=330;
+    if(kind==='revoked')host.__YMCC_DECKY_MIRROR__.revoked=true;
+    if(kind==='replaced')host.__YMCC_DECKY_MIRROR__={runId:'same'};
+    if(kind==='next-run')host.__YMCC_DECKY_MIRROR__.runId='next';
+    if(kind==='new-button')w.OnQuickAccessButtonPressed=()=>{throw Error('unexpected')};
+    if(kind==='new-tab')m.OpenQuickAccessMenu(5,false);
+    if(kind==='new-window')s.WindowStore.GamepadUIMainWindowInstance=f.addWindow();
+    if(kind==='new-store')w.MenuStore=f.addWindow().MenuStore;
+    if(kind==='new-home')w.m_flLastHomePressMS=mono;
+    fn();return 1;
+  };
+  const live=vm.runInNewContext(dispatchMenuSource,{window:host,Date:{now:()=>wall},performance:clock,SteamClient:{},setTimeout:timer,clearTimeout(){}});
+  const send=budget=>live({operation:'menu.button',menu:'quick-access',qamRoute:'steam-main',qamEdge:{issuedAt:wall,deadline:wall+budget}});
+  m.ToggleSideMenu(2);
+  const first=await send(2200);
+  assert.equal(first.menu,0,kind);assert.equal(presses,1);
+  const dt=kind==='old-close'?300:15;mono+=dt;wall+=dt;
+  const second=await send(kind==='short-edge'?100:2200);
+  const expectOpen=kind==='reopen'||kind==='old-close';
+  assert.equal(waits,kind==='short-edge'||kind==='old-close'?0:1,kind);
+  assert.equal(presses,expectOpen||kind==='short-edge'?2:1,kind);
+  assert.equal(m.GetOpenSideMenu(),expectOpen||kind==='already-open'?2:0,kind);
+  assert.equal(!!second.runtimeAccepted,expectOpen,kind);
+  assert.equal(hide,null);assert.equal(host.__YMCC_MAIN_QAM_CLOSED__,undefined);
+  cases.push('held main reopen '+kind);
+ }finally{f.h.dispose();}
+}
+for(const kind of ['gate','keyboard','suppressed','inactive','late-user-open','late-user-close','store-replaced','window-replaced','unknown-gate','manual-ok']){
+ const f=fixture(),w=f.main,s=f.host.SteamUIStore,m=f.menu;
+ try{
+  const during=kind==='late-user-open'||kind==='late-user-close';
+  if(kind==='late-user-close')m.ToggleSideMenu(2);
+  const read=m.GetOpenSideMenu.bind(m);
+  let count=0,reads=0;
+  s.WindowStore=f.dfl.Router.WindowStore;
+  s.ActiveWindowInstance=kind==='inactive'?f.addWindow():w;
+  s.GetShowingLockScreen=()=>false;
+  s.BHomeAndQuickAccessButtonsEnabled=()=>{if(kind==='unknown-gate')throw Error('unavailable');return kind!=='gate';};
+  s.WindowStore.BHasStandaloneKeyboard=()=>kind==='keyboard';
+  if(kind==='suppressed')m.m_cSuppressRequests=1;
+  if(during)m.GetOpenSideMenu=()=>{if(++reads===2)m.m_eOpenSideMenu=kind==='late-user-open'?2:0;return read();};
+  Object.assign(w,{WindowType:0,BHasMenus:()=>true,IsOverlayWindow:()=>false,m_flLastQuickAccessPressMS:0,
+   OnQuickAccessButtonPressed(){
+    ++count;
+    if(kind==='window-replaced')s.WindowStore.GamepadUIMainWindowInstance=f.addWindow();
+    else if(kind==='store-replaced')w.MenuStore=f.addWindow().MenuStore;
+    else if(kind==='manual-ok'||kind==='suppressed'){w.m_flLastQuickAccessPressMS=500;m.ToggleSideMenu(2);}
+   }});
+  const live=vm.runInNewContext(dispatchMenuSource,{window:f.host,performance:{now:()=>500},SteamClient:{},setTimeout,clearTimeout});
+  const result=await live({operation:'menu.button',menu:'quick-access',qamRoute:'steam-main'});
+  assert.equal(count,during?0:1,kind);
+  assert.equal(result.menuTarget.buttonDispatch,during?'not-invoked':'returned');
+  if(!during)assert.equal(result.menuTarget.qamOutcome,kind==='manual-ok'?'opened':'delivered-unconfirmed');
+  if(kind==='manual-ok')assert.equal(result.menuTarget.panelCommit,'unobserved');
+  if(during){
+   assert.equal(result.ok,false);assert.equal(result.reason,'steam-qam-main-unavailable');
+   assert.equal(read(),kind==='late-user-open'?2:0);
+  }else if(kind.endsWith('replaced')){
+   assert.equal(result.keyDelivered,true);assert.equal(result.runtimeAccepted,false);
+   assert.equal(result.menu,null);assert.equal(result.menuTarget.menuReadback,'store-changed-after-key');
+  }else if(kind==='manual-ok'){
+   assert.equal(result.runtimeAccepted,true);assert.equal(result.menu,2);assert.equal(result.menuTarget.nativeKeyNoToggle,undefined);
+  }else{
+   assert.equal(result.keyDelivered,true);assert.equal(result.runtimeAccepted,false);assert.equal(read(),0);
+   const fact=result.menuTarget.nativeKeyNoToggle;
+   assert.equal(fact.stamp,kind==='suppressed'?'advanced':'unchanged');
+   assert.equal(fact.buttonsEnabled,kind==='unknown-gate'?null:kind!=='gate');
+   assert.equal(fact.standaloneKeyboard,kind==='keyboard');assert.equal(fact.menuSuppressed,kind==='suppressed');
+   assert.equal(fact.mainActive,kind!=='inactive');
+  }
+  cases.push('single current main press '+kind);
+ }finally{f.h.dispose();}
+}
 for(const kind of ['late','closed','reopened','expired','switched','changed-store','locked','vr','already-loaded','new-run','suppressed','declined','no-bootstrap','sleep','clock-rollback','wrong-tab','stale-stamp','late-overlay']){
  const f=fixture();f.h.dispose();
  const s=f.host.SteamUIStore,w=f.main,m=f.menu;
@@ -445,5 +563,84 @@ for(const kind of ['ready','timeout','pagehide','stamp','menu','store','revoked'
   assert.equal(listeners.size,0);assert.equal(timers.size,0);
   cases.push('bounded pre-registration handoff '+kind);
  }finally{plugin?.dispose();}
+}
+// Replay only hash-pinned Steam settings and reorder functions. Original
+// native row and onClick must reach the popup owner; hardware is not used.
+if(installedClassHash==='17146781d229da1a7344f57848198114f2b1f10160dc954a4f7be0b97a6be912'){
+ const bundle=fs.readFileSync(process.argv[3],'utf8');
+ const native=(name,size,sha)=>{
+  const marker='function '+name+'(',i=bundle.indexOf(marker);
+  assert(i>=0&&i===bundle.lastIndexOf(marker));
+  const fn=bundle.slice(i,i+size);assert.equal(hash(fn),sha,'review Steam source before replaying '+name);
+  return fn;
+ };
+ const functions=[
+  native('NNi',1834,'b7b4554af4d50703159fd410bf8234538a0d332f7047f5f507a9222c52b65d41'),
+  native('NBn',163,'db712ff20471b21df3bbea6e9101ad3b6964efe5c474c7cb3f9a5549fa3f6ea1'),
+  native('PH',59,'858668c4f4b4d947da315c1b3bcf655f6e426a4d1d150d8ec531bcf190f743fd'),
+  native('Lw',53,'bf8262906314ca7eb62bd5f4765b45dfe7a2b399222efbff6b3f75d710714775')
+ ];
+ const React=require('react'),{renderToStaticMarkup}=require('react-dom/server'),el=React.createElement;
+ let running=true,slots=[],blocked=false,button,expected,ownerWindow,label;
+ const opens=[],token='#QuickAccess_ReorderControllers_Button';
+ const localize=name=>name===token?label:name;
+ const ButtonItem=props=>{button=props;return el('button',null,props.children)};
+ const jsx=(type,props)=>{const node=el(type,props);if(type===ButtonItem)expected=node.props;return node};
+ const ports={Y:{jsx,jsxs:jsx,Fragment:React.Fragment},K:read=>read(),$: {get MainRunningApp(){return running?{}:null}},
+  O5:{GetControllers:()=>slots.map(nXInputIndex=>({nXInputIndex}))},WF:()=>blocked,fi:()=>({ownerWindow}),
+  Ct:()=>({}),Hfn:()=>[false],FF:()=>100020,NF:{Settings:4},MF:{QuickAccess:2},rln:on=>assert(!on),
+  A:localize,rC:'section',iC:'div',es:ButtonItem,MBn:'native-order-dialog',Va:(modal,win)=>opens.push({modal,win}),
+  ONi:'other',MNi:'other',PNi:'other',Amn:'other'};
+ for(const key of ['de','Kfn','Wkr','Kkr','nR','cF','t5','oI','RF'])ports[key]=()=>false;
+ const settings=vm.runInNewContext(functions.join('\n')+';NNi',ports);
+ const {installConsoleTab}=evaluate(fs.readFileSync(path.join(root,'decky-plugin/src/qamPlacement.ts'),'utf8'),{require:key=>{assert.equal(key,'./qamDefaultTab');return helper}});
+ const nativePanel=el(settings),padId=100020,registration=[{id:999}];
+ const render=props=>props;
+ function tree(){
+  const tabs=[{key:0},{key:4,panel:nativePanel}];
+  return [{type:render,props:{tabs,vr:false}},{type:render,props:{tabs,activeTab:padId,bMenuVisible:true}}];
+ }
+ const target={type:()=>({type:tree,props:{onFocusNavDeactivated(){}}})},patch=patcher.afterPatch(target,'type',(_,n)=>n);
+ const hook={qamState:{publicState:()=>({tabs:registration})},qamBrowserViewPatch:patch,add:t=>registration.push(t),
+  removeById:id=>registration.splice(registration.findIndex(t=>t.id===id),1)};
+ const host={__TABS_HOOK_INSTANCE:hook,SP_REACT:React,LocalizationManager:{LocalizeString:localize}};
+ const ui={...patcher,QuickAccessTab:{Settings:4,Decky:999},ButtonItem,
+  findInReactTree:(nodes,find)=>[nodes].flat().find(find),createReactTreePatcher:([find],prepare)=>(args,node)=>{patcher.afterPatch(find(node),'type',prepare);return node}};
+ const icon={},content=el('main'),controller={icon:{},content:el('div',{controller:true})};
+ const p=installConsoleTab(ui,host,content,icon,null,panel=>panel,undefined,undefined,undefined,{controller});
+ const page=(id,entry)=>({key:id,tab:entry.icon,decky:true,panel:el('boundary',null,el('provider',null,entry.content))});
+ const pad=page(padId,controller),main=page(id,{icon,content});
+ function project(visible=true,activeTab=padId,foreign=false){
+  const n=target.type(),[,panels]=n.type(n.props);
+  panels.props.tabs.push(main,foreign?{...pad,tab:{}}:pad);
+  const result=panels.type({...panels.props,bMenuVisible:visible,activeTab});
+  const ready=(result.props??result).tabs;
+  assert.equal(pad.panel.props.children.props.children,controller.content,'original remains intact');
+  return ready.find(t=>t.key===padId).panel.props.children.props.children.props.nativeOrder;
+ }
+ check('controller order row is scoped to the visible, owned controller tab only',()=>{
+  assert.equal(project(false),undefined);assert.equal(project(true,4),undefined);
+  assert.equal(project(true,id),undefined);assert.equal(project(true,padId,true),undefined);
+ });
+ for(const [game,pads,oobe,show] of [[false,[0,1],false,false],[true,[],false,false],[true,[0],false,false],
+  [true,[1],false,true],[true,[19],false,true],[true,[20],false,false],[true,[-1],false,false],
+  [true,[0,1],true,false],[true,[0,1],false,true]]){
+  check('official reorder: game='+game+' slots='+pads+' blocked='+oobe,()=>{
+   running=game;slots=pads;blocked=oobe;
+   for(const surface of ['main','overlay']){
+    label=surface==='main'?'对控制器重新排序':'Reorder Controllers';
+    ownerWindow={surface};button=expected=undefined;
+    const row=project();assert(row);
+    const html=renderToStaticMarkup(row);
+    assert.equal(!!button,show);assert.equal(!!html,show);
+    if(!show)continue;
+    assert.equal(button.onClick,expected.onClick);assert.equal(button.children,label);
+    assert.equal(button.layout,'below');assert.equal(button.bottomSeparator,'none');
+    button.onClick();assert.equal(opens.length,1);const opened=opens.pop();
+    assert.equal(opened.modal.type,'native-order-dialog');assert.equal(opened.win,ownerWindow);
+   }
+  });
+ }
+ p.dispose();assert.equal(project(),undefined);patch.unpatch();
 }
 const result={status:'passed',checks:cases.length,cases,buttonSha256:installedButton&&hash(installedButton),actualValveMenuClassSha256:installedClassHash??hash(source),fixtureSha256:hash(source),exactDeckyNavigation:true,exactDeckyPatcher:true,actualSteamOperated:false,simulatedHandoffTimers:handoffTimers};fs.writeFileSync(path.join(validation,'QAM-DEFAULT-REGRESSION.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));

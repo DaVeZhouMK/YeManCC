@@ -45,7 +45,13 @@ export const textSizes = {
     root.walkDecls((d:any)=>{
       if (d.prop !== 'font-size' && !d.prop.endsWith('-font-size') && d.prop !== 'font') return
       if (/icon|glyph|symbol|chart-node|axis-label/i.test(d.parent.selector || '')) return
-      d.value = d.value.replace(/(\d*\.?\d+)px/, 'calc($1px * var(--text-factor,1))')
+      // Only plain text sizes opt into the panel's inherited floor. Keep
+      // compound expressions, unit conversions and out-of-panel HUDs intact.
+      const px = d.prop === 'font-size' && /^(\d*\.?\d+)px$/.exec(d.value)
+      const scaled = d.value.replace(/(\d*\.?\d+)px/, 'calc($1px * var(--text-factor,1))')
+      d.value = px && Number(px[1]) >= 8 && Number(px[1]) < 14
+        ? 'max(var(--panel-text-min, 0px), ' + scaled + ')'
+        : scaled
     })
   }
 }

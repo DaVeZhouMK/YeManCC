@@ -234,7 +234,7 @@ const activeAction = computed(() => {
     parameters: action.parameters?.map(parameter => parameter.id === 'preset'
       ? { ...parameter, options: virtualTargetOptions(parameter.options || [], virtualTargetPolicy.value) } : parameter) };
 });
-const actionParameters = computed(() => activeAction.value?.parameters?.filter(parameter => parameter.presentation !== 'key-grid') || []);
+const actionParameters = computed(() => activeAction.value?.parameters?.filter(parameter => parameter.presentation !== 'key-grid' && !(activeAction.value?.id === 'input.frontendButton' && parameter.id === 'button')) || []);
 const validation = computed(() => validateControllerShortcutRules(rulesToValidate(rules.value), oemKeys.value));
 const inputIssue = computed(()=>creationProblem.value || validation.value[0] || '');
 const notice = computed(()=>/失败|异常|已保存|已取消全部|无法|未能|已加入|草稿已保留|本机不可用/.test(status.value)?status.value:'');
@@ -264,7 +264,7 @@ const activeEmbeddedGuide = computed(() => activeRule.value?.inputs.some(isEmbed
 const activeOemClickOnly = computed(() => !activeEmbeddedGuide.value && (activeRule.value?.inputs.some(input => input.source === 'oem' && oemKeys.value.keys.some(key => key.keyId === input.code && key.triggerCapability === 'click-only')) || false));
 const oemTriggerOptions = computed(() => {
   if (activeEmbeddedGuide.value) return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press');
-  if (activeRule.value?.actionId === 'input.gyroPower' && !activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value !== 'repeat');
+  if (['input.gyroPower','os.gameRecord','os.gameScreenshot'].includes(activeRule.value?.actionId ?? '') && !activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value !== 'repeat');
   if (!activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS;
   return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press' || option.value === 'double');
 });
@@ -276,6 +276,32 @@ const triggerOptions = computed(() => {
 const showTriggerControls = computed(() => (!creating.value || newStep.value === 'trigger') &&
   (!outputPickerOpen.value || props.outputActionVariant === 'library'));
 const triggerDisabled = computed(() => busy.value || recording.value || recordingBusy.value);
+const rogFrontKey = computed(() => {
+  if (!oemSupported.value || !oemKeys.value.keys.some(k => k.keyId === 'rog-xbox-guide') ||
+      activeRule.value?.inputs.length !== 1) return '';
+  return activeOemKey.value?.keyId === 'cc' ? 'F19' : activeOemKey.value?.keyId === 'lib' ? 'F20' : '';
+});
+const rogSourceOptions = computed(() => [
+  { value: 'hid', label: '原始信号' },
+  ...(activeOemKey.value?.rogObservedKey === rogFrontKey.value || activeRule.value?.params.rogSourceKey === rogFrontKey.value
+    ? [{ value: rogFrontKey.value, label: rogFrontKey.value }] : []),
+  ...(activeOemKey.value?.rogVolumeKey ? [{ value: activeOemKey.value.rogVolumeKey,
+    label: activeOemKey.value.rogVolumeKey === 'SharedVolumeDown' ? '两键共用音量减' : '音量减' }] : []),
+]);
+function chooseRogSource(value: string | number, event: MouseEvent): void {
+  runDraftCommand(event, () => {
+    const current = activeRule.value;
+    const key = rogFrontKey.value;
+    if (!current || !key || triggerDisabled.value ||
+        (value !== 'hid' && value !== activeOemKey.value?.rogVolumeKey &&
+         (value !== key || activeOemKey.value?.rogObservedKey !== key))) return false;
+    const params = { ...current.params };
+    if (value === 'hid') delete params.rogSourceKey;
+    else params.rogSourceKey = value;
+    updateRule({ params });
+    return true;
+  });
+}
 const triggerHasTiming = computed(() => triggerOptions.value.some(option => option.value === activeRule.value?.trigger));
 function chooseTrigger(value: string | number, event: MouseEvent): void {
   runDraftCommand(event, () => {
@@ -322,7 +348,9 @@ function confirmOemCombination(event: MouseEvent): void {
     const panel = overlayEl.value;
     const focused = document.activeElement;
     const changed = stageCombination(inputs);
-    recordingStatus.value = '已使用所选按键；应用保存后保存。';
+    // Armoury Crate can leave a saved volume assignment while the hardware
+    // sends its original key. Only recording or an explicit source choice can select it.
+    recordingStatus.value = '已使用所选按键，请应用保存。';
     void nextTick(() => {
       if (!canEditDraft() || overlayEl.value !== panel || activeRule.value?.id !== rule.id ||
           inputMethod.value !== 'oem' || pendingCombination.value !== null) return;
@@ -419,6 +447,8 @@ const desktopHeld = new Set<string>();
 const desktopRecorded = new Map<string, ControllerShortcutInput>();
 let nativeHeld = false;
 const nativeRecorded = new Map<string, ControllerShortcutInput>();
+// Only set by a session-matched native receipt after a complete built-in pair.
+let recordedRogSource: 'F19' | 'F20' | 'VolumeDown' | 'SharedVolumeDown' | undefined;
 let desktopReleaseTimer: ReturnType<typeof window.setTimeout> | null = null;
 let recordingBlurTimer: ReturnType<typeof window.setTimeout> | null = null;
 let recordingSuppressionTimer: ReturnType<typeof window.setTimeout> | null = null;
@@ -556,6 +586,14 @@ function touch(): void { ++editorLoadRevision; dirty.value = true; }
 function updateRule(patch: Partial<ControllerShortcutRule>): void {
   const current = activeRule.value;
   if (!current) return;
+  // A source selection belongs only to the original single-key binding.
+  if (patch.inputs && Object.prototype.hasOwnProperty.call(current.params, 'rogSourceKey') &&
+      (patch.inputs.length !== 1 || current.inputs.length !== 1 ||
+       inputIdentity(patch.inputs[0]) !== inputIdentity(current.inputs[0]))) {
+    const params = { ...(patch.params ?? current.params) };
+    delete params.rogSourceKey;
+    patch = { ...patch, params };
+  }
   // Repeat may start immediately; other triggers retain the native timing range.
   if (patch.trigger && patch.trigger !== 'repeat' && (patch.holdMs ?? current.holdMs) < 100) patch = { ...patch, holdMs: 100 };
   if (current.id === newDraft.value?.id) {newDraft.value={...current,...patch};return}
@@ -565,13 +603,14 @@ function updateRule(patch: Partial<ControllerShortcutRule>): void {
   rules.value = rules.value.map((rule) => rule.id === current.id ? { ...rule, ...patch } : rule);
   touch();
 }
-function chooseAction(value: string | number): void {
+function chooseAction(value: string | number, button?:string): void {
   const actionId = String(value);
   if (!isControllerShortcutActionVisible(actionId)) return;
   const sameAction = activeRule.value?.actionId === actionId;
   const ownedParameters = new Set(actionById(activeRule.value?.actionId || '')?.parameters?.map(parameter => parameter.id));
   const extensions = Object.fromEntries(Object.entries(activeRule.value?.params || {}).filter(([key]) => !ownedParameters.has(key) && (actionId.startsWith('keyboard.') || key !== 'keySequence')));
   const params = sameAction ? { ...activeRule.value!.params } : { ...extensions, ...defaultParameters(actionId) };
+  if (actionId === 'input.frontendButton' && button) params.button = button;
   if (!sameAction && actionId === 'input.virtualGamepadToggle' && virtualTargetSelectionError(params.preset, currentVirtualTargetPolicy())) {
     params.preset = 'dualsense-edge';
     status.value = '本机不可选择 SteamDeck，新快捷预设为 PS5；可改选 Xbox。';
@@ -579,15 +618,17 @@ function chooseAction(value: string | number): void {
   updateRule({
     actionId,
     params,
-    ...(actionId === 'input.gyroPower' && activeRule.value?.trigger === 'repeat' ? { trigger: 'press' as const } : {}),
+    ...(['input.gyroPower','os.gameRecord','os.gameScreenshot'].includes(actionId) && activeRule.value?.trigger === 'repeat' ? { trigger: 'press' as const } : {}),
   });
   if(creating.value){newOutputChosen.value=true;newStep.value='finish';creationProblem.value=''}
 }
-function choosePickerAction(actionId: string, accepted: () => void): void {
+function choosePickerAction(actionId: string, accepted: () => void, button?:string): void {
   const rule = activeRule.value;
   if (!rule || closing.value || busy.value || recording.value || recordingBusy.value ||
-      !isControllerShortcutActionVisible(actionId) || (rule.actionId === actionId && !(creating.value && !newOutputChosen.value))) return;
-  chooseAction(actionId);
+      !isControllerShortcutActionVisible(actionId)) return;
+  if (actionId === 'input.frontendButton' && !actionById(actionId)?.parameters?.find(p => p.id === 'button')?.options?.some(o => o.value === button)) return;
+  if (rule.actionId === actionId && (!button || rule.params.button === button) && !(creating.value && !newOutputChosen.value)) return;
+  chooseAction(actionId, button);
   accepted();
 }
 function outputLabel(rule: ControllerShortcutRule): string {
@@ -1009,6 +1050,7 @@ function clearDesktopRecording(): void {
   desktopRecorded.clear();
   nativeHeld = false;
   nativeRecorded.clear();
+  recordedRogSource = undefined;
   recordingInputs.value = [];
   if (desktopReleaseTimer !== null) { window.clearTimeout(desktopReleaseTimer); desktopReleaseTimer = null; }
   if (recordingBlurTimer !== null) { window.clearTimeout(recordingBlurTimer); recordingBlurTimer = null; }
@@ -1040,9 +1082,14 @@ function finishRecording(inputs: ControllerShortcutInput[]): void {
     return;
   }
   stageCombination(normalized);
+  // Apply after rebinding has discarded any source belonging to the old key.
+  if (activeRule.value && rogFrontKey.value && recordedRogSource &&
+      (recordedRogSource === rogFrontKey.value || recordedRogSource === activeOemKey.value?.rogVolumeKey))
+    updateRule({ params: { ...activeRule.value.params, rogSourceKey: recordedRogSource } });
   recording.value = false;
   recordingPermit = null;
-  recordingStatus.value = `已录入 ${normalized.length}/${CONTROLLER_SHORTCUT_MAX_INPUTS} 个输入项：${formatInputs(normalized)}`;
+  recordingStatus.value = recordedRogSource === 'SharedVolumeDown' ? '已录入两键共用音量减，不能单独识别控制中心或媒体库。' :
+    `已录入 ${normalized.length}/${CONTROLLER_SHORTCUT_MAX_INPUTS} 个输入项：${formatInputs(normalized)}`;
   void stopNativeRecording();
   clearDesktopRecording();
   if (props.inputFlowVariant !== 'confirm') void nextTick(() => focusEditorControl(true));
@@ -1145,6 +1192,7 @@ function onCaptureKeydown(event: KeyboardEvent): void {
   event.preventDefault();
   event.stopImmediatePropagation();
   if (!keyboardCodePattern.test(event.code)) { recordingStatus.value = `暂未识别键码：${event.code || event.key}，请换一个按键或取消录制。`; return; }
+  if (event.code === recordedRogSource) return; // WebView copy arrived after the verified pair.
   const key = `keyboard:${event.code}`;
   desktopHeld.add(key);
   if (!desktopRecorded.has(key) && desktopRecorded.size + nativeRecorded.size >= CONTROLLER_SHORTCUT_MAX_INPUTS) {
@@ -1194,7 +1242,7 @@ function onWindowBlur(): void {
     if (recording.value && recordingAdmitted() && !keepCapturedOemInput()) cancelRecording('窗口失焦，录制已取消，原组合已保留。');
   }, 120);
 }
-function onNativeGamepadRecording(data: { session?: unknown; codes?: unknown; inputs?: unknown; released?: boolean }): void {
+function onNativeGamepadRecording(data: { session?: unknown; codes?: unknown; inputs?: unknown; released?: boolean; rogSourceKey?: unknown }): void {
   if (!recording.value || !recordingAdmitted() || !recordingSession || data?.session !== recordingSession || !dialogEl.value?.getClientRects().length) return;
   const inputs: ControllerShortcutInput[] = [];
   for (const raw of Array.isArray(data?.inputs) ? data.inputs : []) {
@@ -1205,6 +1253,37 @@ function onNativeGamepadRecording(data: { session?: unknown; codes?: unknown; in
   // Older native hosts emit a single released controller-code packet.
   if (!Array.isArray(data?.inputs)) for (const code of Array.isArray(data?.codes) ? data.codes : []) {
     if (typeof code === 'string' && controllerCodes.has(code as ControllerButtonCode)) inputs.push({ source: 'controller', code });
+  }
+  if (data.rogSourceKey !== undefined) {
+    const key = data.rogSourceKey;
+    if (key === 'VolumeDown' || key === 'SharedVolumeDown') {
+      const shared = key === 'SharedVolumeDown';
+      if (data.released !== true || !Array.isArray(data.inputs) || data.inputs.length !== (shared ? 0 : 1) ||
+          !oemKeys.value.keys.some(k => k.keyId === 'rog-xbox-guide') ||
+          nativeRecorded.size || desktopRecorded.size || desktopHeld.size || nativeHeld) return;
+      // A shared control has one storage slot. Do not infer which cap was pressed.
+      const id = shared ? (activeOemInput.value?.code === 'lib' ? 'lib' : 'cc') : inputs[0]?.code;
+      if (!shared && inputs[0]?.source !== 'oem') return;
+      if (id !== 'cc' && id !== 'lib') return;
+      const entry = oemKeys.value.keys.find(k => k.keyId === id && k.captureImplemented !== false);
+      if (!entry) return;
+      entry.rogVolumeKey = key;
+      recordedRogSource = key;
+      finishRecording([{ source: 'oem', code: id }]);
+      return;
+    }
+    const id = key === 'F19' ? 'cc' : key === 'F20' ? 'lib' : '';
+    if (!id || (key !== 'F19' && key !== 'F20') || data.released !== true ||
+        !Array.isArray(data.inputs) || data.inputs.length !== 1 || inputs.length !== 1 ||
+        inputs[0].source !== 'oem' || inputs[0].code !== id ||
+        !oemKeys.value.keys.some(k => k.keyId === 'rog-xbox-guide')) return;
+    recordedRogSource = key;
+    const entry = oemKeys.value.keys.find(k => k.keyId === id);
+    if (entry) entry.rogObservedKey = key;
+    // One press may also be delivered as a DOM key event. Do not treat
+    // unqualified external F keys as dedicated buttons.
+    desktopRecorded.delete('keyboard:' + key);
+    desktopHeld.delete('keyboard:' + key);
   }
   for (const input of inputs) nativeRecorded.set(inputIdentity(input), input);
   nativeHeld = data.released === false;
@@ -1512,6 +1591,16 @@ onBeforeUnmount(() => {
                   <span class="field-label">怎么触发</span>
                   <SegButton :model-value="activeRule.trigger" :options="triggerOptions" full :disabled="triggerDisabled" :commit="chooseTrigger" />
                   <p v-if="activeOemClickOnly" class="field-hint">当前专用键为一次性点击事件，仅支持按下/双击。</p>
+                  <template v-if="rogFrontKey">
+                    <template v-if="rogSourceOptions.length > 1 || activeRule.params.rogSourceKey">
+                      <span class="field-label">ROG 输入来源</span>
+                      <SegButton :model-value="String(activeRule.params.rogSourceKey || 'hid')" :options="rogSourceOptions" full :disabled="triggerDisabled" :commit="chooseRogSource" />
+                      <p v-if="activeRule.params.rogSourceKey === 'SharedVolumeDown'" class="field-hint">两键共用一个动作，无法分别计数。系统仍可能降低音量。</p>
+                      <p v-else-if="activeOemKey?.rogVolumeKey || activeRule.params.rogSourceKey === 'VolumeDown'" class="field-hint">奥创改键后请核对输入来源。仅接收内置手柄的音量减，系统音量仍可能变化。</p>
+                      <p v-else class="field-hint">只有本机专用键已改为 {{ rogFrontKey }} 时才选它。此处仅切换 YMCC 的输入来源，其他应用仍可能收到该键。</p>
+                    </template>
+                    <p v-else class="field-hint">若已将本机专用键改为 {{ rogFrontKey }}，可直接录制。识别到本机来源后会自动选用该键。</p>
+                  </template>
                   <div v-if="triggerHasTiming" :key="activeRule.id + ':' + activeRule.trigger" class="timing-row">
                     <label v-if="activeRule.trigger === 'hold' || activeRule.trigger === 'repeat'">
                       <span>长按阈值</span>

@@ -106,7 +106,7 @@
   "independentCore": {
     "provider": "ymcc-onex-hid-v1",
     "assemblyFile": "YeManLightDeviceCore.dll",
-    "sha256": "924576fffd04ead813fc7cb0f1ddbda4b15d8e43416b564c1107b88a76211675",
+    "sha256": "b7a5caecd0b97cf2cac7735cbf963f6a6f0e646aa00c28c1eba5a6c3953b1c45",
     "models": [
       {
         "device": "OneXPlayerX1Mini",
@@ -438,12 +438,12 @@
         {
           "role": "protocol",
           "path": "FanLab/LightSetter/DeviceCore/PinnedX2MiniProProtocol.cs",
-          "sha256": "49257929a8d670c6c823be78e7695410b9606909d4419100bd92287f580cd330"
+          "sha256": "1414f049510c485a81be635d4b20c00da5a4e16efcfbddb40afc02c299c51314"
         },
         {
           "role": "entry",
           "path": "FanLab/LightSetter/DeviceCore/X2MiniProDeviceCore.cs",
-          "sha256": "602d14ce95f00a6f85972dbdfcb2816b7bfb3a2750a989be46b960fd3619ebb5"
+          "sha256": "44f0f71f692ca1e66db76e238eb99e550442252857552a85658d3058c9397c55"
         },
         {
           "role": "transport",
@@ -488,7 +488,7 @@
         "offUsesExplicitBlackAndZeroBrightness": true
       },
       "requestLimits": [
-        "Only the exact newer source five-zone solid/breathing and brightness writers are consumed. Main color=01/02/07; secondary=05/06; no side0 aggregate.",
+        "X2 Mini Pro compatibility: main 01/02/07 stay solid (FE), secondary 05/06 use F0 for breathing. No side0 aggregate.",
         "The existing native OneX owner must finish source initialization and lend its exact current-generation path. Revocation/deadline/cleanup remain mandatory; no independent device discovery or OXP3 wire protocol.",
         "Existing off uses five brightness-zero and five explicit black solid reports; no SetLedStatus, serial preset, guessed cached colors or physical confirmation.",
         "speedIgnored/fixedSpeed are effective consumer facts. Source did not declare DynamicLightingFixedSpeed; inherited LEDPreset declaration does not prove a five-zone preset writer."

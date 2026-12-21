@@ -4579,6 +4579,47 @@ class VirtualLaneComparisonTests(unittest.TestCase):
             self.assertEqual(verify_periodic_sample_counts(report,[path])['countsByState'],
                              {'sample-zip-count-mismatch':1})
 
+    def test_periodic_active_and_rotated_occurrences_are_separate(self):
+        from log_lane_audit import sample_sink_activity
+        name = 'gyro-motion-samples.log'
+        for active, rotated in ((0,0),(0,1),(1,0),(1,1),(2,1)):
+            counts = {name:active,name+'.1':rotated,'gyro-motion.log':9}
+            slots = sample_sink_activity(dict(receiptSelectionStatus='missing',sinks=[]),None,{},
+                                         [(name,{},counts)])['sinks']
+            self.assertEqual(slots[name]['memberLayoutV1'],dict(activeOccurrences=active,rotatedOccurrences=rotated))
+            self.assertIsNone(slots[name]['retainedExportWriterRows'])
+
+    def test_rotated_only_active_absence_uses_only_active_claim(self):
+        from log_lane_audit import absent_sample_evidence
+        name = 'gyro-motion-samples.log'
+        slot = dict(state='reported',appendActivity=dict(calls=0))
+        active = dict(name=name,present=False,missingReason='not-created-or-not-retained')
+        previous = dict(name=name+'.1',present=True)
+        def check(*claims):
+            return absent_sample_evidence(name,slot,dict(files=list(claims)),'reported-off',active_only=True)
+        self.assertEqual(check(active,previous),dict(gateAtExport='reported-off',
+                         availability='not-created-or-not-retained',writerActivity='zero-calls-reported'))
+        self.assertEqual(check(previous)['availability'],'incomplete-or-ambiguous')
+        self.assertEqual(check(active,dict(active,name=name.upper()))['availability'],'incomplete-or-ambiguous')
+        self.assertEqual(check(dict(name=name,present=True),previous)['availability'],'reported-present-but-absent')
+
+    def test_absent_sample_files_require_complete_receipts_and_bound_writer(self):
+        from log_lane_audit import absent_sample_evidence
+        name = 'virtual-gamepad-samples.log'
+        slot = dict(state='reported',appendActivity=dict(calls=0))
+        claims = [dict(name=name+s,present=False,missingReason='not-created-or-not-retained')
+                  for s in ('','.1','.prev','.previous')]
+        def view(files,source=slot):
+            return absent_sample_evidence(name,source,dict(files=files),'reported-off')
+        self.assertEqual(view(claims),dict(gateAtExport='reported-off',writerActivity='zero-calls-reported',
+                                           availability='not-created-or-not-retained'))
+        self.assertEqual(view(claims,dict(state='operation-mismatch'))['writerActivity'],'unknown')
+        for bad in (claims[:-1],claims+[claims[0]],claims+[dict(name=name.upper())]):
+            self.assertEqual(view(bad)['availability'],'incomplete-or-ambiguous')
+        self.assertEqual(view([dict(claims[0],present=True)]+claims[1:])['availability'],'reported-present-but-absent')
+        self.assertEqual(view([dict(claims[0],present=0)]+claims[1:])['availability'],'unverified')
+        self.assertEqual(view(claims,dict(state='reported',appendActivity=dict(calls=3)))['writerActivity'],'calls-reported')
+
     def test_periodic_summary_recomputed_and_legacy_omission_allowed(self):
         from log_lane_audit import lane_audit_decision_summary, audit_input_counts
         from verify_log_decision_summary import verify_report_lane_counts
@@ -4743,6 +4784,104 @@ class VirtualLaneComparisonTests(unittest.TestCase):
         self.assertEqual([(v['file'],v['event'],v['exampleLines']) for v in flagged],[(event,tick['event'],[6])])
 
 
+class SleepFactWriterCoverageTests(unittest.TestCase):
+    def test_cross_rotation_and_duplicate_sequences(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_report_lane_counts
+        row = dict(factSchemaVersion=2,writerPid=37,writerProcessCreation100ns='92',
+                   writerInstanceId='native:37:92',writerIdentityStatus='pid-and-process-creation-known')
+        def emit(seq, **changes):
+            return json.dumps(dict(row,writerSequence=seq,**changes))+'\n'
+        with fixture_directory() as folder:
+            path = Path(folder)/'sleep.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',GyroSampleLaneComparisonTests().manifest(writerProcessCreation100ns='92'))
+                z.writestr('sleep-facts.log.previous',emit(1)+emit(2))
+                z.writestr('nested/sleep-facts.log',emit(3))
+                z.writestr('sleep-facts.log',emit(2)+emit(4)+emit(5,writerInstanceId='bad')+
+                           emit(6,writerProcessCreation100ns='91',writerInstanceId='native:37:91')+
+                           emit(True)+emit(7).strip())
+            archive = audit_zip(path,{'baseEvents':[]})
+        counts = audit_input_counts([archive])
+        summary = lane_audit_decision_summary([archive],counts)
+        view = summary['inputs'][0]['sleepFactWritersV1']
+        slot = view['members']['sleep-facts.log']
+        self.assertEqual(slot['byWriter'],{'export-writer':4,'same-pid-other-birth':1,'inconsistent-writer':1})
+        self.assertEqual(slot['unqualifiedSequenceRows'],2)
+        self.assertEqual(view['sequenceRange'],dict(first=1,last=4,distinct=3,repeatedRows=1,unseenInsideRange=1))
+        report = dict(archives=[archive],auditInputCounts=counts,laneAuditDecisionSummary=summary)
+        self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+        view['sequenceRange']['first']=True
+        self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+
+    def test_kernel_receipt_forms_use_original_clock_and_exclude_sequence_collisions(self):
+        from log_lane_audit import SleepFactWriterCoverage
+        name = 'sleep-facts.log'
+        tracker = SleepFactWriterCoverage([name],('37','92'))
+        def fact(seq,event,code,stamp):
+            return dict(factSchemaVersion=2,writerPid=37,writerProcessCreation100ns='92',
+                        writerInstanceId='native:37:92',writerIdentityStatus='pid-and-process-creation-known',
+                        observationScope='journal-record-creation;not-kernel-event-time-or-action-completion',
+                        clockScope=('timestampUtc/utcEpochMs=record-creation-wall-clock;observedTickMs=Windows-boot-monotonic;'
+                                    'time=legacy-local-label;details-time-is-original-event-evidence'),
+                        writerSequence=seq,observedTickMs=seq+100,event=event,
+                        details=dict(eventId=code,originalFileTime100ns=stamp))
+        rows = [fact(1,'kernel-power',506,'10'),fact(2,'kernel-power-506',506,'10'),
+                fact(3,'kernel-power',507,'10'),fact(4,'kernel-power',506,'11'),
+                fact(5,'kernel-power',506,None),fact(6,'kernel-power-107',506,'10'),
+                fact(7,'kernel-power',107,'12'),fact(7,'kernel-power-107',107,'12'),
+                dict(fact(8,'kernel-power',107,'13'),clockScope='unknown')]
+        tracker.observe(name,list(enumerate(rows,1)),dict(lineCount=len(rows),endsWithNewline=True))
+        result = tracker.evidence()['kernelClockKeysV1']
+        self.assertEqual((result['qualifiedRows'],result['distinctKeys'],result['keysWithBothForms']),(4,3,1))
+        self.assertEqual((result['excludedRepeatedSequences'],result['unqualifiedKeyRows']),(1,3))
+
+    def test_idle_overlap_time_only_excludes_ambiguous_sequences(self):
+        from log_lane_audit import SleepFactWriterCoverage
+        name = 'sleep-facts.log'
+        tracker = SleepFactWriterCoverage([name],('37','92'))
+        def idle(start,end,**changes):
+            return dict(dict(event='input-idle-window',writerEnvelopeSchema=1,writerPid=37,
+                        writerProcessCreation100ns='92',windowStartTick=start,windowEndTick=end,
+                        windowMs=end-start,contextKnown=True,mixedSourceOrTargetWindow=False),**changes)
+        windows = [idle(10,30),idle(11,12),idle(30,40,contextKnown=False),
+                   idle(40,50,mixedSourceOrTargetWindow=True),idle(50,60,windowMs=True),
+                   idle(10,50,writerProcessCreation100ns='93')]
+        quality = dict(lineCount=6,endsWithNewline=True)
+        tracker.observe_idle(enumerate(windows,1),quality)
+        def fact(seq,tick):
+            return dict(factSchemaVersion=2,writerPid=37,writerProcessCreation100ns='92',
+                        writerInstanceId='native:37:92',writerIdentityStatus='pid-and-process-creation-known',
+                        event='power-broadcast',observedTickMs=tick,writerSequence=seq,
+                        observationScope='journal-record-creation;not-kernel-event-time-or-action-completion',
+                        clockScope=('timestampUtc/utcEpochMs=record-creation-wall-clock;observedTickMs=Windows-boot-monotonic;'
+                                    'time=legacy-local-label;details-time-is-original-event-evidence'))
+        facts = [fact(i,t) for i,t in enumerate((10,11,15,30,40,50,None),1)]+[fact(8,22),fact(8,23)]
+        tracker.observe(name,list(enumerate(facts,1)),dict(lineCount=9,endsWithNewline=True))
+        view = tracker.evidence()['idleWindowOverlapV1']
+        self.assertEqual((view['validWindows'],view['invalidWindows']),(4,1))
+        self.assertEqual(view['broadcastJournalTicks'],{'reported':2,'unknown':1,'mixed':1,
+            'overlapping-windows':1,'no-retained-window':1,'unqualified':2})
+        self.assertEqual(view['retainedTickRangeV1'],dict(start=10,endExclusive=50,unmatchedJournalTicks={'after':1}))
+        sparse = SleepFactWriterCoverage([name],('37','92'))
+        sparse.observe(name,list(enumerate(facts,1)),dict(lineCount=9,endsWithNewline=True))
+        self.assertEqual(sparse.idle_evidence()['retainedTickRangeV1']['unmatchedJournalTicks'],{'unavailable':6})
+        sparse.observe_idle([(1,idle(11,12)),(2,idle(40,50))],quality)
+        self.assertEqual(sparse.idle_evidence()['retainedTickRangeV1']['unmatchedJournalTicks'],
+                         {'before':1,'between':2,'after':1})
+        tracker.LIMIT = 4
+        tracker.observe_idle([(1,idle(60,70))],quality)
+        self.assertEqual(tracker.idle_evidence(),dict(state='limit-exceeded'))
+
+    def test_ambiguous_member_and_missing_export_writer(self):
+        from log_lane_audit import SleepFactWriterCoverage
+        name = 'sleep-facts.log'
+        coverage = SleepFactWriterCoverage([name,name],None)
+        coverage.observe(name,[(1,{})],{})
+        self.assertEqual(coverage.evidence()['members'][name]['state'],'duplicate-member')
+        self.assertNotIn('sequenceRange',coverage.evidence())
+
+
 class GyroSampleLaneComparisonTests(unittest.TestCase):
     BIRTH = '134393820000419716'
     EVENT = 'gyro-motion.log'
@@ -4758,7 +4897,7 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         return dict(event='gyro-status-second', writerPid=37, writerEnvelopeSchema=1,
                     writerProcessCreation100ns=self.BIRTH, **fields)
 
-    def audit(self, members, manifests=None, *, neptune=False):
+    def audit(self, members, manifests=None, *, neptune=False, common=False):
         import warnings
         manifests = [self.manifest()] if manifests is None else manifests
         with fixture_directory() as temp:
@@ -4772,6 +4911,8 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
             before = path.read_bytes()
             report = audit_zip(path, {'baseEvents': []})
             self.assertEqual(path.read_bytes(), before)
+        if common:
+            return report['commonEvidence']
         if neptune:
             return report['commonEvidence'].get('neptuneReportLinksV1')
         return (report['commonEvidence']['gyroSampleLaneComparison'],
@@ -4794,6 +4935,11 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         both = [(detail,[capture,capture]),sample]
         groups = self.audit(both,neptune=True)
         self.assertEqual((groups['matchedKeys'],groups['statusRowsWithCapture'],groups['matchedKeysWithSeveralCaptureRows']),(1,2,1))
+        self.assertEqual(groups['matchedKeysWithSeveralStatusRows'],1)
+        split = self.audit([(detail,[capture]),('input-capture.jsonl',[capture]),sample],neptune=True)
+        for lane in ('capture','status'):
+            self.assertEqual(split['retainedRowsV1'][lane],dict(rows=2,repeatedRows=1,keysWithMultipleRows=1))
+        self.assertEqual(split['matchedKeys'],1)
         self.assertIsNone(self.audit(both,manifests=[],neptune=True))
         duplicate = self.audit([*both,both[0]],neptune=True)
         self.assertEqual(duplicate['excludedDuplicateMembers'],[detail])
@@ -4807,6 +4953,196 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         self.assertEqual(group['captureQueueNoticesV1']['members'],
                          {detail:dict(validRows=1,invalidRows=1,reportedEvictions=3)})
 
+    def test_neptune_conflicting_selection_cannot_join_retained_report(self):
+        capture = dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                       writerProcessCreation100ns=self.BIRTH,powerGeneration=1,rawGeneration=2,
+                       capturedAt=80,t=100,sampleAgeMs=19,neptuneRevSeqV1=[4,0])
+        receipt = dict(sequence=0,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,ageMs=20)
+        row = self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,sampleTickMs=100,neptuneReceiptV1=receipt)
+        bad = [dict(row,neptuneSelectionV1=v) for v in ('motion-unobserved','other-route',None,[])]
+        def audit(rows):
+            return self.audit([('input-capture.jsonl',[capture]),(self.SAMPLE,rows)],neptune=True)
+        self.assertEqual(audit(bad)['matchedKeys'],0)
+        mixed = audit(bad+[row,dict(row,neptuneSelectionV1='current')])
+        self.assertEqual((mixed['matchedKeys'],mixed['statusRowsWithCapture']),(1,2))
+        from log_lane_audit import gyro_neptune_evidence
+        group = gyro_neptune_evidence(enumerate(bad,1),('37',self.BIRTH))['byWriter']['export-writer']
+        self.assertEqual(group['states'],{'invalid-selection':dict(rows=4,firstLine=1)})
+        self.assertIsNone(group['maxSelectedAgeMs'])
+        self.assertNotIn('motionAndHostV1',group)
+
+    def test_neptune_sequence_scope_must_agree_with_route_before_join(self):
+        from log_lane_audit import gyro_neptune_evidence
+        capture = dict(kind='controller-family-imu', family='neptune-hid', writerPid=37,
+                       writerProcessCreation100ns=self.BIRTH, powerGeneration=1, rawGeneration=2,
+                       capturedAt=80, t=100, sampleAgeMs=19, neptuneRevSeqV1=[4, 0])
+        receipt = dict(sequence=0, revision=4, powerGeneration=1, rawGeneration=2, capturedTickMs=80, ageMs=20)
+        row = self.row(sourceFamily='neptune-hid', neptuneSampleCurrent=True, sampleTickMs=100,
+                       neptuneReceiptV1=receipt, neptuneSelectionV1='current')
+        windows = 'windows-counters-only'
+        deck = windows + ';neptuneReceiptV1-for-selected-sample'
+        bad = [dict(row, sequenceScopeV1=value) for value in (windows, None, [], 'unknown')]
+        def audit(rows):
+            return self.audit([('input-capture.jsonl', [capture]), (self.SAMPLE, rows)], neptune=True)
+        self.assertEqual(audit(bad)['matchedKeys'], 0)
+        mixed = audit(bad + [row, dict(row, sequenceScopeV1=deck)])
+        self.assertEqual((mixed['matchedKeys'], mixed['statusRowsWithCapture']), (1, 2))
+        other = self.row(sourceFamily='windows', neptuneSampleCurrent=False, neptuneSelectionV1='other-route')
+        rows = bad + [dict(other, sequenceScopeV1=deck), dict(other, sequenceScopeV1=windows)]
+        group = gyro_neptune_evidence(enumerate(rows, 1), ('37', self.BIRTH))['byWriter']['export-writer']
+        self.assertEqual(group['states'], {'invalid-sequence-scope': dict(rows=5, firstLine=1),
+                                           'other-route': dict(rows=1, firstLine=6)})
+        self.assertIsNone(group['maxSelectedAgeMs'])
+        self.assertNotIn('motionAndHostV1', group)
+
+    def test_neptune_corrupt_duplicate_does_not_promote_surviving_status(self):
+        import warnings
+        from log_lane_audit import neptune_decision_summary
+        for bad in (1,2):
+            with fixture_directory() as folder,warnings.catch_warnings():
+                warnings.simplefilter('ignore',UserWarning)
+                path = Path(folder)/'damaged.zip'
+                row = self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=False,
+                               neptuneSelectionV1='motion-unobserved')
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr(self.SAMPLE,json.dumps(row))
+                    z.writestr(self.SAMPLE,json.dumps(row))
+                    z.writestr('controller-motion-evidence.json',json.dumps(dict(nativeEvidenceVersion=3,
+                        provider='neptune-hid',exportEntry='logs.exportAll',captureEpoch=15,sampleObserved=False)))
+                AiReaderTests().corrupt_member(path,bad)
+                result = audit_zip(path,{'baseEvents':[]})
+                self.assertFalse(result['memberReadCoverageComplete'])
+                view = neptune_decision_summary(result)
+                self.assertEqual(view['statusRows'],{})
+                self.assertEqual(view['selectionRows'],{})
+                self.assertEqual(view['incompleteMembersV1'],{'status':1})
+                from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+                from verify_log_decision_summary import verify_report_lane_counts
+                counts = audit_input_counts([result])
+                summary = lane_audit_decision_summary([result],counts)
+                report = dict(archives=[result],auditInputCounts=counts,laneAuditDecisionSummary=summary,
+                              neptuneMotionProjectionVersion=2)
+                self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+                legacy = neptune_decision_summary(result,include_read_failures=False)
+                summary['inputs'][0]['neptuneMotionV1'] = legacy
+                self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+                report['neptuneMotionProjectionVersion'] = 1
+                self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+                AiReaderTests().corrupt_member(path,3)
+                damaged = audit_zip(path,{'baseEvents':[]})
+                self.assertEqual(damaged['commonEvidence']['neptuneMotionSnapshotV1'],{'state':'read-failed'})
+                self.assertIsNone(neptune_decision_summary(damaged))
+
+    def test_build_marker_needs_export_operation_and_writer(self):
+        from log_lane_audit import RUNNING_NATIVE_SCOPE, NATIVE_BUILD_MARKER, lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_report_lane_counts
+        op = json.loads(self.manifest().split('exportOperation=')[1])
+        marker = NATIVE_BUILD_MARKER+'a'*64
+        build = dict(schemaVersion=1,evidenceScope=RUNNING_NATIVE_SCOPE,markerKnown=True,compiledMarker=marker,
+                     writerPid=37,writerProcessCreation100ns=self.BIRTH)
+        name = 'log-export-availability.json'
+        for value,operation,alias,state in (
+                (build,op,False,'same-writer-executing-marker-reported'),
+                (dict(build,writerProcessCreation100ns='99'),op,False,'running-build-writer-conflict'),
+                (dict(build,compiledMarker='private'),op,False,'running-marker-invalid'),
+                (build,dict(op,id='37-400-2',ordinal='2'),False,'availability-export-operation-unqualified-or-conflict'),
+                (build,op,True,'availability-member-ambiguous-or-noncanonical')):
+            with self.subTest(state=state),fixture_directory() as folder:
+                path = Path(folder)/'build.zip'
+                data = json.dumps(dict(exportOperation=operation,runningNativeBuild=value))
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    z.writestr(name,data)
+                    if alias:
+                        z.writestr(name.upper(),data)
+                archive = audit_zip(path,{'baseEvents':[]})
+                counts = audit_input_counts([archive])
+                summary = lane_audit_decision_summary([archive],counts)
+                view = summary['inputs'][0]['runningNativeBuildV1']
+                self.assertEqual(view['state'],state)
+                self.assertEqual(view.get('reportedCompiledMarker'),marker if state.startswith('same-') else None)
+                report = dict(archives=[archive],auditInputCounts=counts,laneAuditDecisionSummary=summary,
+                              runningNativeBuildProjectionVersion=1)
+                self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+                view['state']='changed'
+                self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+
+    def test_neptune_excluded_status_writer_summary(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_report_lane_counts
+        row = self.row(sourceFamily='neptune-hid', neptuneSampleCurrent=False)
+        other = dict(row, writerPid=38)
+        rows = [row, other, dict(row, writerProcessCreation100ns='123'),
+                dict(row, writerPid=None), dict(other, sourceFamily='winrt')]
+        with fixture_directory() as folder:
+            path = Path(folder)/'writer-status.zip'
+            with zipfile.ZipFile(path, 'x') as z:
+                z.writestr('YeManCC-export-manifest.txt', self.manifest())
+                z.writestr(self.SAMPLE, '\n'.join(map(json.dumps, rows)))
+                z.writestr(self.SAMPLE+'.1', json.dumps(other))
+                z.writestr('nested/'+self.SAMPLE, json.dumps(other))
+            archive = audit_zip(path, {'baseEvents': []})
+        counts = audit_input_counts([archive])
+        summary = lane_audit_decision_summary([archive], counts)
+        report = dict(archives=[archive], auditInputCounts=counts, laneAuditDecisionSummary=summary,
+                      neptuneMotionProjectionVersion=3)
+        view = summary['inputs'][0]['neptuneMotionV1']
+        self.assertEqual(view['statusRows'], {'no-current-sample': 1})
+        self.assertEqual(view['excludedStatusRowsByWriterV1'], {
+            'other-writer': {'no-current-sample': 2}, 'same-pid-other-birth': {'no-current-sample': 1},
+            'writer-unresolved': {'no-current-sample': 1}})
+        self.assertEqual(verify_report_lane_counts(report)['state'], 'verified')
+        del view['excludedStatusRowsByWriterV1']
+        self.assertNotEqual(verify_report_lane_counts(report)['state'], 'verified')
+        report['neptuneMotionProjectionVersion'] = 2
+        self.assertEqual(verify_report_lane_counts(report)['state'], 'verified')
+
+    def test_neptune_operation_summary_verification(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_report_lane_counts
+        with fixture_directory() as folder:
+            path = Path(folder)/'motion-summary.zip'
+            row = self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=False,
+                           neptuneSelectionV1='motion-unobserved',motionEnabled=True,hostAlive=True)
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr(self.SAMPLE,json.dumps(row))
+                z.writestr('nested/'+self.SAMPLE,json.dumps(row))
+                z.writestr('controller-motion-evidence.json',json.dumps(dict(nativeEvidenceVersion=3,
+                    provider='neptune-hid',exportEntry='logs.exportAll',captureEpoch=15,sampleObserved=False,
+                    gyroDps=[1,2,3])))
+            archive = audit_zip(path,{'baseEvents':[]})
+        counts = audit_input_counts([archive])
+        summary = lane_audit_decision_summary([archive],counts)
+        report = dict(archives=[archive],auditInputCounts=counts,laneAuditDecisionSummary=summary,
+                      neptuneMotionProjectionVersion=1)
+        entry = summary['inputs'][0]
+        view = entry['neptuneMotionV1']
+        self.assertEqual(view['selectionRows'],{'motion-unobserved':1})
+        self.assertEqual(view['statusRows'],{'no-current-sample':1})
+        self.assertEqual(view['motionAndHostRows'],{'enabled-host-alive':{'no-current-sample':1}})
+        self.assertEqual(view['snapshot']['captureEpoch'],15)
+        self.assertNotIn('gyroDps',view['snapshot'])
+        self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+        view['snapshot']['unscopedSampleObserved'] = 0
+        self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+        del entry['neptuneMotionV1']
+        self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+        del report['neptuneMotionProjectionVersion']
+        self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+
+    def test_shared_queue_notice_survives_without_motion_rows(self):
+        notice = dict(kind='sample-queue-drop',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                      reason='diagnostic-writer-backlog',dropped=3,t=120)
+        detail = 'input-capture.jsonl.prev'
+        common = self.audit([(detail,[notice,dict(notice,writerPid=38)])],common=True)
+        self.assertNotIn('neptuneReportLinksV1',common)
+        self.assertEqual(common['inputCaptureQueueNoticesV1']['members'],
+                         {detail:dict(validRows=1,invalidRows=0,reportedEvictions=3)})
+        for members in ([(detail,[notice])]*2,[('nested/'+detail,[notice])],[(detail,[dict(notice,writerPid=38)])]):
+            self.assertNotIn('inputCaptureQueueNoticesV1',self.audit(members,common=True))
+
     def test_neptune_link_limit_suppresses_partial_totals(self):
         from log_lane_audit import NeptuneReportLinks
         links = NeptuneReportLinks(['input-capture.jsonl','gyro-motion-samples.log'])
@@ -4816,6 +5152,192 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         links.add('input-capture.jsonl',(2,),capture=True)
         self.assertTrue(links.evidence()['keyLimitExceeded'])
         self.assertNotIn('matchedKeys',links.evidence())
+
+    def test_neptune_capture_window_separates_power_and_raw_generations(self):
+        from log_lane_audit import NeptuneReportLinks
+        links = NeptuneReportLinks(['input-capture.jsonl', 'gyro-motion-samples.log'])
+        for power, raw, tick in [(1, 2, 10), (1, 2, 20), (2, 3, 40)]:
+            links.add('input-capture.jsonl', (37, self.BIRTH, power, raw, tick, 1, 0), capture=True)
+        for power, raw, tick in [(1, 2, 10), (1, 2, 15), (1, 2, 25), (2, 3, 30),
+                                 (1, 3, 15), (2, 2, 15), (2, 2, 15)]:
+            links.add('gyro-motion-samples.log', (37, self.BIRTH, power, raw, tick, 1, 0), capture=False)
+        result = links.evidence()
+        self.assertEqual(result['captureTickRangeV1']['unmatchedStatusKeys'], {'within': 5})
+        view = result['captureContextRangeV1']
+        self.assertEqual((view['captureContexts'], view['statusContexts'], view['sharedContexts']), (2, 4, 2))
+        self.assertEqual(view['unmatchedStatusKeys'], {'within': 1, 'before': 1, 'after': 1,
+                                                       'no-retained-context': 2})
+        self.assertEqual(sum(view['unmatchedStatusKeys'].values()), result['statusKeysWithoutRetainedCapture'])
+        links.overflow = True
+        self.assertNotIn('captureContextRangeV1', links.evidence())
+
+    def test_neptune_capture_window_and_missing_sample_context(self):
+        from log_lane_audit import NeptuneReportLinks, gyro_neptune_evidence
+        links = NeptuneReportLinks(['input-capture.jsonl','gyro-motion-samples.log'])
+        for tick in (10,20):
+            links.add('input-capture.jsonl',(37,self.BIRTH,1,2,tick,1,0),capture=True)
+        for tick in (9,10,15,15,21):
+            links.add('gyro-motion-samples.log',(37,self.BIRTH,1,2,tick,1,0),capture=False)
+        result = links.evidence()
+        self.assertEqual(result['captureTickRangeV1']['unmatchedStatusKeys'],dict(before=1,within=1,after=1))
+        self.assertEqual(result['matchedKeys'],1)
+        row = self.row(sourceFamily='neptune-hid',motionEnabled=True,hostAlive=True,neptuneSampleCurrent=False)
+        rows = [row,dict(row,hostAlive=1),dict(row,motionEnabled=False,hostAlive=False)]
+        counts = gyro_neptune_evidence(enumerate(rows,1),('37', self.BIRTH))['byWriter']['export-writer']['motionAndHostV1']
+        self.assertEqual(counts,{k:{'no-current-sample':1} for k in ('enabled-host-alive','unknown','disabled-host-inactive')})
+        labels = [dict(row,neptuneSelectionV1=x) for x in ('motion-unobserved','current',[], 'provider-mismatch')]
+        group = gyro_neptune_evidence(enumerate(labels,1),('37',self.BIRTH))['byWriter']['export-writer']
+        self.assertEqual(group['selectionByConditionV1']['enabled-host-alive'],
+                         {'motion-unobserved':1,'invalid':2,'provider-mismatch':1})
+
+    def test_neptune_motion_snapshot_separates_session_from_current_sample(self):
+        from log_lane_audit import neptune_motion_snapshot
+        row = dict(nativeEvidenceVersion=3,provider='neptune-hid',exportEntry='logs.exportAll',
+                   sampleObservedScope='process-session',reportsWithMotion=1,sampleObserved=True,sampleCurrent=False,
+                   neptuneDiagnosticsV1=dict(rawCurrent=True,allZeroTails=3,currentZeroRun=2,lastNonzeroTick=10,
+                       lastNonzeroRevision=2,processorReturned=0,processorEmpty=0,
+                       scope='session;admitted-raw-batch-tails;processor-calls-exclude-cached-replays'))
+        def read(**changes):
+            return neptune_motion_snapshot(json.dumps(dict(row,**changes)).encode())
+        self.assertEqual(read()['reportsWithMotion'],1)
+        self.assertFalse(read()['sampleCurrent'])
+        self.assertFalse(read()['writerIdentityVerified'])
+        self.assertEqual(read(reportsWithMotion=True)['state'],'invalid-fields')
+        self.assertEqual(read(sampleObserved=False)['state'],'invalid-fields')
+        self.assertIsNone(read(provider='other'))
+        self.assertEqual(read()['lastNonzeroRelationV1'],'revision-unreported')
+        self.assertEqual(read(captureEpoch=3)['lastNonzeroRelationV1'],'different-revision')
+        self.assertEqual(read(captureEpoch=2)['lastNonzeroRelationV1'],'same-revision')
+        self.assertEqual(read(captureEpoch=True)['state'],'invalid-fields')
+        def check(epoch, current, observed=True, **diag):
+            return read(captureEpoch=epoch,sampleCurrent=current,sampleObserved=observed,
+                        reportsWithMotion=int(observed),neptuneDiagnosticsV1=dict(row['neptuneDiagnosticsV1'],**diag))
+        self.assertEqual(check(2,True,currentZeroRun=0)['lastNonzeroRelationV1'],'same-revision')
+        self.assertEqual(check(0,False,currentZeroRun=0,rawCurrent=False)['lastNonzeroRelationV1'],'no-current-raw')
+        self.assertEqual(check(3,False,False,lastNonzeroTick=0,lastNonzeroRevision=0)['lastNonzeroRelationV1'],
+                         'no-nonzero-tail')
+        for bad in (check(2,True),check(3,True,currentZeroRun=0),check(0,False),
+                    check(2,False,currentZeroRun=4),check(2,False,currentZeroRun=0),
+                    check(2,True,False,lastNonzeroTick=0,lastNonzeroRevision=0,currentZeroRun=0),
+                    check(0,False,rawCurrent=False),check(2,False,False,lastNonzeroRevision=0)):
+            self.assertEqual(bad,{'state':'inconsistent-snapshot'})
+
+    def test_neptune_legacy_snapshot_preserves_only_unscoped_flag_and_epoch(self):
+        from log_lane_audit import neptune_motion_snapshot
+        row = dict(nativeEvidenceVersion=3,provider='neptune-hid',exportEntry='logs.exportAll',
+                   captureEpoch=15,sampleObserved=False,gyroDps=[1,2,3],sequence=42)
+        def read(**changes):
+            return neptune_motion_snapshot(json.dumps(dict(row,**changes)).encode())
+        for observed in (True,False):
+            self.assertEqual(read(sampleObserved=observed),dict(state='legacy-unscoped',
+                writerIdentityVerified=False,captureEpoch=15,unscopedSampleObserved=observed))
+        for key in ('neptuneDiagnosticsV1','sampleObservedScope','sampleCurrent','reportsWithMotion'):
+            self.assertEqual(read(**{key:None}),{'state':'unsupported'})
+        self.assertEqual(read(captureEpoch=False),{'state':'invalid-fields'})
+        self.assertEqual(read(sampleObserved=0),{'state':'invalid-fields'})
+
+    def test_neptune_batch_motion_counts_reports_and_batches_separately(self):
+        from log_lane_audit import neptune_batch_motion
+        diag = dict(multiReportBatches=2,earlierValid=3,earlierInvalid=0,earlierMotion=3,
+                    motionBeforeZeroTail=1,allZeroTails=1)
+        def read(nonzero=1,**changes):
+            return neptune_batch_motion(dict(diag,**changes),nonzero)
+        self.assertEqual(read()['motionBeforeZeroTail'],1)
+        self.assertEqual(read(2,motionBeforeZeroTail=0)['earlierMotion'],3)
+        self.assertEqual(read(0,multiReportBatches=1)['state'],'reported')
+        self.assertEqual(read(0,allZeroTails=2,earlierInvalid=1)['state'],'reported')
+        self.assertEqual(neptune_batch_motion({},0)['state'],'not-reported')
+        self.assertEqual(neptune_batch_motion(dict(earlierMotion=0),0)['state'],'invalid-fields')
+        self.assertEqual(read(earlierMotion=True)['state'],'invalid-fields')
+        for changes in (dict(motionBeforeZeroTail=2),dict(earlierMotion=4),dict(multiReportBatches=0),
+                        dict(multiReportBatches=3),dict(motionBeforeZeroTail=0),dict(earlierMotion=0)):
+            self.assertEqual(read(**changes),{'state':'inconsistent-counts'})
+
+    def test_neptune_motion_operation_zip(self):
+        import warnings
+        manifest = self.manifest(id='37-400-2',ordinal='2')
+        op = json.loads(manifest.split('exportOperation=')[1])
+        earlier = dict(op,id='37-400-1',ordinal='1')
+        row = dict(nativeEvidenceVersion=3,provider='neptune-hid',exportEntry='logs.exportAll',
+                   sampleObservedScope='process-session',reportsWithMotion=1,sampleObserved=True,sampleCurrent=False,
+                   neptuneDiagnosticsV1=dict(rawCurrent=True,allZeroTails=3,currentZeroRun=2,lastNonzeroTick=10,
+                       lastNonzeroRevision=2,processorReturned=0,processorEmpty=0,
+                       scope='session;admitted-raw-batch-tails;processor-calls-exclude-cached-replays'))
+        for snapshot,receipt,count,expected in (
+                (op,op,1,'reported-operation-matched'),(None,op,1,'snapshot-missing'),
+                (earlier,op,1,'operation-mismatch'),(op,earlier,1,'operation-mismatch'),
+                (earlier,earlier,1,'operation-mismatch'),
+                (dict(op,writerProcessCreation100ns='99'),op,1,'operation-mismatch'),
+                (dict(op,ordinal=True),op,1,'snapshot-invalid-fields'),
+                (op,None,1,'archive-operation-unverified'),(op,op,2,'duplicate-member')):
+            with self.subTest(expected=expected),fixture_directory() as root,warnings.catch_warnings():
+                warnings.simplefilter('ignore',UserWarning)
+                path = Path(root)/'motion.zip'
+                with zipfile.ZipFile(path,'w') as z:
+                    z.writestr('YeManCC-export-manifest.txt',manifest)
+                    if receipt:
+                        z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=receipt)))
+                    for _ in range(count):
+                        z.writestr('controller-motion-evidence.json',json.dumps(
+                            dict(row,exportOperation=snapshot) if snapshot else row))
+                view = audit_zip(path,{'baseEvents':[]})['commonEvidence']['neptuneMotionSnapshotV1']
+                self.assertEqual(view.get('operationBindingV1',view['state']),expected)
+                self.assertNotIn('exportOperation',view)
+                self.assertFalse(view.get('writerIdentityVerified'))
+
+    def test_neptune_link_case_collision_excludes_only_ambiguous_stream(self):
+        from log_lane_audit import neptune_decision_summary
+        capture = dict(kind='controller-family-imu', family='neptune-hid', writerPid=37,
+                       writerProcessCreation100ns=self.BIRTH, powerGeneration=1, rawGeneration=2,
+                       capturedAt=80, t=100, sampleAgeMs=19, neptuneRevSeqV1=[4, 0])
+        receipt = dict(sequence=0, revision=4, powerGeneration=1, rawGeneration=2, capturedTickMs=80, ageMs=20)
+        status = self.row(sourceFamily='neptune-hid', neptuneSampleCurrent=True, sampleTickMs=100,
+                          neptuneReceiptV1=receipt)
+        detail = 'input-capture.jsonl.prev'
+        manifest = 'YeManCC-export-manifest.txt'
+        for collision in (manifest, self.SAMPLE, detail, 'nested/'+detail):
+            with self.subTest(member=collision), fixture_directory() as folder:
+                path = Path(folder)/'link.zip'
+                with zipfile.ZipFile(path, 'x') as z:
+                    z.writestr(manifest, self.manifest())
+                    z.writestr(detail, json.dumps(capture))
+                    z.writestr(self.SAMPLE, json.dumps(status))
+                    z.writestr(collision.upper(), '{}')
+                archive = audit_zip(path, {'baseEvents': []})
+                view = neptune_decision_summary(archive)
+                if collision == manifest:
+                    self.assertNotIn('reports', view)
+                    self.assertEqual(view['excludedStatusRowsByWriterV1'],
+                                     {'export-writer-unresolved': {'current-with-receipt': 1}})
+                else:
+                    counts = view['reports']
+                    self.assertEqual((counts['captureKeys'], counts['statusKeys'], counts['matchedKeys']),
+                                     (int(collision != detail), int(collision != self.SAMPLE), int('/' in collision)))
+                self.assertEqual(view['statusRows'], {} if collision in (manifest, self.SAMPLE)
+                                 else {'current-with-receipt': 1})
+
+    def test_neptune_motion_operation_rejects_case_collisions(self):
+        manifest = self.manifest(id='37-400-2', ordinal='2')
+        op = json.loads(manifest.split('exportOperation=')[1])
+        files = {'YeManCC-export-manifest.txt': manifest,
+                 'log-export-availability.json': json.dumps(dict(exportOperation=op)),
+                 'controller-motion-evidence.json': json.dumps(dict(nativeEvidenceVersion=3,
+                     provider='neptune-hid', exportEntry='logs.exportAll', exportOperation=op,
+                     sampleObservedScope='process-session', reportsWithMotion=1, sampleObserved=True,
+                     sampleCurrent=False, neptuneDiagnosticsV1=dict(rawCurrent=True, allZeroTails=3,
+                         currentZeroRun=2, lastNonzeroTick=10, lastNonzeroRevision=2, processorReturned=0,
+                         processorEmpty=0, scope='session;admitted-raw-batch-tails;processor-calls-exclude-cached-replays')))}
+        for name in files:
+            with self.subTest(member=name), fixture_directory() as root:
+                path = Path(root)/'case.zip'
+                with zipfile.ZipFile(path, 'x') as z:
+                    for member, data in files.items():
+                        z.writestr(member, data)
+                    z.writestr(name.upper(), '{}')
+                view = audit_zip(path, {'baseEvents': []})['commonEvidence']['neptuneMotionSnapshotV1']
+                self.assertEqual(view.get('operationBindingV1', view['state']),
+                                 'duplicate-member' if name == 'controller-motion-evidence.json'
+                                 else 'archive-operation-unverified')
 
     def test_neptune_queue_snapshot_needs_same_operation_writer_and_clock(self):
         from log_lane_audit import neptune_queue_snapshot
@@ -4925,6 +5447,25 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                 gate = result['gyroLogGateAtExport']
                 self.assertEqual((gate['state'],gate['availabilityState']),(expected,receipt))
                 self.assertEqual(result['commonEvidence']['gyroSampleLaneComparison']['logGateAtExport'],gate)
+
+    def test_gyro_gate_local_time_is_bounded_and_distinct_from_export_state(self):
+        from log_lane_audit import gyro_gate_observations, periodic_sample_summary
+        stamp='2026-12-20T11:27:10.653'
+        gate=dict(event='domain-log-gate',pid=37,writerProcessCreation100ns=self.BIRTH,
+                  gyro=True,source='settings-load')
+        rows=[dict(gate,time=t) for t in (stamp,'2026-02-30T10:01:01.100','private',None)]
+        name='native-lifecycle.log'
+        view=gyro_gate_observations([(name,list(enumerate(rows,1)),{})],[name],('37',self.BIRTH))
+        self.assertEqual([r.get('localTime') for r in view['examples']],[stamp,None,None,None])
+        sink='gyro-motion-samples.log'
+        archive=dict(commonEvidence=dict(gyroGateObservationsV1=view,
+                     sampleSinkActivityV1=dict(sinks={sink:dict(appendActivity=None)})),
+                     gyroLogGateAtExport=dict(state='reported-off'))
+        summary=periodic_sample_summary(archive,include_activity=True)
+        self.assertEqual(summary['gyroGateAtExport'],'reported-off')
+        self.assertEqual(summary['sinks'][sink]['retainedGateObservationsV1']['countsByState'],{'on':4})
+        del view['localTimeFormatV1']
+        self.assertNotIn('retainedGateObservationsV1',periodic_sample_summary(archive,include_activity=True)['sinks'][sink])
 
     def test_gyro_gate_rows_keep_identity_and_export_snapshot_separate(self):
         gate = dict(event='domain-log-gate',pid=37,writerProcessCreation100ns=self.BIRTH,
@@ -22772,6 +23313,16 @@ class AuditTests(unittest.TestCase):
         self.assertFalse(item['writerLifetimeKnown'])
 
 
+    def test_leading_nul_byte_count_does_not_recover_invalid_json(self):
+        for size, exact in ((154, True), (4096, True), (4097, False)):
+            raw = b'\0'*size + b'{"event":"untrusted"}'
+            rows, quality = load_rows(raw+b'\n{"event":"ok"}\n',compact_quality=True)
+            self.assertEqual([line for line,_ in rows],[2])
+            item, = quality['invalidLineByteEvidence']['observations']
+            self.assertEqual(item['leadingNulV1'],dict(bytesObserved=min(size,4096),exact=exact))
+            self.assertEqual(item['rawLineSha256'],hashlib.sha256(raw).hexdigest())
+            self.assertLessEqual(item['retainedExcerptBytes'],256)
+
     def test_invalid_line_byte_evidence_exact_lf_crlf_bom_and_utf8_coordinates(self):
         first=b'\xef\xbb\xbf'+json.dumps({'event':'ok','text':'汉字'},ensure_ascii=False).encode('utf8')+b'\r\n'
         bad=b'{"x":\r'
@@ -26423,6 +26974,61 @@ class TdpHelperStartContextTests(unittest.TestCase):
                         del details[key]
                     else:
                         details[key] = previous
+
+    def test_warning_string_shape_is_not_boundary_or_repaired_object(self):
+        from log_lane_audit import audit_input_counts, lane_audit_decision_summary
+        from verify_log_decision_summary import verify_warning_locations
+        with fixture_directory() as folder:
+            path = Path(folder)/'shape.zip'
+            data = b'{"a":"open\r\n{}\n{\n'+b'"'+b'a'*65536+b'\n"tail'
+            with zipfile.ZipFile(path,'x') as archive:
+                archive.writestr('focus-trace.log',data)
+            audited = audit_zip(path,{'baseEvents':[]})
+            report = dict(archives=[audited])
+            summary = dict(laneAuditDecisionSummary=lane_audit_decision_summary([audited],audit_input_counts([audited])))
+            def check():
+                return verify_warning_locations(summary,report,[path],check_unlisted=True)
+            warning, = audited['coverageWarnings']
+            self.assertEqual(warning['validObjectRows'],1)
+            evidence = warning['invalidLineByteEvidence']
+            first, other, large, tail = evidence['observations']
+            self.assertEqual(first['syntaxShapeV1'],'unterminated-json-string')
+            self.assertTrue(first['terminatedByLf'])
+            self.assertFalse(tail['terminatedByLf'])
+            self.assertEqual(tail['syntaxShapeV1'],first['syntaxShapeV1'])
+            self.assertNotIn('syntaxShapeV1',other)
+            self.assertNotIn('syntaxShapeV1',large)
+            self.assertEqual(check()['state'],'verified')
+            del first['syntaxShapeV1']
+            self.assertEqual(check()['countsByState']['warning-syntax-shape-mismatch'],1)
+            del evidence['syntaxShapeProbeBytes']
+            self.assertEqual(check()['state'],'verified')
+            other['syntaxShapeV1']='unterminated-json-string'
+            self.assertEqual(check()['countsByState']['warning-syntax-shape-mismatch'],1)
+
+    def test_warning_nul_count_rechecked_against_original_member(self):
+        from log_lane_audit import audit_input_counts, lane_audit_decision_summary
+        from verify_log_decision_summary import verify_warning_locations
+        with fixture_directory() as folder:
+            path = Path(folder)/'recovery.zip'
+            with zipfile.ZipFile(path,'x') as archive:
+                archive.writestr('recovery-service.log',b'\0'*154+b'{}\n{\n')
+            audited = audit_zip(path,{'baseEvents':[]})
+            report = dict(archives=[audited])
+            summary = dict(laneAuditDecisionSummary=lane_audit_decision_summary([audited],audit_input_counts([audited])))
+            def check():
+                return verify_warning_locations(summary,report,[path],check_unlisted=True)
+            first, second = audited['coverageWarnings'][0]['invalidLineByteEvidence']['observations']
+            self.assertEqual(check()['state'],'verified')
+            for wrong in (dict(bytesObserved=1,exact=True),dict(bytesObserved=154,exact=1),None):
+                first['leadingNulV1']=wrong
+                self.assertEqual(check()['countsByState']['warning-leading-nul-mismatch'],1)
+            del first['leadingNulV1']
+            self.assertEqual(check()['countsByState']['warning-leading-nul-mismatch'],1)
+            del audited['coverageWarnings'][0]['invalidLineByteEvidence']['leadingNulProbeBytes']
+            self.assertEqual(check()['state'],'verified')
+            second['leadingNulV1']=dict(bytesObserved=1,exact=True)
+            self.assertEqual(check()['countsByState']['warning-leading-nul-mismatch'],1)
 
     def test_warning_excerpt_is_rechecked_even_with_a_correct_line_digest(self):
         from log_lane_audit import audit_input_counts, lane_audit_decision_summary

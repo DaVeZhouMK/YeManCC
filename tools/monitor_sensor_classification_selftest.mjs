@@ -1,14 +1,27 @@
 // Compare frozen/current complete parsers and consumers of copied HWiNFO rows.
 // Deterministic classification work only, no live hardware or timing benchmark.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';
-const root=process.cwd().replaceAll('\\','/'),task=path.resolve(process.env.YMCC_CLASSIFY_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/sensor-classification-20261016').replaceAll('\\','/'),out=task+'/native';fs.mkdirSync(out,{recursive:true});fs.mkdirSync(task+'/parser',{recursive:true});
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';
+import {resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+import {runFoldedCorpus,adaptCurrentGpuCases} from './fixtures/monitor_folded_corpus.mjs';
+const root=process.cwd().replaceAll('\\','/');
+const currentOnly=process.argv[2]==='--current-only';
+assert(process.argv.length===(currentOnly?3:2),'Use [--current-only]');
+const history=path.resolve(process.env.YMCC_CLASSIFY_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/sensor-classification-20261016');
+const sides=currentOnly?['after']:['before','after'];
+const legacy=['text_fold','voltage','memory_network','gpu_selection'];
+const projected=[...legacy,'scalar_units','temperature','hw_text','presented_target'];
+const input=(side,name)=>resolveHwinfoInput(side==='before'&&(name==='main.cpp'||legacy.some(n=>name==='monitor_'+n+'.h'))?path.join(history,'before/native',name):'native/'+name);
+const pins=()=>Object.fromEntries(sides.flatMap(side=>['main.cpp',...projected.map(n=>'monitor_'+n+'.h')].map(name=>{
+ const file=input(side,name);
+ return [file,crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')];
+})));
+const start=pins();
+runFoldedCorpus(process.env.YMCC_CLASSIFY_OUT,'sensor-classification',({task,out,generated,run,save})=>{
 const cut=(s,a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i,a);return s.slice(i,j);};
 const base=fs.readFileSync('tools/monitor_gpu_active_slots_selftest.mjs','utf8').replaceAll('\r\n','\n');let harness=cut(base,'const harness=String.raw`','\n`;\nconst results=').slice('const harness=String.raw`'.length).replace('constexpr bool modern=MODERN;','constexpr bool modern=true;');
-fs.copyFileSync('../../../Build/Tasks/YMCC-Steam-HUD-Probe/gpu-active-slots-20261016/ORIGINAL-ROWS.json',task+'/ORIGINAL-ROWS.json');
-const gpuOld=fs.readFileSync(task+'/before/native/monitor_gpu_selection.h','utf8'),memoryOld=fs.readFileSync(task+'/before/native/monitor_memory_network.h','utf8');const families=[...new Set([...gpuOld.matchAll(/name=="([^"\n]+)"/g),...memoryOld.matchAll(/name=="([^"\n]+)"/g)].map(m=>m[1]))];
+const gpuOld=fs.readFileSync(input(sides[0],'monitor_gpu_selection.h'),'utf8'),memoryOld=fs.readFileSync(input(sides[0],'monitor_memory_network.h'),'utf8');const families=[...new Set([...gpuOld.matchAll(/name=="([^"\n]+)"/g),...memoryOld.matchAll(/name=="([^"\n]+)"/g)].map(m=>m[1]))];
 const names=[...new Set([...families,...families.map(n=>n.toUpperCase()),...families.map(n=>n+' extra'),...families.map(n=>'prefix '+n),'','GPU','GPU power limit','GPU Power Rated','GPU Power maximum','GPU Power capability','GPU Power TGP','GPU Power TBP','GPU powers','Total Graphics Power','CPU Package Power','Core 0 Usage','Drive Write Activity','Physical Memory','Physical memory-used','Current DL rateX','Current DL rate\0ignored','GPU Power\0limit','gPu MeMoRy AlLoCaTeD','\u00e9GPU Power','GPU \u00e9Power'])];
 const units=['W','watts','MB','MiB','GB','%','V','mV','C','MHz','KB/s','MB/s','Mb/s','bad',''];fs.writeFileSync(task+'/CORPUS.json',JSON.stringify({names,units,scope:'All exact GPU and memory/network family names from frozen source plus case/prefix/suffix/exclusion/unit negatives; synthetic strings.'},null,2));
-const gen=spawnSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs'],{encoding:'utf8',env:{...process.env,YMCC_MONITOR_MEMORY_OUT:task+'/parser'}});assert.equal(gen.status,0,gen.stderr);const generated=fs.readFileSync(task+'/parser/memory-publication.cpp','utf8');
 const added=String.raw`
  json corpusCases=json::object();std::ifstream corpusIn(argv[3]);json corpus;corpusIn>>corpus;std::size_t corpusIndex=0;
  const auto memoryValue=[](ymcc::monitormemory::Memory m){return json::array({m.used,m.available,m.total,m.load});};
@@ -37,19 +50,32 @@ const added=String.raw`
  measure("RAM-and-network",{{"Physical Memory Used","MB",2048},{"Physical Memory Available","MB",6144},{"Physical Memory Load","%",25},{"Current DL rate","KB/s",1000,3},{"Current UP rate","KB/s",0,3}});
 `;
 assert(harness.includes(' json work=json::object();'));harness=harness.replace(' json work=json::object();',added+'\n json work=json::object();').replace('assert(argc==3);','assert(argc==4);').replace('{"work",work}','{"work",work},{"classificationWork",classificationWork},{"corpusCases",corpusCases},{"gateCases",gateCases}');
-const results={};for(const side of ['before','after']){
- const source=fs.readFileSync(side==='before'?task+'/before/native/main.cpp':'native/main.cpp','utf8');let header=generated.slice(0,generated.indexOf('struct NativeMonitorHw {'));
- for(const name of ['text_fold','voltage','memory_network','gpu_selection']){
-  let text=fs.readFileSync(side==='before'?task+'/before/native/monitor_'+name+'.h':'native/monitor_'+name+'.h','utf8');
+if(currentOnly)harness=adaptCurrentGpuCases(harness);
+const results={};for(const side of sides){
+ const source=fs.readFileSync(input(side,'main.cpp'),'utf8');let header=generated.slice(0,generated.indexOf('struct NativeMonitorHw {'));
+ for(const name of projected){
+  let text=fs.readFileSync(input(side,'monitor_'+name+'.h'),'utf8');
   if(name==='text_fold'){for(const [needle,insert]of [['    bool operator==(const char* literal) const {','++equalCalls;'],['    bool startsWith(const char* prefix) const {','++prefixCalls;'],['    size_t find(const char* needle) const {','++findCalls;'],['    static char monitorAsciiFold(char c) {','++foldedBytes;']]){assert(text.includes(needle));text=text.replace(needle,needle+insert);}}
   if(name==='gpu_selection')text=text.replace('double power=-1,clock=-1,load=-1,temperature=-1;','double power=(++deviceInitializations,-1.0),clock=-1,load=-1,temperature=-1;');
-  for(const dependency of ['text_fold','voltage','memory_network'])text=text.replaceAll('#include "monitor_'+dependency+'.h"','#include "'+out+'/'+side+'-'+dependency+'.h"');
+  for(const dependency of projected)text=text.replaceAll('#include "monitor_'+dependency+'.h"','#include "'+out+'/'+side+'-'+dependency+'.h"');
   fs.writeFileSync(out+'/'+side+'-'+name+'.h',text);header=header.replaceAll(root+'/native/monitor_'+name+'.h',out+'/'+side+'-'+name+'.h');
  }
- const prefix='#include <cstddef>\nstatic std::size_t deviceInitializations=0,foldedBytes=0,equalCalls=0,prefixCalls=0,findCalls=0;\n'+header+cut(source,'struct NativeMonitorHw {','\n};')+'\n};\n'+cut(source,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO(')+'\n'+cut(source,'static std::string nativeMonitorTopPayloadText(','\nstatic void nativeMonitorLoop()');const file=out+'/'+side;fs.writeFileSync(file+'.cpp',prefix+'\n'+harness);
- fs.writeFileSync(file+'.cmd','@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 "'+file+'.cpp" /Fo"'+file+'.obj" /Fe"'+file+'.exe"\r\nif errorlevel 1 exit /b 1\r\n"'+file+'.exe" "'+file+'.json" "'+task+'/ORIGINAL-ROWS.json" "'+task+'/CORPUS.json"\r\nexit /b %errorlevel%\r\n');
- const p=spawnSync('cmd.exe',['/d','/c',file+'.cmd'],{encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:4e6});fs.writeFileSync(file+'.log',(p.stdout||'')+(p.stderr||''));console.log(side,((p.stdout||'')+(p.stderr||'')).slice(-2600));assert.equal(p.status,0);results[side]=JSON.parse(fs.readFileSync(file+'.json'));
+ const prefix='#include <cstddef>\nstatic std::size_t deviceInitializations=0,foldedBytes=0,equalCalls=0,prefixCalls=0,findCalls=0;\n'+header+cut(source,'struct NativeMonitorHw {','\n};')+'\n};\n'+cut(source,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO(')+'\n'+cut(source,'static std::string nativeMonitorTopPayloadText(','\n}')+'\n}';
+ results[side]=run(out+'/'+side,prefix+'\n'+harness,null,{optimize:false});
 }
+assert.deepEqual(pins(),start);
+if(!currentOnly){
 for(const key of ['cases','nativeCases','work','corpusCases','gateCases'])assert.deepEqual(results.after[key],results.before[key],key+' must not change');
 for(const name of Object.keys(results.before.classificationWork)){const a=results.after.classificationWork[name],b=results.before.classificationWork[name];assert.equal(a.checksum,b.checksum);assert.equal(a.heapAllocations,b.heapAllocations);assert(a.foldedBytes<b.foldedBytes,name+' must reduce ASCII folding work');}
-const summary={ok:true,checks:Object.fromEntries(Object.entries(results).map(([s,r])=>[s,r.checks.length])),equalPublishedCases:Object.keys(results.after.cases).length,equalNativeCases:Object.keys(results.after.nativeCases).length,equalCorpusCases:Object.keys(results.after.corpusCases).length,equalDemandGateCases:results.after.gateCases.length,classificationWork:Object.fromEntries(Object.entries(results).map(([s,r])=>[s,r.classificationWork])),packetBytes:results.after.packetBytes,gpuBytes:results.after.gpuBytes,sourceSha256:Object.fromEntries(['native/main.cpp','native/monitor_gpu_selection.h','native/monitor_memory_network.h','native/monitor_text_fold.h','native/monitor_voltage.h','tools/monitor_gpu_active_slots_selftest.mjs'].map(f=>[f,crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex')])),hardwareSampled:false,scope:'Actual frozen/current parser and header classifiers; archived values plus exhaustive exact-label variants/units/value corpus. Comparison and folding counts only, no CPU timing or percentage claims.'};fs.writeFileSync(task+'/NATIVE-RESULT.json',JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify(summary,null,2));
+}
+const summary={ok:true,historicalComparison:!currentOnly,checks:Object.fromEntries(Object.entries(results).map(([s,r])=>[s,r.checks.length])),equalPublishedCases:Object.keys(results.after.cases).length,equalNativeCases:Object.keys(results.after.nativeCases).length,equalCorpusCases:Object.keys(results.after.corpusCases).length,equalDemandGateCases:results.after.gateCases.length,classificationWork:Object.fromEntries(Object.entries(results).map(([s,r])=>[s,r.classificationWork])),packetBytes:results.after.packetBytes,gpuBytes:results.after.gpuBytes,sourceSha256:Object.fromEntries(['native/main.cpp','native/monitor_gpu_selection.h','native/monitor_memory_network.h','native/monitor_text_fold.h','native/monitor_voltage.h','tools/monitor_gpu_active_slots_selftest.mjs'].map(f=>[f,crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex')])),hardwareSampled:false,scope:'Actual frozen/current parser and header classifiers; archived values plus exhaustive exact-label variants/units/value corpus. Comparison and folding counts only, no CPU timing or percentage claims.'};
+if(currentOnly){
+ summary.scope='Current classification and publisher corpus only';
+ for(const key of ['PublishedCases','NativeCases','CorpusCases','DemandGateCases']){
+  summary[key[0].toLowerCase()+key.slice(1)]=summary['equal'+key];
+  delete summary['equal'+key];
+ }
+}
+save('NATIVE-RESULT.json',summary);
+console.log(JSON.stringify({historicalComparison:!currentOnly,checks:summary.checks,corpusCases:Object.keys(results.after.corpusCases).length}));
+});

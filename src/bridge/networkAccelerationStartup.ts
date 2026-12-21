@@ -128,7 +128,13 @@ export async function maintainNetworkAccelerationStartup(operation: NetworkMaint
         }
     });
 }
-async function commit(enabled: boolean, generation: number, power: TaskPower, beforeMutation?: () => void): Promise<void> {
+// Same validated slot order as Native. An absent V15 task permits the legacy
+// fallback. A read failure is not absence and never authorizes a switch.
+function preferredTask(present: number): number {
+    return (present & 1) || (present & 2);
+}
+async function commit(enabled: boolean, generation: number, power: TaskPower, beforeMutation?: () => void,
+    observed?: BootTasks): Promise<void> {
     const { powerScope, publicationRevision } = power;
     if (publicationRevision === undefined) throw retired();
     const admission = { powerScope, powerPublicationRevision: publicationRevision };
@@ -139,7 +145,7 @@ async function commit(enabled: boolean, generation: number, power: TaskPower, be
     };
     const confirm = async () => { check(); await power.confirm(); check(); };
     check();
-    const before = await bootTasks(power);
+    const before = observed ?? await bootTasks(power);
     check();
     let applied: BootTasks | undefined;
     let created = false;
@@ -156,7 +162,7 @@ async function commit(enabled: boolean, generation: number, power: TaskPower, be
         beforeMutation?.();
         applied = await bootTasks(power, { enabled });
         check();
-        if ((applied.enabled !== 0) !== enabled)
+        if (enabled ? !applied.enabled || applied.enabled !== preferredTask(applied.present) : applied.enabled !== 0)
             throw new Error('网络加速开机任务状态未确认，请重试。');
         assertSettingsGeneration(generation);
         await updateSettings(settings => {
@@ -237,10 +243,9 @@ export async function ensureNetworkAccelerationStartupDefault(signal: AbortSigna
                     const current = await bootTasks(power);
                     assertSettingsGeneration(generation);
                     power.check();
-                    // Repair unavailable saved tasks and reconcile the two known slots.
-                    const mustEnable = saved && (current.enabled === 0 || current.enabled === 3);
-                    const mustDisable = !saved && current.enabled !== 0;
-                    if (mustEnable || mustDisable) await commit(saved, generation, power, beforeMutation);
+                    const desired = saved ? preferredTask(current.present) : 0;
+                    if ((saved && !current.present) || current.enabled !== desired)
+                        await commit(saved, generation, power, beforeMutation, current);
                     return;
                 }
                 await commit(true, generation, power, beforeMutation);

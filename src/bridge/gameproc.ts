@@ -624,7 +624,8 @@ async function resumeGameFromRecord(preflight: AbortSignal, permit: ResumeSubmis
     });
 }
 
-export async function closeGame(rootPid: number, name: string, processCreated?: string, expectedTarget?: GameTargetIdentity, originalPower?: TaskPower): Promise<GameCtlResult> {
+export async function closeGame(rootPid: number, name: string, processCreated?: string, expectedTarget?: GameTargetIdentity, originalPower?: TaskPower,
+  deckyClose?: {connection:string;runId:string;connectionRevision?:number}): Promise<GameCtlResult> {
   const origin = getSharedPowerLifecycle();
   const scope = resumePowerScope(origin), powerScope = sharedPowerWriteScope(origin);
   const powerCurrent = (power = getSharedPowerLifecycle()) => {
@@ -677,6 +678,7 @@ export async function closeGame(rootPid: number, name: string, processCreated?: 
       const result = await invoke<{ ok: boolean; attempted: boolean; exited: boolean }>('game.close', {
         pid: captured.pid, processCreated: captured.processCreated,
         path: captured.path, identityGeneration: captured.identityGeneration,
+        ...(deckyClose ? { deckyClose } : {}),
         powerScope: originalPower?.powerScope ?? powerScope, powerPublicationRevision,
       }, { timeoutMs: 8000, signal: reply.signal }).catch(() => ({ ok: false, attempted: false, exited: false }));
       if (!current()) return staleGameControl();

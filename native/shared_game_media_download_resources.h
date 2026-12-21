@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -116,5 +117,6 @@ struct ResourcePorts {
   std::function<bool()> foreground;
   std::function<void(const std::string&,int,const char*,DWORD,uint64_t,bool,const char*,unsigned,bool)> playbackAttempt;
   std::function<bool()> workerPowerPublished;
+  std::function<std::shared_ptr<void>()> startupCatalogCompletion;
 };
 } // namespace ymcc::media::downloads

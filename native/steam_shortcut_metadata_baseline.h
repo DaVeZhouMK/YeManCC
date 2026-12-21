@@ -10,13 +10,19 @@ struct ShortcutBaselineAttemptResult {
  json diagnostic,readMetadata;
 };
 static bool shortcutBaselineFresh(const CurrentRecordPre& pre,std::uint64_t now){
- NativeRecordPrefetch prior;{std::lock_guard<std::mutex> lock(nativeRecordPrefetchMx);prior=nativeRecordPrefetch;}
- const auto& p=pre.proof;
- return prior.identity.bound&&prior.identity.shortcutMetadata.valid&&
-  prior.identity.account64==p.account64&&prior.identity.gameId64==p.gameId64&&prior.identity.appid==p.appid&&prior.identity.windowsSession==p.windowsSession&&
-  prior.witness.generation==p.generation&&prior.witness.epoch==p.epoch&&ymcc::shortcutbaseline::fresh(now,prior.witness.observedTick)&&
-  sameClientProcess(prior.client,pre.client)&&prior.client.account==pre.client.account&&
-  prior.game.pid==pre.game.pid&&prior.game.created==pre.game.created&&pathKey(W2U(prior.game.path))==pathKey(W2U(pre.game.path));
+ // Snapshot only the two process identities. Keep path conversion outside
+ // the lock and leave the private witness and diagnostic JSON in place.
+ Session client;Game game;
+ {
+  std::lock_guard<std::mutex> lock(nativeRecordPrefetchMx);
+  const auto& prior=nativeRecordPrefetch;const auto& p=pre.proof;
+  if(!prior.identity.bound||!prior.identity.shortcutMetadata.valid||
+     prior.identity.account64!=p.account64||prior.identity.gameId64!=p.gameId64||prior.identity.appid!=p.appid||prior.identity.windowsSession!=p.windowsSession||
+     prior.witness.generation!=p.generation||prior.witness.epoch!=p.epoch||!ymcc::shortcutbaseline::fresh(now,prior.witness.observedTick))return false;
+  client=prior.client;game=prior.game;
+ }
+ return sameClientProcess(client,pre.client)&&client.account==pre.client.account&&
+  game.pid==pre.game.pid&&game.created==pre.game.created&&pathKey(W2U(game.path))==pathKey(W2U(pre.game.path));
 }
 static ShortcutBaselineAttemptResult boundedShortcutBaseline(const CurrentRecordPre& pre,std::uint64_t& identitySequence,const std::function<bool()>& active){
  ShortcutBaselineAttemptResult result;result.nextPre=pre;

@@ -1,7 +1,8 @@
 // Exercise production normalization, atomic settings mutators, wire projection,
 // and notice admission. All IO outside those modules is held in memory.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_TEMPLATES_OUT||'../../../Build/Tasks/YMCC-Monitor-Templates-20261019');fs.mkdirSync(out,{recursive:true});
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {withMonitorModelOutput,importMonitorBundle,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
+const root=process.cwd();
+await withMonitorModelOutput(process.env.YMCC_MONITOR_TEMPLATES_OUT,'monitor-templates',async out=>{
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const mocks={
  './settingsRepository':`export const loadSettings=async()=>structuredClone(globalThis.__templateSettings);export const readSettingsSection=async()=>structuredClone(globalThis.__templateSettings.rtss);export const saveSettingsSection=async()=>{};export const updateSettings=async fn=>fn(globalThis.__templateSettings);
@@ -20,13 +21,26 @@ const mocks={
  './ipc':`export const on=()=>()=>{};`
 };
 const bundle=await build({stdin:{loader:'ts',resolveDir:root,contents:`export * from './src/bridge/monitorHudModel';export * from './src/bridge/monitorOutput';export * from './src/bridge/monitorHudWire';export * from './src/bridge/shortcutActionFeedback';export * from './src/bridge/desktopHudOwner';`},bundle:true,write:false,format:'esm',platform:'node',plugins:[{name:'memory-io',setup(b){b.onResolve({filter:/.*/},a=>mocks[a.path]&&(a.importer.endsWith('monitorOutput.ts')||a.importer.endsWith('shortcutActionFeedback.ts'))?{path:a.path,namespace:'memory'}:null);b.onLoad({filter:/.*/,namespace:'memory'},a=>({contents:mocks[a.path],loader:'ts'}));}}]});
-const file=path.join(out,'production-under-test.mjs');fs.writeFileSync(file,bundle.outputFiles[0].text);const m=await import(pathToFileURL(file));const cases=[];const check=(name,fn)=>{fn();cases.push(name);};
+const m=await importMonitorBundle(bundle,'monitor-templates');const cases=[];const check=(name,fn)=>{fn();cases.push(name);};
 check('factory presets hide the FPS cap while explicitly saved choices survive',()=>{
  for(const preset of ['simple','minimal','standard'])assert.equal(m.hudDataPresetFields(preset).fpsLimit,false);
  const p=m.normalizeMonitorOutput();assert.equal(p.ymccTemplates.A.fields.fpsLimit,false);assert.equal(p.ymccTemplates.B.fields.fpsLimit,false);
  const saved=m.normalizeMonitorOutput({ymccTemplate:'A',ymcc:{dataPreset:'custom',fields:{fps:true,fpsLimit:true}}});
  assert.equal(saved.ymcc.fields.fpsLimit,true);assert.equal(m.normalizeMonitorOutput(JSON.parse(JSON.stringify(saved))).ymcc.fields.fpsLimit,true);
 });
+{
+ const classic=m.normalizeMonitorOutput({ymcc:{layout:'rtssClassic',dataPreset:'minimal',fields:m.hudDataPresetFields('minimal')}});
+ const before=structuredClone(classic);
+ const active=m.hudDisplayWirePreferences(classic);
+ check('classic horizontal slots use HW demand without changing saved presets',()=>{
+   assert.equal(active.ymcc.layout,'rtssClassic');
+   for(const id of ['fps','fps1','frametimeGraph','cpuCores','gpuUsage','diskRead','clock'])assert.equal(active.ymcc.fields[id],true);
+   assert.deepEqual(m.hudNativeDemand(active.ymcc.fields),{top:true,fps:true,fileSystem:true});
+   assert.deepEqual(classic,before);
+   classic.ymcc.layout='singleRow';
+   assert.deepEqual(m.hudDisplayWirePreferences(classic).ymcc.fields,before.ymcc.fields);
+ });
+}
 const legacy={ymccTemplate:'A',ymcc:{layout:'verticalLedger',scale:1.3,opacity:.65,fields:{fps:true,gpuUsage:true,cpuTemp:false},underlay:'none'}};
 check('new preferences and wire default B to 50 percent and retain A at 70 percent',()=>{const p=m.normalizeMonitorOutput();assert.equal(p.ymccTemplate,'B');assert.equal(p.ymcc.scale,.5);assert.equal(p.ymccTemplates.A.scale,.7);assert.equal(p.ymccTemplates.B.scale,.5);assert.equal(m.normalizeMonitorOutput(p,false).ymcc.scale,.5);assert.equal(p.ymcc.dataPreset,'minimal');assert.equal(p.ymcc.layout,'capsule');assert.equal(p.ymccTemplates.A.dataPreset,'simple');assert.equal(m.normalizeMonitorOutput(p,false).ymccTemplate,'B');assert.equal(m.normalizeMonitorOutput({...p,ymccTemplate:'A',ymcc:p.ymccTemplates.A}).ymccTemplate,'A');});
 check('partial B preferences get 50 percent while an explicit saved size survives',()=>{assert.equal(m.normalizeMonitorOutput({ymccTemplate:'B',ymcc:{fields:{fps:true}}}).ymcc.scale,.5);assert.equal(m.normalizeMonitorOutput({ymccTemplate:'B',ymcc:{scale:.83}}).ymcc.scale,.83);assert.equal(m.normalizeMonitorOutput({ymccTemplate:'B',ymccTemplates:{B:{dataPreset:'minimal'}}}).ymcc.scale,.5);});
@@ -36,7 +50,7 @@ let b=m.switchMonitorHudTemplate(a,'B',10);b.ymcc.scale=.7;b.ymcc.fields.gpuUsag
 a=m.switchMonitorHudTemplate(b,'A',20);const restoredB=m.switchMonitorHudTemplate(a,'B',30);
 check('both templates retain independent edits across round trips and reload',()=>{assert.equal(a.ymcc.scale,1.3);assert.equal(a.ymcc.fields.cpuTemp,false);assert.equal(restoredB.ymcc.scale,.7);assert.equal(restoredB.ymcc.fields.gpuUsage,true);assert.equal(m.normalizeMonitorOutput(JSON.parse(JSON.stringify(restoredB))).ymcc.scale,.7);});
 restoredB.ymcc.dragLocked=true;const lockedA=m.switchMonitorHudTemplate(restoredB,'A',40);
-check('drag lock is shared while template appearance remains independent',()=>{assert.equal(lockedA.ymcc.dragLocked,true);assert.equal(lockedA.ymcc.scale,1.3);assert(lockedA.ymcc.dragRevision>restoredB.ymcc.dragRevision);});
+check('drag lock and appearance survive independent bank switches',()=>{assert.equal(lockedA.ymcc.dragLocked,false);const back=m.switchMonitorHudTemplate(lockedA,'B',50);assert.equal(back.ymcc.dragLocked,true);assert.equal(back.ymcc.scale,.7);assert.equal(lockedA.ymcc.scale,1.3);assert(lockedA.ymcc.dragRevision>restoredB.ymcc.dragRevision);});
 const wire=m.hudWirePreferences(restoredB);
 check('HUD frames exclude inactive template banks and their saved images',()=>{assert.equal(wire.ymccTemplates,undefined);assert.equal(wire.ymccTemplate,'B');assert.equal(restoredB.ymccTemplates.A.scale,1.3);});
 for(const bank of ['A','B']){
@@ -100,4 +114,6 @@ check('authenticated native double tap changes the next actual HUD frame to B an
 listener('desktopHud.template',event);owner.updateAppearance(m.normalizeMonitorOutput({ymccTemplate:'A'}));clock+=1000;owner.advance();for(let i=0;i<20;i++)await Promise.resolve();
 check('duplicate native event and old page snapshot cannot undo B',()=>{assert.equal(changes.length,1);assert.equal(frames.at(-1).preferences.ymccTemplate,'B');});
 await owner.dispose();check('template switching retains one lease and cleanup releases it',()=>assert.equal(users,0));
-const report={ok:true,cases,physicalInput:false,settingsIO:'in-memory; actual production settings mutators'};fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+const report={ok:true,cases,physicalInput:false,settingsIO:'in-memory; actual production settings mutators'};if(out)fs.writeFileSync(path.join(out,'RESULT.json'),monitorReportJson(report),{flag:'wx'});console.log(JSON.stringify(report,null,2));
+
+});

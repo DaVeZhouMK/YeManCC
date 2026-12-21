@@ -369,6 +369,37 @@ inline bool sourceFileEqual(const Image& image,const GraphResolution& result,con
     if(observedSize)*observedSize=length+1;return true;
 }
 struct Buffer { SectionSpec section;std::vector<unsigned char> bytes; };
+// Scoped to a single immutable disk image. Only complete lists of raw byte
+// offsets are reusable. Each graph independently applies its own range,
+// candidate budget, mask, references and ambiguity checks.
+class FileSearchMemo {
+    // The owner keeps the original file bytes immutable until qualification returns.
+    const std::span<const unsigned char> section_;
+    std::optional<std::map<std::string,std::vector<std::uint32_t>,std::less<>>> hits_;
+public:
+    static constexpr std::size_t maxKeys=128, maxHits=256;
+    explicit FileSearchMemo(std::span<const unsigned char> section) noexcept :section_(section){}
+    FileSearchMemo(const FileSearchMemo&)=delete;
+    bool accepts(const std::vector<Buffer>& code)const noexcept {
+        return code.size()==1 && !section_.empty() && section_.size()==code[0].bytes.size() &&
+            std::memcmp(section_.data(),code[0].bytes.data(),section_.size())==0;
+    }
+    const std::vector<std::uint32_t>* find(std::string_view key)const {
+        if(!hits_)return nullptr;
+        const auto it=hits_->find(key);
+        return it==hits_->end()?nullptr:&it->second;
+    }
+private:
+    friend struct Resolver;
+    void remember(std::string_view key,const std::uint32_t* offsets,std::size_t count) noexcept {
+        if(count>maxHits || (hits_&&hits_->size()>=maxKeys))return;
+        try{
+            if(!hits_)hits_.emplace();
+            hits_->try_emplace(std::string(key),offsets,offsets+count);
+        }
+        catch(const std::bad_alloc&){} // Optional reuse cannot affect the verdict.
+    }
+};
 struct ImportAddressIndex {
     using Key=std::uint32_t ImportSlot::*;
     std::vector<const ImportSlot*> slots,lookups;
@@ -666,7 +697,9 @@ struct Resolver {
         }
         return !executable.empty();
     }
-    std::vector<std::uint64_t> scan(std::size_t index){
+    std::vector<std::uint64_t> scan(std::size_t index){return scan(index,nullptr);}
+private:
+    std::vector<std::uint64_t> scan(std::size_t index,FileSearchMemo* memo){
         const auto& range=result.specification.ranges[index];std::vector<unsigned char> mask(range.size,1);
         for(const auto& field:result.specification.fixups)if(field.fieldRva>=range.refRva&&field.fieldRva-range.refRva<range.size){
             const auto size=fixupSize(field.kind);if(size>range.size-(field.fieldRva-range.refRva))return {};
@@ -677,21 +710,39 @@ struct Resolver {
         if(best<8)return {};
         std::vector<std::uint64_t> matches;
         for(const auto& buffer:executable){
-            const auto search=std::boyer_moore_horspool_searcher(range.bytes+bestAt,range.bytes+bestAt+best);
+            const auto consider=[&](std::size_t offset){
+                if(offset<bestAt)return true;
+                const auto actual=buffer.section.rva+offset-bestAt;
+                if(++result.candidatesExamined>65536){failure="graph-candidate-budget";matches.clear();return false;}
+                if(maskedEqual(image,result.specification,range,actual)){
+                    matches.push_back(actual);if(matches.size()>8)return false;
+                }
+                return true;
+            };
+            const std::string_view key(reinterpret_cast<const char*>(range.bytes+bestAt),best);
+            if(const auto* hits=memo?memo->find(key):nullptr){
+                for(auto offset:*hits)if(!consider(offset))return matches;
+                continue;
+            }
+            std::array<std::uint32_t,FileSearchMemo::maxHits> offsets;
+            std::size_t count=0;
+            // Start one byte past each hit, retaining overlaps and positions before bestAt.
             auto cursor=buffer.bytes.begin();
             while(cursor!=buffer.bytes.end()){
-                const auto found=std::search(cursor,buffer.bytes.end(),search);if(found==buffer.bytes.end())break;
+                const auto found=std::search(cursor,buffer.bytes.end(),range.bytes+bestAt,range.bytes+bestAt+best);if(found==buffer.bytes.end())break;
                 const auto offset=static_cast<std::size_t>(found-buffer.bytes.begin());cursor=found+1;
-                if(offset<bestAt)continue;const auto actual=buffer.section.rva+offset-bestAt;++result.candidatesExamined;
-                if(result.candidatesExamined>65536){failure="graph-candidate-budget";return {};}
-                if(maskedEqual(image,result.specification,range,actual)){
-                    matches.push_back(actual);if(matches.size()>8)return matches;
+                if(memo){
+                    if(count<offsets.size())offsets[count]=static_cast<std::uint32_t>(offset);
+                    ++count;
                 }
+                if(!consider(offset))return matches;
             }
+            if(memo)memo->remember(key,offsets.data(),count);
         }
         return matches;
     }
-    GraphResolution run(bool calibrated=false){
+public:
+    GraphResolution run(bool calibrated=false,FileSearchMemo* searches=nullptr){
         const auto& spec=result.specification;
         if(!image.read||image.sections.empty()||spec.sections.empty()||spec.ranges.empty()||spec.ranges.size()>2048||spec.fixups.size()>32768||spec.imports.size()>2048){
             result.evidence.reason="graph-input-invalid";return std::move(result);
@@ -716,9 +767,11 @@ struct Resolver {
         }
         prepareImportCoverage();
         if(!calibrated&&!loadCode()){result.evidence.reason="graph-code-sections-unavailable";return std::move(result);}
+        // Compare the entire staged section once per graph, after the normal reads.
+        auto* memo=!calibrated&&!image.loadedImage&&searches&&searches->accepts(executable)?searches:nullptr;
         std::vector<std::size_t> order;for(std::size_t i=0;i<spec.ranges.size();++i)if(spec.ranges[i].kind==RangeKind::Code)order.push_back(i);
         std::sort(order.begin(),order.end(),[&](auto a,auto b){return spec.ranges[a].size>spec.ranges[b].size;});
-        for(const auto index:order){if(bindings[index])continue;const auto candidates=calibrated?std::vector<std::uint64_t>{spec.ranges[index].refRva}:scan(index);if(failure){result.evidence.reason=failure;return std::move(result);}
+        for(const auto index:order){if(bindings[index])continue;const auto candidates=calibrated?std::vector<std::uint64_t>{spec.ranges[index].refRva}:scan(index,memo);if(failure){result.evidence.reason=failure;return std::move(result);}
             if(candidates.size()==1&&!bind(index,candidates.front())){result.evidence.reason="graph-code-binding-conflict";return std::move(result);}
         }
         for(std::size_t round=0;round<spec.ranges.size()+2;++round){
@@ -764,9 +817,12 @@ inline std::optional<std::uint64_t> translateRva(const GraphResolution& result,s
     // fallback policy for unrelated code, data and readonly contracts.
     return graph_detail::sectionTranslate(result,rva,endpoint);
 }
-inline GraphResolution resolveGraph(const Image& image,const GraphSpec& specification){
-    try{return graph_detail::Resolver(image,specification).run();}
+inline GraphResolution resolveGraph(const Image& image,const GraphSpec& specification,graph_detail::FileSearchMemo* searches){
+    try{return graph_detail::Resolver(image,specification).run(false,searches);}
     catch(...){GraphResolution result;result.specification=specification;result.evidence.reason="graph-resolution-exception";return result;}
+}
+inline GraphResolution resolveGraph(const Image& image,const GraphSpec& specification){
+    return resolveGraph(image,specification,nullptr);
 }
 // Used only after the complete historical fixed code/data contracts matched.
 // It verifies every graph node, reference and import at those known positions;
@@ -775,7 +831,7 @@ inline GraphResolution resolveCalibratedGraph(const Image& image,const GraphSpec
     try{return graph_detail::Resolver(image,specification).run(true);}
     catch(...){GraphResolution result;result.specification=specification;result.evidence.reason="graph-resolution-exception";return result;}
 }
-inline GraphResolution resolveGraphs(const Image& image,std::span<const GraphSpec> graphs,bool calibrated=false){
+inline GraphResolution resolveGraphs(const Image& image,std::span<const GraphSpec> graphs,bool calibrated=false,graph_detail::FileSearchMemo* searches=nullptr){
     if(graphs.empty()){GraphResolution result;result.evidence.reason="graph-empty";return result;}
     auto storage=std::make_shared<GraphStorage>();storage->sections.assign(graphs[0].sections.begin(),graphs[0].sections.end());
     const auto preferred=graphs[0].preferredBase;
@@ -801,7 +857,7 @@ inline GraphResolution resolveGraphs(const Image& image,std::span<const GraphSpe
         }
     }
     const GraphSpec combined{storage->ranges,storage->fixups,storage->sections,preferred,storage->imports};
-    auto result=calibrated?resolveCalibratedGraph(image,combined):resolveGraph(image,combined);result.storage=std::move(storage);return result;
+    auto result=calibrated?resolveCalibratedGraph(image,combined):resolveGraph(image,combined,searches);result.storage=std::move(storage);return result;
 }
 inline ReadRva referenceImageRead(const GraphResolution& result,const ReadRva& actualRead,std::uint64_t actualBase,
     std::uint64_t referenceBase){

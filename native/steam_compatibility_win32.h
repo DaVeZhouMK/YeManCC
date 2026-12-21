@@ -268,6 +268,16 @@ public:
         }
         return true;
     }
+    std::span<const unsigned char> singleCodeSection() const noexcept {
+        if(sections_.size()!=metadata.sections.size())return {};
+        std::span<const unsigned char> code;
+        for(std::size_t i=0;i<sections_.size();++i)if(metadata.sections[i].characteristics&0x20000000u){
+            const auto& section=sections_[i]; // parse() verified both raw bounds.
+            if(!code.empty()||!section.rawSize)return {};
+            code=std::span<const unsigned char>(data_).subspan(section.raw,section.rawSize);
+        }
+        return code;
+    }
     Image image() const { return {[this](std::uint64_t rva, void* target, std::size_t bytes) { return read(rva, target, bytes); }, metadata.preferredBase, metadata.imageSize, metadata.sections, metadata.functions, false, metadata.imports}; }
 };
 inline Qualification qualifyBytes(const std::vector<unsigned char>& data, ModuleKind kind) {
@@ -296,14 +306,15 @@ inline Qualification qualifyBytes(const std::vector<unsigned char>& data, Module
         if (ok) { ++matched; result.layout = layout; result.record = record; result.publisher = publisher; result.ui = ui; }
         else if (!matched) { result.record = record; result.publisher = publisher; result.ui = ui; }
     }
+    graph_detail::FileSearchMemo searches(file.singleCodeSection());
     const auto tryFieldReference=[&](bool calibrated){
         // A separately certified complete reference family is selected only
         // after the existing canonical families fail. F never synthesizes C
         // bytes for admission; both fixed and required contracts are F's own.
         GraphResolution graph;
         const auto resolve=[&](bool useFixedCoordinates){
-            if(kind==ModuleKind::Client){const std::array<GraphSpec,2> specs{field_record::graph(),field_publication::graph()};return resolveGraphs(image,specs,useFixedCoordinates);}
-            return useFixedCoordinates?resolveCalibratedGraph(image,field_ui::graph()):resolveGraph(image,field_ui::graph());
+            if(kind==ModuleKind::Client){const std::array<GraphSpec,2> specs{field_record::graph(),field_publication::graph()};return resolveGraphs(image,specs,useFixedCoordinates,&searches);}
+            return useFixedCoordinates?resolveCalibratedGraph(image,field_ui::graph()):resolveGraph(image,field_ui::graph(),&searches);
         };
         graph=resolve(calibrated);
         if(graph.evidence.matched){
@@ -344,8 +355,8 @@ inline Qualification qualifyBytes(const std::vector<unsigned char>& data, Module
         };
         for(const auto layout:{Layout::Legacy,Layout::Public,Layout::OwnerScoped}){
             GraphResolution graph;
-            if(kind==ModuleKind::Client){const std::array<GraphSpec,2> specs{recordGraph(layout),publishGraph(layout)};graph=resolveGraphs(image,specs);}
-            else graph=resolveGraph(image,uiGraph(layout));
+            if(kind==ModuleKind::Client){const std::array<GraphSpec,2> specs{recordGraph(layout),publishGraph(layout)};graph=resolveGraphs(image,specs,false,&searches);}
+            else graph=resolveGraph(image,uiGraph(layout),&searches);
             if(graph.evidence.matched){
                 const auto identity=resolvedIdentity(graph,layout);
                 if(identity.empty())continue;

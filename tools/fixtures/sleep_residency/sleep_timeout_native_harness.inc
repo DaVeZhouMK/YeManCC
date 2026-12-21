@@ -55,7 +55,10 @@ static std::atomic<ymcc::sleeprequest::Mode> g_sgAutomaticSleepTarget{ymcc::slee
 static ymcc::sleeprepair::Budget g_sgAutomaticSleepBudget{3};
 enum class PowerLifecycle {Ready,Suspending,Suspended,Resuming};
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Suspending};
-static struct {SgRetryKind retryKind=SgRetryKind::None;unsigned retryAttempt=0;ULONGLONG retryEntryFileTime=0,generation=771;SgSleepMode mode=SgSleepMode::S3;bool unexpectedWakeConsumed=false;} g_sgTask;
+static struct {SgRetryKind retryKind=SgRetryKind::None;unsigned retryAttempt=0;ULONGLONG retryEntryFileTime=0,generation=771;SgSleepMode mode=SgSleepMode::S3;bool unexpectedWakeConsumed=false;
+    ULONGLONG standaloneEntry=0,standaloneSequence=0,standaloneSerial=0;
+} g_sgTask;
+static ULONGLONG g_sgSleepQueryGeneration=0,g_sgConfirmedSuspendGeneration=0;
 static ULONGLONG fixtureFileTime=epoch,fixtureTick=100000,fixtureGeneration=771,g_sgRetryDueTick=0,g_sgSleepTriggerTick=1,g_sgModernWakeClassifiedTick=0,g_sgModernStandbyGeneration=0;
 static ULONGLONG g_entryFailureInterruptedAt=0;
 static ULONGLONG g_entryFailureDisplayOffFileTime=0,g_entryFailureNewOffFileTime=0;
@@ -300,7 +303,10 @@ static SgSleepMode sgPowerButtonSleepMode();
 static bool sgKnownIdleDisplayExit(ULONGLONG at) noexcept;
 static bool sgNonUserWakeAccountingDenied(ULONGLONG at) noexcept;
 // The timeout replay has no battery history store.
-namespace sleepBatteryHistory { static void outcome(const char*,ULONGLONG) noexcept {} }
+namespace sleepBatteryHistory {
+static void outcome(const char*,ULONGLONG) noexcept {}
+static void retry(ULONGLONG,const char*,bool,ULONGLONG=0,ULONGLONG=0) noexcept {}
+}
 #include "production_timeout_bindings.inc"
 #define EvtQuery unselectedEvtQuery
 #define EvtNext unselectedEvtNext
@@ -406,6 +412,7 @@ static void reset(){
     afterLog=nullptr;afterPowerRead=nullptr;afterPrivilege=nullptr;afterCapabilityRead=nullptr;liveAoAcOverride=-1;throwLogEvent.clear();g_sgSleepTimeoutWindow={};g_sgKernelSystemWake=0;sgResetKernelPowerIntervalObservations();g_sgSleepTimeoutObservation={};g_sgSleepTimeoutGeneration=0;unselectedTimeoutSourceCalls=0;
     g_hwnd=reinterpret_cast<HWND>(1);g_guardEnabled=g_sgRetrySleepTimeout=true;g_sgRetryEntryFailure=g_sgResleepEnabled=false;g_sgRepairEligible=true;g_exitRequested=false;
     g_sgLastPowerButtonSleepIntentFileTime=g_sgLatestUserSleepEntryFileTime=epoch;g_sgLatestSleepEntryFileTime=0;g_sgLastPowerButtonWakeEventFileTime=g_sgOriginalPowerButtonWakeFileTime=g_sgClosedSleepIntentFileTime=0;
+    g_sgSleepQueryGeneration=g_sgConfirmedSuspendGeneration=0;
     g_sgTask={};g_sgTask.generation=771;g_sgTask.mode=SgSleepMode::S3;g_sgInternalSleepRequest={};g_sgRetryInProgress=false;fixtureGeneration=771;g_sgPauseWorkCompletedGeneration=771;
     g_sgAutomaticSleepBudget.confirmedUserWake();g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::None;g_sgRetryDueTick=0;g_sgSleepTriggerTick=1;g_sgSleepTriggerEpoch=0;g_powerLifecycle=PowerLifecycle::Suspending;
     timerAvailable=activeSchemeKnown=statusKnown=acKnown=dcKnown=capabilitiesKnown=modern=classic=apiAccepted=true;acLine=1;notifiedSource=-1;sourceRevision=0;acAction=dcAction=1;apiError=ERROR_ACCESS_DENIED;lastError=0;
@@ -442,6 +449,72 @@ namespace sleep_timeout_fixture {
 static unsigned runTests(){
     const auto initial=sleepEvidenceChecks;scenarios=json::array();
     check(g_sgRetrySleepTimeout,"actual main.cpp timeout default is true");
+    scenario("Win5 late button 506 retires an unserviced observation without retry",[]{
+        // Actual 18:31 Win5 receipt followed the original 506 by 17.9538 ms.
+        const auto provisional=epoch+179538ULL;
+        g_sgLastPowerButtonSleepIntentFileTime=provisional;
+        g_sgLatestUserSleepEntryFileTime=0;
+        at(143);sgSleepTimeoutObserveSuspend();
+        check(g_sgSleepTimeoutObservation.waiting&&timerWrites==1,"suspend starts exactly one observation");
+        at(356022);originalEntry();
+        g_sgLastPowerButtonSleepIntentFileTime=g_sgLatestUserSleepEntryFileTime=epoch;
+        arm();
+        check(!apiCalls&&!sgSleepRetryActive()&&timerWrites==1&&!timers.count(timeoutTimerId),
+              "expired button evidence cannot dispatch or add timers");
+        check(facts.size()==2&&facts.back().first=="sleep-timeout-stopped"&&
+              facts.back().second.at("reason")=="observed-original-dispatch-window-expired",
+              "one existing observation and one stop receipt only");
+        const auto& info=facts.back().second.at("timerDeliveryV1");
+        check(info.at("phaseAtStop")=="observation"&&info.at("handlerVisits")==0&&
+              info.at("firstHandlerTickMs").is_null()&&info.at("lastHandlerTickMs").is_null(),
+              "no timer handler ran while observing this suspend");
+        check(info.at("expiredEntryFileTime100ns")==std::to_string(epoch)&&
+              info.at("expiryCheck100ns")==std::to_string(fixtureFileTime)&&
+              facts.back().second.at("originalHumanIntent100ns")==provisional,
+              "preserve both original Windows time and provisional receipt");
+    });
+    scenario("timeout handler evidence stays bounded and scoped to the original arm",[]{
+        arm();at(239998);sgSleepTimeoutTick();at(239999);sgSleepTimeoutTick();
+        sgSleepTimeoutStop("test-stop");
+        const auto& info=facts.back().second.at("timerDeliveryV1");
+        check(info.at("handlerVisits")==2&&info.at("firstHandlerTickMs")==339998&&
+              info.at("lastHandlerTickMs")==339999&&info.at("phaseAtStop")=="armed"&&
+              info.at("expiredEntryFileTime100ns").is_null()&&info.at("expiryCheck100ns").is_null(),
+              "early messages are visits, not dispatches");
+        check(facts.size()==2&&timerWrites==3&&!apiCalls,"no per-visit journal write or added timer");
+        sgSleepTimeoutTick();
+        at(400000);g_sgLastPowerButtonSleepIntentFileTime=g_sgLatestUserSleepEntryFileTime=fixtureFileTime;
+        arm();sgSleepTimeoutStop("next-stop");
+        check(facts.size()==4&&facts.back().second.at("timerDeliveryV1").at("handlerVisits")==0,
+              "the next window does not inherit any previous or idle message");
+    });
+    scenario("Win5 exit counters do not change sleep success or authorize repair",[]{
+        const auto base=windowsSession(356148365,355775707)+
+            "<Data Name='DripsResidencyInUs'>288872300</Data><Data Name='HwDripsResidencyInUs'>0</Data>";
+        const auto capture=[&](const std::string& extra){
+            ::captured.clear();
+            ::productionCapture(true,"<Event><EventData>"+base+extra+"</EventData></Event>",epoch,771,1);
+            check(::captured.size()==1&&::captured.back().first=="s0-low-power-residency","one existing 507 log");
+            return ::captured.back().second;
+        };
+        auto expected=capture("");
+        check(!expected.contains("windowsExit")&&expected.at("originalFileTime100ns")==std::to_string(epoch)&&
+              expected.at("eventAgeAtCallbackMs")==0&&expected.at("windowsEntryOutcome")=="entered"&&
+              !expected.at("hardwareZeroIsConclusive").get<bool>()&&!expected.at("automaticRepairAuthorized").get<bool>(),
+              "no exit fields fabricated, no hardware verdict");
+        auto present=capture("<Data Name='ExitLatencyInUs'>366195</Data>"
+            "<Data Name='ModernSleepEnabledActionsBitmask'>7</Data><Data Name='ModernSleepAppliedActionsBitmask'>0</Data>");
+        check(present.at("windowsExit")==json{{"ExitLatencyInUs",366195},{"ModernSleepEnabledActionsBitmask",7},
+              {"ModernSleepAppliedActionsBitmask",0}},"preserve reported zero and exit latency");
+        present.erase("windowsExit");
+        check(present==expected,"exit metadata leaves other evidence unchanged");
+        check(capture("<Data Name='ExitLatencyInUs'>1</Data><Data Name='ExitLatencyInUs'>1</Data>"
+             "<Data Name='ModernSleepEnabledActionsBitmask'>-1</Data>"
+             "<Data Name='ModernSleepAppliedActionsBitmask'>18446744073709551615</Data>")==expected,
+             "duplicate, malformed and sentinel counters stay unknown");
+        ::captured.clear();
+        check(!apiCalls&&!timerWrites,"507 evidence starts no work");
+    });
     scenario("idle display 506 preserves the last qualified control suspend entry",[]{
         sgSleepTimeoutRecordKernel(506,12,epoch-300,771);
         check(sgLatestKernelControlSuspendEntryFileTime()==0 && !sgKernelControlSuspendEntryCurrent(771,epoch-300),"idle display alone does not revoke control");

@@ -143,11 +143,16 @@ function delta(target: RecordValue, path: string[], before: unknown, next: unkno
   return true;
 }
 
+export interface PerformancePreferenceWrite extends BootPreferenceWrite {
+  tdpChoice?: 'ac' | 'dc';
+  cpuTarget?: 'ac' | 'dc';
+}
+
 /** An ordinary performance owner supplies its before/after preference snapshot
  * inside the existing settings transaction. Only changed leaves enter global;
  * unchanged values may belong to an applied independent scene. */
 export function rememberOrdinaryPerformancePreferences(
-  settings: RecordValue, before: RecordValue, next: RecordValue, options: BootPreferenceWrite = {},
+  settings: RecordValue, before: RecordValue, next: RecordValue, options: PerformancePreferenceWrite = {},
 ): boolean {
   if (options.origin && options.origin !== 'ordinary') return false;
   const document = settings.extensions?.bootModes;
@@ -159,9 +164,73 @@ export function rememberOrdinaryPerformancePreferences(
   let changed = false;
   for (const key of new Set([...Object.keys(before), ...Object.keys(next)])) {
     if (!['schedule', 'controls', 'powerSchemes', 'frames'].includes(key)) continue;
+    // Legacy presets store these banks only inside schedule. The schedule
+    // delta already owns this edit; a second, sparse top-level bank would
+    // shadow both supplies on the next boot.
+    const preset = document.global.performance;
+    if ((key === 'controls' || key === 'powerSchemes') && preset?.[key] == null &&
+        record(preset?.schedule?.[key]) && record(next[key]) &&
+        same(before.schedule?.[key], before[key]) && same(next.schedule?.[key], next[key])) continue;
+    if (key === 'frames' && record(before.frames) && record(next.frames)) {
+      // FPS, its ceiling and the last non-zero target are one choice per
+      // supply. A leaf diff alone can splice in an old scene's ceiling or
+      // leave a legacy preset without the FPS required for startup.
+      for (const side of ['ac', 'dc']) {
+        const rate = next.frames[side];
+        if (same(before.frames[side], rate)) continue;
+        const path = ['performance', 'frames', side];
+        changed = (record(rate)
+          ? rememberExplicitLeaves(global, path, rate, { fps: true, ceiling: true, lastFps: true })
+          : delta(global, path, before.frames[side], rate)) || changed;
+      }
+      continue;
+    }
     changed = delta(global, ['performance', key], before[key], next[key]) || changed;
   }
-  if (!changed) return false;
+  // Fault markers belong to the saved target, not to the live scene.
+  // Replacing one target must not re-enable another or the opposite supply.
+  for (const side of ['ac', 'dc']) {
+    const bank = next.controls?.[side], prior = before.controls?.[side];
+    if (!record(bank) || !record(prior)) continue;
+    const paired = options.tdpChoice === side && bank.tdp === bank.tdpCeiling;
+    const watts = bank.tdpValid !== false && Number.isFinite(bank.tdp) && bank.tdp >= 2 &&
+      (bank.tdp !== prior.tdp || prior.tdpValid === false || paired && bank.tdpCeiling !== prior.tdpCeiling);
+    const frequency = bank.manual?.frequencyMHz, bias = bank.auto?.bias;
+    const repaired = prior.cpuValid === false && bank.cpuValid !== false;
+    const explicit = options.cpuTarget === side && repaired;
+    const cpu = bank.cpuValid !== false && (bank.mode === 'auto'
+      ? (explicit || bias !== prior.auto?.bias) && Number.isFinite(bias) && bias >= 0 && bias <= 100
+      : bank.mode === 'manual' && (bank.manual?.unlimited === true && prior.manual?.unlimited !== true ||
+        (explicit || frequency !== prior.manual?.frequencyMHz) && Number.isFinite(frequency) && frequency >= 800 && frequency <= 7200));
+    if (!watts && !cpu && !repaired) continue;
+    for (const path of [['performance', 'controls', side], ['performance', 'schedule', 'controls', side]]) {
+      const saved = at(global, path);
+      if (!record(saved)) continue;
+      if (watts) {
+        // A repaired display fallback may have exactly the selected value.
+        // Only the dropdown owns both the target and its ceiling.
+        changed = rememberExplicitLeaves(global, path, bank, paired ? { tdp: true, tdpCeiling: true } : { tdp: true }) || changed;
+        if (saved.tdpValid === false) {
+          delete saved.tdpValid;
+          changed = true;
+        }
+      }
+      if (cpu && explicit) {
+        const intent = bank.mode === 'auto' ? { auto: { bias: true } } : { manual: { frequencyMHz: true } };
+        changed = rememberExplicitLeaves(global, path, bank, intent) || changed;
+      }
+      if (saved.mode === bank.mode) {
+        if (cpu && saved.cpuValid === false) {
+          delete saved.cpuValid;
+          changed = true;
+        }
+      } else if (repaired && at(document.global, path)?.cpuValid === false) {
+        // A live manual repair must not unlock an invalid automatic preset.
+        saved.cpuValid = false;
+      }
+    }
+  }
+  if (!changed || same(global.performance, document.global.performance)) return false;
   if (!Number.isSafeInteger(document.revision) || document.revision < 0 || !Number.isSafeInteger(document.revision + 1))
     throw new Error('开机模式版本号无效，普通性能变更未保存');
   settings.extensions = { ...settings.extensions, bootModes: withGlobalEdits(document, global) };
@@ -185,6 +254,27 @@ function rememberExplicitLeaves(target: RecordValue, path: string[], saved: unkn
 }
 
 export type MonitorBootEdit = (before: unknown, next: unknown, global: unknown, modes: unknown) => readonly [object, object];
+
+// A legacy flat appearance is also the implicit A bank when no selector
+// exists. Preserve it before a sparse edit creates A or overwrites the
+// mirror, and preserve the outgoing flat bank on the first template switch.
+function retainFlatHudBanks(target: unknown, prior: object, saved: object): void {
+  if (!record(target) || !record(target.ymcc) || !record(prior) || !record(saved) ||
+      !record(prior.ymccTemplates) || !record(saved.ymccTemplates) ||
+      (target.ymccTemplates !== undefined && !record(target.ymccTemplates))) return;
+  if (target.ymccTemplates?.A !== undefined && target.ymccTemplates?.B !== undefined) return;
+  const switching = prior.ymccTemplate !== saved.ymccTemplate;
+  if (!switching && same(prior.ymccTemplates, saved.ymccTemplates)) return;
+  const retain = (bank: 'A' | 'B') => {
+    if (target.ymccTemplates?.[bank] !== undefined) return;
+    const appearance = copy(target.ymcc);
+    delete appearance.visibility;
+    (target.ymccTemplates ??= {})[bank] = appearance;
+  };
+  if (!target.ymccTemplate) retain('A');
+  const active = target.ymccTemplate === 'A' ? 'A' : 'B';
+  if (switching || !same(prior.ymccTemplates[active], saved.ymccTemplates[active])) retain(active);
+}
 
 /** Only mutate an owned copy, after the common timing has been established. */
 export function retireBootHudBankTiming(prefs: unknown): boolean {
@@ -214,7 +304,9 @@ export function rememberOrdinaryBootPreferences(before: RecordValue, next: Recor
     const value = at(next, path.from);
     if (path.booleanOnly && typeof value !== 'boolean') continue;
     if (monitorEdit && path.to[0] === 'monitor') {
-      const [prior, saved] = monitorEdit(at(before, path.from), value, at(global, path.to), previous);
+      const target = at(global, path.to);
+      const [prior, saved] = monitorEdit(at(before, path.from), value, target, previous);
+      retainFlatHudBanks(target, prior, saved);
       changed = delta(global, path.to, prior, saved) || changed;
       changed = retireBootHudBankTiming(at(global, path.to)) || changed;
       continue;

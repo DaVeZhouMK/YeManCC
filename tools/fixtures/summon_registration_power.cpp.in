@@ -11,11 +11,15 @@ static unsigned queried=0;
 static bool postSucceeds=true;
 static bool poolSubmit(std::function<void()> job){jobs.push_back(std::move(job));return true;}
 static int __cdecl readPower(SharedPowerV1* out,std::uint32_t bytes){if(bytes!=sizeof(power))return 0;*out=power;return 1;}
-static bool sharedPowerLifecycleCurrent(const SharedPowerV1& captured){return ymcc::sleeppower::powerCurrent(readPower,captured);}
-static auto observeSharedPowerRevocation(const SharedPowerV1& captured){return revocations.observe(readPower,captured);}
+// Isolate the summon power clock from the rule editor's fixture ports.
+#define sharedPowerLifecycleCurrent summonPowerLifecycleCurrent
+#define observeSharedPowerRevocation observeSummonPowerRevocation
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& captured) noexcept {return ymcc::sleeppower::powerCurrent(readPower,captured);}
+static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevocation(const SharedPowerV1& captured) noexcept {return revocations.observe(readPower,captured);}
 static BOOL isGameWindow(HWND){return TRUE;}
 static DWORD fixtureSummonWindowPid(HWND,DWORD* pid){*pid=7;return 1;}
-static bool focusQueryProcessIdentity(DWORD,std::wstring* path,ULONGLONG* created){++queried;*path=L"C:\\Games\\sample.exe";*created=700;return true;}
+static std::wstring summonImage=L"C:\\Games\\sample.exe";
+static bool focusQueryProcessIdentity(DWORD,std::wstring* path,ULONGLONG* created){++queried;*path=summonImage;*created=700;return true;}
 static bool nativeMonitorExcluded(const std::wstring&){return false;}
 static HANDLE openGame(DWORD,BOOL,DWORD){return reinterpret_cast<HANDLE>(7);}
 static ULONGLONG nativeProcessCreatedFromHandle(HANDLE){return 700;}
@@ -55,9 +59,16 @@ namespace ymcc::logging {static void addGamepadIpcFailureAction(json&,const json
 static int gamepadUiSessionKey(){return 0;}
 static void logGamepadMainTargetUnavailable(const json&){}
 static std::wstring fixtureSummonWire(const std::string& text){if(prepareSummonWire)prepareSummonWire();return U2W(text);}
+// Prepared short events convert directly into the reusable wire buffer.
+static int fixtureSummonConvert(UINT page,DWORD flags,LPCCH input,int bytes,LPWSTR output,int capacity){
+ if(prepareSummonWire)prepareSummonWire();
+ return MultiByteToWideChar(page,flags,input,bytes,output,capacity);
+}
+#define MultiByteToWideChar fixtureSummonConvert
 #define U2W fixtureSummonWire
 // ACTUAL_SUMMON_IPC_POST
 #undef U2W
+#undef MultiByteToWideChar
 static void fixtureSummonLegacyEmit(const json& value){
  const json packet={{"event","gamepad.summon.result"},{"data",value}};
  std::optional<std::wstring> wire;
@@ -132,6 +143,16 @@ int main(){
   enqueue();drainJobs();g_children.emplace(1,&summonChild);
   afterSummonPost=[](int id){if(id==0)g_children.clear();};
   drainMessages();newRules();requireEvents({"game.rules.changed","gamepad.summon.result"});require(summonTargets==std::vector<int>{0});
+ });
+ check("summon cannot register OEM frontends even with a saved wildcard",[&]{
+  files[SG_GAME_WHITELIST]="*\n";
+  for(const auto stem:ymcc::gameApplications::kOemFrontendIndex.first){
+   auto frontend=target;
+   frontend.path=summonImage=L"C:/OEM/"+std::wstring(stem)+L".exe";
+   const auto result=nativeAutoRegisterSummonGame(frontend,[]{return true;});
+   require(result.at("blocked").get<bool>()&&!result.at("autoAdded").get<bool>());
+  }
+  require(files.at(SG_GAME_WHITELIST)=="*\n"&&!journalWrites);
  });
  const bool ok=std::all_of(cases.begin(),cases.end(),[](const json& row){return row.at("ok").get<bool>();});
  std::cout<<json{{"status",ok?"PASS":"FAIL"},{"cases",cases},{"storage","in-memory filesystem ports"},{"actualRevocation",true}}.dump();return ok?0:1;

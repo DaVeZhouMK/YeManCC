@@ -33,6 +33,7 @@
 #include "shared_game_media_power.h"
 #include "custom-steam-library/custom_steam_library_identity_cache.h"
 #include "custom-steam-library/custom_steam_library_console_video.h"
+#include "current_game_artwork.h"
 #pragma comment(lib, "bcrypt.lib")
 namespace ymcc::media {
 using Json = nlohmann::json;
@@ -768,8 +769,20 @@ private:
                 {"assets",{{"static",local["asset"]}}},{"manualSlots",{{"static",true}}}});
         }
         const auto fileReady=[&](const Json& asset){if(check)check();
-            std::error_code ec;
-            return fs::is_regular_file(custom_steam_library::ioPath(assetPath(asset)),ec)&&!ec;
+            // A broken library poster must not abort a playable video lookup.
+            // Keep cancellation outside this per-file availability check.
+            try {
+                const auto path=custom_steam_library::ioPath(assetPath(asset));
+                WIN32_FILE_ATTRIBUTE_DATA info{};
+                return GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info) &&
+                    !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_DEVICE|FILE_ATTRIBUTE_REPARSE_POINT)) &&
+                    (info.nFileSizeHigh||info.nFileSizeLow);
+            }catch(const fs::filesystem_error&){return false;}
+            catch(const std::runtime_error& error){
+                const std::string_view reason=error.what();
+                if(reason=="media-invalid-storage"||reason=="media-storage-escape"||reason=="media-invalid-asset")return false;
+                throw;
+            }
         };
         const bool dynamicMode=e["wallpaperMode"]=="dynamic";
         const bool hasSelection=e.contains("asset");
@@ -781,7 +794,14 @@ private:
             auto& ready=e[std::string(slot)+"Ready"];
             ready=ready.get<bool>()&&(hasSelection&&selectedSlot==slot?selectedReady:fileReady(e["assets"][slot]));
         }
-        if(!selectedReady&&!e.value("deleted",false)&&dynamicMode&&e.value("staticReady",false)){e["asset"]=e["assets"]["static"];e["ready"]=true;}
+        // Do not expose a URL for a disappeared selection. Preserve the slot
+        // metadata for repair, and honor explicit static mode even if missing.
+        if(!selectedReady){
+            e.erase("asset");
+            if(!e.value("deleted",false)&&dynamicMode&&e.value("staticReady",false)){
+                e["asset"]=e["assets"]["static"];e["ready"]=true;
+            }
+        }
         return e;
     }
     // Current-game display only: reusing a video never writes a media alias
@@ -819,6 +839,21 @@ private:
                 [&](const std::string& bytes){return parseMediaBytes(bytes,check);},check);
             const auto games=scan.find("games");
             if(games==scan.end()||!games->is_array()||games->size()>10000)return Json::object();
+            // The library may select a root launcher while its child renders the game.
+            if(!exact.value("ready",false)&&stringField(exact,"status")=="missing"&&
+               (!j.contains("aliases")||!j["aliases"].contains(stringField(exact,"key")))&&
+               !j["entries"].contains(stringField(exact,"key"))){
+                const auto primary=ymcc::artwork::primaryForRuntime(*games,exe,check);
+                if(!primary.empty()){
+                    auto display=resolveDocument(j,Json{{"executable",primary}},check);
+                    if(display.value("ready",false)&&!display.value("deleted",false)&&
+                       key(stringField(display,"executable"))==key(primary)){
+                        display["currentGameWallpaperFallback"]=true;
+                        return display;
+                    }
+                    return Json::object();
+                }
+            }
             std::string launcher,directory;
             const Json* matched=nullptr;
             for(const auto& game:*games){if(check)check();
@@ -1533,6 +1568,38 @@ private:
         }catch(...){if(check)check();return Json::object();} // Retirement is not an unknown library fact.
     }
 public:
+    // Read-only legacy display lookup. No scan, launch, identity job or alias write.
+    std::string legacyWallpaperPrimary(const fs::path& directory,const std::function<void()>& check)const{
+        const auto scan=readInventoryState(check);
+        const auto games=scan->find("games");
+        if(games==scan->end()||!games->is_array())return {};
+        const auto folder=normalized(utf8(directory.native()));
+        const Json* match=nullptr;
+        for(const auto& row:*games){
+            if(check)check();
+            if(!row.is_object())continue;
+            const bool exact=normalized(stringField(row,"gameDirectory"))==folder;
+            if(!exact){
+                const auto aliases=row.find("alternateGameDirectories");
+                if(aliases!=row.end()&&aliases->is_array())for(const auto& alias:*aliases)
+                    if(alias.is_string()&&normalized(alias.get_ref<const std::string&>())==folder)return {};
+                continue;
+            }
+            if(match||!consoleOwnerRow(row)||stringField(row,"status")!="ready")return {};
+            match=&row;
+        }
+        if(!match)return {};
+        const auto exe=stringField(*match,"primaryExecutable");
+        const auto path=fs::path(wide(exe));
+        if(!path.is_absolute()||path.lexically_normal()!=path||normalized(utf8(path.extension().native()))!=".exe"||
+           !normalized(exe).starts_with(folder+"\\")||!fs::is_regular_file(custom_steam_library::ioPath(path)))return {};
+        const auto config=read(root_/L"config"/L"library-config.json");
+        const auto manual=config.find("manualBuckets");
+        if(manual!=config.end()&&manual->is_object())for(auto it=manual->begin();it!=manual->end();++it)
+            if(stringField(*it,"bucket")=="non-game"&&(normalized(it.key())==folder||normalized(it.key())==normalized(exe)))return {};
+        if(check)check();
+        return exe;
+    }
     Json shortcutWallpaperIdentity(const std::string& executable,const std::function<void()>& check={})const{
         return shortcutWallpaperIdentity(executable,nullptr,nullptr,nullptr,check);
     }

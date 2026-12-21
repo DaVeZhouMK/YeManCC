@@ -1,7 +1,7 @@
 // Passive display relay. Only original YMCC owners collect data and write controls.
 import type { MirrorPeer, MirrorRequest } from './deckyMirrorRelay';
 import { HUD_PROTOCOL, HUD_LEASE_MS, validHudStatus, type HudClientStatus, type HudFrame, type HudReady } from './monitorHudProtocol';
-import { hudFromUniformSnapshot, normalizeMonitorOutput, type HudData, type MonitorOutputPreferences } from './monitorHudModel';
+import { hudLayoutFields, hudFromUniformSnapshot, normalizeMonitorOutput, type HudData, type MonitorOutputPreferences } from './monitorHudModel';
 import type { OutputAck, MonitorOutputCurrent } from './monitorOutputCoordinator';
 import { hudDisplayWirePreferences, hudWireData } from './monitorHudWire';
 export interface SteamHudRelayDeps {
@@ -95,7 +95,7 @@ export function createSteamHudRelay(deps:SteamHudRelayDeps) {
     advance(){
       checkPending();
       expireIfDue();
-      if(deps.externalClock&&deps.now()-lastExternalPublish>=(prefs.ymcc.fields.frametimeGraph?200:1000))pulse();
+      if(deps.externalClock&&deps.now()-lastExternalPublish>=(hudLayoutFields(prefs.ymcc).frametimeGraph?200:1000))pulse();
     },
     clockUnavailable(reason:string){
       if(pending){expire(reason);return;}

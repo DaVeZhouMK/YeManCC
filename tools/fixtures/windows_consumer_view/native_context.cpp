@@ -1,6 +1,7 @@
 // The context publisher is the exact BUS function extracted from main.cpp.
 static bool g_inputCaptureReady=true;
 // Model a resolved, non-generic device for the native context tests.
+namespace ymcc::capabilities::oem::variant { static bool keyboardOnly(const std::string&){return false;} }
 namespace ymcc::capabilities::oem::onex { static bool isApexAir(const std::string&){return false;} }
 static bool inputCaptureGenericHcMotionSelectorBound(){return false;}
 struct FixtureMachine{bool resolved=true;std::string deviceClass=model().deviceClass;};static FixtureMachine g_machineIdentity;

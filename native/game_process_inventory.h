@@ -76,6 +76,18 @@ struct Scope {
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
 };
+// Limit the failure destination to the reader that owns this refresh.
+// Nested work must restore the outer destination, including on exceptions.
+struct FailureScope {
+    Capture* capture;
+    Failure* previous;
+    FailureScope(Capture* owner, Failure& failure) noexcept
+        : capture(owner), previous(owner ? owner->pendingFailure : nullptr) {
+        if (capture) capture->pendingFailure = &failure;
+    }
+    ~FailureScope() { if (capture) capture->pendingFailure = previous; }
+    FailureScope(const FailureScope&) = delete;
+};
 inline void fail(FailureStage stage, DWORD code, DWORD pid = 0, ULONG64 sequence = 0) noexcept {
     if (current && current->pendingFailure && current->pendingFailure->stage == FailureStage::None)
         *current->pendingFailure = {stage, code, pid, sequence};
@@ -622,11 +634,14 @@ inline const Memo& inventory(const RuleKeyView& rules, bool actualForeground, To
             return memo;
         const bool periodicWorkingSetRefresh = memo.available && now >= memo.fullAt && now - memo.fullAt >= 30000;
         const bool topologyWorkingSetRefresh = memo.available && memo.topologyAvailable && basicValid && !unchanged;
+        auto* const capture = fallbackEvidence::current;
+        fallbackEvidence::Row evidence;
         std::vector<OwnedEntry> foregroundRows;
         const bool foregroundEligible = actualForeground && (!mandatory || focusRefresh) && manualDepth == 0 &&
             memo.available && unchanged && workingSetReader && topologyFilter;
         const bool foregroundRefresh = foregroundEligible &&
             memo.withRows([&](const auto& previous) {
+                fallbackEvidence::FailureScope scope(capture, evidence.failure);
                 return refreshForegroundWorkingSets(reuseProjection ? memo.topology : topology,
                     previous, workingSetReader, *basic, foregroundRows);
             }) && (!focusRefresh ||
@@ -634,7 +649,6 @@ inline const Memo& inventory(const RuleKeyView& rules, bool actualForeground, To
                     return row.workingSet >= quietThreshold;
                  }) && invalidation.load(std::memory_order_acquire) == ticket));
         namespace peak = ymcc::processInventory::ipcPeak;
-        auto* const capture = fallbackEvidence::current;
 #ifdef YMCC_IPC_PEAK_DIAGNOSTICS
         auto* const peakCounts = peak::current;
         const bool collectReasons = capture || peakCounts;
@@ -665,16 +679,9 @@ inline const Memo& inventory(const RuleKeyView& rules, bool actualForeground, To
         const bool selective = workingSetReader && !mandatory && !actualForeground &&
             manualDepth == 0 && basicValid &&
             ((periodicWorkingSetRefresh && unchanged) || topologyWorkingSetRefresh);
-        fallbackEvidence::Row evidence;
         const bool refreshed = [&] {
             if (foregroundRefresh || !selective) return false;
-            if (!capture) return refreshBackgroundWorkingSets(memo, workingSetReader, workingSetBatchReader);
-            struct RestoreFailure {
-                fallbackEvidence::Capture& capture;
-                fallbackEvidence::Failure* previous;
-                ~RestoreFailure() { capture.pendingFailure = previous; }
-            } restore{*capture, capture->pendingFailure};
-            capture->pendingFailure = &evidence.failure;
+            fallbackEvidence::FailureScope scope(capture, evidence.failure);
             return refreshBackgroundWorkingSets(memo, workingSetReader, workingSetBatchReader);
         }();
         if (foregroundRefresh) {

@@ -23,5 +23,5 @@ export function dispatchDeckyMirrorRequest(event:MirrorRequest):boolean {
   }
   // Extension commands never enter hardware mutation admission, even before
   // the main app has finished starting the display extension.
-  return event.request?.command?.startsWith('hud.')===true||event.request?.command?.startsWith('wallpaper.')===true||event.request?.command?.startsWith('updater.')===true;
+  return event.request?.command?.startsWith('controls.')===true||event.request?.command?.startsWith('hud.')===true||event.request?.command?.startsWith('wallpaper.')===true||event.request?.command?.startsWith('updater.')===true;
 }

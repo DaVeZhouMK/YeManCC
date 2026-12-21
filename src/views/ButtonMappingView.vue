@@ -17,7 +17,7 @@ import IntegratedPage from '@/components/IntegratedPage.vue';
 import UsbipUpgradeStatus from '@/components/UsbipUpgradeStatus.vue';
 import { useVirtualTargetPolicy } from '@/bridge/virtualTargetPolicyState';
 import { virtualTargetOptions, virtualTargetSelectionError, requireVirtualTargetAllowed, STEAM_DECK_SELF_OUTPUT_MESSAGE } from '@/bridge/virtualTargetPolicy';
-import { computed, nextTick, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import ControllerShortcutsCard from '@/components/ControllerShortcutsCard.vue';
 import {mouseModeState} from '@/bridge/mouseModeState';
@@ -33,7 +33,7 @@ import { isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLi
 import { gamepadEnvironmentNotice, LEGACY_HIDHIDE_TARGET_MESSAGE } from '@/bridge/gamepadEnvironmentNotice';
 import type { HidHideSetupSnapshot } from '@/bridge/hidHideSetupPrompt';
 import { normalizeOemKeysSnapshot } from '@/bridge/controllerShortcutRules';
-import { normalizeOemInputUsage, oemObservationCurrent, oneXOemObservationKeys, type OemInputUsage } from '@/bridge/controllerFeatureStatus';
+import { normalizeOemInputUsage, oemObservationCurrent, oneXOemObservationKeys, rogSharedVolumeObserved, type OemInputUsage } from '@/bridge/controllerFeatureStatus';
 import { normalizeGyroTelemetry } from '@/bridge/inputContracts';
 import { VirtualStartProtectionView, VIRTUAL_START_MAX_WAIT_MS } from '@/bridge/virtualStartProtectionView';
 import { reportFrontendTrace } from '@/robust/frontendDiagnostics';
@@ -73,7 +73,8 @@ function controllerTargetSelectionError(persona: unknown, enabled = true): strin
     : virtualTargetSelectionError(persona, virtualTargetPolicy.value, enabled);
 }
 const faultHoldActive = ref(false);
-const virtualOutputRuntime = ref<VirtualOutputRuntimeState | null>(null);
+// Complete read-only IPC snapshots are replaced every frame. Track replacement only.
+const virtualOutputRuntime = shallowRef<VirtualOutputRuntimeState | null>(null);
 const physicalGyroSupported = ref<boolean | null>(null);
 const deckMotionCurrent = ref<boolean | null>(null);
 function clearDeckMotion() {
@@ -153,7 +154,7 @@ async function readPhysicalChannelCapabilities(): Promise<void> {
     }
   }
 }
-const externalPriorityRuntime = ref<ExternalPriorityRuntimeState | null>(null);
+const externalPriorityRuntime = shallowRef<ExternalPriorityRuntimeState | null>(null);
 type ControllerRuntimeReceipt = {
   scope: SharedPowerWriteScope;
   priority: ExternalPriorityRuntimeState | null;
@@ -391,7 +392,9 @@ const controllerTitle = computed(() => {
 const displayTargetEnabled = computed(() => shortcutRuntime.value?.virtualEnabled ?? targetEnabled.value);
 // Received-key feedback belongs only to this page/machine/mode. A later mode or
 // cached-page entry cannot reuse an earlier press as evidence of current input.
-watch(() => [displayTargetEnabled.value, displayPersona.value, oemUsage.value?.deviceClass], () => {
+// Compare the actual channel values. Reading status on inspect or window show
+// replaces the catalog object even when the device and its capabilities match.
+watch([displayTargetEnabled, displayPersona, () => oemUsage.value?.familyId, () => oemUsage.value?.deviceClass], () => {
   observedOemKeys.value = []; physicalGyroSupported.value = null;
 }, { flush: 'sync' });
 const visiblePersonaOptions = computed(() => basePersonaOptions);
@@ -718,7 +721,8 @@ onMounted(() => {
     if (!controllerActive || !channelPowerReady || !channelStatusMounted) return;
     const power = getSharedPowerLifecycle();
     if (!oemObservationCurrent(receipt, power)) return;
-    const keys = oneXOemObservationKeys(receipt, oemUsage.value);
+    const keys = rogSharedVolumeObserved(receipt, oemUsage.value)
+      ? ['rog-shared-volume'] : oneXOemObservationKeys(receipt, oemUsage.value);
     if (keys.some(key => !observedOemKeys.value.includes(key)))
       observedOemKeys.value = [...new Set([...observedOemKeys.value, ...keys])];
   });
@@ -858,7 +862,11 @@ function closeShortcutEditor(restoreFocus: boolean): void {
           >{{ o.label }}</button>
         </div>
 <p v-if="startProtectionLocked || targetProtectionNotice" class="field-hint" role="status" aria-live="polite">{{ targetProtectionNotice || '手柄切换处理中，请稍候。' }}</p>
-<div class="controller-preview-row"><div ref="controllerPreviewHost" class="controller-preview-host" aria-label="现有手柄实时预览"/><ControllerChannelStatus :status="virtualOutputStatus" :gyro-supported="personaCapability.gyro" :gyro-enabled="shortcutRuntime?.gyroEnabled ?? gyroEnabled" :back-buttons="personaCapability.backButtons" :deck-motion-current="deckMotionCurrent" :physical-gyro-supported="physicalGyroSupported" :physical-back-buttons="physicalBackButtons" :physical-back-buttons-captured="physicalBackButtonsCaptured" :usage="oemUsage" :virtual-enabled="displayTargetEnabled" :persona="displayPersona" :observed-keys="observedOemKeys" @inspect-keys="readPhysicalChannelCapabilities"/></div>
+        <div class="controller-preview-row">
+          <ControllerChannelStatus :status="virtualOutputStatus" :gyro-supported="personaCapability.gyro" :gyro-enabled="shortcutRuntime?.gyroEnabled ?? gyroEnabled" :back-buttons="personaCapability.backButtons" :deck-motion-current="deckMotionCurrent" :physical-gyro-supported="physicalGyroSupported" :physical-back-buttons="physicalBackButtons" :physical-back-buttons-captured="physicalBackButtonsCaptured" :usage="oemUsage" :virtual-enabled="displayTargetEnabled" :persona="displayPersona" :observed-keys="observedOemKeys" @inspect-keys="readPhysicalChannelCapabilities">
+            <div ref="controllerPreviewHost" class="controller-preview-host" aria-label="现有手柄实时预览"/>
+          </ControllerChannelStatus>
+        </div>
       </div>
       <p v-if="virtualTargetPolicy?.steamDeckSelfOutputBlocked" role="status" class="field-hint">{{ STEAM_DECK_SELF_OUTPUT_MESSAGE }}</p>
       <!-- 背键映射（2026-09-24 operator 裁决：去掉开关、改为**常开**。
@@ -872,7 +880,7 @@ function closeShortcutEditor(restoreFocus: boolean): void {
     </section>
     <ControllerShortcutsCard :preview-active="!editorOpen && controllerPage==='controller'" :preview-target="controllerPreviewHost" :persona="displayPersona" :steam-deck-active="displayTargetEnabled && displayPersona === 'steamdeck'" @open-editor="openShortcutEditor" />
 </div>
-    <ControllerCalibrationCard v-if="controllerPage==='calibration'" :disabled="targetBusy || startProtectionLocked || profileRemovalBusy" />
+    <ControllerCalibrationCard v-if="controllerPage==='calibration'" :virtual-ready="displayTargetEnabled && virtualOutputStatus.tone==='on'" :disabled="targetBusy || startProtectionLocked || profileRemovalBusy" />
     <ControllerFeedbackCapabilitiesCard v-if="controllerPage==='feedback'" />
     </div>
     <ControllerShortcutEditorView v-if="editorOpen" :persona="displayPersona" :feedback-origin="shortcutEditorOrigin" @close="closeShortcutEditor" />
@@ -956,4 +964,14 @@ function closeShortcutEditor(restoreFocus: boolean): void {
 .app-root .controller-paged .feedback-card .light-bubble>.light-switch{grid-column:auto;display:block;min-width:0}
 .app-root .controller-paged .feedback-card .light-switch>.toggle-row{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%}
 .controller-paged .controller-general-panel[style*="display: none"]{display:none!important}
+
+.controller-general-panel .persona-block{margin-top:0}
+.controller-general-panel .controller-preview-host .match-deck-height{--preview-ratio:2.28;aspect-ratio:var(--preview-ratio)}
+.controller-general-panel .controller-preview-host .match-deck-height .device-diagram{
+  width:min(100%,calc(100% * var(--preview-device-scale) * var(--preview-reference-ratio) / var(--preview-ratio)));
+}
+.controller-page .controller-general-panel .controller-preview-row{margin:6px 0 0;gap:4px}
+.controller-paged .controller-general-panel .shortcuts-card .shortcut-grid{gap:5px;margin-top:5px}
+.controller-paged .controller-general-panel .shortcuts-card .shortcut-toggle{min-height:44px;padding:5px 9px}
+.controller-paged .controller-general-panel .shortcuts-card .shortcut-toggle span{gap:1px}
 </style>

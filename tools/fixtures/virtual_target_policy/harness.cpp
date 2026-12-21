@@ -1,6 +1,8 @@
 // Actual production predicates/start prefix/shortcut consumer, with platform effects stubbed.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <memory>
 #include <cctype>
 #include <iostream>
 #include <mutex>
@@ -22,6 +24,7 @@ static ymcc::InputShortcutRuntime g_inputShortcutRuntime;
 static std::string inputHostConfiguredPersona(){return configured;}
 static void appendNativeLifecycleLog(const char*,const json& p){lastLog=p;}
 static json ymSettingsSection(const char*){return stored;}
+static std::shared_ptr<const json> ymSettingsSectionView(const char* section){return std::make_shared<const json>(ymSettingsSection(section));}
 static const std::string& gameInputOwnerSession(){static const std::string owner="offline-test";return owner;}
 static bool inputCaptureAssetsPresent(){return true;}
 static void inputCaptureRefreshRealStickSettings(bool){++refreshCalls;}

@@ -4,13 +4,15 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {createRequire} from 'node:module';
-import {pathToFileURL} from 'node:url';
+import {withMonitorModelOutput,importMonitorBundle,readPinnedMonitorJson,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 
 const root=process.cwd();
-const out=path.resolve(process.env.YMCC_HWINFO_CSTATE_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-cstate-projection-20261016');
+const inputDir=process.env.YMCC_HWINFO_CSTATE_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-cstate-projection-20261016';
+const payload=readPinnedMonitorJson(path.join(inputDir,'CSTATE-DATA-EQUIVALENCE-RESULT.json'),57580,'5610f6dee467da4ab5f69219620bdc4d090fb48cc6ad563c5acb423de3395a9b');
+await withMonitorModelOutput(process.env.YMCC_HWINFO_CSTATE_OUT,'cstate-consumer',async out=>{
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const sources=['monitorData','monitorHudModel','monitorHudFreshness','desktopHudProtocol','monitorHudProtocol'];
-const mocks={
+const mocks={'./powerLifecycleState':'export const getSharedPowerLifecycle=()=>null,onSharedPowerLifecycle=()=>()=>{},sharedPowerOperationKey=()=>undefined,sharedPowerWriteScope=()=>null;',
   './ipc':'export const isNativeRuntime=false;export const invoke=()=>{throw Error("Unexpected IPC")};export const on=()=>()=>{};',
   './api':'export const fs={};export const windowApi={};',
   './monitorAppliedTdp':'export const advanceMonitorTdpDisplay=()=>{};export const subscribeMonitorTdpState=()=>()=>{};'
@@ -19,10 +21,8 @@ const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:sources.ma
   b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:undefined);
   b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));
 }}]});
-const modulePath=path.join(out,'consumer.mjs');
-fs.writeFileSync(modulePath,bundle.outputFiles[0].text);
-const m=await import(pathToFileURL(modulePath).href);
-const raw=JSON.parse(fs.readFileSync(path.join(out,'CSTATE-DATA-EQUIVALENCE-RESULT.json'),'utf8'));
+const m=await importMonitorBundle(bundle,'cstate-consumer');
+const raw=payload;
 const checks=[],now=1700000000000;
 const noIO=()=>{throw Error('Unexpected sensor IO or timer')};
 function model(top,at=now){
@@ -54,5 +54,6 @@ check('preserved FileSystem readings still expire at their own original deadline
 check('C-state group removal does not renew old battery source proofs',()=>{const d=model(raw.packets['combined-64-managed-groups'].after),expired=m.ageHudData(d,now+6000);assert.equal(expired.values.batteryPower,null);assert.equal(expired.values.batteryTime,null);assert.equal(expired.values.batteryPercent,null)});
 check('Windows usage percent and core tiles remain actual existing inputs',()=>{const d=model(raw.packets['combined-64-managed-groups'].after);assert.equal(d.values.cpuUsage,25);assert.deepEqual(d.coreUsage,[20,30,40,50])});
 const result={ok:true,checks:checks.length,cases:checks,hardwareReads:false,newTimers:false,actualUnifiedHubAndProtocols:true,sourceSha256:Object.fromEntries(sources.map(n=>[n,crypto.createHash('sha256').update(fs.readFileSync(path.join(root,'src/bridge',n+'.ts'))).digest('hex')]))};
-fs.writeFileSync(path.join(out,'CSTATE-CONSUMER-RESULT.json'),JSON.stringify(result,null,2)+'\n');
+if(out)fs.writeFileSync(path.join(out,'CSTATE-CONSUMER-RESULT.json'),monitorReportJson(result,{trailingNewline:true}),{flag:'wx'});
 console.log(JSON.stringify({ok:true,checks:checks.length},null,2));
+});

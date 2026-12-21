@@ -1100,13 +1100,21 @@ def run_staged_inspection_case(args):
         with p.open('xb') as f:f.write(b.encode('utf8') if isinstance(b,str) else b)
     def pin(p):
         b=p.read_bytes();return dict(path=str(p.resolve()),bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
-    names=['native/log_export_evidence.h','native/buffered_domain_log.h','native/log_jsonl_boundary.h','deps/json/json.hpp','tools/fixtures/steam_log_staged_inspection.cpp']
+    names=['native/log_export_evidence.h','native/buffered_domain_log.h','native/log_jsonl_boundary.h','native/diagnostic_log_epoch.h','deps/json/json.hpp','tools/fixtures/steam_log_staged_inspection.cpp']
     files=[ROOT/name for name in names]+[pathlib.Path(__file__),ROOT/'tools/log_frequency_selftest.py',ROOT/'native/main.cpp']
     if args.staged_before_header:files.append(args.staged_before_header.resolve())
     bound={p:p.read_bytes() for p in files}
     for name in names:put(run/pathlib.Path(name).name,bound[ROOT/name])
     header=bound[ROOT/'native/log_export_evidence.h'].decode('utf-8-sig').replace('\r\n','\n')
-    original=extract(header,'inline EvidenceJson stagedFileEvidence(')
+    def inspector(text):
+        # The cancellation callback has a default {} before the function body.
+        start = text.index('inline EvidenceJson stagedFileEvidence(')
+        body = re.search(r'\)\s*(?:noexcept\s*)?\{', text[start:])
+        if not body:
+            raise ValueError('stagedFileEvidence body not found')
+        opening = start + body.end() - 1
+        return text[start:opening] + extract(text[opening:], '{')
+    original=inspector(header)
     measured=original.replace('inline EvidenceJson stagedFileEvidence(','inline EvidenceJson stagedFileEvidenceMeasured(',1)
     probes=[('if(length)in.read(storage.get(),static_cast<std::streamsize>(length));',
              'stagedFixtureBeforeRead();if(length)in.read(storage.get(),static_cast<std::streamsize>(length));'),
@@ -1121,8 +1129,20 @@ def run_staged_inspection_case(args):
     bindings=dict(source=pin(ROOT/'native/log_export_evidence.h'),probesReverseExact=True,sourceBodySha256=hashlib.sha256(original.encode()).hexdigest(),
         measuredSha256=hashlib.sha256(measured.encode()).hexdigest(),probeScope='controlled truncate before read, or arm next real C++ allocation around parse;no product fault macros')
     if args.staged_before_header:
-        old=extract(bound[args.staged_before_header.resolve()].decode('utf-8-sig').replace('\r\n','\n'),'inline EvidenceJson stagedFileEvidence(')
-        put(run/'staged-before.inc','namespace ymcc::logexport {\n'+old.replace('inline EvidenceJson stagedFileEvidence(','inline EvidenceJson stagedFileEvidenceBefore(',1)+'\n}\n')
+        prior=bound[args.staged_before_header.resolve()].decode('utf-8-sig').replace('\r\n','\n')
+        old=inspector(prior)
+        helpers=''
+        if 'StagedJsonLineReader' in old:
+            # Bind both overloads and the per-file reader to the prior header.
+            start=prior.index('struct StagedJsonTimeSax final')
+            helpers=prior[start:prior.index('inline void addStagedDigest(',start)]
+            assert 'struct StagedJsonLineReader' in helpers and helpers.count('inline bool stagedJsonLineTime(')==2
+        elif 'StagedJsonTimeSax' in old:
+            # Bind the prior parser too. Otherwise both arms silently call the new key dispatcher.
+            helpers=extract(prior,'struct StagedJsonTimeSax final')+';\n'+extract(prior,'inline bool stagedJsonLineTime(')+'\n'
+        prior_body=old.replace('inline EvidenceJson stagedFileEvidence(','inline EvidenceJson stagedFileEvidenceBefore(',1)
+        put(run/'staged-before.inc','namespace ymcc::logexport::prior_fixture {\n'+helpers+prior_body+
+            '\n}\nnamespace ymcc::logexport { using prior_fixture::stagedFileEvidenceBefore; }\n')
         bindings['oldSource']=pin(args.staged_before_header.resolve())
     put(run/'STAGED-BINDING.json',json.dumps(bindings,indent=2))
     recipe=json.loads((ROOT/'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json').read_text(encoding='utf-8-sig'))['native']

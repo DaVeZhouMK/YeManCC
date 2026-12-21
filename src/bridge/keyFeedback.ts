@@ -52,6 +52,7 @@ let feedbackBaseVibration: number | undefined;
 export type KeyFeedbackScope = readonly [...SharedPowerWriteScope,
   overlay: string, presentation: number, windowEpoch: string, admissionRevision: number];
 let overlaySession = '';
+export function currentOverlaySession(): string { return overlaySession; }
 let presentation = 0;
 let windowEpoch = '';
 

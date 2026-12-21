@@ -1458,6 +1458,37 @@ def screen_off_windows_correlation(history, journal, birth):
             "exactMatches": sum(pair["journalMatch"] == "EXACT" for pair in pairs), "pairs": pairs}
 
 
+def held_original_rejection(detail, boundary):
+    selection = detail.get("targetSelection")
+    if (detail.get("identityAvailable") is not False or not isinstance(selection, dict) or
+            selection.get("reason") != "steam-capture-held-original-not-bound" or
+            selection.get("jointBindingVerified") is not False):
+        return {}
+    pid = u64(selection.get("preferredPid"))
+    created = u64(selection.get("preferredCreated"), string=True)
+    if not pid or pid > 0xffffffff or not created or created > boundary:
+        return {}
+    result = dict(preferredPid=pid, preferredCreated=str(created))
+    blocker = selection.get("heldOriginalBlockerV1")
+    if blocker in ("not-tracked", "path-not-exact", "group-unobserved", "group-unavailable",
+                   "group-size", "full-game-id-unknown"):
+        result["blocker"] = blocker
+        count = u64(selection.get("heldGroupCount"))
+        if count and count <= 32 and (blocker != "group-size" or count != 2):
+            result["heldGroupCount"] = count
+        code = u64(selection.get("groupRejectionCode"))
+        if blocker == "group-unavailable" and code and code <= 10:
+            result["groupRejectionCode"] = code
+    primary = selection.get("preferredNativePrimary")
+    if (isinstance(primary, dict) and selection.get("preferredTrackerStatus") == "tracked" and
+            primary.get("status") == "different-instance" and primary.get("nativePrimaryVerified") is True and
+            primary.get("originalAllowed") is False and u64(primary.get("expectedPid")) == pid):
+        other, members = u64(primary.get("nativePrimaryPid")), u64(primary.get("trackedMemberCount"))
+        if other and other != pid and other <= 0xffffffff and members:
+            result.update(nativePrimaryPid=other, trackedMemberCount=members)
+    return {"heldOriginal": result}
+
+
 def steam_handoff_stage(event, detail, generation, birth):
     """One writer statement, never an inference that Steam consumed it."""
     if not generation or not isinstance(detail, dict):
@@ -1477,8 +1508,9 @@ def steam_handoff_stage(event, detail, generation, birth):
         if origin and when and reason in ("boundary-after-current-clock", "origin-generation-retired",
                                         "adjacent-generation-not-suspending", "original-rule-lease-rejected",
                                         "original-target-unavailable"):
+            extra = held_original_rejection(detail, when) if reason == "original-target-unavailable" else {}
             return dict(stage="preparation-rejected", reason=reason, boundaryGeneration=origin,
-                        boundaryFileTime100ns=str(when))
+                        boundaryFileTime100ns=str(when), **extra)
         return
     if prepared or event == "sleep-steam-original-captured":
         pid, created = u64(detail.get("pid")), u64(detail.get("created"), string=True)
@@ -1940,7 +1972,7 @@ def override_journal_coverage(raw):
     if len(failures) != 1:
         return None
     failure = failures[0]
-    if (failure.get("kind") != "software" or failure.get("phase") != "scan-observe" or
+    if (failure.get("kind") != "software" or failure.get("phase") not in ("scan-observe", "scan-retained-software") or
             failure.get("coverage") != "UNKNOWN" or failure.get("error") != OVERRIDE_SCAN_ERROR or
             failure.get("writeFailuresClaimed") is not False):
         return None
@@ -1949,7 +1981,7 @@ def override_journal_coverage(raw):
             counts["visited"] + counts["unvisited"] != counts["planned"] or
             counts["affected"] != counts["unvisited"] + 1):
         return None
-    return dict(scope="archived-journal-only", lastScanEpoch=journal["lastScanEpoch"],
+    return dict(scope="archived-journal-only", lastScanEpoch=journal["lastScanEpoch"], phase=failure["phase"],
                 coverage="UNKNOWN", writeFailuresClaimed=False, **counts,
                 **override_mismatch_detail(failure.get("nameMismatchV1")))
 
@@ -2169,6 +2201,67 @@ def neptune_ui_samples(lifecycle, pid, birth, generation):
     return dict(counts)
 
 
+def neptune_resume_reads(lifecycle, pid, birth, ready_rows, conflicts):
+    """Report local source observations only for an unambiguous Ready commit."""
+    if b'neptune-hid' not in lifecycle or b'power-input-recovery-settled' not in lifecycle:
+        return []
+    commits, excluded = {}, set()
+    for seq, (event, generation, detail) in ready_rows.items():
+        if event != "shared-ready-gate-committed":
+            continue
+        serial = u64(detail.get("suspendSerial"))
+        if (generation in commits or seq in conflicts or serial is None or
+                u64(detail.get("generation")) != generation or detail.get("fanOnly") is not False):
+            excluded.add(generation)
+        else:
+            commits[generation] = (seq, serial)
+    if not commits:
+        return []
+    settled, reads = {}, defaultdict(list)
+    for line in lifecycle.splitlines():
+        if b'power-input-recovery-settled' not in line and not (
+                b'input-host-frame-evidence' in line and b'neptune-hid' in line):
+            continue
+        try:
+            row = load_json(line.decode("utf-8-sig"))
+        except (ValueError, RecursionError):
+            continue
+        if (not isinstance(row, dict) or u64(row.get("pid")) != pid or
+                u64(row.get("writerProcessCreation100ns"), string=True) != birth or
+                row.get("powerLifecycle") != "ready"):
+            continue
+        gen = u64(row.get("powerGeneration"))
+        if gen not in commits or gen in excluded:
+            continue
+        if row.get("event") == "power-input-recovery-settled":
+            tick = u64(row.get("resumeCommitTickMs"))
+            flags = tuple(row.get(k) for k in ("retainedWriter", "inputReady", "rawRegistrationSucceeded"))
+            if (not tick or row.get("clock") != "windows-boot-tick-ms" or
+                    u64(row.get("generation")) != gen or u64(row.get("suspendSerial")) != commits[gen][1] or
+                    not all(type(v) is bool for v in flags) or
+                    settled.setdefault(gen, (tick, flags)) != (tick, flags)):
+                excluded.add(gen)
+            continue
+        source = row.get("source")
+        if (row.get("event") != "input-host-frame-evidence" or row.get("family") != "valve-steam-deck" or
+                not isinstance(source, dict) or source.get("inputSource") != "neptune-hid" or
+                u64(source.get("powerGeneration")) != gen or source.get("readContextStable") is not True or
+                source.get("snapshotKnown") is not True or source.get("live") is not True):
+            continue
+        start, observed = u64(source.get("readStartedTick")), u64(row.get("observedTick"))
+        if start and observed and start <= observed:
+            reads[gen].append((start, observed))
+    result = []
+    for gen in sorted((reads.keys() & settled.keys()) - excluded, key=lambda g: commits[g][0]):
+        tick, (kept, ready, registered) = settled[gen]
+        delay = min((start-tick for start, end in reads[gen] if tick < start and end <= tick+30000), default=None)
+        if delay is not None:
+            result.append(dict(generation=gen, readySequence=commits[gen][0], suspendSerial=commits[gen][1],
+                               retainedWriter=kept, inputReady=ready, rawRegistrationSucceeded=registered,
+                               earliestRecordedReadMs=delay, gameInputProven=False, hardwarePacketAgeKnown=False))
+    return result[-16:]
+
+
 def controller_visibility(raw, snapshots, pid, birth, lifecycle=b"", *, current=False):
     """Compare independent observations in one process generation without inferring delivery."""
     result = {"scope": "same-writer-generation-independent-samples", "gameInputProven": False,
@@ -2270,10 +2363,10 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
             recovery_raw = optional_observation("wake-recovery-last.json")
             current_raw = optional_observation("wake-recovery-current.json")
             journal_coverage = override_journal_coverage(optional_observation("journal-v1.json"))
-            snapshots = lifecycle = b""
+            lifecycle = optional_observation("native-lifecycle.log")
+            snapshots = b""
             if recovery_raw or current_raw:
                 snapshots = optional_observation("virtual-gamepad.log")
-                lifecycle = optional_observation("native-lifecycle.log")
         kernel_history = read_kernel_history(file)
         verify_archive_unchanged(file, archive_size, archive_hash, "source")
     fields, disputed_native_fields = {}, set()
@@ -2300,7 +2393,7 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
         raise ValueError("exporter PID and process creation identity not proven")
     visibility = controller_visibility(recovery_raw, snapshots, pid, birth, lifecycle)
     current_visibility = controller_visibility(current_raw, snapshots, pid, birth, lifecycle, current=True)
-    del recovery_raw, current_raw, snapshots, lifecycle
+    del recovery_raw, current_raw, snapshots
     build["runningMarker"] = running_comparison(running_receipt, operation, pid, birth, candidate)
     availability_error, availability_payload = running_receipt
     if (auxiliary_report["state"] == "NO_RECEIPT" and not availability_error and
@@ -3092,6 +3185,7 @@ def audit(path, *, candidate_path=None, candidate_receipt_path=None, final_readb
                                         "vetoRows": len(receipt_vetoes), "recent": receipt_matches},
             "suspendDispatchTiming": dispatch_timing,
             "controllerVisibilityDiagnostics": visibility,
+            "neptuneReadySourceReads": neptune_resume_reads(lifecycle, pid, birth, post_s4_rows, sequence_conflicts),
             "controllerEpisodeDiagnostics": [
                 episode for (writer, seq), episode in controller_episodes.items()
                 if not (seq in sequence_conflicts if writer == (pid, birth) else

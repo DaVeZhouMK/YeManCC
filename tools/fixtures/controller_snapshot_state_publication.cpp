@@ -20,7 +20,8 @@ constexpr unsigned XINPUT_GAMEPAD_TRIGGER_THRESHOLD=30;
 // The accessory overlay consumes a separate window. It is off in the wire test.
 static bool accessoryTick=false;
 static std::array<bool,4> g_xinputSpecialButtons{};
-static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&){return true;}
+static bool receiptCurrent=true;
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&){return receiptCurrent;}
 static XINPUT_GAMEPAD inputCanonicalizeGamepad(const XINPUT_GAMEPAD& p){return p;}
 static bool xinputPadHasMeaningfulInput(const XINPUT_GAMEPAD& p){return p.wButtons!=0;}
 static struct {
@@ -29,7 +30,8 @@ static struct {
 } g_gamepadStatusOverlay;
 static void gamepadStatusRefreshAccessories(void*,ymcc::monitorgamepad::PowerScope){}
 namespace ymcc::hidHideInstalledVersion {
- static const std::string& unsupportedVersion(){static const std::string value;return value;}
+ static std::string legacyVersion;
+ static const std::string& unsupportedVersion(){return legacyVersion;}
 }
 #include "baseline.inc"
 #include "candidate.inc"
@@ -67,11 +69,107 @@ static void reentrantRetry(){
  baseline::postHook=nullptr;
  candidate::postHook=nullptr;
 }
+static void textTransport(){
+ using namespace candidate;
+ const json output={{"mode","real"}};
+ const auto publish=[&]{ipc_emit_versioned_gamepad_state({{"virtualOutput",nullptr},{"connected",true}},output,173);};
+ reset(3,false);
+ g_gamepadTextDocument=0;
+ g_gyroTelemetryDocument=7;
+ g_webviewGeneration=3;
+ g_gamepadTextGeneration=3;
+ publish();
+ extra(posts.size()==3&&textMain==0&&textChild==0,"legacy delivery");
+ const auto legacy=posts;
+ posts.clear();g_gamepadTextDocument=7;
+ publish();extra(posts==legacy&&textMain==1&&!textChild,"text only on main, immutable child JSON");
+ posts.clear();++g_gyroTelemetryDocument;
+ publish();extra(posts==legacy&&textMain==1,"retired document");
+ posts.clear();g_gamepadTextDocument=g_gyroTelemetryDocument;++g_webviewGeneration;
+ publish();extra(posts==legacy&&textMain==1,"retired generation");
+ posts.clear();g_gamepadTextGeneration=g_webviewGeneration.load();
+ g_view->result=-1;
+ publish();extra(posts==legacy&&textMain==2&&g_gamepadTextDocument==0,"failed post retires text without a duplicate");
+ posts.clear();g_view->result=0;publish();extra(posts==legacy&&textMain==2,"fallback");
+ posts.clear();g_view->result=-1;g_gamepadTextDocument=g_gyroTelemetryDocument;
+ postHook=[](int id){if(id==0){++g_gyroTelemetryDocument;g_gamepadTextDocument=g_gyroTelemetryDocument;}};
+ publish();extra(posts==legacy&&textMain==3&&g_gamepadTextDocument==g_gyroTelemetryDocument,"reentrant new document survives old failed post");
+ postHook=nullptr;g_view->result=0;posts.clear();
+ reset(2,false);failConversionAt=1;publish();
+ extra(posts.size()==2&&posts[0].second.empty()&&posts[1].second==legacy[0].second&&textMain==3&&!textChild,"failed conversion keeps original retry");
+ g_gamepadTextDocument=0;
+}
+static void optionalFields(){
+ reset();
+ baseline::portReset(2);
+ candidate::portReset(2);
+ for(unsigned n=0;n<128;++n){
+  ++mockTick;
+  sourceNow();
+  const auto pad=makePad(n+1);
+  receiptCurrent=(n&1)!=0;
+  ymcc::hidHideInstalledVersion::legacyVersion=(n&2)?"1.1.0.0":"";
+  CLEAR_TRACE(baseline);CLEAR_TRACE(candidate);
+  const auto a=call(0,true,true,pad,"physical",1),b=call(1,true,true,pad,"physical",1);
+  same(a,b);
+  extra(b.error.empty()&&b.posts.size()==2,"both targets receive changing input");
+  const auto& wire=b.posts.front().second;
+  extra((wire.find(L"hidHideUnsupportedVersion")!=std::wstring::npos)==bool(n&2),"no stale driver version");
+  extra((wire.find(L"inputReceiptPowerScope")!=std::wstring::npos)==receiptCurrent,"no stale power scope");
+  extra((wire.find(L"inputReceiptPowerPublicationRevision")!=std::wstring::npos)==receiptCurrent,"no stale power revision");
+ }
+ receiptCurrent=true;
+ ymcc::hidHideInstalledVersion::legacyVersion.clear();
+}
+static void nestedPublication() {
+    reset();
+    baseline::portReset(3);
+    candidate::portReset(3);
+    for (unsigned n=0;n<128;++n) {
+        ++mockTick;
+        sourceNow();
+        const auto pad=makePad(n+200), inner=makePad(n+300);
+        bool inBefore=false, inAfter=false;
+        receiptCurrent=(n&1)!=0;
+        const auto nested=[&](bool& entered,auto publish) {
+            if (entered) return;
+            entered=true;
+            receiptCurrent=!receiptCurrent;
+            publish(true,true,inner,"nested",mockSourceWindow,3);
+            receiptCurrent=!receiptCurrent;
+        };
+        baseline::postHook=[&](int){nested(inBefore,baseline::publication);};
+        candidate::postHook=[&](int){nested(inAfter,candidate::publication);};
+        baseline::g_gamepadStatePublished=candidate::g_gamepadStatePublished=false;
+        CLEAR_TRACE(baseline);CLEAR_TRACE(candidate);
+        const auto before=call(0,true,true,pad,"outer",1);
+        const auto after=call(1,true,true,pad,"outer",1);
+        baseline::postHook=nullptr;
+        candidate::postHook=nullptr;
+        same(before,after);
+        extra(inBefore&&inAfter&&after.error.empty()&&after.posts.size()==6,"nested publication to all three views");
+        const auto& outerWire=after.posts.front().second;
+        const auto& innerWire=after.posts[1].second;
+        extra(outerWire==after.posts[4].second&&outerWire==after.posts[5].second&&
+              innerWire==after.posts[2].second&&innerWire==after.posts[3].second&&outerWire!=innerWire,
+              "each receiver keeps both independent snapshots");
+        extra((outerWire.find(L"inputReceiptPowerScope")!=std::wstring::npos)==receiptCurrent&&
+              (innerWire.find(L"inputReceiptPowerScope")!=std::wstring::npos)!=receiptCurrent,
+              "nested power fields do not leak into the outer frame");
+    }
+    receiptCurrent=true;
+}
+
+
 static void differential(){
+ optionalFields();
+ nestedPublication();
+ textTransport();
  reentrantRetry();
  reset();baseline::portReset(4);candidate::portReset(4);
  for(unsigned n=0;n<6000;++n){
   if(n%101==0){reset();baseline::portReset(1+static_cast<int>(n%4));candidate::portReset(1+static_cast<int>(n%4));}
+  candidate::g_gamepadTextDocument=(n%3)?candidate::g_gyroTelemetryDocument:0;
   mockTick+=8;sourceNow();const auto pad=makePad(n);const bool wide=n%7==0;SET_PORT(baseline);SET_PORT(candidate);
   g_inputHostFaultHoldsStart.store(n%29==0);g_inputHostRecoveryFallbackState.store(static_cast<int>(n%4));g_externalPriorityVirtualSuspended.store(n%31==0);mockAlive=n%37!=0;mockSourceWindow.readContextStable=n%41!=0;g_powerLifecycle.store(n%43==0?PowerLifecycle::Resuming:PowerLifecycle::Ready);
   if(n%101==1){const auto r=g_virtualStartProtection.admit("elite",mockTick);extra(r.accepted,"protection admits original request");}

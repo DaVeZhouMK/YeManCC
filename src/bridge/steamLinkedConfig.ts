@@ -16,6 +16,7 @@ export interface SteamLinkedCustomRow extends SteamLinkedFixedRow {
 export interface SteamLinkedConfig {
   fixed: Record<SteamAddonKey, SteamLinkedFixedRow>;
   custom: SteamLinkedCustomRow[];
+  unreadableCustom?: number;
 }
 
 export type SteamLinkedEdit =
@@ -66,7 +67,9 @@ export async function readSteamLinkedConfig(signal: AbortSignal, afterPowerScope
     ids.add(idKey(row.id));
     custom.push(row);
   }
-  return { fixed: { steamscale, steamcheat }, custom };
+  const count = reply.unreadableCustom;
+  if (count !== undefined && (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > 512)) return null;
+  return { fixed: { steamscale, steamcheat }, custom, ...(typeof count === 'number' && count > 0 ? { unreadableCustom: count } : {}) };
 }
 
 export async function editSteamLinkedConfig(

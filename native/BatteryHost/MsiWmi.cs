@@ -27,7 +27,16 @@ internal sealed class MsiWmiObject(ManagementBaseObject native) : IMsiWmiObject
 }
 internal sealed class MsiWmi : IMsiWmi
 {
-    readonly ManagementObject instance=Wmi.First("root\\WMI","MSI_ACPI");
+    readonly ManagementObject instance=Open();
+    static ManagementObject Open()
+    {
+        try{return Wmi.First("root\\WMI","MSI_ACPI");}
+        catch(ManagementException e) when(e.ErrorCode==ManagementStatus.InvalidClass)
+        {
+            TraceLog.Error("msi-interface-unavailable",e,new {provider="MSI_ACPI",writeAttempted=false});
+            throw new IOException("未找到厂商接口：MSI_ACPI",e);
+        }
+    }
     public IMsiWmiObject? Parameters(string method)=>instance.GetMethodParameters(method) is {} p?new MsiWmiObject(p):null;
     public IMsiWmiObject? Invoke(string method,IMsiWmiObject? input)=>instance.InvokeMethod(method,(input as MsiWmiObject)?.Value,new InvokeMethodOptions{Timeout=TimeSpan.FromSeconds(3)}) is {} output?new MsiWmiObject(output):null;
     public void Dispose()=>instance.Dispose();

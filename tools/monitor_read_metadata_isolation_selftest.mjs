@@ -5,12 +5,11 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {pathToFileURL} from 'node:url';
+import {resolveHwinfoBaseline,resolveHwinfoInput,withMonitorModelOutput,importMonitorBundle,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 const root=process.cwd();
-const task=path.resolve(process.env.YMCC_METADATA_READ_OUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-read-metadata-isolation-20261017/regression');
-fs.mkdirSync(task,{recursive:true});
-const beforePath=path.resolve(process.env.YMCC_METADATA_BEFORE || 'tools/fixtures/monitor_read_metadata_before_20261017.ts');
-const currentPath=path.resolve(process.env.YMCC_METADATA_CANDIDATE || 'src/bridge/monitorData.ts');
+const beforePath=resolveHwinfoBaseline(process.env.YMCC_METADATA_BEFORE || 'tools/fixtures/monitor_read_metadata_before_20261017.ts','7251cdeff9deb561f672c05b3f25e06f3f34b0b166177ab27a369cf1e992d6ca');
+const currentPath=resolveHwinfoInput(process.env.YMCC_METADATA_CANDIDATE || 'src/bridge/monitorData.ts');
+await withMonitorModelOutput(process.env.YMCC_METADATA_READ_OUT,'read-metadata',async task=>{
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const keys=['fpsValidUntil','fpsPollPeriodMs','fps1Source','fps1ObservedAt','fps1ValidUntil','fps1PollPeriodMs'];
 const slots=globalThis.__monitorMetadataStates={};
@@ -28,20 +27,25 @@ function state(){return {
 async function bundle(side,sourcePath){
  const ref=`globalThis.__monitorMetadataStates[${JSON.stringify(side)}]`;
  const text=fs.readFileSync(sourcePath,'utf8');pins[side]={path:sourcePath,sha256:crypto.createHash('sha256').update(text).digest('hex')};
- function instrument(source){for(const [needle,counter] of [['function parseTopPayload(raw: string): TopMonData | null {','topParses'],['function parseFpsPayload(raw: string): MonitorFpsPayload | null {','fpsParses']]){assert.equal(source.split(needle).length,2);source=source.replace(needle,needle+` ++${ref}.${counter};`);}
+ function instrument(source){for(const [needle,counter] of [['function parseTopPayload(raw: string): TopMonData | null {','topParses'],[side==='after'?'function parseFpsPayload(raw: string): DecodedFpsPayload | null {':'function parseFpsPayload(raw: string): MonitorFpsPayload | null {','fpsParses']]){assert.equal(source.split(needle).length,2);source=source.replace(needle,needle+` ++${ref}.${counter};`);}
  return source.replaceAll('Date.now()',ref+'.now').replaceAll('performance.now()',ref+'.now').replaceAll('structuredClone(',ref+'.clone(').replaceAll('setTimeout(',ref+'.setTimer(').replaceAll('clearTimeout(',ref+'.clearTimer(');}
  const built=await build({stdin:{contents:`export * from 'monitor-metadata-entry';`,resolveDir:root,loader:'ts'},bundle:true,write:false,platform:'node',format:'esm',plugins:[{name:'production-metadata',setup(api){
+ if(side==='after')api.onLoad({filter:/powerLifecycleState\.ts$/},a=>{
+   const source=fs.readFileSync(a.path,'utf8');
+   const anchor='export const getSharedPowerLifecycle=shared.getSharedPowerLifecycle;';
+   assert.equal(source.split(anchor).length,2);
+   return {loader:'ts',contents:source.replace(anchor,'export const getSharedPowerLifecycle=()=>({phase:"ready",hardwareWritesAllowed:true,generation:1,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1});'),resolveDir:path.dirname(a.path)};
+  });
  api.onResolve({filter:/^monitor-metadata-entry$/},()=>({path:sourcePath,namespace:'metadata-source'}));
  api.onLoad({filter:/.*/,namespace:'metadata-source'},()=>({contents:instrument(text),loader:'ts',resolveDir:path.join(root,'src/bridge')}));
  api.onResolve({filter:/^\.\/(ipc|api|monitorAppliedTdp)$/},a=>({path:a.path,namespace:'metadata-mock'}));
  api.onLoad({filter:/.*/,namespace:'metadata-mock'},a=>({loader:'ts',contents:a.path==='./ipc'?`export async function invoke(...args){return ${ref}.invoke(...args)}export function on(){return()=>{}}`:a.path==='./api'?`export const fs={readTextFile:(...args)=>${ref}.readTextFile(...args)};`:`export function advanceMonitorTdpDisplay(){}export function subscribeMonitorTdpState(){return()=>{}}`}));
  }}]});
- const file=path.join(task,`${side}-production.mjs`);fs.writeFileSync(file,built.outputFiles[0].text);
- return async()=>{const h=slots[side]=state();const m=await import(pathToFileURL(file).href+`?case=${++importId}`);return {h,m};};
+ return async()=>{const h=slots[side]=state();const m=await importMonitorBundle(built,side+'-case-'+(++importId));return {h,m};};
 }
 function fixture(h,metadata={},seq=1){const ts=h.now-20;
  const top=JSON.stringify({ts,hwDown:false,cpuUsage:25,tdpW:30,tempC:65,freqMhz:3000,hasBattery:false,coreUsage:Array.from({length:128},(_,i)=>i%100),coreLabels:Array.from({length:128},(_,i)=>'CPU '+i),coreUsageTs:ts});
- const fps=JSON.stringify({ts,fps:120,fps1:90,pid:2077,processCreated:'123456789',fpsSource:'rtss',fpsObservedAt:ts,fpsValidUntil:ts+5000,fpsPollPeriodMs:0,game:'fixture',gpu:70,packagePower:30,frametime:10,frameTimeSource:'rtss-current-frame',frameTimeTs:ts,frameTimeValidUntil:ts+5000,frameTimePollPeriodMs:0,frameTimes:Array.from({length:120},(_,i)=>8+i%3),...metadata});
+ const fps=JSON.stringify({ts,fps:120,fps1:90,pid:2077,processCreated:'123456789',fpsSource:'hwinfo-presented',fpsObservedAt:ts,fpsValidUntil:ts+5000,fpsPollPeriodMs:0,game:'fixture',gpu:70,packagePower:30,frametime:10,frameTimeSource:'hwinfo-presented-avg',frameTimeTs:ts,frameTimeValidUntil:ts+5000,frameTimePollPeriodMs:0,frameTimes:Array.from({length:120},(_,i)=>8+i%3),...metadata});
  return {schema:1,available:true,session:1,relayEpoch:1,generation:1,seq,collectedAt:ts,heartbeatAt:ts,hwinfoOkAt:ts,topActive:true,fpsActive:true,hwDown:false,top,fps};}
 async function group(ctx,packet,mode='snapshot',beforeResolve){const {h,m}=ctx;let resolve;const pending=new Promise(r=>resolve=r);let display=null;
  const off=m.subscribeMonitorSnapshot(v=>{if(v)display=v;});const release=m.acquireMonitorDemand('metadata-fixture',{top:true,fps:true});
@@ -89,6 +93,7 @@ assert.deepEqual(after.ordinary,before.ordinary,'normal production work and owne
 assert.deepEqual(after.cache,before.cache,'decoder caching and normal clone counts stay unchanged');
 assert.deepEqual(after.scalar,before.scalar,'legacy scalar/null/absent field admission stays unchanged');
 assert.equal(after.deep.admitted,true);assert.equal(after.deep.independent,true);assert.equal(after.deep.peerValue,1);
-const result={ok:true,pins,before,after,scope:'Actual production singleton and decoder; mocked native IPC, file IO, clocks and timer callbacks. No installed app, hardware, CPU timing, deployment or game changes.'};
-fs.writeFileSync(path.join(task,'READ-METADATA-RESULT.json'),JSON.stringify(result,null,2));
+const result={ok:true,pins,before,after,scope:'Actual production singleton and decoder; simulated ready power lifecycle, mocked native IPC, file IO, clocks and timer callbacks. No installed app, hardware, CPU timing, deployment or game changes.'};
+if(task)fs.writeFileSync(path.join(task,'READ-METADATA-RESULT.json'),monitorReportJson(result),{flag:"wx"});
 console.log(JSON.stringify({ok:true,beforeSharedCases:before.rows.length,afterIsolatedCases:after.rows.length,ordinary:after.ordinary,cache:after.cache,scalarCases:after.scalar.length,deep:after.deep,stopRace:after.stopRace,sessionRace:after.sessionRace,pins},null,2));
+});

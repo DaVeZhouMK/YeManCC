@@ -209,6 +209,9 @@ function computePosition() {
   const scale = getGlobalUiScale();
   const menuWidth = getMenuWidth(r.width, scale);
   let placement = getGamepadPopupPlacement(r, menuWidth, 360 * scale, 6 * scale);
+  if(props.popupClass==='game-speed-list' && r.top>140){
+    placement={above:true,style:{position:'fixed',left:r.left+'px',width:r.width+'px',bottom:(innerHeight-r.top+7)+'px',maxHeight:(r.top-16)+'px'}}
+  }
   const targetRoot = props.teleportTo instanceof HTMLElement ? props.teleportTo.getRootNode() : null;
   if (targetRoot instanceof ShadowRoot && targetRoot.host instanceof HTMLElement) {
     // A transformed shadow host owns its fixed-position coordinate system.
@@ -447,10 +450,12 @@ function onGpNav(e: Event) {
       @click="toggle"
       @keydown="onTriggerKey"
     >
+      <slot name="trigger">
       <span class="dd-value" :class="{ 'dd-placeholder': options.findIndex((o) => o.value === modelValue) < 0 }">
         <span class="dd-selected-label">{{ selectedLabel }}</span>
         <span v-if="showSelectedSub && selectedSub" class="dd-selected-sub">{{ selectedSub }}</span>
       </span>
+      </slot>
       <svg class="dd-caret" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
         <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
       </svg>

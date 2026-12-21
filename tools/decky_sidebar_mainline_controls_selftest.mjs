@@ -45,7 +45,12 @@ await check('a retired receipt cannot acknowledge a previously completed Decky e
    f.power.publicationRevision++;
    return patch.tdp===undefined?undefined:{ok:true,proof:'write-ack',requested:25,accepted:25};
   };
-  await assert.rejects(f.execute(patch),/POWER_NOT_READY/);
+  // The bank has already committed. Its old hardware ACK cannot
+  // authorize an applied result after the publication changes.
+  const result=await f.execute(patch);
+  assert.equal(result.saved,true);
+  assert.equal(result.applied,false);
+  assert.equal(result.pending,true);
   assert.deepEqual(f.counts(),{updates:1,releases:1});
   if(patch.tdp!==undefined){
    assert.equal(f.state().bank.tdp,25);

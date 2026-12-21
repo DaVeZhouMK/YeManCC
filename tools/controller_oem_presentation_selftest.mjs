@@ -18,7 +18,7 @@ if(observer){
 }
 function run(out){
 const {buildSync}=require('esbuild');
-const bundled=buildSync({stdin:{contents:"export * from './src/bridge/controllerOemPresentation'; export * from './src/bridge/controllerDeviceDiagram';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text;
+const bundled=buildSync({stdin:{contents:"export * from './src/bridge/controllerOemPresentation'; export * from './src/bridge/controllerDeviceDiagram'; export * from './src/bridge/controllerFeatureStatus';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text;
 const module={exports:{}};new Function('module','exports','require',bundled)(module,module.exports,require);
 const {controllerOemDisplayCatalog,formatControllerShortcutDisplayInputs,CONTROLLER_DIAGRAMS,diagramControlState}=module.exports;
 const native=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8'),checks=[];
@@ -68,7 +68,47 @@ check(shown.keys[0].captureImplemented===false&&shown.keys[0].captureReason==='f
 check(!diagramControlState(CONTROLLER_DIAGRAMS.steamdeck.controls.find(c=>c.code==='R5'),[],[],['m1'],['m1'],shown).available,'renaming never activates an unavailable source');
 check(formatControllerShortcutDisplayInputs([{source:'oem',code:'opaque-key'}],'steamdeck',sample)==='opaque-key','unknown inputs retain original identity');
 const unsupported=freeze({...sample,supported:false});check(controllerOemDisplayCatalog('steamdeck',unsupported)===unsupported,'unsupported catalog remains unchanged');
+const {normalizeOemInputUsage,controllerFeatureStatuses}=module.exports;
+for(const [familyId,table,guide,label,names] of [
+ ['asus-rog-ally-x','kRogXbox2025Keys','rog-xbox-guide','Xbox',['控制中心按键','媒体库按键','Xbox 按键']],
+ ['asus-rog-ally','kRogXbox2025Keys','rog-xbox-guide','Xbox',['控制中心按键','媒体库按键','Xbox 按键']],
+ ['gpd','kGpdWin5Keys','gpd-menu','GPD Menu',['手柄键鼠切换','屏幕键盘','返回桌面','Menu']],
+ ['gpd','kGpdLegacyKeys','gpd-menu','GPD Menu',['Menu']],
+]){
+ const body=native.split('static const OemKeyDef '+table+'[] = {')[1].split('\n};')[0];
+ assert(body.includes(guide==='gpd-menu'?'ymcc::win5Menu::keyId':'ymcc::win5Menu::rogKey'));
+ const keys=[...body.matchAll(/\{"([^"]+)", "([^"]+)", (\d+), OemKeyForm::\w+, (true|false)\}/g)].map(m=>({keyId:m[1],label:m[2],backIndex:Number(m[3]),triggerCapability:m[4]==='true'?'click-only':'full'}));
+ keys.push({keyId:guide,label,triggerCapability:'click-only'});
+ const usage=freeze(normalizeOemInputUsage({schemaVersion:1,supported:true,familyId,deviceClass:table,keys}));
+ for(const persona of ['disabled','steamdeck','xbox','ps5']){
+  const displayed=controllerOemDisplayCatalog(persona,usage),front=displayed.keys.filter(k=>k.backIndex===null);
+  check(JSON.stringify(front.map(k=>k.label))===JSON.stringify(names)&&front.every(k=>k.icon),table+' '+persona+' names and icons');
+  check(JSON.stringify(controllerOemDisplayCatalog(persona,displayed))===JSON.stringify(displayed),table+' '+persona+' stable display');
+  const inputs=front.map(k=>({source:'oem',code:k.keyId}));
+  check(formatControllerShortcutDisplayInputs(inputs,persona,usage)===names.join(' + '),table+' '+persona+' rule summary');
+  const count=ids=>controllerFeatureStatuses({usage,virtualEnabled:persona!=='disabled',observedKeys:ids}).find(s=>s.id==='dedicated').keyCount;
+  check(count(front.map(k=>k.keyId))===names.length+'/'+names.length,table+' '+persona+' status counts');
+  if(guide==='rog-xbox-guide'){
+   const {oneXOemObservationKeys:parse,oemObservationCurrent:current}=module.exports;
+   const power={phase:'ready',hardwareWritesAllowed:true,generation:7,suspendSerial:2,observedNotificationSequence:3,publicationRevision:6};
+   const real={...usage,deviceClass:'HandheldCompanion.Devices.XboxROGAlly'+(familyId.endsWith('-x')?'X':'')};
+   const receipt={schemaVersion:1,deviceClass:real.deviceClass,familyId,route:'rog-hid-click',observedKeys:['cc'],inputReceiptPowerScope:[7,2,3],inputReceiptPowerPublicationRevision:6};
+   const observe=delta=>{const r={...receipt,...delta};return current(r,power)?parse(r,real):[];};
+   const seen=[...observe({}),...observe({route:'rog-keyboard',observedKeys:['lib']}),...observe({route:'rog-embedded-guide',observedKeys:[guide]})];
+   check(count(seen)==='3/3'&&count(seen.slice(0,2))==='2/3'&&count([...seen, ...seen])==='3/3',table+' '+persona+' physical edge receipts');
+   for(const bad of [{route:'unknown'},{observedKeys:['ac']},{observedKeys:['cc','lib']},{observedKeys:[guide]},{route:'rog-embedded-guide'},{inputReceiptPowerPublicationRevision:undefined},{inputReceiptPowerPublicationRevision:5},{inputReceiptPowerScope:[7,1,3]},{familyId:'gpd'},{deviceClass:'foreign'}])
+    check(observe(bad).length===0,table+' '+persona+' reject '+JSON.stringify(bad));
+   const shared={...receipt,route:'rog-shared-volume',observedKeys:[]};
+   check(module.exports.rogSharedVolumeObserved(shared,real)&&parse(shared,real).length===0&&
+    !module.exports.rogSharedVolumeObserved({...shared,observedKeys:['lib']},real)&&
+    count(['rog-shared-volume'])==='共用'&&count([guide,'rog-shared-volume'])==='1/3＋共用',table+' shared never certifies two physical inputs');
+   check(count(['ac'])==='0/3'&&usage.keys.some(k=>k.keyId==='ac')&&formatControllerShortcutDisplayInputs([{source:'oem',code:'ac'}],persona,usage)==='Armoury Crate SE（旧动作）',table+' '+persona+' AC remains a distinct legacy action');
+   const classic={...usage,keys:usage.keys.filter(k=>k.keyId!==guide)};
+   check(controllerOemDisplayCatalog(persona,classic).keys.some(k=>k.label==='AC'),table+' '+persona+' no change without Xbox identity');
+  }
+ }
+}
 if(out)
-fs.writeFileSync(path.join(out,'PRESENTATION-TESTS.json'),JSON.stringify({pass:true,catalogs,renamed,checks,savedInputIdsPreserved:true,hardwareIo:false,productionSettingsWritten:false,sourceHashes:Object.fromEntries(['native/main.cpp','src/bridge/controllerOemPresentation.ts','src/bridge/controllerDeviceDiagram.ts','src/bridge/controllerDiagramData.json'].map(f=>[f,createHash('sha256').update(fs.readFileSync(path.join(root,f))).digest('hex')]))},null,2));
+fs.writeFileSync(path.join(out,'PRESENTATION-TESTS.json'),JSON.stringify({pass:true,catalogs,renamed,checks,savedInputIdsPreserved:true,hardwareIo:false,productionSettingsWritten:false,sourceHashes:Object.fromEntries(['native/main.cpp','src/bridge/controllerOemPresentation.ts','src/bridge/controllerFeatureStatus.ts','src/bridge/controllerDeviceDiagram.ts','src/bridge/controllerDiagramData.json'].map(f=>[f,createHash('sha256').update(fs.readFileSync(path.join(root,f))).digest('hex')]))},null,2));
 console.log('PASS '+checks.length+' presentation checks across '+catalogs+' actual native catalogs; '+renamed+' rear inputs mapped to Deck display names.');
 }

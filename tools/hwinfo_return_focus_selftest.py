@@ -19,14 +19,12 @@ if '--inventory-only' in __import__('sys').argv:
     raise SystemExit(completed.returncode)
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--output', type=Path, default=Path('../../Build/Validation/HWiNFO-ReturnFocus-20261009'))
+parser.add_argument('--output', type=Path, help='Retain a fresh managed fixture directory')
 parser.add_argument('--source', type=Path, help='Archived main.cpp for a same-consumer negative control')
 parser.add_argument('--window-recheck-only', action='store_true', help='Run only the exact-window predicate checks')
 parser.add_argument('--window-lookup-only', action='store_true', help='Exercise the real selected-PID window enumeration')
 args = parser.parse_args()
 repo = Path(__file__).resolve().parent.parent
-out = args.output.resolve()
-out.mkdir(parents=True, exist_ok=True)
 source = (args.source or repo / 'native/main.cpp').read_text('utf-8-sig')
 masked = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
                 lambda m: ' ' * len(m.group()), source, flags=re.S)
@@ -68,6 +66,8 @@ struct FocusTargetSnapshot {
 struct FocusSessionState {
  FocusTargetSnapshot target; bool active=false,returning=false,ownedTopmost=false;
  ULONGLONG returnStarted=0,returnDeadline=0;
+ bool lightNoGame=false,strictReturnOnly=false;
+ ULONGLONG returnNextAt=0;
 };
 struct Window {
  DWORD pid; HWND root; bool visible=true,iconic=false,tool=false,cloaked=false,emptyRect=false;
@@ -104,6 +104,17 @@ static FARPROC fakeInventoryProc(HMODULE,LPCSTR){return nullptr;}
 #include "process_inventory.h" // Real owner; only the original fake Toolhelp ports.
 static HWND g_hwnd=handle(1), foreground=nullptr;
 static FocusSessionState g_focusSession;
+static unsigned long long g_focusSessionSequence=0;
+static std::atomic<unsigned long long> g_quickGamePresentation{0};
+namespace ymcc::sleeppower { struct SharedPowerV1 {ULONGLONG generation=1,suspendSerial=1;}; }
+static ymcc::sleeppower::SharedPowerV1 g_focusSessionPowerPeriod;
+static bool powerAllowed=true;
+static bool focusSessionPowerAllowsAction(ymcc::sleeppower::SharedPowerV1* =nullptr){return powerAllowed;}
+static void shortcutSummonClearRenderWait(){}
+static void focusLightHandoffCancel(){}
+static bool focusLightReturnTick(ULONGLONG){std::abort();}
+static struct {bool active()const{return false;}} g_gameOverlay;
+static void gameOverlaySurfaceDismiss(const char*,const char*){std::abort();}
 static FocusTargetSnapshot remembered;
 static std::atomic<DWORD> g_manualPausedPid{0};
 static int g_summonFocusRetries=0;
@@ -307,6 +318,14 @@ int main(){
  check(activations==1&&foreground==handle(2)&&showCalls==0,"rejected HWiNFO can fall back to the already remembered real game");
  reset();g_focusSession.target=snapshot(handle(2));focusBeginReturnToPreviousWindow(1000);
  check(!windows.at(handle(1)).visible&&activations==1&&foreground==handle(2),"normal double-B return-to-game behavior stays intact");
+#ifdef YMCC_FOCUS_POWER_GATE
+ reset();powerAllowed=false;g_focusSession.target=snapshot(handle(2));
+ focusBeginReturnToPreviousWindow(1000);
+ check(windows.at(handle(1)).visible&&noActivation()&&!g_focusSession.returning,"power veto blocks automatic game handoff");
+ focusBeginReturnToPreviousWindow(1001,true);
+ check(!windows.at(handle(1)).visible&&noActivation()&&!g_focusSession.returning,"power veto preserves local close without external activation");
+ powerAllowed=true;
+#endif
  reset();windows.at(handle(2)).iconic=true;g_focusSession.target=snapshot(handle(2));refocusPreviousWindow();
  check(restoreCalls==1&&activations==1,"minimized real game can still be restored");
  reset();windows.at(handle(2)).visible=false;g_focusSession.target=snapshot(handle(2));refocusPreviousWindow();
@@ -352,17 +371,19 @@ int main(){
  return failed?1:0;
 }
 '''
-cpp = out / 'hwinfo_return_focus_native_selftest.cpp'
 if args.window_lookup_only:
     names = names[:6] + ['isUsableFocusWindow', 'findFocusWindowEnum', 'focusFindWindowForPid']
 elif args.window_recheck_only:
     names = names[:6] + ['focusIsRestorableExactWindow']
-production = '\n'.join(function(n, optional=n.startswith('focusBackground') or n == 'focusIsBackgroundMonitorWindow') for n in names)
+names.insert(names.index('focusIsBackgroundMonitorWindow'), 'focusIsBackgroundMonitorProcess')
+production = '\n'.join(function(n, optional=n.startswith('focusBackground') or n.startswith('focusIsBackgroundMonitor')) for n in names)
 if 'FocusWindowLookupFilter' in production:
     lookup_filter = re.search(r'^enum class FocusWindowLookupFilter\b[^}]*};', source, re.M)
     assert lookup_filter, 'missing production FocusWindowLookupFilter'
     production = lookup_filter.group() + '\n' + production
 rejection_tests = '#define YMCC_WINDOW_REJECTION_STAGE 1\n' if 'const char** rejectionStage' in production else ''
+if 'focusSessionPowerAllowsAction(&power)' in production and 'localShortcutClose' in production:
+    rejection_tests += '#define YMCC_FOCUS_POWER_GATE 1\n'
 if args.window_recheck_only:
     if not rejection_tests:
         raise RuntimeError('Selected source does not support window rejection stages')
@@ -372,21 +393,10 @@ if args.window_lookup_only:
     assert candidate, 'missing production FocusWindowCandidate'
     production = candidate.group() + '\n' + production
     rejection_tests += '#define YMCC_WINDOW_LOOKUP_ONLY 1\n#define YMCC_WINDOW_RECHECK_ONLY 1\n'
-cpp.write_text(rejection_tests + preamble + '\n#include <string_view>\n' + production + '\n' + checks, 'utf-8')
-vs = Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
-assert vs.is_file(), f'compiler setup missing: {vs}'
-exe = out / 'hwinfo_return_focus_native_selftest.exe'
-cmd = out / 'run-hwinfo-return-focus-selftest.cmd'
-node = Path(r'C:\Users\DaVe\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe')
-toolchain = repo / 'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'
-script = ('import {calibrationToolchainPreamble} from ' + json.dumps(toolchain.as_uri()) +
-          '; process.stdout.write(calibrationToolchainPreamble(' + json.dumps(str(vs)) + '));')
-preamble = subprocess.run([str(node), '--input-type=module', '-e', script], check=True, capture_output=True, text=True).stdout
-cmd.write_text(preamble + '\r\n'.join([
-    f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 "{cpp}" /I"{repo / "native"}" /Fo"{out / "selftest.obj"}" /Fe"{exe}"',
-    'if errorlevel 1 exit /b 1', f'"{exe}"', 'exit /b %errorlevel%',
-]) + '\r\n', 'ascii')
-result = subprocess.run(['cmd.exe', '/d', '/c', str(cmd)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-(out / 'selftest.log').write_bytes(result.stdout)
-print(result.stdout.decode('utf-8', errors='replace'))
-raise SystemExit(result.returncode)
+node = repo.parents[2] / 'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+runner = repo / 'tools/fixtures/hwinfo_return_focus_runner.mjs'
+cpp = rejection_tests + preamble + '\n#include <string_view>\n' + production + '\n' + checks
+command = [str(node), str(runner)]
+if args.output:
+    command.append(str(args.output.resolve()))
+raise SystemExit(subprocess.run(command, input=cpp.encode('utf-8'), cwd=repo).returncode)

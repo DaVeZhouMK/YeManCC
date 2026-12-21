@@ -111,11 +111,15 @@ internal static class ModulePayloadBootstrap
         if (first != second) return false;
         return !first || new[] { "sourceKind", "payloadHashScope", "payloadSha256", "scriptSha256" }.All(k => Text(a, k).Equals(Text(b, k), StringComparison.OrdinalIgnoreCase));
     }
+    private static bool IsStage(string path) =>
+        System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(path), @"\Amodule-bootstrap-[a-f0-9]{32}\z",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant);
     private static void ValidateStageRecords(string root, JsonElement manifest)
     {
         string target = Path.GetFullPath(Path.Combine(root, "PowerControl")); int count = 0;
         foreach (string stage in Directory.EnumerateFileSystemEntries(root, "module-bootstrap-*", SearchOption.TopDirectoryOnly)) {
-            if (++count > 64 || !System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(stage), "^module-bootstrap-[a-f0-9]{32}$")) throw new IOException("Module staging identity unconfirmed");
+            if (!IsStage(stage)) continue; // never claim unrelated directories
+            if (++count > 64) throw new IOException("Module staging identity unconfirmed");
             RegularPath(stage);
             using var doc = ReadJournal(Path.Combine(stage, ".ymcc-bootstrap-stage.json")); var record = doc.RootElement;
             if (Integer(record, "schemaVersion") != 2 || Text(record, "owner") != "YMCC.InputPayloadBootstrap" ||
@@ -155,11 +159,14 @@ internal static class ModulePayloadBootstrap
             }
         }
     }
-    private static void ValidateExistingReceipt(string root)
+    private static void ValidateRecoveryPaths(string root)
     {
         string path = Path.Combine(root, "PowerControl", ".ymcc-input-managed.json");
-        if (!Exists(path)) return;
-        using var receipt = ReadJournal(path); ValidateManifest(receipt.RootElement);
+        // Old metadata is not installation authority. The hash-checked script
+        // retires it under the maintenance lease, then validates the new files.
+        if (Exists(path)) RegularPath(path);
+        foreach (var stage in Directory.EnumerateFileSystemEntries(root, "module-bootstrap-*", SearchOption.TopDirectoryOnly))
+            if (IsStage(stage)) RegularPath(stage);
     }
     private static bool JournalFailure(Exception ex) => ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException or KeyNotFoundException or OverflowException;
     private static bool HistoricalRoot(string root) => !Exists(Path.Combine(root, "PowerControl", ".ymcc-input-managed.json")) && !HasInterruptedStages(root);
@@ -192,7 +199,7 @@ internal static class ModulePayloadBootstrap
     {
         // Existence is pending debt, never ownership/deletion permission. A bad,
         // inaccessible or nameless marker must not look like an empty history.
-        try { return Directory.EnumerateFileSystemEntries(root, "module-bootstrap-*", SearchOption.TopDirectoryOnly).Any(); }
+        try { return Directory.EnumerateFileSystemEntries(root, "module-bootstrap-*", SearchOption.TopDirectoryOnly).Any(IsStage); }
         catch (Exception ex) when (JournalFailure(ex)) { return true; }
     }
     private static bool IsCommitConfirmed(string root, string path, int ownerPid, out bool committedMarker)
@@ -342,11 +349,12 @@ internal static class ModulePayloadBootstrap
         if (string.IsNullOrEmpty(commitState) && TryCreateInitialReceipt(root, script, ownerAlive)) return;
         if (!ownerAlive()) throw new IOException("YMCC exited before module payload preparation");
         using var manifest = ReadManifest(root);
-        ValidateStageRecords(root, manifest.RootElement);
-        ValidateExistingReceipt(root);
-        using (var input = File.OpenRead(script)) {
-            if (!Convert.ToHexString(SHA256.HashData(input)).Equals(manifest.RootElement.GetProperty("compatibility").GetProperty("scriptSha256").GetString(), StringComparison.OrdinalIgnoreCase)) throw new IOException("Module bootstrap script identity mismatch");
-        }
+        ValidateRecoveryPaths(root);
+        RegularPath(script);
+        using var scriptLease = File.Open(script, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (!Convert.ToHexString(SHA256.HashData(scriptLease)).Equals(
+            manifest.RootElement.GetProperty("compatibility").GetProperty("scriptSha256").GetString(), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Module bootstrap script identity mismatch");
         // Public035 retains package.zip beside the verified commit state.
         // Normal offline installation can reuse its existing complete package.
         string sourceArchive = string.IsNullOrEmpty(commitState)

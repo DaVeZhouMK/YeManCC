@@ -12,6 +12,7 @@ namespace YeMan.Setup {
  public sealed class RuntimeObservation {public string name;public bool? ready;public string error,badge;}
  public sealed class SystemObservation {public bool Allowed;public string Label,Error;public int Major,Minor,Build;public ushort Architecture;public byte ProductType;}
  public static class Runtimes {
+#if !YMCC_MAINTENANCE_ONLY
   public static RuntimeObservation Observe(string name,Func<bool> probe) {
    try{return new RuntimeObservation{name=name,ready=probe()};}
    catch(Exception error){return new RuntimeObservation{name=name,ready=null,error=error.Message};}
@@ -74,6 +75,7 @@ namespace YeMan.Setup {
   public static bool DesktopReady(){return DesktopVersion()>=BundledDesktopVersion;}
   public static string Summary() {return (WebView()?"WebView2 已就绪":"WebView2 需联网补齐")+"\r\n.NET 10 桌面运行时 "+(DesktopReady()?"已就绪":"将从包内补齐")+" · VC++ "+(VC("x64")&&VC("x86")?"已就绪":"将从包内补齐");}
   public static bool Ready(){return WebView()&&VC("x64")&&VC("x86")&&DesktopReady();}
+#endif
   public static SystemObservation AssessSystem(int major,int minor,int build,ushort architecture,byte productType) {
    var result=new SystemObservation{Major=major,Minor=minor,Build=build,Architecture=architecture,ProductType=productType};
    result.Label="Windows "+(major==10&&build>=22000?"11":major==10?"10":major+"."+minor)+" · "+(architecture==9?"x64":architecture==12?"ARM64":architecture==0?"x86":"未知架构")+" · "+build;
@@ -83,6 +85,7 @@ namespace YeMan.Setup {
    else result.Allowed=true;
    return result;
   }
+#if !YMCC_MAINTENANCE_ONLY
   public static bool CheckExit(int code,bool available,string component) {
    bool restart=code==3010||code==1641;
    if(restart&&!available)throw new RuntimeRestartRequiredException(component+" 已要求重启。请保存工作并自行重启，然后重新运行安装器；YMCC 尚未安装完成");
@@ -125,5 +128,6 @@ namespace YeMan.Setup {
    foreach(string arch in new[]{"x64","x86"})PrepareOne("VC++ "+arch,Path.Combine(resource,"vc-"+arch+".exe"),()=>"/install /quiet /norestart /log "+Native.Quote(Path.Combine(cache,"runtime-vc-"+arch+".log")),()=>VC(arch),log,reboot,warn);
    PrepareOne("WebView2",Path.Combine(resource,WebViewBootstrapper),webOnline?(Func<string>)(()=>"/silent /install"):null,WebView,log,reboot,warn);
   }
+#endif
  }
 }

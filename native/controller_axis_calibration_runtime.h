@@ -181,7 +181,7 @@ static std::atomic<bool> centerActive{false},watchActive{false};
 static std::atomic<std::uint64_t> ordinal{0};
 struct Center {bool active=false;std::string id;Binding source;long long revision=0;bool right=false;
     std::optional<PowerPolicyWriteScope> power;
-    std::uint64_t started=0,lastSequence=0,lastStored=0;std::size_t count=0;
+    std::uint64_t started=0,lastSequence=0,firstStored=0,lastStored=0;std::size_t count=0;
     std::array<double,512> xs{},ys{};};
 static Center center;
 static std::string watchId;
@@ -591,25 +591,40 @@ static void tick(const InputCaptureGamepadSnapshot& sample) noexcept {
                 if(!center.power||!center.power->current())reason="center-power-expired";
                 else if(!same(b,center.source))reason="source-changed";
                 else if(inputRevision.load(std::memory_order_acquire)!=center.revision)reason="revision-conflict";
-                if(!reason&&sample.readAttemptSequence!=center.lastSequence&&(!center.lastStored||now-center.lastStored>=5)&&center.count<center.xs.size()){
-                    center.lastSequence=sample.readAttemptSequence;center.lastStored=now;
+                // Let the user release the stick after starting from the controller.
+                // Measure the span of distinct physical reads, not bus wake-ups.
+                const auto readAt=sample.readCompletedTick;
+                if(!reason && sample.readStartedTick>=center.started+350 &&
+                   sample.readAttemptSequence>center.lastSequence &&
+                   (!center.lastStored || readAt>=center.lastStored+5) && center.count<center.xs.size()){
+                    if(center.count && readAt-center.lastStored>200)center.count=0;
+                    if(!center.count)center.firstStored=readAt;
+                    center.lastSequence=sample.readAttemptSequence;center.lastStored=readAt;
                     center.xs[center.count]=axis(center.right?sample.pad.sThumbRX:sample.pad.sThumbLX);
                     center.ys[center.count]=axis(center.right?sample.pad.sThumbRY:sample.pad.sThumbLY);++center.count;
                 }
                 if(reason||now-center.started>=2200){
                     receipt={{"ok",false},{"sessionId",center.id},{"reason",reason?reason:"insufficient-samples"}};
-                    if(!reason&&center.count>=30){
+                    if(!reason && center.count>=30 && center.lastStored>=center.firstStored+1300 &&
+                       now-center.lastStored<=100 && now-center.started<=2600){
                         auto xs=center.xs,ys=center.ys;const auto n=center.count;
                         std::sort(xs.begin(),xs.begin()+n);std::sort(ys.begin(),ys.begin()+n);
                         const double cx=n%2?xs[n/2]:(xs[n/2-1]+xs[n/2])*0.5;
                         const double cy=n%2?ys[n/2]:(ys[n/2-1]+ys[n/2])*0.5;
                         std::array<double,512> noise{};for(std::size_t i=0;i<n;++i)noise[i]=std::hypot(center.xs[i]-cx,center.ys[i]-cy);
                         std::sort(noise.begin(),noise.begin()+n);const auto index=static_cast<std::size_t>(std::ceil(n*0.99))-1;
-                        if(noise[index]<=0.02&&std::hypot(cx,cy)<=0.15)receipt={{"ok",true},{"sessionId",center.id},
+                        // P99 alone can hide a late deflection on a high-rate device.
+                        const bool released=sample.readAttemptSequence>=center.lastSequence &&
+                            readAt>=center.lastStored &&
+                            std::hypot(axis(center.right?sample.pad.sThumbRX:sample.pad.sThumbLX)-cx,
+                                       axis(center.right?sample.pad.sThumbRY:sample.pad.sThumbLY)-cy)<=0.02;
+                        if(released&&noise[index]<=0.02&&std::hypot(cx,cy)<=0.15)receipt={{"ok",true},{"sessionId",center.id},
                             {"source",bindingJson(center.source)},{"expectedInputRevision",center.revision},
                             {"side",center.right?"right":"left"},{"sampleCount",n},{"centerX",cx},{"centerY",cy},{"noiseP99",noise[index]}};
                         else receipt["reason"]="source-not-stably-centered";
                     }
+                    receipt["sampleCount"]=center.count;
+                    receipt["spanMs"]=center.count?center.lastStored-center.firstStored:0;
                     if(receipt.value("ok",false))receiptPower=center.power;
                     center.active=false;center.power.reset();centerActive.store(false,std::memory_order_release);
                 }

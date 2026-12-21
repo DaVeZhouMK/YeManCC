@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import {snapshotVirtualControllerSource} from './virtual_controller_runtime_source.mjs';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {readVirtualControllerSource,snapshotVirtualControllerSource} from './virtual_controller_runtime_source.mjs';
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const args=process.argv.slice(2);let rootArgument=null;const options=new Map();
 for(let i=0;i<args.length;++i){const arg=args[i];if(!arg.startsWith('--')){assert(i===0&&rootArgument===null,'Unexpected positional argument: '+arg);rootArgument=arg;continue;}assert(['--case','--variants'].includes(arg),'Unknown argument: '+arg);assert(!options.has(arg),'Duplicate argument: '+arg);assert(args[i+1]&&!args[i+1].startsWith('--'),arg+' requires a value');options.set(arg,args[++i]);}
@@ -14,17 +14,16 @@ const originalVariants=['production','background-owner-original','original-child
 const selectedVariants=options.get('--variants')?.split(',')??originalVariants;
 assert(selectedVariants.length&&new Set(selectedVariants).size===selectedVariants.length&&selectedVariants.every(v=>[...originalVariants,'background-discovery-every-tick','dsu-idle-original-check'].includes(v)),'Invalid explicit variant selection');
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const build = path.resolve(repo, '../../Build/CustomSteamLibrary');
-const coreEvidence = path.resolve(repo, '../../../Testing/YMCC/Evidence');
-const root = path.resolve(rootArgument || path.join(coreEvidence, 'Build', 'CustomLibrary-VirtualInput-' + Date.now()));
-const within = (base, file) => { const relative = path.relative(base, file); return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative); };
-assert([build, coreEvidence].some(base => within(base, root)) && !fs.existsSync(root), 'Use a fresh isolated legacy Build or Testing/YMCC/Evidence directory');
-fs.mkdirSync(root, { recursive: true });
-const preparationInputs=['tools/custom_steam_library_virtual_input_selftest.mjs','tools/custom_steam_library_virtual_input_fixture.cpp','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','native/presentation_power_scope.h','native/touch_haptic_dispatch.h','native/radial_input_isolation.h','native/dsu_server.cpp','native/controller_persona.h','native/custom-steam-library/workspace_host.cpp','native/dsu_frame.h','native/dsu_server.h','native/gamepad_ui_gate_evidence.h','deps/json/json.hpp'].map(relative=>{
+await withMotionOutput(path.resolve(repo,'../../..'),rootArgument??undefined,async (root,retained)=>{
+const preparationInputs=['tools/custom_steam_library_virtual_input_selftest.mjs','tools/custom_steam_library_virtual_input_fixture.cpp','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','native/presentation_power_scope.h','native/touch_haptic_dispatch.h','native/radial_input_isolation.h','native/dsu_server.cpp','native/controller_persona.h','native/custom-steam-library/workspace_host.cpp','native/dsu_frame.h','native/dsu_server.h',
+ 'native/dsu_protocol.h','native/input_frame_submission.h','native/legion_motion_source.h',
+ 'native/sleep_power_observation.h','native/sleep_power_state.h','native/virtual_output_status.h',
+ 'native/windows_motion_submission.h','native/gamepad_ui_gate_evidence.h','deps/json/json.hpp'].map(relative=>{
  const bytes=fs.readFileSync(path.join(repo,relative)),snapshot=path.join(root,'preparation-inputs',relative);fs.mkdirSync(path.dirname(snapshot),{recursive:true});fs.writeFileSync(snapshot,bytes,{flag:'wx'});return{relative,snapshot,sha256:createHash('sha256').update(bytes).digest('hex')};
 });
+const frozen=path.join(root,'preparation-inputs');
 const mainFile = path.join(repo, 'native/main.cpp');
-const expanded = snapshotVirtualControllerSource(mainFile, path.join(root, 'source/native'));
+const expanded = retained ? snapshotVirtualControllerSource(mainFile, path.join(root, 'source/native')) : readVirtualControllerSource(mainFile);
 const bytes = expanded.inputs[0].data;
 const source = expanded.source.replaceAll('\r\n', '\n');
 const usesPropertyNames = source.includes('g_customSteamLibraryPropertyNames');
@@ -54,7 +53,7 @@ if (source.includes('const ymcc::lightforeground::Request* lightOrigin')) {
 
 const expansionHelper = path.join(repo, 'tools/virtual_controller_runtime_source.mjs');
 const helperBytes = fs.readFileSync(expansionHelper);
-fs.copyFileSync(expansionHelper, path.join(root, 'source/virtual_controller_runtime_source.mjs'));
+if(retained)fs.copyFileSync(expansionHelper, path.join(root, 'source/virtual_controller_runtime_source.mjs'));
 function block(marker, declaration = false) {
   let start = source.indexOf(marker);
   while (start >= 0 && source.indexOf(';', start) >= 0 && source.indexOf(';', start) < source.indexOf('{', start)) start = source.indexOf(marker, start + marker.length);
@@ -86,7 +85,7 @@ const outputGates = [block('static bool steamDeckUiOwnsInput('), block('static b
 assert(outputGates.match(/return gamepadUiOutputIsolationEligible\(\);/g)?.length === 4,
   'Every virtual output must reuse authoritative output isolation admission, not a second policy');
 assert(!outputGates.includes('CustomSteamLibraryInputPhase'), 'Child phase must not bypass shared output admission');
-const child = fs.readFileSync(path.join(repo, 'native/custom-steam-library/workspace_host.cpp'), 'utf8');
+const child = fs.readFileSync(path.join(frozen, 'native/custom-steam-library/workspace_host.cpp'), 'utf8');
 assert(child.includes('if (parentInputModeEnabled()) {') && /g_launchOptions\.inputOwner\s*==\s*L"host"\s*&&\s*!g_updateHealthOnly/.test(child),
   'Parent integration must not start a second child XInput poller');
 const propertiesStart = source.indexOf('static std::atomic<UINT> g_customSteamLibraryClassAtom');
@@ -114,7 +113,7 @@ const outputDecision = ['steamDeckUiNeutral', 'ps5UiNeutral', 'msiUiNeutral', 'v
 const effectiveStart = source.indexOf('    FocusFrameContent effectiveContent =');
 const effectiveEnd = source.indexOf('    // B1：hash', effectiveStart);
 assert(effectiveStart >= 0 && effectiveEnd > effectiveStart);
-const fixture = fs.readFileSync(path.join(repo, 'tools/custom_steam_library_virtual_input_fixture.cpp'), 'utf8');
+const fixture = fs.readFileSync(path.join(frozen, 'tools/custom_steam_library_virtual_input_fixture.cpp'), 'utf8');
 const replacements = {
   '//__PRODUCTION_REFOCUS_SUPPORT__': refocusSupport,
   '//__PRODUCTION_OWNER_DECLARATIONS__': block('enum class CustomSteamLibraryInputPhase', true) + '\n' +
@@ -166,20 +165,47 @@ function generate(mutant = false) {
   }
   assert(!result.includes('//__PRODUCTION_'), 'Unresolved fixture insertion'); return result;
 }
+// Only the generated harness varies. Compile the frozen DSU TU with the
+// first variant; never import objects from an earlier run or another profile.
+const dsuObject=path.join(root,'dsu_server.obj');
+let dsuPin=null;
+const dsuLinks=[];
+function inspectDsu(){
+ const stat=fs.lstatSync(dsuObject,{bigint:true});
+ assert(stat.isFile()&&stat.nlink===1n&&stat.size>0n,'Invalid DSU object');
+ return {id:[stat.dev,stat.ino,stat.birthtimeNs,stat.mtimeNs,stat.ctimeNs].join(':'),
+  bytes:Number(stat.size),sha256:createHash('sha256').update(fs.readFileSync(dsuObject)).digest('hex')};
+}
 function run(name, mutant = false) {
+  const reused=dsuPin!==null;
+  if(reused)assert.deepEqual(inspectDsu(),dsuPin,'DSU object changed before link');
+  else assert(!fs.lstatSync(dsuObject,{throwIfNoEntry:false}),'Unexpected prior DSU object');
+  const dsuInput=reused?dsuObject:path.join(frozen,'native/dsu_server.cpp');
   const cpp = path.join(root, name + '.cpp'), exe = path.join(root, name + '.exe');
   fs.writeFileSync(cpp, generate(mutant));
   const bat = path.join(root, 'compile-' + name + '.bat');
-  fs.writeFileSync(bat, calibrationToolchainPreamble("C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat") + `cl /nologo /std:c++20 /utf-8 /EHsc /MT /DNDEBUG /I"${path.join(repo,'deps/json')}" /I"${path.join(repo,'native')}" "${cpp}" "${path.join(repo,'native/dsu_server.cpp')}" /Fo"${root}/" /Fe"${exe}" /link ws2_32.lib\r\nexit /b %errorlevel%\r\n`);
+  fs.writeFileSync(bat, calibrationToolchainPreamble("C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat") + `cl /nologo /std:c++20 /utf-8 /EHsc /MT /DNDEBUG /I"${path.join(frozen,'deps/json')}" /I"${path.join(frozen,'native')}" "${cpp}" "${dsuInput}" /Fo"${root}/" /Fe"${exe}" /link ws2_32.lib\r\nexit /b %errorlevel%\r\n`);
   const compileStarted=Date.now();
-  const compiled = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d','/c',bat], {cwd:root,windowsHide:true,encoding:'utf8'});
+  const compiled = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d','/c',bat], {cwd:root,windowsHide:true,encoding:'utf8',timeout:60000});
   fs.writeFileSync(path.join(root, name + '-compiler.log'), (compiled.stdout || '') + (compiled.stderr || ''));
   assert(compiled.status === 0, 'Fixture compile failed: ' + name + '\n' + compiled.stdout + compiled.stderr);
-  const compileCompleted=Date.now(),executeStarted=Date.now();
+  const compileCompleted=Date.now();
+  if(reused)assert.deepEqual(inspectDsu(),dsuPin,'DSU object changed during link');
+  else dsuPin=inspectDsu();
+  dsuLinks.push({name,reused});
+  const executeStarted=Date.now();
   const executed = spawnSync(exe, selectedCases, {cwd:root,windowsHide:true,encoding:'utf8',timeout:30000});
   assert(!executed.error, 'Fixture execution failed: ' + executed.error);
   fs.writeFileSync(path.join(root,name+'-process.json'),JSON.stringify({variant:name,cwd:root,selectedCases,compile:{startedAt:compileStarted,completedAt:compileCompleted,elapsedMs:compileCompleted-compileStarted,pid:compiled.pid,status:compiled.status},execute:{startedAt:executeStarted,completedAt:Date.now(),elapsedMs:Date.now()-executeStarted,pid:executed.pid,status:executed.status,error:executed.error?.message??null,timeoutMs:30000}},null,2));
-  const report = JSON.parse(executed.stdout);assert(!selectedCases.length||report.caseCount===selectedCases.length,'Missing selected original cases'); fs.writeFileSync(path.join(root,name+'.json'),JSON.stringify(report,null,2));
+  const report = JSON.parse(executed.stdout);const ids=report.cases.map(row=>row.name);
+  assert(ids.length&&ids.every(id=>typeof id==='string'&&id)&&new Set(ids).size===ids.length,'Invalid case list');
+  if(selectedCases.length)assert.deepEqual([...ids].sort(),[...selectedCases].sort(),'Missing selected original cases');
+  assert.equal(report.caseCount,ids.length);
+  assert(report.cases.every(row=>typeof row.passed==='boolean'));
+  assert.equal(report.failedCount,report.cases.filter(row=>!row.passed).length);
+  assert.equal(report.allPassed,report.failedCount===0);
+  assert.equal(executed.status,report.allPassed?0:1);
+  fs.writeFileSync(path.join(root,name+'.json'),JSON.stringify(report,null,2));
   return {report,status:executed.status};
 }
 const current = selectedVariants.includes('production') ? run('production') : null;
@@ -203,22 +229,27 @@ const backgroundDiscovery=selectedVariants.includes('background-discovery-every-
 if(backgroundDiscovery)assert(backgroundDiscovery.status!==0&&backgroundDiscovery.report.cases.some(c=>c.name==='background-library-repeated-probes-do-zero-process-identity-work'&&!c.passed),'Repeated global discovery negative was not detected');
 const dsuIdleCheck=selectedVariants.includes('dsu-idle-original-check')?run('dsu-idle-original-check','dsu-idle-original-check'):null;
 if(dsuIdleCheck)assert(dsuIdleCheck.status!==0&&dsuIdleCheck.report.cases.some(c=>c.name==='dsu-idle-skips-window-probes-and-fresh-subscription-honors-child'&&!c.passed&&c.error==='Idle DSU still checks foreground ownership'),'Idle DSU ownership regression was not detected');
+assert.deepEqual(inspectDsu(),dsuPin,'DSU object changed during execution');
+assert.equal(dsuLinks.length,selectedVariants.length);
+assert.equal(dsuLinks.filter(row=>!row.reused).length,1);
 const sourceStable = preparationInputs.every(row=>createHash('sha256').update(fs.readFileSync(path.join(repo,row.relative))).digest('hex')===row.sha256 && createHash('sha256').update(fs.readFileSync(row.snapshot)).digest('hex')===row.sha256) && expanded.inputs.every(row => createHash('sha256').update(fs.readFileSync(row.file)).digest('hex') === row.sha256)
-  && expanded.manifest.inputs.every(row => createHash('sha256').update(fs.readFileSync(row.snapshot)).digest('hex') === row.sha256)
+  && expanded.manifest.inputs.every((row,i) => createHash('sha256').update(retained?fs.readFileSync(row.snapshot):expanded.inputs[i].data).digest('hex') === row.sha256)
   && fs.readFileSync(expansionHelper).equals(helperBytes)
-  && createHash('sha256').update(fs.readFileSync(expanded.manifest.expandedSnapshot)).digest('hex') === expanded.manifest.expandedSha256;
+  && createHash('sha256').update(retained?fs.readFileSync(expanded.manifest.expandedSnapshot):expanded.source).digest('hex') === expanded.manifest.expandedSha256;
 assert(sourceStable, 'Actual main/runtime sources or their immutable snapshots changed during focus verification');
 const fullOriginalMatrix=!selectedCases.length&&selectedVariants.length===originalVariants.length&&selectedVariants.every((v,i)=>v===originalVariants[i]);
 const report = {...(current?.report??{allPassed:null,caseCount:0,cases:[]}),sourceStable,preparationInputs,sourceExpansion:expanded.manifest,sourceSha256:createHash('sha256').update(bytes).digest('hex'),
- selectedCases,selectedVariants,fullOriginalMatrix,nativeProductionExecuted:!!current,selectedValidationPassed:true,
+ dsuBuild:{object:dsuPin,links:dsuLinks},selectedCases,selectedVariants,fullOriginalMatrix,nativeProductionExecuted:!!current,selectedValidationPassed:true,
  originalBypassDetected:originalBypass?true:null,originalBypassFailedCases:originalBypass?.report.failedCount??null,
  msiOriginalGapDetected:msiMissing?true:null,msiUnscopedMutationDetected:msiUnscoped?true:null,
  dsuOriginalBypassDetected:dsuMissing?true:null,dsuOriginalBypassFailedCases:dsuMissing?.report.failedCount??null,virtualOriginalGapDetected:virtualMissing?true:null,
  backgroundOwnerNegativeDetected:backgroundOwner?true:null,backgroundDiscoveryNegativeDetected:backgroundDiscovery?true:null,
  dsuIdleOwnershipNegativeDetected:dsuIdleCheck?true:null,
- dsuSourceSha256:createHash('sha256').update(fs.readFileSync(path.join(repo,'native/dsu_server.cpp'))).digest('hex'),
+ dsuSourceSha256:preparationInputs.find(row=>row.relative==='native/dsu_server.cpp').sha256,
  childStillUsesParentSemanticInput:fullOriginalMatrix?true:null,retiredPersonasRemainRejected:fullOriginalMatrix?true:null,
  retiredExpectationReason:'Legacy DS4 rows retain original retired-admission assertions; unselected originals are NOT_RUN',outputRoot:root};
 fs.writeFileSync(path.join(root,'summary.json'),JSON.stringify(report,null,2));
 console.log(fullOriginalMatrix ? `CUSTOM_STEAM_LIBRARY_VIRTUAL_INPUT_SELFTEST_OK (${report.caseCount} cases; original bypass fails ${report.originalBypassFailedCases})` : `CUSTOM_STEAM_LIBRARY_VIRTUAL_INPUT_SELECTED_SCOPE_OK (production=${current ? report.caseCount : 'NOT_RUN'}; variants=${selectedVariants.join(',')})`);
-console.log('REPORT=' + path.join(root,'summary.json'));
+console.log('DSU_BUILD compiled=1 reused='+(dsuLinks.length-1)+' objectBytes='+dsuPin.bytes);
+if(retained)console.log('REPORT=' + path.join(root,'summary.json'));
+});

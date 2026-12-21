@@ -13,11 +13,14 @@ let cpp='#include '+JSON.stringify(path.join(repo,'native/oem_lighting_operation
 #include <stdexcept>
 #include <memory>
 #include <functional>
+#include <mutex>
 #include "json.hpp"
 using json=nlohmann::json;
 struct {std::string deviceClass;int family=0;}g_machineIdentity;
 struct {int auraControl=-1;unsigned auraFeatureLen=64;}g_rog;
 constexpr int INVALID_HANDLE_VALUE=-1;
+static std::mutex g_rogAuraMx;
+`+sliceFunction('static std::pair<bool, int> rogAuraSnapshot()')+String.raw`
 static std::string ymccFamilyName(int family){return family==1?"msi-claw":family==2?"asus-rog-ally-x":family==7?"onexplayer":family>=4?"ayanero":"gpd";}
 static std::vector<json> logs;static json pulseResponse;static int pulseCalls=0,seenStrength=0,seenDuration=0;
 static void appendNativeLifecycleLog(const char* name,const json& body){logs.push_back(json{{"event",name},{"body",body}});}

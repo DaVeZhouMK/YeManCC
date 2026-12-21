@@ -48,10 +48,11 @@ fs.writeFileSync(path.join(dir, 'fixture.cpp'), `
 #include "mouse_mode_policy.h"
 #include "desktop_mouse_fse_recovery.h"
 #include <cstdio>
-namespace ymcc::nativeForeground { enum class Profile { Gpd, Unsupported }; }
+#include "native_foreground_source_policy.h"
+enum class YmccFamily { Other, MsiClaw };
 static auto profile = ymcc::nativeForeground::Profile::Gpd;
 [[maybe_unused]] static auto nativeForegroundProfile() { return profile; }
-static struct { std::string deviceClass; } g_machineIdentity;
+static struct { std::string deviceClass,manufacturer,product; YmccFamily family{}; bool resolved=false; } g_machineIdentity;
 static ymcc::mousePolicy::VirtualTakeover g_desktopMouseTakeover;
 static std::atomic<bool> g_exitRequested{false},g_desktopMouseBackendSelected{true};
 static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{1},g_desktopMouseSafety{1};
@@ -62,6 +63,7 @@ static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMo
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{1},g_desktopMouseFseRetrySpent{0};
 static void appendNativeLifecycleLog(const char*,const ymcc::mousePolicy::Json&) {}` : ''}
 static std::atomic<int> g_mousePolicyMode{1};
+namespace ymccBackgroundUi { static bool queryFseActive(bool){return false;} }
 static std::uint64_t fixturePower=1,fixtureTick=1000;
 static std::uint64_t currentPowerGeneration() { return fixturePower; }
 #define GetTickCount64() fixtureTick
@@ -76,7 +78,9 @@ struct NativeDesktopMouseRequest {
     static constexpr unsigned kRefreshVetoReturned = 32;
     static constexpr unsigned kStartupProofTimeoutReturned=64;
     static constexpr unsigned kExternalGapReturned=128;
-    static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned|kExternalGapReturned;
+    static constexpr unsigned kEarlyTopologyReturned=256,kRootRebindReturned=512;
+    mutable std::atomic<std::uint64_t> rootReturnedAt{0};
+    static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned|kExternalGapReturned|kEarlyTopologyReturned|kRootRebindReturned;
     mutable std::atomic<bool> externalStartupGap{false};
     static constexpr std::uint64_t kStartupTimeoutMs = 12000;
     mutable std::atomic<int> input{0};
@@ -94,7 +98,7 @@ struct NativeDesktopMouseRequest {
 };
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest, g_nativeDesktopMouseRefreshed;
 static bool focusCurrent=true;
-static bool nativeDesktopMouseColdFocusCurrent(const NativeDesktopMouseRequest&) noexcept { return focusCurrent; }
+static bool nativeDesktopMouseColdFocusCurrent(const NativeDesktopMouseRequest&,bool=false,bool=false) noexcept { return focusCurrent; }
 static void nativeDesktopMouseSetRequest(std::shared_ptr<const NativeDesktopMouseRequest> request) { g_nativeDesktopMouseRequest.store(std::move(request)); }
 static std::atomic<bool> g_externalPriorityPolicyEnabled{false},g_externalPriorityVirtualSuspended{false};
 static std::atomic<DWORD> g_externalPrioritySourceMask{0};
@@ -103,7 +107,10 @@ ${extract(isolation, 'externalPriorityDesktopMouseLoanCurrent').code}
 static unsigned inputWakes=0;
 static void nativeDesktopMouseInputChanged() { ++inputWakes; }
 static void nativeDesktopMouseRetryAvailable() { ++inputWakes; }
-struct NativeDesktopMouseCandidate { static constexpr unsigned kWakeStart=2, kWakeInitialStart=4; std::wstring route; bool singlePad; };
+struct NativeDesktopMouseCandidate { static constexpr unsigned kWakeStart=2, kWakeInitialStart=4; std::wstring route; bool singlePad;
+    struct Tick {std::uint64_t value=0;std::uint64_t load(std::memory_order)const{return value;}} sampleTick;
+    struct Wake {void fetch_or(unsigned,std::memory_order)const{}} wakeOnFreshRead;
+};
 static std::shared_ptr<const NativeDesktopMouseCandidate> liveCandidate;
 static auto nativeDesktopMouseCandidate(std::uint64_t generation,const std::wstring* =nullptr,unsigned=0,bool=false) { return generation==fixturePower?liveCandidate:nullptr; }
 static unsigned queues=0;
@@ -124,7 +131,7 @@ struct FixtureSession {
 struct MsiNativeForegroundLease {
     bool active=false, nativeRefreshWriter=false, cycleProcess=false, gameSourceRecheck=false;
     bool cloakChanged=false, coldReturnCycle=false, postHideCycle=false;
-    bool desktopStartupProofTimedOut=false,desktopStartupRefreshVeto=false,configurationReturned=false,cycleForRestore=false;
+    bool desktopStartupProofTimedOut=false,desktopStartupRefreshVeto=false,desktopEarlyTopologyLost=false,desktopRootRebind=false,configurationReturned=false,cycleForRestore=false;
     bool cycleIssued=false,cycleAccepted=false,refreshSeriesActive=false,restorePending=false;
     std::uint64_t desktopRefreshProofDeadline=0;
     ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
@@ -350,6 +357,51 @@ int main() {
     g_externalPriorityVirtualSuspended=false;
     g_externalPriorityPolicyEnabled=false;
     g_nativeDesktopMouseRequest.store(failed);
+    {
+        const auto saved=failed->reconnect.load();
+        failed->reconnect=Request::kEarlyTopologyReturned;
+        if(nativeDesktopMouseStartCandidate(failed,fixturePower))return 94;
+        failed->reconnect.fetch_or(Request::kLeaseReturned);
+        focusCurrent=false;
+        if(nativeDesktopMouseStartCandidate(failed,fixturePower))return 95;
+        focusCurrent=true;
+        if(prepareReconnect([]{return true;})!=0 || pendingStage!="submitted")return 96;
+        const auto retry=g_nativeDesktopMouseRequest.load();
+        if(retry==failed||!retry->refreshVetoRetrySpent||nativeDesktopMouseClaimOutput())return 97;
+        retry->input=-1;
+        retry->reconnect=Request::kEarlyTopologyReturned|Request::kLeaseReturned;
+        if(nativeDesktopMouseStartCandidate(retry,fixturePower))return 98;
+        g_nativeDesktopMouseRequest.store(failed);
+        failed->reconnect=saved;
+    }
+    for(unsigned scenario=0;scenario<8;++scenario){
+        auto retired=std::make_shared<Request>();
+        retired->power=fixturePower;retired->route=L"physical";retired->input=-1;
+        retired->visibilityStarted=scenario!=4;retired->refreshVetoRetrySpent=scenario==5;
+        if(scenario==6)retired->mode=2;
+        if(scenario==1)retired->reconnect=Request::kSummonReturnHandoff;
+        g_nativeDesktopMouseRequest=retired;
+        lease={};lease.active=true;lease.desktopMouse=retired;
+        lease.desktopRootRebind=scenario!=2;lease.configurationReturned=scenario!=3;
+        if(scenario==7)lease.deferredVirtualWork.push_back("virtual");
+        const auto wakes=inputWakes;
+        msiNativeForegroundClearLeaseLocked();
+        if(scenario>=2){
+            if((retired->reconnect.load()&Request::kRootRebindReturned)||inputWakes!=wakes)return 110;
+            continue;
+        }
+        if(inputWakes!=wakes+1||retired->rootReturnedAt!=fixtureTick)return 111;
+        candidate->sampleTick.value=fixtureTick;
+        if(nativeDesktopMouseStartCandidate(retired,fixturePower))return 112;
+        candidate->sampleTick.value=++fixtureTick;
+        candidate->route=L"different";
+        if(nativeDesktopMouseStartCandidate(retired,fixturePower))return 113;
+        candidate->route=L"PHYSICAL";
+        if(prepareReconnect([]{return true;})!=0||pendingStage!="submitted")return 114;
+        auto successor=g_nativeDesktopMouseRequest.load();
+        if(successor==retired||!successor->refreshVetoRetrySpent||nativeDesktopMouseClaimOutput())return 115;
+    }
+    g_nativeDesktopMouseRequest=failed;
     liveCandidate.reset();
     if(prepareReconnect([]{return true;})!=0 || pendingStage!="retry-route-not-ready") return 64;
     nativeDesktopMouseSetRequest(nullptr);
@@ -478,6 +530,21 @@ int main() {
     if (nativeDesktopMouseSupported() || nativeDesktopMouseState() != 0) return 6;
     g_machineIdentity.deviceClass = "HandheldCompanion.Devices.SteamDeck";
     if (nativeDesktopMouseSupported() || nativeDesktopMouseState() != 0) return 7;
+    g_machineIdentity.family=YmccFamily::MsiClaw;
+    g_machineIdentity.deviceClass="Claw";
+    g_machineIdentity.manufacturer="MICRO-STAR INTERNATIONAL CO., LTD.";
+    g_machineIdentity.resolved=true;
+    for(const char* board:{"MS-1T41","MS-1T42","MS-1T52","MS-1T8K","MS-1T91"}){
+        g_machineIdentity.product=board;
+        if(!nativeDesktopMouseSupported() || nativeDesktopMouseClaimOutput())return 81;
+    }
+    g_machineIdentity.product="MS-1T52X";
+    if(nativeDesktopMouseSupported())return 82;
+    g_machineIdentity.product="MS-1T52";g_machineIdentity.resolved=false;
+    if(nativeDesktopMouseSupported())return 83;
+    g_machineIdentity.resolved=true;g_desktopMouseBackendSelected=false;
+    if(nativeDesktopMouseSupported())return 84;
+    g_desktopMouseBackendSelected=true;g_machineIdentity.family=YmccFamily::Other;
     return 0;
 }
 `, { flag: 'wx' });

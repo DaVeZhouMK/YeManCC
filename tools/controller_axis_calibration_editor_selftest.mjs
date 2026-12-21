@@ -22,6 +22,38 @@ await check('Zero-offset sampling is a valid measurement without a redundant sav
 await check('Measured nonzero centers remain draft-only until Apply, including right side',async()=>{const f=await fixture();await f.editor.startCenter('right');f.complete({x:.025,y:-.015});assert.equal(f.editor.value.centerReceipt?.side,'right');assert.equal(f.current.config.sticks.right.centerX,0);assert(f.editor.value.dirty);await f.editor.apply();assert.equal(f.current.config.sticks.right.centerX,.025);assert.equal(f.current.config.sticks.right.centerY,-.015);assert.equal(f.current.config.sticks.left.centerX,0);assert.equal(f.calls.length,1);f.editor.dispose();});
 await check('Rejected/insufficient/wrong-side results never set successful measurement',async()=>{for(const options of[{count:29},{noise:.021},{wrongSide:true}]){const f=await fixture();await f.editor.startCenter('left');f.complete(options);assert.equal(f.editor.value.centerReceipt,null);assert.equal(f.editor.value.dirty,false);f.editor.dispose();}});
 await check('Device change, reset and disposal retire previous measurement',async()=>{const f=await fixture();await f.editor.startCenter('left');f.complete({x:.02});assert(f.editor.value.centerReceipt);f.current.source=source('B');f.emit();assert.equal(f.editor.value.centerReceipt,null);await f.editor.startCenter('left');f.complete();assert(f.editor.value.centerReceipt);f.editor.reset();assert.equal(f.editor.value.centerReceipt,null);f.editor.dispose();assert.equal(f.editor.value.centerReceipt,null);});
+await check('Zero center survives live frames without writes, and expires on revision change',async()=>{
+  const f=await fixture();await f.editor.startCenter('left');f.complete();
+  const detail=traces.at(-1)[1];assert.equal(detail.phase,'draft-only');
+  assert.equal(detail.centerChanged,false);assert.equal(detail.requiresExplicitApply,false);
+  for(let i=0;i<20;i++)f.emit();
+  assert.match(f.editor.value.feedback,/轴心已居中/);assert.equal(f.calls.length,0);
+  f.current.inputRevision++;f.current.inputConfigHash='hash11';f.emit();
+  assert.equal(f.editor.value.centerReceipt,null);assert.doesNotMatch(f.editor.value.feedback,/已居中/);
+  f.editor.dispose();
+});
+await check('Unchanged center is independent of other edits and clearing a saved offset still requires Apply',async()=>{
+  const f=await fixture();f.editor.update(c=>c.triggers.rt.fullScalePct=70);
+  await f.editor.startCenter('right');f.complete();f.emit();
+  assert.match(f.editor.value.feedback,/已居中/);assert(f.editor.value.dirty);assert.equal(f.calls.length,0);
+  await f.editor.startCenter('right');f.complete({x:.03});f.emit();
+  assert.match(f.editor.value.feedback,/点击应用后保存/);assert.equal(f.calls.length,0);
+  assert(await f.editor.apply());f.emit();assert.match(f.editor.value.feedback,/参数已保存/);
+  assert.equal(f.editor.value.centerReceipt,null);assert.equal(f.current.config.triggers.rt.fullScalePct,70);
+  await f.editor.startCenter('right');f.complete({x:.03});f.emit();
+  assert.match(f.editor.value.feedback,/偏移一致/);assert.equal(f.editor.value.dirty,false);
+  await f.editor.startCenter('right');f.complete();f.emit();assert.match(f.editor.value.feedback,/点击应用后保存/);
+  assert.equal(traces.at(-1)[1].centerChanged,true);assert.equal(traces.at(-1)[1].requiresExplicitApply,true);
+  assert.equal(f.calls.length,1);assert.equal(f.current.config.sticks.right.centerX,.03);
+  assert(await f.editor.apply());assert.equal(f.current.config.sticks.right.centerX,0);f.editor.dispose();
+});
+await check('Retry feedback survives a frame, cancel and power changes never claim a measurement',async()=>{
+  const f=await fixture();await f.editor.startCenter('left');f.complete({noise:.04});f.emit();
+  assert.match(f.editor.value.feedback,/不适用/);await f.editor.startCenter('left');f.editor.cancelCenter();f.complete();f.emit();
+  assert.doesNotMatch(f.editor.value.feedback,/正在采样|已居中/);assert.equal(f.editor.value.centerReceipt,null);
+  await f.editor.startCenter('right');f.complete();f.editor.setObservationPower(undefined);
+  assert.equal(f.editor.value.centerReceipt,null);assert.equal(f.calls.length,0);f.editor.dispose();
+});
 await check('Every editable config field survives Apply and readback without loss',async()=>{const f=await fixture();f.editor.update(c=>{c.sticks.left={enabled:false,centerX:.07,centerY:-.03,innerDeadzonePct:13,outerDeadzonePct:21,antiDeadzonePct:17,outputShape:'circle-to-square'};c.sticks.right={enabled:true,centerX:-.09,centerY:.11,innerDeadzonePct:7,outerDeadzonePct:8,antiDeadzonePct:9,outputShape:'square-to-circle'};c.triggers.lt={startDeadzonePct:5,fullScalePct:67};c.triggers.rt={startDeadzonePct:9,fullScalePct:91};c.sticksEnabled=false;c.triggersEnabled=true;});const expected=copy(f.editor.value.draft);assert.equal(f.calls.length,0);await f.editor.apply();assert.deepEqual(f.current.config,expected);f.emit();assert.deepEqual(f.editor.value.draft,expected);assert.equal(f.editor.value.dirty,false);f.editor.dispose();});
 await check('Failed observation retires its pending read and can be retried on Ready',async()=>{
   const baseline=await fixture();const snapshot=copy(baseline.current);baseline.editor.dispose();

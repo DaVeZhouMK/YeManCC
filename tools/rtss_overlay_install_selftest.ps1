@@ -35,24 +35,23 @@ $bridge = Join-Path $client 'YMCCOverlayBridge.dll'
 $config = Join-Path $rtss 'Profiles\Config'
 Require (-not (Test-Path -LiteralPath $bridge)) 'boot-script fixture begins without deployed bridge'
 Prepare
-Require ((Test-Path -LiteralPath $bridge -PathType Leaf) -and (Hash $bridge) -eq (Hash $source)) 'boot script installs missing bridge from retained program file'
+Require (-not (Test-Path -LiteralPath $bridge)) 'fresh install never installs the old YMCC bridge'
 foreach ($name in @('NieRAutomata.exe','NieRAutomataCompat.exe','YeManCC.exe','msedgewebview2.exe')) {
     $profile = Join-Path $rtss ('Profiles\' + $name + '.cfg')
     Require ((Get-Content -LiteralPath $profile -Raw) -match '(?m)^EnableHooking=0\r?$') "boot provisions RTSS-only exclusion for $name"
 }
 Require ((Hash (Join-Path $program 'YMCCOverlayBridge.dll')) -eq (Hash $source)) 'boot script retains original DLL beside YMCC'
-$configText = Get-Content -LiteralPath $config -Raw
-Require ($configText -match '(?m)^YMCCOverlayBridge\.dll=1\r?$' -and $configText -match '(?m)^OverlayEditor\.dll=1\r?$') 'boot script creates config and enables both plugins'
-foreach ($name in @('YeManOBS-W-1.ovl','YeManOBS-L-1.ovl','YeManOBS-JJ-1.ovl','Empty.ovl')) {
-    Require ((Hash (Join-Path $client ('Overlays\' + $name))) -eq (Hash (Join-Path $powerControl ('RTSS-Overlays\' + $name)))) "boot script supplies complete template $name"
-}
+Require (-not (Test-Path -LiteralPath $config)) 'fresh install does not create plugin switches'
+Require (-not (Test-Path -LiteralPath (Join-Path $client 'Overlays'))) 'no legacy templates deployed'
+New-Item -ItemType Directory -Path (Join-Path $client 'Overlays') | Out-Null
+Set-Content -LiteralPath $bridge -Value 'legacy' -Encoding ascii
 $custom = Join-Path $client 'Overlays\YeManOBS-W-1.ovl'
 $editor = Join-Path $client 'OverlayEditor.cfg'
 $global = Join-Path $rtss 'Profiles\Global'
 Set-Content -LiteralPath $custom -Value "[General]`r`nLayers=1`r`n[Layer0]`r`nText=user-custom" -Encoding ascii
 Set-Content -LiteralPath $editor -Value "[Settings]`r`nLayout=user-custom.ovl`r`nSMART=0" -Encoding ascii
 Set-Content -LiteralPath $global -Value "[Framerate]`r`nLimit=144`r`n[OSD]`r`nZoomRatio=3" -Encoding ascii
-Set-Content -LiteralPath $config -Value "[Plugins]`r`nHotkeyHandler.dll=0`r`nOverlayEditor.dll=0`r`nYMCCOverlayBridge.dll=0`r`n[Other]`r`nKeep=7" -Encoding ascii
+Set-Content -LiteralPath $config -Value "[Plugins]`r`nHotkeyHandler.dll=0`r`nOverlayEditor.dll=0`r`nYMCCOverlayBridge.dll=1`r`n[Other]`r`nKeep=7" -Encoding ascii
 $before = @{}
 $unrelated = Join-Path $rtss 'Profiles\Unrelated.exe.cfg'
 $nier = Join-Path $rtss 'Profiles\NieRAutomata.exe.cfg'
@@ -70,33 +69,10 @@ Prepare
 Require ((Hash $nier) -eq $nierBefore) 'repeated exclusion preserves already-correct profile bytes'
 $configText = Get-Content -LiteralPath $config -Raw
 Require ($configText -match '(?m)^HotkeyHandler\.dll=0\r?$' -and $configText -match '(?m)^Keep=7\r?$') 'boot script preserves unrelated INI settings'
-Require ($configText -match '(?m)^YMCCOverlayBridge\.dll=1\r?$' -and $configText -match '(?m)^OverlayEditor\.dll=1\r?$') 'boot script re-enables required plugins'
-# Single-file deletion only, within a checked private fixture; real RTSS is
-# never touched and the test fixtures are retained for diagnostics.
-$resolvedBridge = [IO.Path]::GetFullPath($bridge)
-$resolvedFixture = [IO.Path]::GetFullPath($out).TrimEnd('\') + '\'
-if (-not $resolvedBridge.StartsWith($resolvedFixture, [StringComparison]::OrdinalIgnoreCase)) { throw 'Refuse deletion outside the test fixture' }
-Remove-Item -LiteralPath $resolvedBridge
-Prepare
-Require ((Hash $bridge) -eq (Hash $source)) 'boot script repairs deleted DLL on next startup'
-Set-Content -LiteralPath $bridge -Value 'old offline bridge version' -Encoding ascii
-Prepare
-Require ((Hash $bridge) -eq (Hash $source)) 'boot script updates old bridge before normal startup'
-$sourceBackup = [IO.File]::ReadAllBytes((Join-Path $program 'YMCCOverlayBridge.dll'))
-[IO.File]::WriteAllBytes((Join-Path $program 'YMCCOverlayBridge.dll'), ($sourceBackup + [byte[]](1,2,3)))
-$installedBeforeLock = Hash $bridge
-$locked = [IO.File]::Open($bridge, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-try { Prepare } finally { $locked.Dispose() }
-Require ((Hash $bridge) -eq $installedBeforeLock) 'locked existing DLL update is deferred without deleting usable bridge'
-Prepare
-Require ((Hash $bridge) -eq (Hash (Join-Path $program 'YMCCOverlayBridge.dll'))) 'deferred update succeeds when lock is released'
-[IO.File]::WriteAllBytes((Join-Path $program 'YMCCOverlayBridge.dll'), $sourceBackup)
-Prepare
+Require ($configText -match '(?m)^YMCCOverlayBridge\.dll=0\r?$' -and $configText -match '(?m)^OverlayEditor\.dll=0\r?$') 'disable only the legacy YMCC plugin'
 $scriptText = Get-Content -LiteralPath (Join-Path $powerControl 'RTSS-start.ps1') -Raw
-Require ($scriptText.IndexOf('WritePrivateProfileString(') -lt $scriptText.IndexOf('Start-Process -FilePath $rtss.Exe')) 'installation and enabling precede first normal RTSS launch'
 Require ($scriptText -notmatch 'Stop-Process|taskkill|LoadLibrary|CreateRemoteThread') 'boot script never terminates processes or injects DLLs'
-Write-Output 'RTSS_INSTALL_SELFTEST_OK (clean boot, DLL retention, enabled config, templates, repeat boot, deletion repair, offline update, locked update deferral, settings preservation, no restart)'
-
+Write-Output 'RTSS_INSTALL_SELFTEST_OK (no OSD installation, legacy switch retired)'
 # Exercise actual Win32 INI writes and an actual sharing violation. The two
 # process cmdlets below are local stubs; never touch installed RTSS or launch
 # the marker files, even if the fixture runs while a real game is open.
@@ -171,24 +147,18 @@ Set-Content -LiteralPath $nier -Value "[Hooking]`r`nEnableHooking=1`r`nInjection
 $dirtyRuleHash = Hash $nier
 $heldRule = [IO.File]::Open($nier,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
 try {
-    $deferred = @(Prepare 3>&1)
-    Require ([bool](@($deferred | Where-Object {$_ -is [System.Management.Automation.WarningRecord] -and
-       $_.Message -match 'bridge maintenance is deferred'}).Count)) 'busy bridge reports deferred upgrade instead of testing the locked blacklist'
+    Prepare
     Require ((Hash $nier) -eq $dirtyRuleHash) 'busy InstallOnly leaves the locked exclusion byte-for-byte unchanged'
 } finally { $heldRule.Dispose() }
 Require ((Hash $bridge) -eq $oldBridgeHash -and $fixture.Dispatches -eq 2 -and $fixture.Launches -eq 0) 'InstallOnly also defers replacement while RTSS is running'
 & $startup -RtssDirectory $rtss
 Require ((Hash $bridge) -eq $oldBridgeHash -and $fixture.Dispatches -eq 3 -and $fixture.Launches -eq 0) 'running RTSS retains its old bridge without a restart'
 $fixture.Running = $false
+Set-Content -LiteralPath $config -Value "[Plugins]`r`nYMCCOverlayBridge.dll=1`r`nOverlayEditor.dll=1" -Encoding ascii
 $heldBridge = [IO.File]::Open($bridge,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-try {
-    $failure = $null
-    try { & $startup -RtssDirectory $rtss } catch { $failure = $_ }
-    Require ([bool]($failure -and $failure.Exception.Message -match 'bridge update has not completed' -and
-        (Hash $bridge) -eq $oldBridgeHash -and $fixture.Launches -eq 0 -and $fixture.Dispatches -eq 3)) 'cold startup refuses to reopen RTSS with an old locked bridge'
-} finally { $heldBridge.Dispose() }
-& $startup -RtssDirectory $rtss
-Require ((Hash $bridge) -eq (Hash $source) -and $fixture.Dispatches -eq 3 -and $fixture.Launches -eq 1) 'cold retry repairs the previous update before launch without dispatching to an old host'
+try { & $startup -RtssDirectory $rtss } finally { $heldBridge.Dispose() }
+Require ((Hash $bridge) -eq $oldBridgeHash -and $fixture.Dispatches -eq 3 -and $fixture.Launches -eq 1) 'cold launch leaves a locked old DLL untouched'
+Require ((Get-Content -LiteralPath $config -Raw) -match '(?m)^YMCCOverlayBridge\.dll=0\r?$') 'cold startup disables legacy plugin'
 
 Set-Content -LiteralPath $global -Value "[Framerate]`r`nLimit=144`r`n[OSD]`r`nZoomRatio=3`r`n[Other]`r`nKeep=$([char]0x6d4b)$([char]0x8bd5)" -Encoding Unicode
 $hashBeforeLock = Hash $global

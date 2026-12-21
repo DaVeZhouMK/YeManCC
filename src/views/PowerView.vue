@@ -3,13 +3,12 @@ import BootModesPanel from '@/components/BootModesPanel.vue';
 import SettingsSections from '@/components/SettingsSections.vue';
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import Toggle from '@/components/Toggle.vue';
-import InlineIcon from '@/components/InlineIcon.vue';
 import {computed,ref,reactive,onMounted,onUnmounted,onActivated,onDeactivated,inject,watch,type Ref} from 'vue';
-import {bindScheduledTaskPower,captureTaskBatchPower,taskExists,toggleTask,searchState,openSearchFolder,openStartupTaskTool,readBootMirrorState,setBootMirrorPreference,BOOT_MIRROR_CHANGED_EVENT,readHardwareGpuSchedule,writeHardwareGpuSchedule,readBootRtssState,toggleBootRtss,deleteAllYemanTasks,restoreAllYemanTasks} from '@/bridge/yeman';
+import {bindScheduledTaskPower,captureTaskBatchPower,taskExists,toggleTask,openStartupTaskTool,readBootMirrorState,setBootMirrorPreference,BOOT_MIRROR_CHANGED_EVENT,readHardwareGpuSchedule,writeHardwareGpuSchedule,readBootRtssState,toggleBootRtss,deleteAllYemanTasks,restoreAllYemanTasks} from '@/bridge/yeman';
 import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
 import {captureSharedPowerPublicationPermit,getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerOperationKey} from '@/bridge/powerLifecycleState';
 import {DESKTOP_MODE_BOOT_TASK,DESKTOP_MODE_BOOT_CHANGED_EVENT,setDesktopModeStartup} from '@/bridge/desktopModeStartup';
-import {NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,readNetworkAccelerationStartup,setNetworkAccelerationStartup,maintainNetworkAccelerationStartup,type NetworkMaintenanceOperation,type NetworkMaintenanceSlot} from '@/bridge/networkAccelerationStartup';
+import {NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,readNetworkAccelerationStartup,setNetworkAccelerationStartup} from '@/bridge/networkAccelerationStartup';
 import {readSettingsSection,saveSettingsSection,saveFanBootPreference,readPersistedSteamOverlayBoot} from '@/bridge/settingsRepository';
 import {readGameBarControllerEnabled,setGameBarControllerEnabled,GAME_BAR_CONTROLLER_CHANGED_EVENT} from '@/bridge/gameBarControllerStartup';
 import {captureKeyFeedbackControlChange,type KeyFeedbackSwitchCommit} from '@/bridge/keyFeedback';
@@ -47,19 +46,11 @@ function beginTaskSwitch(key:TaskSwitchKey){
  }
  taskSwitchState(key,false);void refresh();
 }
-const searchSt=ref<'hidden'|'trimmed'|'full'|null>(null);
-let searchPresentationCurrent:(()=>boolean)|undefined;
 const busy=ref(false),errMsg=ref(''),taskToolsMsg=ref('');
 const refreshReadFailed=ref(false);
 const startupError=computed(()=>errMsg.value||(refreshReadFailed.value?'部分通用启动状态未能读取，可收回后重新打开。':''));
 const bootRetry = ref<boolean | null>(null);
 let bootRetryCurrent:(()=>boolean)|undefined;
-const networkMaintenanceSlot=ref<NetworkMaintenanceSlot>(0);
-const networkMaintenancePending=ref<{operation:NetworkMaintenanceOperation;slot:NetworkMaintenanceSlot;
-  power:NonNullable<ReturnType<typeof scheduledTaskPresentationPower>>}|null>(null);
-const networkMaintenanceOutcome=ref<{ok:boolean;text:string}|null>(null);
-let networkMaintenanceFlight:AbortController|undefined;
-const networkMaintenanceNames=['Steamcommunity302 V15','Steamcommunity_302'] as const;
 let startupFeedbackEpoch=0;
 let fanBootSettingRevision=0,desktopBootSettingRevision=0,networkBootSettingRevision=0,steamOverlayBootRevision=0,gameBarControllerRevision=0,refreshRevision=0;
 let gameBarPresentationCurrent:(()=>boolean)|undefined;
@@ -73,8 +64,6 @@ function scheduledTaskPresentationPower(){
 }
 function invalidateScheduledTaskPresentation(){
  refreshReadFailed.value=false;
- searchPresentationCurrent=undefined;
- searchSt.value=null;
  gameBarPresentationCurrent=undefined;
  gameBarControllerKnown.value=false;
  gpuScheduleReadFailed.value=false;
@@ -127,9 +116,9 @@ async function readRefresh(){
  const revision=++refreshRevision,fanRevision=fanBootSettingRevision,desktopRevision=desktopBootSettingRevision,networkRevision=networkBootSettingRevision,overlayRevision=steamOverlayBootRevision,gameBarRevision=gameBarControllerRevision;
  const power=scheduledTaskPresentationPower();
  const taskRead=<T,>(read:(origin:NonNullable<typeof power>)=>Promise<T>)=>power?read(power):Promise.reject(Error('开机任务状态未确认'));
- const results=await Promise.allSettled([taskRead(p=>taskExists('节能-能源之星',p)),taskRead(p=>taskExists('内存-开机自动内存清理并关闭',p)),taskRead(readNetworkAccelerationStartup),taskRead(searchState),taskRead(readBootMirrorState),taskRead(readBootRtssState),readSettingsSection<{fanControl?:boolean;steamOverlayOnBoot?:boolean}>('startupDesired'),taskRead(readHardwareGpuSchedule),taskRead(p=>taskExists(DESKTOP_MODE_BOOT_TASK,p)),taskRead(readGameBarControllerEnabled)]);
+ const results=await Promise.allSettled([taskRead(p=>taskExists('节能-能源之星',p)),taskRead(p=>taskExists('内存-开机自动内存清理并关闭',p)),taskRead(readNetworkAccelerationStartup),taskRead(readBootMirrorState),taskRead(readBootRtssState),readSettingsSection<{fanControl?:boolean;steamOverlayOnBoot?:boolean}>('startupDesired'),taskRead(readHardwareGpuSchedule),taskRead(p=>taskExists(DESKTOP_MODE_BOOT_TASK,p)),taskRead(readGameBarControllerEnabled)]);
  if(revision!==refreshRevision||!canRefresh()||busy.value)return;
- const [energy,memory,community,search,boot,rtss,fan,gpu,desktop,gameBar]=results;
+ const [energy,memory,community,boot,rtss,fan,gpu,desktop,gameBar]=results;
  const taskCurrent=power?.current()===true;
  taskSwitchState('energyStar',taskCurrent&&energy.status==='fulfilled',power);
  taskSwitchState('cleanMem',taskCurrent&&memory.status==='fulfilled',power);
@@ -139,8 +128,6 @@ async function readRefresh(){
   taskSwitchState('network',taskCurrent&&community.status==='fulfilled',power);
   if(taskCurrent&&community.status==='fulfilled')steamCommunityBoot.value=community.value;
  }
- searchSt.value=taskCurrent&&search.status==='fulfilled'?search.value:null;
- searchPresentationCurrent=searchSt.value===null?undefined:power?.current;
  taskSwitchState('boot',taskCurrent&&boot.status==='fulfilled',power);if(taskCurrent&&boot.status==='fulfilled')bootOn.value=boot.value;
  taskSwitchState('rtss',taskCurrent&&rtss.status==='fulfilled',power);if(taskCurrent&&rtss.status==='fulfilled')rtssBootOn.value=rtss.value;
  if(fanRevision===fanBootSettingRevision&&fan.status==='fulfilled')fanControlOnBoot.value=fan.value.fanControl===true;
@@ -395,68 +382,18 @@ async function onHardwareGpuSchedule(v: boolean, accepted: () => void) {
 
 async function onSteamCommunityBoot(v: boolean, accepted: () => void) {
  if(!networkBootKnown.value)return;
- return commitTaskSwitch('network','Steamcommunity_302 开机启动设置失败',v,async permit=>{
+ return commitTaskSwitch('network','网络加速开机启动设置失败',v,async permit=>{
   ++networkBootSettingRevision;
   await setNetworkAccelerationStartup(v,permit);return v;
  },value=>{steamCommunityBoot.value=value;},accepted);
 }
 
-function requestNetworkMaintenance(operation:NetworkMaintenanceOperation){
-  if(busy.value||!canRefresh())return;
-  const power=scheduledTaskPresentationPower();
-  networkMaintenancePending.value=power?{operation,slot:networkMaintenanceSlot.value,power}:null;
-}
-function retireNetworkMaintenanceIntent(){
-  networkMaintenancePending.value=null;
-  networkMaintenanceFlight?.abort(); // Before IPC submission only; never suppress its terminal receipt.
-}
-function onNetworkMaintenanceToggle(event:Event){
-  if(!(event.currentTarget as HTMLDetailsElement).open)retireNetworkMaintenanceIntent();
-}
-async function confirmNetworkMaintenance(){
-  const request=networkMaintenancePending.value;
-  if(!request||busy.value||!canRefresh())return;
-  networkMaintenancePending.value=null;
-  // A confirmation visible before sleep cannot authorize work after wake.
-  if(!request.power.current())return;
-  const controller=new AbortController();networkMaintenanceFlight=controller;
-  ++networkBootSettingRevision;
-  taskSwitchState('network',false);
-  networkMaintenanceOutcome.value=null;busy.value=true;
-  try{
-    const result=await maintainNetworkAccelerationStartup(request.operation,request.slot,controller.signal,request.power.origin);
-    const name=networkMaintenanceNames[request.slot];
-    networkMaintenanceOutcome.value={ok:result.ok,text:result.ok
-      ? `${name} 的任务定义已${request.operation==='migrate'?'迁移':'回滚'}。未启动任务。`
-      : `${name} 的任务维护未完成（${result.status}）。可能已有部分变更，请先检查任务状态；不会自动重试。`};
-  }catch(error){
-    networkMaintenanceOutcome.value={ok:false,text:(error as Error).message};
-  }finally{
-    networkMaintenanceFlight=undefined;
-    // Read-only refresh, including partial outcomes; never submit another write.
-    busy.value=false;
-    void refresh();
-  }
-}
 async function onBootRtssToggle(v: boolean, accepted: () => void) {
  if(!rtssBootKnown.value)return;
  return commitTaskSwitch('rtss','开机启动 RTSS 监控设置失败',v,permit=>toggleBootRtss(v,permit),
   value=>{rtssBootOn.value=value;},accepted);
 }
 
-function onSearch(event: MouseEvent) {
-  if (searchSt.value === null || searchSt.value === 'hidden') return;
-  const current = searchPresentationCurrent;
-  if (current?.() !== true) {
-    searchSt.value = null;
-    void refresh();
-    return;
-  }
-  return runStartupTool(event, '打开搜索维护目录失败', async permit => {
-    if (await openSearchFolder(current, permit) !== true) throw new Error('系统未接受启动请求');
-    return { accepted: true };
-  });
-}
 const startupSwitch = {
  boot:ownStartupSwitch(onBootToggle),desktop:ownStartupSwitch(onDesktopBootToggle),
  steam:ownStartupSwitch(onSteamOverlayBootToggle),gameBar:ownStartupSwitch(onGameBarControllerToggle),
@@ -472,8 +409,6 @@ function onNetworkAccelerationBootChanged(event:Event){const value=(event as Cus
 onMounted(()=>{
  let observedScope: string | undefined, observedPublication: number | undefined;
  stopScheduledTaskPower=onSharedPowerLifecycle(state=>{
-  const intent=networkMaintenancePending.value;
-  if(intent&&!intent.power.current())networkMaintenancePending.value=null;
   const next=state.known===true&&!state.scopeReadbackPending?sharedPowerOperationKey(state):undefined;
   const publication=next?state.publicationRevision:undefined;
   if(next===observedScope&&publication===observedPublication)return;
@@ -485,21 +420,26 @@ onMounted(()=>{
  stopRefreshVisibility=onUiVisibilityChange(state=>{
   if(refreshVisible===state.visible)return;
   refreshVisible=state.visible;
-  if(!state.visible){startupFeedbackEpoch++;retireNetworkMaintenanceIntent();retireGameBarSubmission();}
+  if(!state.visible){startupFeedbackEpoch++;retireGameBarSubmission();}
   else reconcileSteamOverlayBoot();
   void refresh();
  });
  window.addEventListener(BOOT_MIRROR_CHANGED_EVENT,onBootMirrorChanged);window.addEventListener(DESKTOP_MODE_BOOT_CHANGED_EVENT,onDesktopModeBootChanged);window.addEventListener(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,onNetworkAccelerationBootChanged);window.addEventListener(GAME_BAR_CONTROLLER_CHANGED_EVENT,onGameBarControllerChanged);});
-onUnmounted(()=>{retireNetworkMaintenanceIntent();retireGameBarSubmission();refreshStopped=true;refreshActive=false;refreshDirty=false;refreshRevision++;stopRefreshVisibility?.();stopScheduledTaskPower?.();window.removeEventListener(BOOT_MIRROR_CHANGED_EVENT,onBootMirrorChanged);window.removeEventListener(DESKTOP_MODE_BOOT_CHANGED_EVENT,onDesktopModeBootChanged);window.removeEventListener(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,onNetworkAccelerationBootChanged);window.removeEventListener(GAME_BAR_CONTROLLER_CHANGED_EVENT,onGameBarControllerChanged);});
+onUnmounted(()=>{retireGameBarSubmission();refreshStopped=true;refreshActive=false;refreshDirty=false;refreshRevision++;stopRefreshVisibility?.();stopScheduledTaskPower?.();window.removeEventListener(BOOT_MIRROR_CHANGED_EVENT,onBootMirrorChanged);window.removeEventListener(DESKTOP_MODE_BOOT_CHANGED_EVENT,onDesktopModeBootChanged);window.removeEventListener(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,onNetworkAccelerationBootChanged);window.removeEventListener(GAME_BAR_CONTROLLER_CHANGED_EVENT,onGameBarControllerChanged);});
 onActivated(()=>{if(refreshStopped||refreshActive)return;refreshActive=true;reconcileSteamOverlayBoot();void refresh();});
-onDeactivated(()=>{retireNetworkMaintenanceIntent();retireGameBarSubmission();startupFeedbackEpoch++;refreshActive=false;refreshRevision++;refreshDirty=true;});
+onDeactivated(()=>{retireGameBarSubmission();startupFeedbackEpoch++;refreshActive=false;refreshRevision++;refreshDirty=true;});
 </script>
 
 <template>
-<IntegratedPage class="boot-startup-page" title="开机模式" hide-heading><div class="page startup-sections" data-gp-scope="power-startup"><BootModesPanel/><section class="boot-common-startup"><header class="boot-common-heading"><h2>通用开机启动</h2></header><div v-if="startupError" class="err-bar">{{startupError}}</div><div v-if="taskToolsMsg" class="info-bar">{{taskToolsMsg}}</div>
- <section class="settings-section-panel" aria-label="启动服务" data-boot-startup-group="services"><div class="startup-setting-list"><Toggle :model-value="bootOn" label="YeManCC野蛮系统控制中心" :description="bootMirrorKnown ? '开机启动此程序，推荐开启' : '开机任务状态未确认'" :disabled="busy || !bootMirrorKnown" :commit="startupSwitch.boot"/>
+<IntegratedPage class="boot-startup-page" title="开机模式" hide-heading><div class="page startup-sections" data-gp-scope="power-startup"><BootModesPanel>
+ <div class="common-summary"><Toggle :model-value="bootOn" label="YMCC 开机启动" :description="bootMirrorKnown ? '' : '开机任务状态未确认'" :disabled="busy || !bootMirrorKnown" :commit="startupSwitch.boot"/>
   <button v-if="bootRetry !== null && bootMirrorKnown" type="button" class="mini-btn boot-retry-btn" :disabled="busy"
-    data-key-feedback-own-cue @click="retryBootToggle">{{ bootRetry ? '重试启用控制中心开机启动' : '重试停用控制中心开机启动' }}</button><Toggle :model-value="desktopBootOn" label="全局桌面模式" :description="desktopBootKnown ? '开启后解决桌面模式显示异常，推荐开启' : '任务状态未确认'" :disabled="busy || !desktopBootKnown" :commit="startupSwitch.desktop"/><Toggle :model-value="steamOverlayOnBoot" label="游戏中启用 Steam 界面" description="三点菜单呼出必备；关闭后不显示 SteamOS 界面，推荐开启" :disabled="busy" :commit="startupSwitch.steam"/><Toggle :model-value="gameBarControllerOn" label="允许手柄打开 Game Bar" description="开启后可能导致 Steam 右下角弹出 Xbox 控制器错误提示，推荐关闭" :disabled="busy || !gameBarControllerKnown" :commit="startupSwitch.gameBar"/><Toggle
+    data-key-feedback-own-cue @click="retryBootToggle">{{ bootRetry ? '重试启用控制中心开机启动' : '重试停用控制中心开机启动' }}</button>
+ </div>
+ </BootModesPanel>
+ <section class="boot-common-startup">
+ <div v-if="startupError" class="err-bar">{{startupError}}</div><div v-if="taskToolsMsg" class="info-bar">{{taskToolsMsg}}</div>
+ <section class="settings-section-panel" aria-label="启动服务" data-boot-startup-group="services"><div class="startup-setting-list" :class="{ready:!busy}"><Toggle :model-value="desktopBootOn" label="全局桌面模式" :description="desktopBootKnown ? '开启后解决桌面模式显示异常，推荐开启' : '任务状态未确认'" :disabled="busy || !desktopBootKnown" :commit="startupSwitch.desktop"/><Toggle :model-value="steamOverlayOnBoot" label="游戏中启用 Steam 界面" description="三点菜单呼出必备；关闭后不显示 SteamOS 界面，推荐开启" :disabled="busy" :commit="startupSwitch.steam"/><Toggle :model-value="gameBarControllerOn" label="允许手柄打开 Game Bar" :description="gameBarControllerKnown ? '开启后可能导致 Steam 右下角弹出 Xbox 控制器错误提示，推荐关闭' : 'Game Bar 手柄入口状态未确认'" :disabled="busy || !gameBarControllerKnown" :commit="startupSwitch.gameBar"/><Toggle
         :model-value="fanControlOnBoot"
         label="风扇控制"
         description="开机应用风扇挡位并启动"
@@ -519,50 +459,19 @@ onDeactivated(()=>{retireNetworkMaintenanceIntent();retireGameBarSubmission();st
 <Toggle :model-value="tasks.cleanMem" label="清理一次内存" :description="logonTaskKnown.cleanMem ? '开机执行一次内存清理，推荐开启' : '开机任务状态未确认'" color="accent" :disabled="busy || !logonTaskKnown.cleanMem" :commit="startupSwitch.memory" />
 
 <Toggle :model-value="steamCommunityBoot" label="网络加速" :description="networkBootKnown ? '后台运行 Steam 网络加速，可能影响其他网络加速软件' : '开机任务状态未确认'" color="accent" :disabled="busy || !networkBootKnown" :commit="startupSwitch.network" />
-<details class="network-task-maintenance" @toggle="onNetworkMaintenanceToggle">
-  <summary>网络加速任务维护</summary>
-  <p v-if="networkMaintenanceOutcome" role="status" :class="networkMaintenanceOutcome.ok ? 'info-bar' : 'err-bar'">{{networkMaintenanceOutcome.text}}</p>
-  <p>唤醒后和 GamingHome 自动启动网络加速时，只使用已迁移的启用任务。若仍在使用旧任务，请先迁移当前启用的任务。</p>
-  <p>仅修改所选开机任务及其配套任务定义，不会启动程序。回滚需要该任务原有的受保护备份。</p>
-  <template v-if="networkMaintenancePending">
-    <p role="status">确认{{networkMaintenancePending.operation==='migrate'?'迁移':'回滚'}} {{networkMaintenanceNames[networkMaintenancePending.slot]}}？</p>
-    <button class="task-tool-btn" type="button" :disabled="busy" @click="confirmNetworkMaintenance">确认维护</button>
-    <button class="task-tool-btn" type="button" :disabled="busy" @click="networkMaintenancePending=null">取消</button>
-  </template>
-  <template v-else>
-    <label>目标任务 <select v-model="networkMaintenanceSlot" :disabled="busy">
-      <option :value="0">Steamcommunity302 V15</option>
-      <option :value="1">Steamcommunity_302</option>
-    </select></label>
-    <button class="task-tool-btn" type="button" :disabled="busy" @click="requestNetworkMaintenance('migrate')">迁移任务定义</button>
-    <button class="task-tool-btn" type="button" :disabled="busy" @click="requestNetworkMaintenance('rollback')">回滚任务定义</button>
-  </template>
-</details>
 <Toggle class="gpu-schedule-setting" :model-value="hardwareGpuSchedule" label="硬件加速GPU计划" :description="gpuScheduleDescription" color="accent" :disabled="busy || !gpuScheduleKnown" :commit="startupSwitch.gpu" /></div></section>
- <section class="settings-section-panel" aria-label="系统工具" data-boot-startup-group="tools"><header class="settings-section-heading"><h3><InlineIcon name="tools"/>系统工具</h3></header><div class="startup-setting-list"><div class="row">
-        <span><InlineIcon name="search" /> Windows 任务栏搜索</span>
-        <button class="mini-btn" :disabled="busy || searchSt===null || searchSt==='hidden'" data-key-feedback-own-cue @click="onSearch">{{searchSt===null?'状态未确认':searchSt==='hidden'?'不可用':searchSt==='trimmed'?'恢复搜索':'精简搜索'}}</button>
-      </div></div><h4 class="startup-tools-title">任务计划维护</h4><div class="task-tools" aria-label="任务计划批量管理">
-        <button class="task-tool-btn" :disabled="busy" data-key-feedback-own-cue @click="openBootTaskTool">打开启动管理</button>
-        <button class="task-tool-btn danger" :disabled="busy" data-key-feedback-own-cue @click="closeAllYemanTasks">关闭全部任务</button>
-        <button class="task-tool-btn" :disabled="busy" data-key-feedback-own-cue @click="restoreAllTasks">恢复全部任务</button>
-      </div></section>
- </section></div></IntegratedPage>
+ </section>
+ </div></IntegratedPage>
 </template>
 
 <style scoped>
-.network-task-maintenance{padding:9px 0;font-size:12px;color:var(--text-dim)}
-.network-task-maintenance summary{cursor:pointer}
-.network-task-maintenance .task-tool-btn{margin:4px 8px 0 0}
 /* Async read receipts must not anchor the shared scrollport to lower startup controls. */
 .boot-startup-page{overflow-anchor:none}
 
-.boot-common-heading{display:flex;align-items:center;margin:6px 0 11px}.boot-common-heading h2{font-size:17px;margin:0}
-.boot-common-startup{margin-top:14px!important;padding-top:12px!important}.settings-section-panel{min-width:0;margin:0 0 10px;padding:10px;border:1px solid var(--border);border-radius:9px;background:var(--console-surface,var(--bg-panel))}.settings-section-heading{padding-bottom:8px;margin-bottom:4px;border-bottom:1px solid var(--border)}.settings-section-heading h3{display:flex;align-items:center;gap:7px;font-size:16px;margin:0;color:var(--text)}.settings-section-heading :deep(.inline-icon){color:var(--accent)}
+.settings-section-panel{min-width:0;margin:0 0 10px;padding:10px;border:1px solid var(--border);border-radius:9px;background:var(--console-surface,var(--bg-panel))}.settings-section-heading{padding-bottom:8px;margin-bottom:4px;border-bottom:1px solid var(--border)}.settings-section-heading h3{display:flex;align-items:center;gap:7px;font-size:16px;margin:0;color:var(--text)}.settings-section-heading :deep(.inline-icon){color:var(--accent)}
 .boot-common-startup :deep(.toggle-desc){display:block;font-size:12px;line-height:1.5;margin-top:3px;color:var(--text-dim)}
 .boot-common-startup :deep(.startup-setting-list>.toggle-row){padding:9px 0;min-width:0;gap:8px}.boot-common-startup .task-tools{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.boot-common-startup .task-tool-btn{text-align:center;font-size:14px;padding:7px 5px}.boot-common-startup .startup-tools-title{font-size:14px;margin:10px 0 6px}.boot-common-startup .row{display:flex;justify-content:space-between;gap:12px}.boot-common-startup .mini-btn{font-size:14px;white-space:nowrap;min-width:110px;text-align:center}
 
-.boot-common-startup{margin-top:8px;border-top:1px solid var(--border);padding-top:10px}.boot-common-startup>summary{cursor:pointer;font-size:13px;color:var(--text-dim);padding:8px 0}
 
 .startup-input-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 0}
 .startup-input-row>span{flex:0 0 auto;font-size:12px}
@@ -660,6 +569,14 @@ onDeactivated(()=>{retireNetworkMaintenanceIntent();retireGameBarSubmission();st
 .mini-btn:focus-visible {
   box-shadow: var(--focus-ring);
 }
+.common-summary{border-radius:10px;padding:0 12px;border:1px solid var(--border);background:#131c28}
+.common-summary :deep(.toggle-row){min-height:49px}
+.boot-common-startup{margin-top:0!important;padding-top:0!important;border:0}
+.boot-common-startup :deep(.startup-setting-list>.toggle-row){min-height:45px}
+.boot-common-startup :deep(.toggle-desc){display:none}
+.boot-common-startup .startup-setting-list.ready :deep(.toggle-row.disabled .toggle-desc){display:block}
+.boot-common-startup .startup-setting-list.ready :deep(.toggle-row.disabled .toggle-text){opacity:1}
+.boot-common-startup .gpu-schedule-setting :deep(.toggle-desc){display:block}
 </style>
 
 <style>

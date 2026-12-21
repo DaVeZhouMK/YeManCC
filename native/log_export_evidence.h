@@ -11,6 +11,7 @@
 #include <utility>
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <initializer_list>
 #include <iterator>
 #include <system_error>
@@ -803,7 +804,15 @@ struct StagedJsonTimeSax final : nlohmann::json_sax<EvidenceJson> {
     bool start_object(std::size_t) override {if(!depth)rootObject=true;else nonString();++depth;return true;}
     bool key(string_t& value) override {
         pending=-1;
-        if(rootObject&&depth==1)for(size_t i=0;i<5;++i)if(value==fields[i]){pending=static_cast<int>(i);break;}
+        if (rootObject && depth == 1) {
+            // A key names just one slot. Selection priority still belongs to the consumer.
+            const std::string_view key(value);
+            if (key == fields[4]) pending = 4;
+            else if (key == fields[3]) pending = 3;
+            else if (key == fields[0]) pending = 0;
+            else if (key == fields[1]) pending = 1;
+            else if (key == fields[2]) pending = 2;
+        }
         return true;
     }
     bool end_object() override {if(depth)--depth;pending=-1;return true;}
@@ -816,6 +825,187 @@ inline bool stagedJsonLineTime(const char* first,const char* last,StagedJsonTime
     sax.reset();time=nullptr;field=nullptr;
     if(!EvidenceJson::sax_parse(first,last,&sax,EvidenceJson::input_format_t::json,true,false))return false;
     for(size_t i=0;i<5;++i)if(sax.strings[i]){time=&sax.values[i];field=StagedJsonTimeSax::fields[i];break;}
+    return true;
+}
+
+// One file owns the immutable input and this reader. Keep only references to
+// objects fully validated by SAX. Never learn a pattern from a speculative match.
+struct StagedJsonLineReader {
+    StagedJsonTimeSax sax;
+    std::string currentTime;
+    // Different sources interleave in the same log. Length only chooses
+    // one candidate. A hit still requires a complete byte-range check.
+    struct Pattern {
+        std::string_view model;
+        const char* selected = nullptr;
+        struct Span { unsigned short begin, end; };
+        std::vector<Span> slots;
+        size_t stamp = std::string_view::npos;
+        unsigned misses = 0;
+        unsigned skip = 0;
+    };
+    std::array<Pattern, 16> patterns;
+    Pattern& pattern(size_t bytes) noexcept {
+        return patterns[(bytes / 256) % patterns.size()];
+    }
+
+    // Only substitute complete, bounded decimal tokens. No leading zeros,
+    // missing fractional digits, exponents, or possible range errors.
+    static bool decimal(const char*& p, const char* end) noexcept {
+        if (p != end && *p == '-') ++p;
+        const char* start = p;
+        while (p != end && *p >= '0' && *p <= '9') ++p;
+        if (p == start || p - start > 19 || (*start == '0' && p - start > 1)) return false;
+        if (p != end && *p == '.') {
+            start = ++p;
+            while (p != end && *p >= '0' && *p <= '9') ++p;
+            if (p == start || p - start > 19) return false;
+        }
+        return p != end && (*p == ',' || *p == '}' || *p == ']');
+    }
+
+    // Only non-time values may have simple escapes. A Unicode escape is
+    // eligible only for ASCII, so surrogate pairs stay with the SAX parser.
+    static bool simpleEscape(const char*& p, const char* end) noexcept {
+        if (p == end) return false;
+        switch (*p++) {
+            case '"': case '\\': case '/': case 'b': case 'f': case 'n': case 'r': case 't': return true;
+            case 'u': {
+                if (end - p < 4 || p[0] != '0' || p[1] != '0' || p[2] < '0' || p[2] > '7') return false;
+                const char c = p[3];
+                if (!(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'F') && !(c >= 'a' && c <= 'f')) return false;
+                p += 4;
+                return true;
+            }
+            default: return false;
+        }
+    }
+
+    static bool scanString(const char*& p, const char* end, std::string_view& value, bool& escaped) noexcept {
+        const char* start = ++p;
+        while (p != end) {
+            const unsigned char c = static_cast<unsigned char>(*p++);
+            if (c == '"') {
+                value = std::string_view(start, static_cast<size_t>(p - start - 1));
+                return true;
+            }
+            if (c < 0x20 || c >= 0x80) return false;
+            if (c == '\\') {
+                escaped = true;
+                if (!simpleEscape(p, end)) return false;
+            }
+        }
+        return false;
+    }
+
+    // Compile literal spans from a SAX-validated object only. Keys and
+    // punctuation stay in the literal spans. Track the winning time key's
+    // last string occurrence, even when a key appears more than once.
+    static bool prepare(Pattern& hint) {
+        const char* first = hint.model.data();
+        const char* ref = first;
+        const char* stop = ref + hint.model.size();
+        size_t depth = 0;
+        bool takeTime = false;
+        hint.slots.clear();
+        hint.stamp = std::string_view::npos;
+        while (ref != stop) {
+            const char c = *ref;
+            const char* token = ref;
+            if (c == '"') {
+                bool escaped = false;
+                std::string_view value;
+                if (!scanString(ref, stop, value, escaped)) return false;
+                if (ref != stop && *ref == ':') {
+                    if (escaped) return false;
+                    takeTime = depth == 1 && hint.selected && value == hint.selected;
+                    continue;
+                }
+                if (takeTime) {
+                    if (escaped) return false;
+                    hint.stamp = hint.slots.size();
+                    takeTime = false;
+                }
+            } else if (c == '-' || (c >= '0' && c <= '9')) {
+                if (!decimal(ref, stop)) return false;
+            } else {
+                // Keep ambiguous whitespace and embedded NUL on the SAX path.
+                if (c <= ' ') return false;
+                if (c == '{' || c == '[') { ++depth; takeTime = false; }
+                if (c == '}' || c == ']') --depth;
+                ++ref;
+                continue;
+            }
+            // Every token precedes the final brace in a row of at most 65536 bytes.
+            if (ref - first > 65535) return false;
+            hint.slots.push_back({static_cast<unsigned short>(token - first),
+                                  static_cast<unsigned short>(ref - first)});
+        }
+        return !hint.selected || hint.stamp < hint.slots.size();
+    }
+
+    bool matches(Pattern& hint, const char* p, const char* end) {
+        if (hint.slots.empty()) {
+            try { if (!prepare(hint)) return false; }
+            catch (const std::bad_alloc&) { return false; }
+        }
+        const char* first = hint.model.data();
+        size_t previous = 0;
+        std::string_view stamp;
+        for (size_t i = 0; i < hint.slots.size(); ++i) {
+            const auto slot = hint.slots[i];
+            const auto prefix = slot.begin - previous;
+            if (static_cast<size_t>(end - p) <= prefix ||
+                std::char_traits<char>::compare(first + previous, p, prefix)) return false;
+            p += prefix;
+            if (first[slot.begin] == '"') {
+                bool escaped = false;
+                std::string_view value;
+                if (*p != '"' || !scanString(p, end, value, escaped)) return false;
+                if (i == hint.stamp) {
+                    if (escaped) return false;
+                    stamp = value;
+                }
+            } else if (!decimal(p, end)) return false;
+            previous = slot.end;
+        }
+        const auto suffix = hint.model.size() - previous;
+        if (static_cast<size_t>(end - p) != suffix ||
+            std::char_traits<char>::compare(first + previous, p, suffix)) return false;
+        if (hint.selected) currentTime.assign(stamp);
+        return true;
+    }
+};
+inline bool stagedJsonLineTime(const char* first, const char* last, StagedJsonLineReader& reader,
+        const std::string*& time, const char*& field) {
+    const char* end = last;
+    if (end != first && end[-1] == '\r') --end;
+    auto& hint = reader.pattern(static_cast<size_t>(last - first));
+    if (!hint.model.empty()) {
+        if (reader.matches(hint, first, end)) {
+            hint.misses = 0;
+            field = hint.selected;
+            time = field ? &reader.currentTime : nullptr;
+            return true;
+        }
+        hint.model = {};
+        hint.slots.clear();
+        // Long unrelated rows can diverge at the very last key. Bound
+        // speculative work on mixed streams, keeping every SAX check.
+        if (++hint.misses == 4) {
+            hint.misses = 0;
+            hint.skip = 64;
+        }
+    }
+    if (hint.skip) {
+        --hint.skip;
+        return stagedJsonLineTime(first, last, reader.sax, time, field);
+    }
+    if (!stagedJsonLineTime(first, last, reader.sax, time, field)) return false;
+    if (end != first && *first == '{' && end[-1] == '}') {
+        hint.model = std::string_view(first, static_cast<size_t>(end - first));
+        hint.selected = field;
+    }
     return true;
 }
 
@@ -876,7 +1066,7 @@ inline EvidenceJson stagedFileEvidence(const std::filesystem::path& staged,const
         size_t cursor=0;if(offset){const auto first=text.find('\n');cursor=first==std::string::npos?text.size():first+1;row["leadingBoundaryLineNotInspected"]=true;}
         unsigned long long valid=0,invalid=0,oversize=0;std::string firstTime,lastTime,firstTimeField,lastTimeField;
         bool partialTail=false,oversizeTail=false;
-        StagedJsonTimeSax timeStorage;
+        StagedJsonLineReader timeStorage;
         size_t rows=0;
         while(cursor<text.size()){
             if(canceled && rows++%64==0 && retired())return nullptr;

@@ -220,7 +220,7 @@ public:
                             }
                             const int context=request.at("params").at("contextId");
                             const auto expression=request.at("params").value("expression",std::string{});
-                            if(expression.find("dismountAll")!=std::string::npos){std::lock_guard lock(capturedExpressionMutex);if(std::find(capturedExpressions.begin(),capturedExpressions.end(),expression)==capturedExpressions.end())capturedExpressions.push_back(expression);}
+                            if(expression.find("const fatal=")!=std::string::npos){std::lock_guard lock(capturedExpressionMutex);if(std::find(capturedExpressions.begin(),capturedExpressions.end(),expression)==capturedExpressions.end())capturedExpressions.push_back(expression);}
                             if(expression=="window.__YMCC_DECKY_HEALTH__?.read() || ''"){
                                 ++healthReads;const auto replay=callbackReplayMode.exchange(0);
                                 if(replay==1)for(unsigned i=0;i<128;++i){
@@ -256,7 +256,8 @@ public:
                                 send({{"id",id},{"result",{{"result",{{"type","string"},{"value",boundary.load()?"decky-render-failed":""}}}}}});continue;}
                             if(expression=="window.__YMCC_DECKY_HEALTH__?.accountCurrent() === false"){++accountChecks;send({{"id",id},{"result",{{"result",{{"type","boolean"},{"value",accountRevoked.load()}}}}}});continue;}
                             if(expression=="!window.DeckyPluginLoader"){send({{"id",id},{"result",{{"result",{{"type","boolean"},{"value",bootMissing.load()}}}}}});continue;}
-                            if(expression.find("===")!=std::string::npos||expression.find("dismountAll")!=std::string::npos){const bool teardown=expression.find("dismountAll")!=std::string::npos;if(teardown&&revokeOnTeardown.exchange(false))accountRevoked=true;const bool current=mirrorCurrent.load()&&(expression.find("revoked")==std::string::npos||!accountRevoked.load());const bool accepted=teardown?(expression.find("revoked")==std::string::npos||current):current;if(teardown&&accepted)++teardowns;send({{"id",id},{"result",{{"result",{{"type","boolean"},{"value",accepted}}}}}});continue;}
+                            if(expression.find("===")!=std::string::npos||expression.find("dismountAll")!=std::string::npos){const bool teardown=expression.find("dismountAll")!=std::string::npos;const bool faultCheck=expression.find("const fatal=")!=std::string::npos;
+                                if(faultCheck&&revokeOnTeardown.exchange(false))accountRevoked=true;const bool current=mirrorCurrent.load()&&(expression.find("revoked")==std::string::npos||!accountRevoked.load());const bool accepted=current&&(!faultCheck||(expression.find("const fatal=\"decky-render-failed\"")!=std::string::npos?boundary.load():bootMissing.load()));if(teardown&&accepted)++teardowns;send({{"id",id},{"result",{{"result",{{"type","boolean"},{"value",accepted}}}}}});continue;}
                             {std::lock_guard lock(state_);evaluated_.push_back(context);changed_.notify_all();}
                             if(context==400)continue; // Silent reply cancellation fixture.
                             if(context==300||context==3020){send({{"id",id},{"error",{{"code",-32000},{"message","Cannot find context private-url-token"}}}});continue;}
@@ -324,6 +325,14 @@ struct WatchFixture {
         if(state){std::lock_guard lock(state->mutex);parentAdopted=bool(state->parentLifetime);}
     }
     ~WatchFixture(){watch.stop();}
+    bool reported(const char* reason,int n=1,unsigned ms=4000){
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock,std::chrono::milliseconds(ms),[&]{
+            return std::count_if(records.begin(),records.end(),[&](const auto& v){
+                return v.value("bootstrapStage",std::string{})=="connection-check"&&v.value("reason",std::string{})==reason;
+            })>=n;
+        });
+    }
     bool stage(const char* expected,unsigned ms=4000){std::unique_lock lock(mutex);return changed.wait_for(lock,std::chrono::milliseconds(ms),[&]{return std::any_of(records.begin(),records.end(),[&](const auto& v){return v.value("bootstrapStage",std::string{})==expected;});});}
 };
 static unsigned watchTransportDiagnostics(){
@@ -891,15 +900,20 @@ int main(int argc,char** argv){
             check(f.cdp.teardowns==0,"QAM opening cannot disable or restart the Loader itself");
             f.cdp.boundary=true;signal(201,f.cdp.run);signal(101,"stale-run");f.cdp.boundary=false;signal(101,f.cdp.run);Sleep(80);
             check(!f.stage("terminal",50),"foreign/stale/fabricated marker cannot close healthy frontend");
-            f.cdp.boundary=true;signal(101,f.cdp.run);check(f.stage("terminal"),"actual boundary readback triggers terminal event");check(f.cdp.teardowns==1,"fatal event tears down upstream lifecycle exactly once without restart");
-            {std::lock_guard lock(f.mutex);check(f.records.back().value("reason",std::string{})=="decky-render-failed","typed terminal reason retained");}
+            check(!f.reported("decky-render-failed",1,30),"unverified markers cannot schedule repair");
+            f.cdp.boundary=true;for(unsigned i=0;i<80;++i)signal(101,f.cdp.run);
+            check(f.reported("decky-render-failed"),"verified boundary requests recovery");
+            f.cdp.created(502);check(f.cdp.wait(502)&&f.reported("decky-render-failed",2),"new document can report independently after a fault storm");
+            check(!f.reported("decky-render-failed",3,100)&&f.cdp.enables==1&&f.cdp.teardowns==0,"one bounded health report per document without teardown or resubscription");
         }
         {
             WatchFixture f;check(f.cdp.wait(101)&&f.stage("context-attached"),"unhandled boot fixture attaches");
             const Json error={{"method","Runtime.exceptionThrown"},{"params",{{"exceptionDetails",{{"executionContextId",101},{"lineNumber",23},{"columnNumber",8},{"text","Uncaught private-event-secret"},{"exception",{{"subtype","error"},{"className","TypeError"},{"description","TypeError: Cannot read properties of undefined (reading 'createElement') private-event-secret"}}},{"stackTrace",{{"callFrames",Json::array({{{"url","http://127.0.0.1:1337/frontend/index.js"}}})}}}}}}}};
-            auto plugin=error;plugin["params"]["exceptionDetails"]["stackTrace"]["callFrames"][0]["url"]="http://127.0.0.1:1337/plugins/example/dist/index.js";f.cdp.send(plugin);check(!f.stage("terminal",80),"individual plugin error does not close Decky");
-            f.cdp.bootMissing=false;f.cdp.send(error);check(!f.stage("terminal",100),"optional core error with initialized loader cannot disable Decky");
-            f.cdp.bootMissing=true;f.cdp.send(error);check(f.stage("terminal"),"official boot fatal exception stops consumer");check(f.cdp.teardowns==1,"boot fault owns only lifecycle teardown");
+            auto plugin=error;plugin["params"]["exceptionDetails"]["stackTrace"]["callFrames"][0]["url"]="http://127.0.0.1:1337/plugins/example/dist/index.js";f.cdp.send(plugin);check(!f.stage("connection-check",80),"individual plugin error cannot request repair");
+            f.cdp.bootMissing=false;f.cdp.send(error);check(!f.stage("connection-check",100),"optional core error with initialized loader cannot request repair");
+            f.cdp.bootMissing=true;for(unsigned i=0;i<64;++i)f.cdp.send(error);
+            check(f.reported("decky-frontend-incompatible")&&!f.reported("decky-frontend-incompatible",2,100),"one verified boot observation despite exception storm");
+            check(f.cdp.teardowns==0&&!f.stage("terminal",40),"boot fault never closes the loader");
             {
                 std::lock_guard lock(f.mutex);
                 ymcc::steamfailure::FailureContext context;
@@ -909,6 +923,20 @@ int main(int argc,char** argv){
                 check(!logged["steamFailure"].value("codeKnown",true)&&!logged["steamFailure"].contains("code"),"uncaught event unknown protocol code stays unknown");
                 check(logged.dump().size()<2304&&logged.dump().find("private-event-secret")==std::string::npos&&logged.dump().find("127.0.0.1")==std::string::npos,"uncaught event text URL and stack stay outside logs");
             }
+            // Exact Steam upgrade error on a replacement document. A plugin
+            // exception or a delayed event for the previous context cannot act.
+            f.cdp.created(503);check(f.cdp.wait(503),"after boot failure the watch remains live");
+            auto jsx=error;auto& details=jsx["params"]["exceptionDetails"];
+            details["exception"]["description"]="TypeError: Cannot read properties of undefined (reading 'jsx')\n    at init";
+            f.cdp.send(jsx);
+            details["executionContextId"]=503;
+            auto foreign=jsx;foreign["params"]["exceptionDetails"]["stackTrace"]["callFrames"][0]["url"]="http://127.0.0.1:1337/plugins/example/dist/index.js";
+            f.cdp.send(foreign);check(!f.reported("jsx-module-unavailable",1,80),"old context and third-party JSX exceptions ignored");
+            for(unsigned i=0;i<64;++i)f.cdp.send(jsx);
+            check(f.reported("jsx-module-unavailable")&&!f.reported("jsx-module-unavailable",2,100)&&f.cdp.teardowns==0,"one upgrade JSX health request without unload");
+            f.cdp.bootMissing=false;f.cdp.created(504);
+            check(f.cdp.wait(504)&&!f.stage("terminal",50)&&f.cdp.enables==1,"healthy replacement after JSX storm on original watch");
+
         }
         {
             WatchFixture f;check(f.cdp.wait(101)&&f.stage("context-attached"),"offline account fixture attaches");
@@ -924,13 +952,12 @@ int main(int argc,char** argv){
         {
             // Retained same-run health already reported on a transport which
             // disappeared. No new bindingCalled event is emitted on reattach.
-            WatchFixture f(true);check(f.stage("terminal"),"reattach detects existing fatal boundary without a fresh marker");
-            check(f.cdp.teardowns==1,"existing boundary uses original lifecycle stop exactly once");
-            std::lock_guard lock(f.mutex);check(f.records.back().value("reason",std::string{})=="decky-render-failed","lost marker preserves verified fatal reason");
+            WatchFixture f(true);check(f.reported("decky-render-failed"),"reattach verifies existing boundary without a fresh marker");
+            check(f.stage("context-attached")&&f.cdp.teardowns==0,"retained frontend stays attached for recovery");
         }
         {
             WatchFixture f(true,false);check(f.stage("context-attached"),"stale mirror after readback can settle without closing current session");
-            check(!f.stage("terminal",80),"existing boundary with changed run never closes a different binding");check(f.cdp.teardowns==0,"stale existing boundary has zero upstream teardown");
+            check(!f.stage("connection-check",80),"existing boundary with changed run never closes a different binding");check(f.cdp.teardowns==0,"stale existing boundary has zero upstream teardown");
         }
         {
             WatchFixture f;check(f.stage("context-attached"),"healthy reattachment completes its single readback");
@@ -940,14 +967,14 @@ int main(int argc,char** argv){
             // Logout lands after the guarded injection readback, before the
             // new one-shot boundary read. The runId remains as revoked provenance.
             WatchFixture f(true,true,true);check(f.stage("context-attached"),"revoked account during attachment is transport-only");
-            check(!f.stage("terminal",80),"revoked provenance cannot authorize fatal close");check(f.cdp.teardowns==0,"revoked attachment has zero upstream teardown");
+            check(!f.stage("connection-check",80),"revoked provenance cannot authorize fatal close");check(f.cdp.teardowns==0,"revoked attachment has zero upstream teardown");
             f.cdp.send({{"method","Runtime.bindingCalled"},{"params",{{"name","__YMCC_DECKY_HEALTH_V1"},{"executionContextId",101},{"payload",Json{{"runId",f.cdp.run},{"code","decky-account-changed"}}.dump()}}}});
             check(f.stage("failed"),"queued account marker still reaches transport recovery");
             std::lock_guard lock(f.mutex);check(f.records.back().value("reason",std::string{})=="mirror-bootstrap-account-changed","logout race preserves nonfatal recovery reason");
         }
         {
             WatchFixture f(true,true,false,true);check(f.stage("context-attached"),"logout between native read and page mutation refuses teardown");
-            check(!f.stage("terminal",80),"proven mutation refusal cannot enqueue fatal OFF");check(f.cdp.teardowns==0,"late revocation leaves actual lifecycle untouched");
+            check(!f.stage("connection-check",80),"proven mutation refusal cannot enqueue fatal OFF");check(f.cdp.teardowns==0,"late revocation leaves actual lifecycle untouched");
         }
         {
             contextReplayMode=2;WatchFixture f;

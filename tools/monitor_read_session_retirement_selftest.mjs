@@ -5,12 +5,22 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import {resolveHwinfoBaseline,withMonitorModelOutput,importMonitorBundle,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 
 const root = process.cwd();
-const task = path.resolve(process.env.YMCC_READ_SESSION_OUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-read-session-retirement-20261016');
-const out = path.join(task, 'tests'), baseline = path.join(task, 'before');
-fs.mkdirSync(out, { recursive: true });
+const baseline = path.resolve(process.env.YMCC_READ_SESSION_INPUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-read-session-retirement-20261016/before');
+const historicalSources = {
+  "src/bridge/monitorAppliedTdp.ts": "09ca9e6801bfcf3933cf10a74f51a674531c8a60a6d7d42d4a33d66c3061f3b2",
+  "src/bridge/monitorData.ts": "94efc6486895e5055ef3ece3d0d4fa549eedbbca785dec85d60ce3e0c628d1a0"
+};
+const currentOnly=process.argv.length===3&&process.argv[2]==='--current-only';
+assert(currentOnly||process.argv.length===2);
+const sides=currentOnly?['after']:['before','after'];
+if(!currentOnly)for (const [relative, digest] of Object.entries(historicalSources))
+  resolveHwinfoBaseline(path.join(baseline, relative), digest);
+await withMonitorModelOutput(process.env.YMCC_READ_SESSION_OUT, 'read-session-retirement', async task => {
+let bundleId = 0;
+
 const { build } = createRequire(path.join(root, 'package.json'))('esbuild');
 const io = globalThis.__monitorReadSessionIO = {}, pins = {}, checks = [], traces = {}, operations = {};
 const hash = data => crypto.createHash('sha256').update(data).digest('hex');
@@ -47,7 +57,7 @@ function state() {
     },
     async readTextFile() { ++counts.fileReads; throw Error('Unexpected compatibility-file read'); },
     async invoke(cmd, args) {
-      calls.push({ cmd, args });
+      calls.push({ cmd, args, now });
       if (cmd === 'monitor.snapshot') return reply;
       return { ok: true, top: args?.top === true, fps: args?.fps === true, cleaned: true };
     },
@@ -69,6 +79,11 @@ async function opened(side, tag) {
       let text = fs.readFileSync(a.path, 'utf8');
       const relative = path.relative(base, a.path).replaceAll('\\', '/');
       (pins[side] ??= {})[relative] = hash(text);
+      if (side==='after' && a.path.endsWith('powerLifecycleState.ts')) {
+        const anchor='export const getSharedPowerLifecycle=shared.getSharedPowerLifecycle;';
+        assert.equal(text.split(anchor).length,2);
+        text=text.replace(anchor,'export const getSharedPowerLifecycle=()=>({phase:"ready",hardwareWritesAllowed:true,generation:1,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1});');
+      }
       if (a.path.endsWith('monitorData.ts')) {
         const observe = (needle, replacement) => { assert.equal(text.split(needle).length, 2, needle); text = text.replace(needle, replacement); };
         observe('if (rememberRead) readSourceFloors?.set(view, stopFloorRevision);',
@@ -83,9 +98,8 @@ async function opened(side, tag) {
   } };
   const contents = 'export * from ' + JSON.stringify(path.join(base, 'src/bridge/monitorData.ts')) + ';';
   const compiled = await build({ stdin: { contents, loader: 'ts', resolveDir: root }, bundle: true, write: false, platform: 'node', format: 'esm', plugins: [plugin] });
-  const file = path.join(out, name + '.mjs');
-  fs.writeFileSync(file, compiled.outputFiles[0].text);
-  const m = await import(pathToFileURL(file).href + '?' + Date.now());
+  ;
+  const m = await importMonitorBundle(compiled,'model-'+(++bundleId));
   const offBar = m.subscribeMonitorSnapshot(view => h.events.bar.push(view));
   const offHud = m.subscribeMonitorHudSnapshot(view => h.events.hud.push(view));
   const release = m.acquireMonitorDemand('session-test', { top: true, fps: true });
@@ -100,8 +114,8 @@ const top = () => ({ ts: 200000, hwDown: false, tdpW: 30, tempC: 65, freqMhz: 40
   cpuUsageTs: 200000, hasBattery: false, coreUsage: Array.from({ length: 128 }, (_, i) => i % 101),
   coreLabels: Array.from({ length: 128 }, (_, i) => 'CPU ' + i), coreUsageTs: 200000 });
 const fps = () => ({ ts: 200000, fps: 120, fps1: 90, gpu: 80, packagePower: 30, game: 'fixture', pid: 2077,
-  processCreated: '123456789', fpsSource: 'rtss', fpsObservedAt: 200000, fpsValidUntil: 205000, fpsPollPeriodMs: 0,
-  frametime: 9, frameTimeSource: 'rtss-current-frame', frameTimeTs: 200000, frameTimeValidUntil: 205000,
+  processCreated: '123456789', fpsSource: 'hwinfo-presented', fpsObservedAt: 200000, fpsValidUntil: 205000, fpsPollPeriodMs: 0,
+  frametime: 9, frameTimeSource: 'hwinfo-presented-avg', frameTimeTs: 200000, frameTimeValidUntil: 205000,
   frameTimePollPeriodMs: 0, frameTimes: Array.from({ length: 120 }, (_, i) => 8 + i % 2) });
 const packet = (patch = {}) => ({ schema: 1, available: true, session: 1, relayEpoch: 0, generation: 1, seq: 1,
   collectedAt: 200000, heartbeatAt: 200000, hwinfoOkAt: 200000, topActive: true, fpsActive: true, hwDown: false,
@@ -111,7 +125,7 @@ const brief = view => view ? { session: view.session, tdpW: view.top?.tdpW, fps:
 async function atPhase(h, phase, action, count = 1) {
   for (let i = 0; i < 40; ++i) {
     await Promise.resolve();
-    if ((phase === 'parsed' ? h.counts.parsed >= count && h.counts.clones === 0 : h.counts.captures >= count) && !h.events.hud.some(Boolean)) {
+    if ((phase === 'parsed' ? h.counts.parsed >= count && h.counts.captures === 0 && h.counts.clones === 0 : h.counts.captures >= count) && !h.events.hud.some(Boolean)) {
       action(); return;
     }
   }
@@ -128,7 +142,7 @@ function assertReplacement(side, returned) {
 
 for (const phase of ['parsed', 'cloned']) await check('replacement after ' + phase + ' rejects retired control read', async () => {
   const pair = {};
-  for (const side of ['before', 'after']) {
+  for (const side of sides) {
     const s = await opened(side, phase), { m, h } = s;
     h.defer(); const pending = m.readMonitorSnapshot(); await settle(); h.resolve(packet());
     await atPhase(h, phase, () => m.acceptPublishedMonitorSnapshot(nextSession()));
@@ -142,7 +156,7 @@ for (const phase of ['parsed', 'cloned']) await check('replacement after ' + pha
 });
 
 for (const lane of ['bar', 'hud']) for (const unavailable of [false, true]) await check('replacement inside ' + lane + ' callback, unavailable=' + unavailable, async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of sides) {
     const s = await opened(side, 'callback-' + lane + '-' + unavailable), { m, h } = s;
     let fired = false;
     const off = (lane === 'bar' ? m.subscribeMonitorSnapshot : m.subscribeMonitorHudSnapshot)(view => {
@@ -157,7 +171,7 @@ for (const lane of ['bar', 'hud']) for (const unavailable of [false, true]) awai
 });
 
 await check('unavailable replacement retires read before return without parsing its ignored payload', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of sides) {
     const s = await opened(side, 'unavailable'), { m, h } = s;
     h.defer(); const pending = m.readMonitorSnapshot(); await settle(); h.resolve(packet());
     await atPhase(h, 'cloned', () => m.acceptPublishedMonitorSnapshot(packet({ session: 2, available: false, top: '{invalid', fps: 'x'.repeat(20000) })));
@@ -167,7 +181,7 @@ await check('unavailable replacement retires read before return without parsing 
 });
 
 for (const duringCallback of [false, true]) await check('two shared readers retire independently, callback=' + duringCallback, async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of sides) {
     const s = await opened(side, 'shared-' + duringCallback), { m, h } = s;
     let fired = false, off = () => {};
     if (duringCallback) off = m.subscribeMonitorSnapshot(view => {
@@ -178,7 +192,7 @@ for (const duringCallback of [false, true]) await check('two shared readers reti
     const values = await Promise.all([a, b]); for (const value of values) assertReplacement(side, value);
     h.runAt(201001); await settle();
     assert.equal(h.calls.filter(call => call.cmd === 'monitor.snapshot').length, 1);
-    assert.equal(h.counts.clones, 2); assert.equal(h.counts.pendingReceipts, 0);
+    assert.equal(h.counts.clones, side==='before'?2:0); assert.equal(h.counts.captures,2); assert.equal(h.counts.pendingReceipts, 0);
     assert.equal(h.events.hud.at(-1).session, 2); off(); await s.close();
   }
 });
@@ -259,10 +273,17 @@ await check('next valid read uses new publisher; returned copies stay isolated',
 });
 
 await check('200 ordinary reads retain one control clone each', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of sides) {
     const s = await opened(side, 'normal'), { m, h } = s; h.setReply(packet());
-    for (let i = 0; i < 200; ++i) { const value = await m.readMonitorSnapshot(); assert.equal(value.top.tdpW, 30); value.top.tdpW = 999; }
-    assert.equal(h.counts.clones, 200); assert.equal(h.counts.arrayItems, 75200);
+    for (let i = 0; i < 200; ++i) { const value = await m.readMonitorSnapshot(); assert.equal(value.top.tdpW, 30);
+      if(side==='after')for(const [arr,size] of [[value.top.coreUsage,128],[value.top.coreLabels,128],[value.fps.frameTimes,120]]){
+        assert.equal(arr.length,size);assert(Object.isFrozen(arr));
+      }
+      value.top.tdpW = 999; }
+    assert.equal(h.counts.clones, side==='before'?200:0);
+    assert.equal(h.counts.arrayItems, side==='before'?75200:0);
+    assert.equal(h.counts.captures,200);
+    assert.equal(h.counts.consumed,200);
     assert.equal(h.calls.filter(call => call.cmd === 'monitor.snapshot').length, 200);
     assert.equal(h.counts.pendingReceipts, 0); operations[side] = { ...h.counts }; await s.close();
   }
@@ -274,13 +295,18 @@ await check('200 high-frequency pushes allocate no control clones or receipts an
     const at = 200000 + i * 100; h.runAt(at);
     m.acceptPublishedMonitorSnapshot(packet({ seq: i + 1, collectedAt: at, top: JSON.stringify({ ...top(), ts: at, cpuUsageTs: at, coreUsageTs: at }),
       fps: JSON.stringify({ ...fps(), ts: at, fpsObservedAt: at, fpsValidUntil: at + 5000, frameTimeTs: at, frameTimeValidUntil: at + 5000 }) }));
+    if(!i)await settle();
   }
-  h.runAt(221000); assert.equal(h.counts.clones, 0); assert.equal(h.counts.captures, 0);
-  assert.equal(h.calls.length, commands); operations.pushes = { ...h.counts }; await s.close();
+  h.runAt(221000); await settle(); assert.equal(h.counts.clones, 0); assert.equal(h.counts.captures, 0);
+  const issued=h.calls.slice(commands);
+  assert.deepEqual(issued.map(({cmd,now,args})=>[cmd,now,args.epoch]),[['monitor.takeover',200000,0]]);
+  operations.pushes = { ...h.counts, takeovers:issued.length }; await s.close();
 });
 
 for (const [file, pin] of Object.entries(pins.after)) assert.equal(hash(fs.readFileSync(path.join(root, file))), pin, 'Input changed during session checks: ' + file);
-const result = { ok: true, cases: checks.length, checks, traces, operations, sourcePins: pins,
-  scope: 'Actual frozen/current production parser, shared read singleton and display feeds with native-like synthetic packets, virtual time and real promise ordering. No live hardware, deployment, game or CPU percentage benchmark.' };
-fs.writeFileSync(path.join(task, 'READ-SESSION-RESULT.json'), JSON.stringify(result, null, 2));
-console.log(JSON.stringify({ ok: true, cases: checks.length, operations, testedSourceFiles: Object.keys(pins.after).length }, null, 2));
+const result = { ok: true, currentOnly, cases: checks.length, checks, traces, operations, sourcePins: pins,
+  scope: currentOnly?'Current production owner, simulated ready power, IPC and clocks. No historical comparison.':'Actual frozen/current production parser, shared read singleton and display feeds with native-like synthetic packets, virtual time and real promise ordering. No live hardware, deployment, game or CPU percentage benchmark.' };
+if(task)fs.writeFileSync(path.join(task, 'READ-SESSION-RESULT.json'), monitorReportJson(result),{flag:'wx'});
+console.log(JSON.stringify({ ok: true, currentOnly, cases: checks.length, operations, testedSourceFiles: Object.keys(pins.after).length }, null, 2));
+
+});

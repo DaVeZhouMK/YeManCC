@@ -4,10 +4,11 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
-import {withDesktopMouseFixtureOutput,desktopMouseFixtureEnv} from './fixtures/desktop_mouse_fixture_output.mjs';
+import {desktopMouseFixtureEnv,pinMouseBuild} from './fixtures/desktop_mouse_fixture_output.mjs';
+import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
-withDesktopMouseFixtureOutput(root,process.argv[2],'mouse-handoff-',runFixture);
+await withMotionOutput(path.resolve(root,'../../..'),process.argv[2],out=>runFixture(out));
 
 function runFixture(out){
 const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
@@ -35,6 +36,9 @@ if(sampler.includes('kColdTimeout')){
 if(sampler.includes('sample.discoveryPass'))
     assert.match(sampler,/diagnosticReadIdentity,disconnectedMask,discoveryPass\};\s*nativeDesktopMouseObserveXinput\(g_inputHostFallbackXinputRead,admittedMask\);/);
 const requestGuard=fs.readFileSync(process.argv[4]??path.join(root,'native/main.cpp'),'utf8');
+const background=fs.readFileSync(path.join(root,'native/background_controller_ui_runtime.h'),'utf8');
+const fseCache=background.slice(background.indexOf('static constexpr ULONGLONG fseCacheMs='),background.indexOf('static bool eligible()'));
+assert.match(fseCache,/static bool queryFseActive/);
 const consumer=[discoveryInterval,
     // This fixture has no classic Ally board. Keep the production port-cycle selector.
     'static bool nativeAllyClassicRoot(const std::string&){return false;}',
@@ -44,7 +48,7 @@ const consumer=[discoveryInterval,
   'desktopMouseRetireUnselectedLeaseLocked','desktopMouseRetireUnselectedLease',
   'desktopMouseJoyLaunchAllowed','desktopMouseJoyStartPending',
   'desktopMouseGameProofRemaining','desktopMouseGameClear','nativeDesktopMouseClaimOutput',
-  'nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility','desktopMouseRetainExclusiveFeed',
+  'externalPriorityNativeMouseReoffer','nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility','desktopMouseRetainExclusiveFeed',
   'desktopMouseGameProofRenewed','nativeValveStoreObservation'].map(name=>extract(main,name).code)]
   .concat([extract(requestGuard,'nativeDesktopMouseRequestMatches').code.replace('nativeDesktopMouseRequestMatches(', 'testNativeDesktopMouseRequestMatches(')])
   .concat([extract(main,'nativeDesktopMouseCandidate').code,
@@ -78,13 +82,14 @@ const physicalReturn=[extract(isolation,'nativeDesktopMouseSetRequest').code,
 assert.match(refreshDispatch,/s\.attemptedEdge==facts\.edge\s*&&\s*\(!desktop \|\| s\.desktopMouse!=desktop \|\| !g_msiNativeForegroundSourceRetryNeeded \|\|\s*!nativeDesktopMouseRetryMissingSourceLocked\(\*desktop,GetTickCount64\(\)\)\)/);
 assert.match(refreshDispatch,/if\(candidates\.empty\(\)\)\{\s*if\(s\.desktopMouse\)nativeDesktopMouseScheduleMissingSourceRetryLocked\(/);
 const refresh=extract(isolation,'nativeForegroundRefreshLocked').code;
-const exactRootAdmission=refreshDispatch.indexOf('if(s.desktopMouse && !nativeDesktopMouseExactXusbRoot(s.root,s.xusbTargets))');
-assert.ok(exactRootAdmission>0 && exactRootAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
+const exactRootAdmission=refreshDispatch.indexOf('if(s.desktopMouse && !msiMouse && !nativeDesktopMouseExactXusbRoot(s.root,s.xusbTargets))');
+const clawAdmission=refreshDispatch.indexOf('if(msiMouse && (otherGameCurrent || !msiNativeCompositeRoute(s.root,xusb,s.desktopMouse->route)))');
+assert.ok(clawAdmission>0 && exactRootAdmission>clawAdmission && exactRootAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
 const exactRootRefresh=refresh.indexOf('if(xusbCount!=1 || !nativeDesktopMouseExactXusbRoot(lease.root,lease.xusbTargets))return 2;');
 assert.ok(exactRootRefresh>refresh.indexOf('if(lease.desktopMouse && !restoring)') &&
   exactRootRefresh<refresh.indexOf('lease.refreshSeriesActive=true;lease.cycleForRestore=restoring;'));
 assert.equal(refreshDispatch.match(/!nativeDesktopMouseCompleteRefreshLocked\(\)/g)?.length,2);
-assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline\)\{\s*if\(nativeDesktopMouseCompleteRefreshLocked\(\)\)/);
+assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline \|\|\s*\(s.profile==ymcc::nativeForeground::Profile::Msi && s.desktopMouse && s.cycleAccepted &&\s*!s.cycleForRestore && !g_nativeDesktopMouseRefreshed.load\(std::memory_order_acquire\)\)\)\{\s*if\(nativeDesktopMouseCompleteRefreshLocked\(\)\)/);
 const apply=extract(main,'mouseModeApplyState').code;
 assert.match(apply,/const bool guardJoyStop=!enabled&&backend=="joyxoff";\s*const auto stopped = ymcc::mouseProcess::set\(JOYXOFF_EXE,false,&ymcc::processEfficiency::createProcess,\s*nullptr,guardJoyStop\?&stillValid:nullptr\);\s*if \(std::string_view\(stopped\.reason\)==ymcc::mouseProcess::StopDeferred\) return requestRetired\(\);/);
 const withdrawal=apply.match(/\n    const bool targetChanged = mouseModeSteamDeckBlocked\(\);[\s\S]*?\n    }\r?\n    auto state = mouseModeStateLocked\(\);\s*if\(reconcileJoyLaunch\)state\["joyLaunchSubmitted"\]=true;\s*if\(reconcileDesktopStart\)state\["exclusiveFeedStarted"\]=true;/)?.[0];
@@ -177,6 +182,7 @@ const gate=dispatch.match(/(const bool prioritySuspended=[^;]+;)\s*if \(([^{}]+)
 assert.ok(gate,'Check the actual external priority suppression before lifecycle dispatch');
 assert.match(dispatch,/else if \(reason == "msi-native-foreground"\) \{\s*if\(!prioritySuspended\)inputHostRetryColdOffOnNativeForeground\([^;]+;\s*msiNativeForegroundHandleWork\(/);
 const loanDispatch=[extract(isolation,'externalPriorityDesktopMouseLoanCurrent').code,
+  extract(isolation,'nativeDesktopMouseAcknowledgeColdReturnLocked').code,
   extract(fs.readFileSync(path.join(root,'native/external_controller_priority_runtime.h'),'utf8'),'externalPriorityRevokeDesktopMouseLoan').code,
   extract(main,'externalPriorityMouseForegroundWork').code,
   'static bool testSuppress(const std::string& reason){'+gate[1]+'return '+gate[2]+';}'].join('\n');
@@ -184,31 +190,40 @@ assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason,mo
 assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason,moduleReplay?sleepRepairPower:nullptr)')<dispatch.indexOf('inputHostStart()'));
 const preamble=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
 const results={};
+const shared=path.join(out,'shared');
+fs.mkdirSync(shared);
+fs.writeFileSync(path.join(shared,'mouse_fse_cache.inc'),fseCache);
+assert.match(extract(main,'mousePolicyStart').code,/mouseFseChanged\.store\(desktopMouseFseChanged,[^;]+;\s*g_mousePolicy\.start/);
+assert.match(extract(main,'mousePolicyJoinForExit').code,/mouseFseChanged\.store\(nullptr,[^;]+;\s*g_mousePolicy\.stop/);
+fs.writeFileSync(path.join(shared,'mouse_fse_edge.inc'),extract(main,'desktopMouseFseChanged').code);
+fs.writeFileSync(path.join(shared,'desktop_mouse_loan_dispatch.inc'),loanDispatch);
+fs.writeFileSync(path.join(shared,'desktop_mouse_virtual_handoff_consumer.inc'),consumer);
+fs.writeFileSync(path.join(shared,'desktop_mouse_physical_return.inc'),physicalReturn);
+fs.writeFileSync(path.join(shared,'desktop_mouse_stale_enable.inc'),withdrawal);
+fs.writeFileSync(path.join(shared,'desktop_mouse_focus_identity_type.inc'),identity);
+fs.writeFileSync(path.join(shared,'desktop_mouse_candidate_type.inc'),candidateType);
+fs.writeFileSync(path.join(shared,'desktop_mouse_focus_identity_consumer.inc'),identityConsumer);
+fs.writeFileSync(path.join(shared,'desktop_mouse_focus_verdict.inc'),focusVerdict);
+fs.writeFileSync(path.join(shared,'desktop_mouse_foreground_consumer.inc'),
+(extract(main,'nativeDesktopMouseFseRetryEpoch').code+'\n'+startCandidate)
+.replaceAll('nativeDesktopMouseFseRetryEpoch(', 'testFocusFseRetryEpoch(')+'\n'+
+extract(isolation,'externalPriorityOwnsNativeInput').code+'\n'+observe);
+fs.writeFileSync(path.join(shared,'desktop_mouse_game_publisher.inc'),gamePublisher);
+fs.writeFileSync(path.join(shared,'desktop_mouse_presentation_consumer.inc'),presentation);
 for(const [variant,flags] of [['Checked','/Od /RTC1 /MDd'],['Optimized','/O2 /MD']]){
   const dir=path.join(out,variant);fs.mkdirSync(dir,{recursive:true});
-  fs.writeFileSync(path.join(dir,'desktop_mouse_loan_dispatch.inc'),loanDispatch);
-  fs.writeFileSync(path.join(dir,'desktop_mouse_virtual_handoff_consumer.inc'),consumer);
-  fs.writeFileSync(path.join(dir,'desktop_mouse_physical_return.inc'),physicalReturn);
-  fs.writeFileSync(path.join(dir,'desktop_mouse_stale_enable.inc'),withdrawal);
-  fs.writeFileSync(path.join(dir,'desktop_mouse_focus_identity_type.inc'),identity);
-  fs.writeFileSync(path.join(dir,'desktop_mouse_candidate_type.inc'),candidateType);
-  fs.writeFileSync(path.join(dir,'desktop_mouse_focus_identity_consumer.inc'),identityConsumer);
-  fs.writeFileSync(path.join(dir,'desktop_mouse_focus_verdict.inc'),focusVerdict);
-  fs.writeFileSync(path.join(dir,'desktop_mouse_foreground_consumer.inc'),
-      (extract(main,'nativeDesktopMouseFseRetryEpoch').code+'\n'+startCandidate)
-          .replaceAll('nativeDesktopMouseFseRetryEpoch(', 'testFocusFseRetryEpoch(')+'\n'+
-      extract(isolation,'externalPriorityOwnsNativeInput').code+'\n'+observe);
-  fs.writeFileSync(path.join(dir,'desktop_mouse_game_publisher.inc'),gamePublisher);
-  fs.writeFileSync(path.join(dir,'desktop_mouse_presentation_consumer.inc'),presentation);
   const cmd=path.join(dir,'compile.cmd'),exe=path.join(dir,'test.exe');
-  fs.writeFileSync(cmd,preamble+`cl /nologo /std:c++20 /utf-8 /EHsc /W4 ${flags} /I"${dir}" /I"${root}/native" /I"${root}/deps/json" "${root}/tools/desktop_mouse_virtual_handoff_selftest.cpp" /Fo"${dir}/test.obj" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
+  fs.writeFileSync(cmd,preamble+`cl /nologo /std:c++20 /utf-8 /EHsc /W4 ${flags} /I"${shared}" /I"${root}/native" /I"${root}/deps/json" "${root}/tools/desktop_mouse_virtual_handoff_selftest.cpp" /Fo"${dir}/test.obj" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
   const env=desktopMouseFixtureEnv(dir);
   const build=spawnSync('cmd.exe',['/d','/c',cmd],{cwd:dir,env,encoding:'utf8',windowsHide:true,timeout:90000});
   fs.writeFileSync(path.join(dir,'compile.log'),(build.stdout??'')+(build.stderr??''));
   assert.equal(build.status,0,(build.stdout??'')+(build.stderr??''));
+  const retire=pinMouseBuild(dir);
   const run=spawnSync(exe,[],{cwd:dir,env,encoding:'utf8',windowsHide:true,timeout:30000});
   assert.equal(run.status,0,run.stderr);
   results[variant]=JSON.parse(run.stdout);
+  assert.equal(results[variant].status,'PASS');
+  retire();
 }
 fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(results,null,2));
 console.log(JSON.stringify(results));

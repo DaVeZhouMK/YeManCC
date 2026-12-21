@@ -79,7 +79,7 @@ function Assert-RehearsalCheckout([switch]$AfterBuild) {
         'PowerControl/battery-host/YeManBatteryHost.dll', 'PowerControl/battery-host/battery-host.payload.json',
         'PowerControl/decky/plugins/ymcc-sidebar/dist/index.js',
         'PowerControl/light-setter/YeManLightSetter.dll', 'PowerControl/light-setter/YeManLightSetter.exe',
-        'PowerControl/light-setter/YeManLightSetter.pdb',
+        'PowerControl/light-setter/YeManLightSetter.pdb', 'PowerControl/light-setter/YeManLightDeviceCore.dll',
         'PowerControl/redist/HIDMaestroSetup.dll', 'PowerControl/redist/HIDMaestroSetup.exe',
         'PowerControl/redist/HIDMaestroSetup.deps.json', 'PowerControl/redist/HIDMaestroSetup.runtimeconfig.json',
         'PowerControl/redist/HIDMaestroSetup.manifest.json'
@@ -152,6 +152,14 @@ try {
         }
         Invoke-RehearsalPhase 'generated-inputs' {
             & (Join-Path $source 'tools/test-release-generated-inputs.ps1') -EvidenceDir $ScratchRoot | Out-Host
+        }
+        Invoke-RehearsalPhase 'driver-upgrade-rehearsal' {
+            $driverEvidence = Join-Path $ScratchRoot 'driver-upgrade'
+            & pwsh -NoProfile -File (Join-Path $source 'tools/test-local-driver-upgrade.ps1') -EvidenceDir $driverEvidence | Out-Host
+            if ($LASTEXITCODE) { throw 'Local input module upgrade rehearsal failed.' }
+            $receipt['driverUpgrade'] = Get-Content -LiteralPath (Join-Path $driverEvidence 'result.json') -Raw | ConvertFrom-Json
+            if ($receipt.driverUpgrade.status -cne 'PASS') { throw 'Unconfirmed driver upgrade rehearsal.' }
+            Assert-RehearsalCheckout
         }
         Invoke-RehearsalPhase 'managed-output-lane' {
             $properties = & dotnet msbuild InputHost/YeManInputHost.csproj -nologo -p:Configuration=Release -getProperty:Platform,PlatformTarget,OutputPath

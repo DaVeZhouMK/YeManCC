@@ -1172,7 +1172,7 @@ function gameDisplayName(game) {
   if (overrideName) return overrideName;
   const {formal, directory} = projectedGameNames(game);
   if (formal && !executableLikeName(formal)) return formal;
-  const local = repairLegacyTitleText(game.primaryProductName || game.primaryFileDescription || game.steam?.suggestedName);
+  const local = repairLegacyTitleText(game.epicDisplayName || game.primaryProductName || game.primaryFileDescription || game.steam?.suggestedName);
   const filename = normalizedUiPath(game.primaryExecutable).split(String.fromCharCode(92)).pop();
   const stem = filename.endsWith('.exe') ? filename.slice(0, -4) : filename;
   if (local && directory && (stem.endsWith('_xlate') || stem.endsWith('_translator')) && local.toLocaleLowerCase() === stem && local.toLocaleLowerCase() !== String(directory).toLocaleLowerCase()) return directory;
@@ -1341,6 +1341,8 @@ function category(game) {
   const bucket = manualBucket(game);
   if (bucket !== 'auto') return bucket;
   if (isNonGame(game)) return 'non-game';
+  if (['epic','xbox'].includes(game.discoverySource) && game.status === 'ready' && game.primaryRole === 'main-game' &&
+      game.primaryExecutable && game.scanComplete !== false) return 'not-in-steam';
   if (isSteamReady(game) || game.steam?.status === 'waiting-steam-verification') return 'not-in-steam';
   if (shouldPreserveWaitingCard(game)) return 'not-in-steam';
   return 'unclassified';
@@ -1766,6 +1768,22 @@ function renderRoots() {
   if (directoryPanel && directoryToggle) directoryToggle.setAttribute('aria-expanded', String(!directoryPanel.classList.contains('hidden')));
   const list = $('#root-list'); list.replaceChildren();
   for (const root of roots) { const row = document.createElement('div'); row.className = 'root-row'; row.innerHTML = `<code>${escapeHtml(root)}</code><button class="mini-button danger">移除</button>`; row.querySelector('button').addEventListener('click', () => removeScanRoot(root)); list.appendChild(row); }
+  // Keep the native directory picker as the only authority for new roots.
+  const locations = snapshot.library?.epicLocations;
+  if (Array.isArray(locations)) for (const path of locations) {
+    if (typeof path !== 'string' || !path || roots.some(root => normalizedUiPath(root) === normalizedUiPath(path))) continue;
+    const row = document.createElement('div');
+    row.className = 'root-row';
+    const label = document.createElement('code');
+    label.textContent = '发现 Epic 安装位置，是否扫描此目录？ ' + path;
+    const button = document.createElement('button');
+    button.className = 'mini-button';
+    button.textContent = '选择目录';
+    button.addEventListener('click', () => pickAndAddLibraryPath($('#pick-root-button'), 'sources',
+      'pickDirectory', 'addRoot', '正在添加扫描目录', '扫描目录已保存。', false, path));
+    row.append(label, button);
+    list.appendChild(row);
+  }
   renderManualGameDirectories();
 }
 async function removeScanRoot(root) {
@@ -2516,7 +2534,8 @@ function editArtworkFocusTarget(key, active, focusItems) {
   }
   if (key === 'ArrowDown') {
     if (active === cover && focusItems.includes(long)) return long;
-    if (active === wallpaper && modes.length) return modes[0];
+    if (active === wallpaper && modes.length)
+      return modes.find(item => item.dataset.sharedWallpaperMode === sharedWallpaperMode()) || modes[0];
     if (active === wallpaper && focusItems.includes(retry)) return retry;
     return detailsTarget();
   }
@@ -5393,7 +5412,7 @@ function startLibraryPathPicker(target, feedback) {
     ? pickAndAddLibraryPath(target,'sources','pickDirectory','addRoot','正在添加扫描目录','扫描目录已保存。',feedback)
     : pickAndAddLibraryPath(target,'manual','pickExecutable','addGame','正在手动加入游戏','游戏已加入，自动规则不会覆盖。',feedback);
 }
-async function pickAndAddLibraryPath(target, page, command, addCommand, busyTitle, successMessage, feedback) {
+async function pickAndAddLibraryPath(target, page, command, addCommand, busyTitle, successMessage, feedback, epicLocation) {
   const available = () => librarySidebarState()?.page === page && !document.hidden && snapshot.readOnly !== true &&
     workspaceInputTarget(target) && !activeWorkspaceModal() && !workspaceDropdownCurrent(openWorkspaceDropdownState);
   if (libraryPathPickerOwner || !available()) return;
@@ -5402,7 +5421,7 @@ async function pickAndAddLibraryPath(target, page, command, addCommand, busyTitl
   const current = () => libraryPathPickerOwner === owner && !owner.retired && steamActionContextCurrent(owner.context) && available();
   try {
     const keyFeedback=Boolean(feedback&&owner.context.dataRoot&&libraryInteractionFeedbackAvailable&&libraryRenderAllowed());
-    const result = await invoke(command,keyFeedback?{keyFeedback:true}:{});
+    const result = await invoke(command,epicLocation ? {epicLocation} : keyFeedback?{keyFeedback:true}:{});
     if (!current() || result?.cancelled !== false || typeof result.path !== 'string' || !result.path.trim()) return;
     const submit = bindWorkspacePickerInvoke(result);
     owner.picking = false;
@@ -6928,7 +6947,16 @@ function renderSharedWallpaperPreview(){
       if(target._editorArtworkProjection===projection&&old?.getAttribute('src')===url){const fit=entry.playback?.fit||'cover';if(old.style.objectFit!==fit)old.style.objectFit=fit;applyWallpaperPreviewRange(old);syncSharedWallpaperPreviewActivity();return;}
       if(old){old.pause();old.removeAttribute('src');old.load();}
       target._editorArtworkProjection=projection;target._deferredArtworkError=null;target._artworkFallbackToken=null;
-      const video=document.createElement('video');video.src=url;video.muted=true;video.loop=true;video.playsInline=true;video.autoplay=libraryRenderAllowed();video.preload='metadata';video.setAttribute('aria-label','动态壁纸预览');video.style.objectFit=entry.playback?.fit||'cover';video.addEventListener('loadedmetadata',()=>applyWallpaperPreviewRange(video));video.addEventListener('timeupdate',()=>applyWallpaperPreviewRange(video));target.replaceChildren(video);
+      const video=document.createElement('video');
+      video.addEventListener('error',()=>{
+        if(video.parentNode!==target||video.getAttribute('src')!==url||target._editorArtworkProjection!==projection)return;
+        video.dataset.previewFailed='true';
+        video.hidden=true;
+        const hint=document.createElement('span');hint.className='artwork-empty';
+        hint.textContent='预览加载失败，请再按一次“动态壁纸”重试';
+        target.appendChild(hint);
+      },{once:true});
+      video.src=url;video.muted=true;video.loop=true;video.playsInline=true;video.autoplay=libraryRenderAllowed();video.preload='metadata';video.setAttribute('aria-label','动态壁纸预览');video.style.objectFit=entry.playback?.fit||'cover';video.addEventListener('loadedmetadata',()=>applyWallpaperPreviewRange(video));video.addEventListener('timeupdate',()=>applyWallpaperPreviewRange(video));target.replaceChildren(video);
     }else{
       // The host may still map URLs for retained or invalid assets.
       const unavailable=!entry.deleted&&!entry.deletedSlots?.dynamic&&Boolean(entry.assets?.dynamic||entry.asset?.kind==='video'||entry.dynamicPreviewUrl);
@@ -6941,7 +6969,7 @@ function renderSharedWallpaperPreview(){
     replaceEditorArtworkMarkup(target,'slot:wallpaper',artworkSlotMarkup(artworkDraft.wallpaper,'wallpaper'),'wallpaper');
   }else if(entry.deletedSlots?.static){
     replaceEditorArtworkMarkup(target,'shared-static-deleted',artworkSlotMarkup({state:'deleted'},'wallpaper'));
-  }else if(entry.staticPreviewUrl&&(!artworkDraft.wallpaper?.asset||selectedActionGame.mediaOnly||entry.manualSlots?.static)){
+  }else if(sharedWallpaperPreviewUrl(entry,'static')&&entry.staticPreviewUrl&&(!artworkDraft.wallpaper?.asset||selectedActionGame.mediaOnly||entry.manualSlots?.static)){
     replaceEditorArtworkMarkup(target,'shared-image',`<img src="${escapeHtml(entry.staticPreviewUrl)}" alt="静态壁纸预览">`);
   }else replaceEditorArtworkMarkup(target,'slot:wallpaper',artworkSlotMarkup(artworkDraft.wallpaper,'wallpaper'),'wallpaper');
 }
@@ -7025,7 +7053,17 @@ async function selectSharedWallpaperMode(button,withFeedback=false){
      workspaceDropdownCurrent(openWorkspaceDropdownState))return;
   const owner=captureSharedWallpaperWrite(),changed=sharedWallpaperMode()!==mode;
   // A legacy inferred mode can still be explicitly saved, but is not a change of selection.
-  if(!changed&&owner.entry?.modeExplicit===true)return;
+  if(!changed&&owner.entry?.modeExplicit===true){
+    if(mode==='dynamic'){
+      const preview=$('#artwork-wallpaper-preview'),video=preview?.querySelector('video');
+      if(video?.error||video?.dataset.previewFailed){
+        preview._editorArtworkProjection=null;
+        renderSharedWallpaperPreview();
+      }
+      syncSharedWallpaperPreviewActivity();
+    }
+    return;
+  }
   const feedback=beginLibraryPlaybackFeedback(withFeedback&&changed,owner,modal);
   const choice=sharedWallpaperPreviewChoice={key:owner.key,mode};
   presentSharedWallpaperEditor();
@@ -7190,7 +7228,9 @@ function paintSharedWallpaperDownloadStatus(){
   // A draft AppID can retain a static preview while its chosen video downloads.
   const manualVideo=entry.key&&currentRequest?.mediaKey===entry.key&&
     (currentRequest.phase!=='queued'||currentRequest.selectionToken&&currentRequest.selectionToken===entry.selectedVideo?.selectionToken);
-  const feedback=(dynamic||manualVideo)?sharedWallpaperDownloadFeedback(entry,snapshot.mediaDownloads||{},currentRequest):null;
+  const feedback=(dynamic||manualVideo)?sharedWallpaperDownloadFeedback(entry,snapshot.mediaDownloads||{},currentRequest):
+    entry.modeExplicit&&entry.wallpaperMode==='static'&&sharedWallpaperPreviewUrl(entry,'dynamic')?
+      {status:'done',canSearch:false,value:1}:null;
   panel.classList.toggle('hidden',!feedback);
   if(!feedback){if(retryFocused)restoreWallpaperRetryFocus(retry);return;}
   if(panel.dataset.status!==feedback.status)panel.dataset.status=feedback.status;
@@ -7484,7 +7524,10 @@ function syncLibrarySidebar(){
   const hint=document.createElement('span');hint.className='sidebar-card-edit';hint.setAttribute('aria-hidden','true');hint.innerHTML='<span class="controller-key controller-key--small" data-controller-key="X">X</span><span>编辑</span>';image.appendChild(hint);
  }
  const cards=libraryCards();const retained=cards.filter(card=>card.dataset.nativeScanUnconfirmed==='true').length;
- const coverageNote=activeTab==='native-steam'&&snapshot.library?.nativeSteamInstallationUnavailable===true?(retained?` · ${retained} 个待确认`:' · Steam 安装状态待确认'):'';
+ const offline=Array.isArray(snapshot.library?.offlineSteamLibraries)?snapshot.library.offlineSteamLibraries:[];
+ const coverageNote=activeTab==='native-steam'?
+   (offline.length?' · '+offline.length+' 个 Steam 库离线':'')+
+   (snapshot.library?.nativeSteamInstallationUnavailable===true?(retained?' · '+retained+' 个待确认':' · Steam 安装状态待确认'):''):'';
  $('#library-result-count').textContent=`${cards.length} 个游戏${coverageNote}`;
  syncLibrarySidebarDock();fitLibrarySidebarCards();
 }

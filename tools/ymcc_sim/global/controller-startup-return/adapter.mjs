@@ -5,7 +5,7 @@ export const CASE_ID='controller.startup-return';
 export const STARTUP_RETURN_TIMEOUT_MS=360000;
 export const PRODUCT_INPUTS=Object.freeze([
  'native/main.cpp','native/sleep_power_state.h','native/virtual_controller_stop_runtime.h','native/msi_owned_return_runtime.h','native/msi_owned_return_recovery.h','native/msi_owned_return_off_endpoint.h','native/virtual_output_status.h',
- 'native/msi_crash_recovery_journal.h','native/msi_crash_recovery_runtime.h','native/xinput_identity_refresh_policy.h','native/touch_haptic_dispatch.h','deps/json/json.hpp',
+ 'native/msi_crash_recovery_journal.h','native/msi_crash_recovery_runtime.h','native/xinput_identity_refresh_policy.h','native/touch_haptic_dispatch.h','native/controller_hid_source_lane.h','native/neptune_input_protocol.h','native/neptune_gamepad.h','deps/json/json.hpp',
  'tools/msi_owned_return_runtime_selftest.cpp','tools/verify-msi-owned-return-runtime.mjs','tools/fixtures/msi_owned_return_store/prepare_base.mjs','tools/verify-msi-startup-owned-return-runtime.mjs',
  'tools/fixtures/msi_startup_owned_return/boundaries.inc','tools/fixtures/msi_startup_owned_return/cases.inc',
  'native/external_controller_priority_ledger.h','tools/external_controller_priority_ledger_selftest.cpp','tools/external_controller_priority_ledger_selftest.ps1',

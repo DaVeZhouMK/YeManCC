@@ -1,3 +1,4 @@
+import {withFrameOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 // Candidate for the ORIGINAL tools/input_frame_pipe_issue_selftest.mjs.
 // No new canonical consumer. Preparation path does not import a subprocess API.
@@ -14,10 +15,12 @@ const seen=new Set();
 for(let i=2;i<process.argv.length;i++){
  const arg=process.argv[i];
  if(arg==='--case'){const value=process.argv[++i];assert(value&&!value.startsWith('--')&&!options.cases.includes(value),'empty/duplicate original case');options.cases.push(value);continue;}
+ if(arg==='--memory-runtime'){assert(!seen.has(arg),'duplicate memory-runtime');seen.add(arg);continue;}
  if(arg==='--prepare-only'){assert(!seen.has(arg),'duplicate prepare-only');seen.add(arg);options.prepareOnly=true;continue;}
  assert(aliases.has(arg),'unknown option '+arg);const key=aliases.get(arg),value=process.argv[++i];
  assert(value&&!value.startsWith('--')&&!seen.has(key),'empty/duplicate '+arg);seen.add(key);options[key]=value;
 }
+if(seen.has('--memory-runtime'))assert(!seen.has('realPipeCase'),'real pipe requires retained source');
 if(seen.has('realPipeVariant'))assert(seen.has('realPipeCase'),'--real-pipe-variant requires --real-pipe-case');
 if(seen.has('realPipeCase'))assert(!seen.has('caseGroup')&&!options.cases.length,'--real-pipe-case is exclusive with --case-group/--case');
 if(options.cases.length){if(!seen.has('caseGroup'))options.caseGroup='original';assert.equal(options.caseGroup,'original','--case requires original group');}
@@ -28,30 +31,40 @@ const headerRoot=path.resolve(options.headerRoot??path.join(repo,'native'));
 for(const [key,value]of Object.entries({repo,mainFile,headerRoot}))assert(path.isAbsolute(value),'absolute '+key);
 if(seen.has('realPipeCase')){
  const {prepareRealPipe}=await import('./real_pipe_prepare.mjs');
- prepareRealPipe({options,seen,repo,mainFile,headerRoot,runnerPath:fileURLToPath(import.meta.url)});
+ await prepareRealPipe({options,seen,repo,mainFile,headerRoot,runnerPath:fileURLToPath(import.meta.url)});
 }else{
-await withCalibrationRun(path.resolve(here,'../../../..'),!options.out,async scratch=>{
+const allocate=run=>options.out
+ ? withFrameOutput(path.resolve(options.out),dir=>run(path.resolve(dir)),'pipe')
+ : withCalibrationRun(path.resolve(here,'../../../..'),true,run);
+await allocate(async scratch=>{
 const output=options.out?path.resolve(options.out):path.join(scratch,'pipe');
 // Preserve the original run layout, with exclusive names and immutable output.
 const run=options.prepareOnly?output:path.join(output,'runs',new Date().toISOString().replace(/[:.]/g,'-'));
-assert(!fs.existsSync(run),'fresh run required');fs.mkdirSync(run,{recursive:true});
+if(options.prepareOnly&&options.out)assert.equal(fs.readdirSync(run).length,0,'fresh run required');
+else {assert(!fs.existsSync(run),'fresh run required');fs.mkdirSync(run,{recursive:true});}
 const source=path.join(run,'source');fs.mkdirSync(source);
 const write=(relative,bytes)=>{const file=path.join(run,relative);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,bytes,{flag:'wx'});return {path:file,bytes:Buffer.byteLength(bytes),sha256:sha(bytes)};};
 const inputBytes=new Map();
 function pin(file,role){file=path.resolve(file);if(!inputBytes.has(file))inputBytes.set(file,{bytes:fs.readFileSync(file),roles:[]});const row=inputBytes.get(file);if(!row.roles.includes(role))row.roles.push(role);return row.bytes;}
 const importRepo=async relative=>{pin(path.join(repo,relative),'preparation-helper');return import(pathToFileURL(path.join(repo,relative)).href);};
-const {snapshotVirtualControllerSource}=await importRepo('tools/virtual_controller_runtime_source.mjs');
+const {snapshotVirtualControllerSource,readVirtualControllerSource}=await importRepo('tools/virtual_controller_runtime_source.mjs');
 const {extract:originalExtract}=await importRepo('tools/fixtures/legion_motion_consumer/extract_main.mjs');
 const {controllerInputFixtureInputs,snapshotControllerInputFixture}=await importRepo('tools/lib/hc_controller_input_fixture.mjs');
 const {calibrationToolchainPreamble}=await importRepo('tools/fixtures/hc_reviewed_calibration/toolchain.mjs');
 const actualMain=pin(mainFile,'actual-main'),mainBefore=sha(actualMain);
 const mappedRuntime=[];
-const runtime=snapshotVirtualControllerSource(mainFile,path.join(run,'runtime-source'),{readFile:file=>{
+const runtimeReader={readFile:file=>{
  const origin=path.resolve(file)===mainFile?mainFile:[path.join(headerRoot,path.basename(file)),path.join(repo,'native',path.basename(file))].find(fs.existsSync);
  assert(origin,'runtime header missing '+file);mappedRuntime.push({logical:file,actual:path.resolve(origin)});return pin(origin,'actual-runtime-expansion');
-}});
+}};
+// Standalone scratch and ephemeral controller parents consume the generated
+// fixture only. Explicit evidence directories keep the original raw archive.
+const memoryRuntime=!options.out||seen.has('--memory-runtime');
+const runtime=memoryRuntime?readVirtualControllerSource(mainFile,runtimeReader)
+ :snapshotVirtualControllerSource(mainFile,path.join(run,'runtime-source'),runtimeReader);
+if(memoryRuntime)runtime.manifest.storage='memory-only';
 const main=runtime.source,bindings=[];
-function extract(kind,name){const entry=originalExtract(main,name,kind);bindings.push({...entry,code:undefined,source:runtime.manifest.expandedSnapshot});return entry.code;}
+function extract(kind,name){const entry=originalExtract(main,name,kind);bindings.push({...entry,code:undefined,source:runtime.manifest.expandedSnapshot??('memory:sha256:'+runtime.manifest.expandedSha256)});return entry.code;}
 function block(text,label,a,b,last=false){const hits=needle=>[...new Set([needle,needle.replaceAll('\r\n','\n').replaceAll('\n','\r\n')])].map(value=>({value,index:last?text.lastIndexOf(value):text.indexOf(value)})).filter(row=>row.index>=0);const starts=hits(a);assert.equal(starts.length,1,label+' start');const i=starts[0].index;const ends=[...new Set([b,b.replaceAll('\r\n','\n').replaceAll('\n','\r\n')])].map(value=>text.indexOf(value,i+starts[0].value.length)).filter(index=>index>i);assert.equal(ends.length,1,label+' end');const code=text.slice(i,ends[0]);bindings.push({symbol:label,kind:'actual-block',sha256:sha(code),bytes:Buffer.byteLength(code),code});return code;}
 const submit=extract('function','inputHostSubmitPad'),request=extract('function','inputHostRequestPreparedLocked');
 write('actual-inputHostRequestPreparedLocked.cpp',request);
@@ -145,13 +158,14 @@ if(!options.prepareOnly){
   let report;try{report=JSON.parse(execution.stdout);}catch{result.profiles[recipe.profile]={buildPassed:true,executePassed:false};break;}
   const names=report.cases?.map(row=>row.name)??[];
   const exactCases=!options.cases.length||(names.length===options.cases.length&&options.cases.every(name=>names.includes(name)));
-  const selected=exactCases&&report.caseGroup===options.caseGroup&&names.length>0&&new Set(names).size===names.length&&names.length===report.tests&&names.every(name=>options.caseGroup==='all'||(options.caseGroup==='original'?!name.startsWith('pipe-cancellation/')&&!name.startsWith('request-shared-power/'):name.startsWith(options.caseGroup+'/')));
-  result.profiles[recipe.profile]={buildPassed:true,passed:execution.status===0&&report.passed===true&&selected,selectionMatches:selected,selectedCases:names,tests:report.tests,assertions:report.assertions,failures:report.failures};
+  const selected=exactCases&&report.caseGroup===options.caseGroup&&names.length>0&&new Set(names).size===names.length&&names.length===report.tests&&names.every(name=>options.caseGroup==='all'||(options.caseGroup==='original'?!name.startsWith('pipe-cancellation/')&&!name.startsWith('request-shared-power/')&&!name.startsWith('scheduling-delay/'):name.startsWith(options.caseGroup+'/')));
+  result.profiles[recipe.profile]={buildPassed:true,passed:execution.status===0&&report.passed===true&&report.targetCreateEntries===0&&Array.isArray(report.failures)&&report.failures.length===0&&selected,selectionMatches:selected,selectedCases:names,tests:report.tests,assertions:report.assertions,failures:report.failures};
   if(!result.profiles[recipe.profile].passed)break;
  }
  result.sourceChanged=[...inputBytes].filter(([file,row])=>sha(fs.readFileSync(file))!==sha(row.bytes)).map(([file])=>file);
  result.expandedSourceStable=!mappedRuntime.some(row=>result.sourceChanged.includes(row.actual));
  write('RESULT.json',JSON.stringify(result,null,2)+'\n');fs.writeFileSync(path.join(output,'LATEST.json'),JSON.stringify(result,null,2)+'\n');
+ if(!options.out)console.log(JSON.stringify({caseGroup:result.caseGroup,profiles:Object.entries(result.profiles).map(([name,p])=>({name,passed:p.passed,tests:p.tests,assertions:p.assertions})),expandedSourceStable:result.expandedSourceStable,sourceChanged:result.sourceChanged}));
  process.exitCode=Object.keys(result.profiles).length===recipes.length&&Object.values(result.profiles).every(row=>row.passed)&&result.sourceChanged.length===0&&result.expandedSourceStable?0:1;
 }
 

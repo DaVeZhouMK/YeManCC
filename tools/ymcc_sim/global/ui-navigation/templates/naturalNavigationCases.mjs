@@ -67,7 +67,7 @@ export async function naturalNavigationCases({page,height,open,command,press,act
   await command(f,'back');assert.equal(await f.locator('[data-controller-section="feedback"]').evaluate(el=>document.activeElement===el),true);
  });
  await actionCase('Natural panes: shortcut editor vertical input stays in settings; side movement follows an actual row',height,async()=>{
-  const f=await open('/button-mapping',height);await press(f,f.getByRole('button',{name:'打开编辑器',exact:true}));await f.locator('.editor-overlay').waitFor();
+  const f=await open('/button-mapping',height);await press(f,f.getByRole('button',{name:'设置手柄快捷键',exact:true}));await f.locator('.editor-overlay').waitFor();
   const record=f.getByRole('button',{name:'重新录制输入',exact:true}),clear=f.getByRole('button',{name:'清空',exact:true});
   const trigger=f.locator('.action-trigger-bubble .seg-btn');
   await edge(f,record,'nav-down',trigger.nth(2),'record down -> center trigger row');await edge(f,trigger.first(),'nav-up',record,'trigger up -> record in same pane');

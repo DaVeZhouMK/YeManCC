@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {performance} from 'node:perf_hooks';
-import {calibrationToolchainPreamble} from '../hc_reviewed_calibration/toolchain.mjs';
+import {calibrationToolchainPreamble,withMotionOutput} from '../hc_reviewed_calibration/toolchain.mjs';
 
 const invocationStart=performance.now(), startedAt=new Date().toISOString();
 const here=path.dirname(fileURLToPath(import.meta.url)), repo=path.resolve(here,'../../..');
@@ -17,15 +17,18 @@ const allowedRoots=[
 ];
 const argv=process.argv.slice(2),options={};
 for(let i=0;i<argv.length;i+=2){assert(['--out','--case-group','--budget-ledger','--sdk-first-response'].includes(argv[i])&&!Object.hasOwn(options,argv[i])&&argv[i+1],'Unknown/duplicate/missing option');options[argv[i]]=argv[i+1];}
-assert(options['--out']&&path.isAbsolute(options['--out']),'Explicit --out ABS_FRESH_DIR required');
+const temporary=!options['--out'];
+assert(temporary?!options['--budget-ledger']:path.isAbsolute(options['--out']),'Budget-ledger runs require explicit absolute output');
 const caseGroup=options['--case-group']||'all';assert(['all','compact-regressions','request-budget','request-budget-negative'].includes(caseGroup),'Unknown case group');
 assert(!options['--sdk-first-response']||['all','compact-regressions'].includes(caseGroup),'SDK evidence requires the existing compact parser case group');
 let budgetLedger=null,priorChargedMs=0;
 if(options['--budget-ledger']){assert(path.isAbsolute(options['--budget-ledger']));budgetLedger=JSON.parse(fs.readFileSync(options['--budget-ledger'],'utf8'));assert(budgetLedger.budgetMs===120000&&Array.isArray(budgetLedger.charges));for(const x of budgetLedger.charges){assert(Number.isFinite(x.elapsedMs)&&x.elapsedMs>=0&&path.isAbsolute(x.receipt));const bytes=fs.readFileSync(x.receipt);assert(crypto.createHash('sha256').update(bytes).digest('hex')===x.sha256,'Budget receipt changed');priorChargedMs+=x.elapsedMs;}assert(priorChargedMs<120000,'Original budget exhausted');}
 const started=invocationStart-priorChargedMs,deadline=started+120000;
-const out=path.resolve(options['--out']);
+if(temporary)await withMotionOutput(workspace,undefined,out=>execute(out,true));
+else execute(path.resolve(options['--out']),false);
+function execute(out,scratch){
 const inside=(base,p)=>{const rel=path.relative(base,p);return rel!==''&&!rel.startsWith('..')&&!path.isAbsolute(rel);};
-const allowed=allowedRoots.find(base=>inside(base,out));
+const allowed=scratch?path.dirname(out):allowedRoots.find(base=>inside(base,out));
 assert(allowed,'Output must be a fresh child of an existing compact protocol evidence family');
 assert(!/["%\r\n]/.test(out),'Unsupported shell path');
 const driveRoot=path.resolve('G:/YeManCC-Work');
@@ -38,9 +41,9 @@ for(const part of ['',...path.relative(driveRoot,path.dirname(out)).split(path.s
  if(!entry)break;
  assert(entry.isDirectory()&&!entry.isSymbolicLink()&&!path.relative(ancestor,fs.realpathSync.native(ancestor)),'Compact fixture output must use ordinary directories');
 }
-fs.mkdirSync(allowed,{recursive:true});
+if(!scratch)fs.mkdirSync(allowed,{recursive:true});
 assert(inside(allowed,path.join(fs.realpathSync.native(path.dirname(out)),path.basename(out))),'Output parent must exist within the evidence root');
-fs.mkdirSync(out); // Exclusive claim: an existing directory is never reused.
+if(!scratch)fs.mkdirSync(out);
 const ownedOut=fs.lstatSync(out,{bigint:true});
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const hash=f=>sha(fs.readFileSync(f));
@@ -219,6 +222,14 @@ static void inputHostMsiReportDiagnosticExtendRequest(const char* command,std::s
   save(mode+'/include-trace.json',{rawStdoutSha256:hash(c.stdout),rawStderrSha256:hash(c.stderr),includes:observed,libraries,selectedTools:selected,closure,artifacts});
   remaining();const test=runStage(mode+'/run',path.join(dir,'native_cases.exe'),'"'+path.join(dir,'run')+'"'+(caseGroup==='all'?'':' --case-group '+caseGroup),dir,true);
   const summary=JSON.parse(fs.readFileSync(path.join(dir,'run/summary.json'),'utf8'));test.raw=summary;
+  if(scratch){
+   const first=Buffer.alloc(1024);
+   const fd=fs.openSync(path.join(dir,'run/failures.jsonl'),'r');
+   try{
+    const length=fs.readSync(fd,first,0,first.length,0);
+    console.log(JSON.stringify({mode,status:summary.status,cases:summary.cases,checks:summary.checks,failures:summary.failures,first:first.toString('utf8',0,length)}));
+   }finally{fs.closeSync(fd);}
+  }
   const rows=fs.readFileSync(path.join(dir,'run/cases.tsv'),'utf8').trimEnd().split('\n').slice(1),counts={};
   for(let i=0;i<rows.length;i++){const cells=rows[i].split('\t');assert(Number(cells[0])===i+1,'Raw case identity/order');counts[cells[1]]=(counts[cells[1]]||0)+1;}
   const canonical=x=>JSON.stringify(Object.entries(x).sort((a,b)=>a[0].localeCompare(b[0])));
@@ -241,6 +252,10 @@ finally {
  }else result.binaryCleanup='RETAINED_ON_FAILURE';
  result.generated=generated;result.actualInvocationElapsedMs=performance.now()-invocationStart;result.elapsedMs=performance.now()-started;result.finishedAt=new Date().toISOString();
  result.bindingSha256=sha(JSON.stringify({sources:[...originals.values()],generated,closure:result.compiledClosure||[],stability:result.sourceStability}));
- save('result.json',result);console.log(JSON.stringify({status:result.status,out,elapsedMs:result.elapsedMs,error:result.error||null}));
+ save('result.json',result);
+ console.log(JSON.stringify({status:result.status,out:scratch?null:out,elapsedMs:result.elapsedMs,error:result.error||null,
+   semanticFailures:result.semanticFailures,changed:result.sourceStability.filter(x=>x.before!==x.after).map(x=>x.original),
+   exits:result.configurations.map(x=>[x.name,x.exitCode,x.owned?.exitCode])}));
  process.exitCode=result.status==='PASS'?0:1;
+}
 }

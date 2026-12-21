@@ -2,6 +2,9 @@
 #pragma code_page(65001)
 #include "resource.h"
 #include "version.h"
+#ifdef YMCC_LOCAL_MAINTENANCE
+107 RCDATA "YMCC-LocalMaintenance.exe"
+#endif
 
 // App icon (Y 字符徽标) — loaded by main.cpp loadAppIcon() via IDI_APP
 IDI_APP ICON "app.ico"

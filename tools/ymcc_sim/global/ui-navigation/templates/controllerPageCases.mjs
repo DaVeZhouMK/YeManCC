@@ -131,7 +131,7 @@ export async function controllerPageCases({height,open,command,press,actionCase,
     assert.equal(await f.evaluate(()=>window.__gamepadAudit.focusables().some(el=>el.closest('.navrail'))),false);
   });
   await actionCase('Controller shortcut editor keeps modal ownership and returns with B',height,async()=>{
-    await f.evaluate(()=>window.__navigate('/button-mapping'));await press(f,f.getByRole('button',{name:'打开编辑器',exact:true}));await f.locator('.editor-overlay').waitFor();
+    await f.evaluate(()=>window.__navigate('/button-mapping'));await press(f,f.getByRole('button',{name:'设置手柄快捷键',exact:true}));await f.locator('.editor-overlay').waitFor();
     await state(f,'controller/standard/shortcut-editor',height,'.editor-overlay');await command(f,'page-next');assert.equal(await f.locator('.editor-overlay').count(),1);
     await command(f,'back');assert.equal(await f.locator('.editor-overlay').count(),0);assert.equal(await f.locator('[data-controller-section="controller"]').getAttribute('aria-pressed'),'true');
   });

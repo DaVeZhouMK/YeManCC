@@ -16,6 +16,7 @@ static DWORD foregroundPid=12;
 static std::uint64_t foregroundBirth=100;
 static std::string foregroundImage="C:\\Windows\\explorer.exe";
 static bool foregroundExplorer=true;
+static std::string foregroundClassName;
 static ULONGLONG tick=100;
 struct FILETIME { DWORD dwLowDateTime=0,dwHighDateTime=0; };
 static std::uint64_t wallTick=134415233280277041ull;
@@ -94,6 +95,7 @@ struct ForegroundObserver {
             context.created=foregroundBirth;
             context.foregroundImage=foregroundImage;
             context.desktop=context.explorer=foregroundExplorer;
+            context.foregroundClass=foregroundClassName;
         }
         else image.reset();
         return context;
@@ -106,7 +108,8 @@ static bool desktopMouseStartMenuSurface(const std::wstring& image,bool windowsS
     return startMenuPointerSurface(image,windowsShell,L"c:\\program files",L"c:\\program files (x86)");
 }
 using ymcc::sleeppower::SharedPowerV1;
-static bool nativeDesktopMouseSupported(){return true;}
+static bool isolationSupported=true;
+static bool nativeDesktopMouseSupported(){return isolationSupported;}
 static std::uint64_t powerSuspendSerial=0;
 static bool captureSharedPowerLifecycle(SharedPowerV1& power){power.generation=2;power.suspendSerial=powerSuspendSerial;return true;}
 static bool sharedPowerLifecycleCurrent(const SharedPowerV1& power){return power.generation==2&&power.suspendSerial==powerSuspendSerial;}
@@ -117,6 +120,11 @@ static bool interruptFseRead=false;
 static bool summonDuringFseRead=false;
 }
 namespace ymcc::bootmode {
+static unsigned policyReads=0;
+static std::optional<bool> readInputActive(){
+    ++policyReads;
+    return focusIdentityFixture::fseActive;
+}
 static std::optional<bool> readActive(){
     ++focusIdentityFixture::fseReads;
     if(std::exchange(focusIdentityFixture::interruptFseRead,false))++focusIdentityFixture::g_desktopMouseFocusEpoch;
@@ -128,6 +136,9 @@ static std::optional<bool> readActive(){
 }
 }
 namespace focusIdentityFixture {
+namespace ymccBackgroundUi {
+#include "mouse_fse_cache.inc"
+}
 static void nativeDesktopMouseReofferAfterReturn(const NativeDesktopMouseRequest*){++fseReoffers;}
 static void appendNativeLifecycleLog(const char* event,const json& detail){
     if(std::string_view(event)=="desktop-mouse-fse-recovery"&&detail.value("stage",std::string{})=="exit-observed"){
@@ -153,7 +164,10 @@ static std::uint64_t desktopMouseDeckPower(const SharedPowerV1& power){return po
 static bool desktopMouseYmccPresentation(){return false;}
 static bool desktopMouseYmccForeground(){return false;}
 static bool desktopMouseFocusCurrent(const Context& context){return context.window==reinterpret_cast<std::uintptr_t>(foreground);}
-static auto nativeDesktopMouseState(){return simulatedLeaseState;}
+static auto nativeDesktopMouseState(std::shared_ptr<const NativeDesktopMouseRequest>* observed=nullptr){
+    if(observed)*observed=g_nativeDesktopMouseRequest.load();
+    return simulatedLeaseState;
+}
 static std::string inputHostConfiguredPersona(){return "disabled";}
 static auto nativeDesktopMouseCandidate(std::uint64_t,const std::wstring* =nullptr,unsigned=0,bool=false){
     static const auto source=std::make_shared<const NativeDesktopMouseCandidate>(L"selected",2,1,10,4,3,true,0,0);
@@ -232,6 +246,7 @@ static void testBlacklistObservationDoesNotDisarm(){
 
 using NativeGameValveSnapshot=GameObservation;
 static std::atomic<int> g_mousePolicyMode{1};
+#include "mouse_fse_edge.inc"
 // Empty-inventory renewal has its own fixture; this round trip uses a positive target.
 static bool desktopMouseGameProofRenewed(const GameObservation&,const GameObservation*)noexcept{return false;}
 #include "desktop_mouse_game_publisher.inc"
@@ -744,7 +759,7 @@ static void testFseFinalReservationAfterFocus(Mode mode,int detour,bool late,boo
     g_desktopMouseFocusIdentity.store({});g_gameValveObservation.store({});
     ++g_desktopMouseFseScope;++g_desktopMouseSafety;++g_desktopMouseFocusEpoch;g_desktopMouseFseRetrySpent=0;
     foreground=&windowA;foregroundPid=12;foregroundBirth=100;
-    foregroundImage="C:\Xbox\XboxPcApp.exe";foregroundExplorer=false;readable=true;
+    foregroundImage="C:\\Xbox\\XboxPcApp.exe";foregroundExplorer=false;readable=true;
     tick=100;reads=0;simulatedLeaseState=2;
     fseActive=true;fseReads=fseReoffers=fseExitReceipts=0;
     const auto complete=[] {
@@ -755,14 +770,14 @@ static void testFseFinalReservationAfterFocus(Mode mode,int detour,bool late,boo
     complete();
     ++tick;++g_desktopMouseFocusEpoch;
     foreground=&windowB;foregroundPid=13;foregroundBirth=101;
-    foregroundImage="C:\Windows\explorer.exe";foregroundExplorer=true;
+    foregroundImage="C:\\Windows\\explorer.exe";foregroundExplorer=true;
     complete();tick=g_desktopMouseFocusIdentity.load()->fseRevisitAt;complete();
     const auto due=g_desktopMouseFocusIdentity.load()->fseRevisitAt;
     need(due==4101&&fseReads==3&&!fseReoffers,"ordinary settle reserves the one slow final check");
     tick=nearDeadline?3901:late?2501:1201;
     if(detour==1){
         ++g_desktopMouseFocusEpoch;foreground=&windowA;foregroundPid=12;foregroundBirth=100;
-        foregroundImage="C:\Xbox\XboxPcApp.exe";foregroundExplorer=false;
+        foregroundImage="C:\\Xbox\\XboxPcApp.exe";foregroundExplorer=false;
         complete();tick+=100;
     }else if(detour==3){
         // The real summon advances both provider fences before showing YMCC.
@@ -774,7 +789,7 @@ static void testFseFinalReservationAfterFocus(Mode mode,int detour,bool late,boo
     }
     if(detour!=2)++g_desktopMouseFocusEpoch;
     foreground=&windowA;foregroundPid=14;foregroundBirth=102;
-    foregroundImage="C:\Windows\explorer.exe";foregroundExplorer=true;
+    foregroundImage="C:\\Windows\\explorer.exe";foregroundExplorer=true;
     complete();
     const auto returned=g_desktopMouseFocusIdentity.load();
     const auto terminalAt=std::max(due,returned->fse.observedAt+ymcc::desktopMouse::FseQuietProbeGapMs);
@@ -860,7 +875,281 @@ static void testColdForegroundStartup(){
     const auto expired=mouseModeObserveForeground();
     need(!expired.desktopColdStartAt&&decide(Mode::Auto,expired).on&&wallReads==before+1&&!g_mouseFocusReads.read,
         "ordinary app resumes on the existing policy wake without another process or wall-clock read");
+    // ROG 8704, 20:45:06.181: the Unity foreground preceded game qualification by 6073 ms.
+    isolationSupported=false;
+    foreground=&windowA;foregroundPid=13448;foregroundBirth=134422443038901761ull;
+    foregroundExplorer=false;foregroundImage="D:\\GAME\\LittleKittyBigCity\\Little Kitty, Big City.exe";
+    foregroundClassName="UnityWndClass";
+    tick=10000;wallTick=foregroundBirth+22920000;
+    const auto unity=resolve();
+    need(unity.identityKnown&&!unity.exclusiveDesktop&&!unity.game&&unity.desktopColdStartAt==17708&&
+         !decide(Mode::Auto,unity).on&&decide(Mode::On,unity).on,"new Unity player waits for existing game owner on shared desktop");
+    const auto seenWall=wallReads,seenReads=reads;
+    tick+=6073;wallTick+=60730000;
+    const auto waiting=mouseModeObserveForeground();
+    need(!decide(Mode::Auto,waiting).on&&!g_mouseFocusReads.read&&seenReads==reads&&seenWall==wallReads,
+         "Unity startup guard spans the observed delay without rereading identity");
+    auto allowed=waiting;allowed.customRulesKnown=true;allowed.customRule=1;
+    need(decide(Mode::Auto,allowed).on,"explicit mouse allow for non-game Unity utility");
+    foreground=&windowB;
+    need(resolve().desktopColdStartAt==unity.desktopColdStartAt&&seenWall==wallReads,
+         "same process window switch does not restart Unity hold");
+    g_gameValveObservation.store(std::make_shared<const GameObservation>(GameObservation{
+        {13448,134422443038901761ull,L"D:\\GAME\\LittleKittyBigCity\\Little Kitty, Big City.exe"},
+        9,100,NativeGameDiscoveryState::Complete,1,::g_gameRulesEpoch.load()}));
+    const auto confirmed=mouseModeObserveForeground();
+    need(confirmed.game&&!decide(Mode::Auto,confirmed).on&&seenWall==wallReads,
+         "exact game target takes over from provisional Unity hold");
+    tick=17708;wallTick=foregroundBirth+100000000;
+    const auto stillGame=mouseModeObserveForeground();
+    need(!stillGame.desktopColdStartAt&&stillGame.game&&!decide(Mode::Auto,stillGame).on,
+         "expiry cannot enable mouse in the qualified game");
+    g_gameValveObservation.store({});
+    const auto released=mouseModeObserveForeground();
+    need(!released.desktopColdStartAt&&decide(Mode::Auto,released).on&&!g_mouseFocusReads.read&&seenWall==wallReads,
+         "unconfirmed Unity utility resumes at process deadline");
+    // Older player still focused after wake while the valve is between scans.
+    ++g_desktopMouseBoundary;
+    g_gameValveObservation.store(std::make_shared<const GameObservation>());
+    const auto resume=resolve();
+    need(resume.desktopColdStartAt==tick+ForegroundTransientGraceMs&&!decide(Mode::Auto,resume).on,
+         "Unity wake holds once for the unfinished game observation");
+    tick+=8;
+    need(!decide(Mode::Auto,mouseModeObserveForeground()).on&&!g_mouseFocusReads.read,
+         "pending eight millisecond wake interval cannot reopen the provider");
+    tick=resume.desktopColdStartAt;
+    need(decide(Mode::Auto,mouseModeObserveForeground()).on&&!g_mouseFocusReads.read,
+         "pending discovery cannot renew the grace indefinitely");
+    g_gameValveObservation.store({});
+    const auto afterResumeWall=wallReads;
+    foregroundClassName="OtherUnityWndClass";foregroundBirth+=99000000;
+    const auto ordinary=resolve();
+    need(!ordinary.desktopColdStartAt&&decide(Mode::Auto,ordinary).on&&afterResumeWall==wallReads,
+         "unrelated shared desktop app remains available with no added wall clock read");
+    foregroundClassName="UnityWndClass";foregroundBirth+=500000;
+    need(!decide(Mode::Auto,resolve()).on,"new process birth gets independent protection");
+    foregroundClassName="Shell_TrayWnd";foregroundExplorer=true;
+    foreground=&windowA;foregroundPid=12;foregroundBirth=100;foregroundImage="C:\\Windows\\explorer.exe";
+    const auto back=resolve();
+    need(back.explorer&&!back.desktopColdStartAt&&decide(Mode::Auto,back).on,
+         "switching away from starting Unity process immediately releases the desktop");
+    foregroundClassName.clear();isolationSupported=true;
     wallTick=savedWall;
+}
+
+static void testWin5GameSwitcher(){
+    const auto game=std::make_shared<const GameObservation>(GameObservation{
+        {1520,134420431377452920ull,L"D:\\Steam\\prospi-Win64-Shipping.exe"},9,100,NativeGameDiscoveryState::Complete,1,::g_gameRulesEpoch.load()});
+    g_mousePolicy={Mode::Auto};readable=true;simulatedLeaseState=1;
+    foregroundPid=7956;foregroundBirth=134420430087216021ull;
+    foregroundImage="C:\\Windows\\explorer.exe";foregroundExplorer=true;foreground=&windowA;
+    g_desktopMouseBackendSelected=true;g_gameValveObservation.store(game);
+    const auto enter=[&](const char* cls,std::optional<bool> active,Mode mode=Mode::Auto){
+        foregroundClassName=cls;fseActive=active;g_mousePolicy.selected=mode;
+        ++g_desktopMouseFocusEpoch;++g_desktopMouseFseScope;tick+=1500;
+        const auto pending=mouseModeObserveForeground();
+        need(pending.foregroundPending&&g_mouseFocusReads.read,"switcher waits for the current foreground identity");
+        g_mouseFocusReads.finishRead()();
+        return mouseModeObserveForeground();
+    };
+    const char* xaml="XamlExplorerHostIslandWindow";
+    using Request=NativeDesktopMouseRequest;
+    const auto failed=[]{
+        auto r=std::make_shared<Request>();r->mode=1;r->power=2;r->route=L"old-external";
+        r->visibilityStarted=true;r->input=-1;r->reconnect=Request::kSourceDisconnected;
+        return r;
+    };
+    const auto edge=g_msiNativeForegroundEdge.load();
+    const auto visibility=g_nativeDesktopMouseVisibilityEpoch.load();
+    need(!(visibility&1),"fixture starts without pending visibility work");
+    simulatedLeaseState=-1;
+    auto old=failed();
+    g_nativeDesktopMouseRequest=old;
+    old->reconnect|=Request::kLeaseReturned;
+    need(!decide(Mode::Auto,enter(xaml,false)).on&&g_nativeDesktopMouseRequest.load()==old,
+        "without FSE a different pad cannot claim an old disconnect retry");
+    old->reconnect=Request::kSourceDisconnected;
+    need(!decide(Mode::Auto,enter(xaml,true)).on&&g_nativeDesktopMouseRequest.load()==old,
+        "FSE entry preserves a disconnect still awaiting physical return");
+    need(!decide(Mode::Auto,enter(xaml,false)).on&&g_nativeDesktopMouseRequest.load()==old,
+        "FSE exit cannot skip a pending physical return");
+    g_nativeDesktopMouseVisibilityEpoch=visibility+1;
+    old->reconnect|=Request::kLeaseReturned;
+    need(!decide(Mode::Auto,mouseModeObserveForeground()).on&&g_nativeDesktopMouseRequest.load()==old,
+        "visibility debt fences a late physical return");
+    g_nativeDesktopMouseVisibilityEpoch=visibility+2;
+    const auto recovered=mouseModeObserveForeground();
+    need(!g_nativeDesktopMouseRequest.load()&&g_msiNativeForegroundEdge==edge+1&&
+         decide(Mode::Auto,recovered).on&&recovered.exclusiveSource,
+        "after full return, FSE exit lets the current pad make a fresh desktop request");
+    g_nativeDesktopMouseVisibilityEpoch=visibility;
+    old=failed();g_nativeDesktopMouseRequest=old;
+    (void)enter(xaml,true);
+    auto replacement=failed();replacement->reconnect|=Request::kLeaseReturned;
+    g_nativeDesktopMouseRequest=replacement;
+    need(!decide(Mode::Auto,enter(xaml,false)).on&&g_nativeDesktopMouseRequest.load()==replacement,
+        "a different failed request never inherits the prior FSE session");
+    for(unsigned guard=0;guard<5;++guard){
+        auto protectedRequest=failed();
+        protectedRequest->reconnect|=Request::kLeaseReturned;
+        if(guard==0)protectedRequest->mode=2;
+        if(guard==1)protectedRequest->reconnect=Request::kLeaseReturned;
+        if(guard==2)protectedRequest->input=Request::kOutputClaimed;
+        if(guard==3)protectedRequest->reader=L"JoyXoff.exe";
+        if(guard==4)protectedRequest->input=ExclusiveInputStopping;
+        g_nativeDesktopMouseRequest=protectedRequest;
+        need(!decide(Mode::Auto,enter(xaml,true)).on&&g_nativeDesktopMouseRequest.load()==protectedRequest&&
+             g_msiNativeForegroundEdge==edge+1,"FSE preserves other owners and incomplete failures");
+    }
+    auto terminal=failed();terminal->reconnect|=Request::kLeaseReturned;
+    g_nativeDesktopMouseRequest=terminal;
+    const auto blocked=enter(xaml,true);
+    need(!decide(Mode::Auto,blocked).on&&!g_nativeDesktopMouseRequest.load()&&g_desktopMouseFseParked&&
+         !blocked.exclusiveSource&&g_msiNativeForegroundEdge==edge+2,
+         "a return completed inside FSE parks the sampler without selecting another pad");
+    // A priority grant may arrive after a failed builtin request was returned.
+    // It must start a new transaction, never take over the old retry.
+    using Loan=ymcc::externalpad::DesktopMouseLoan;
+    const auto evidence=[](){return g_desktopPriorityEvidence.load()+g_desktopPriorityBinding.load();};
+    (void)enter(xaml,false); // settle the desktop before the grant, no new focus event
+    g_externalPriorityPolicyEnabled=true;
+    g_externalPriorityVirtualSuspended=true;
+    for(int i=0;i<10;++i){
+        auto prior=failed();prior->route=L"builtin";prior->reconnect=Request::kLeaseReturned;
+        auto grant=std::make_shared<Loan>("external","usb-port",L"selected",prior->power,prior->suspend);
+        if(i==0)prior->reconnect=0;
+        if(i==1)grant->revoked=true;
+        if(i==2)++grant->power;
+        if(i==3)++grant->suspend;
+        if(i==4)grant->route=L"other";
+        if(i==5)prior->externalLoan=grant;
+        if(i==6)prior->mode=2;
+        if(i==7)g_nativeDesktopMouseVisibilityEpoch=visibility+3;
+        if(i==8)prior->input=Request::kOutputClaimed;
+        g_nativeDesktopMouseRequest=prior;
+        if(i==9){
+            g_externalPriorityDesktopMouseLoan={};
+            (void)mouseModeObserveForeground();
+            need(prior->priorityMiss==evidence() && g_nativeDesktopMouseRequest.load()==prior,
+                "missing grant parks only the failed request");
+            const auto parked=prior->priorityMiss.load();
+            g_externalPriorityDesktopMouseLoan=grant;
+            ::externalPriorityNativeMouseReoffer();
+            need(parked!=evidence(),"grant publication invalidates the old negative result");
+        }else g_externalPriorityDesktopMouseLoan=grant;
+        const auto next=mouseModeObserveForeground();
+        if(i==4)need(prior->priorityMiss==evidence(),
+            "confirmed wrong route parks until a new binding or grant");
+        if(i==9){
+            need(!g_nativeDesktopMouseRequest.load()&&g_msiNativeForegroundEdge==edge+3&&
+                 decide(Mode::Auto,next).on&&next.exclusiveSource,
+                 "verified priority grant retires only the returned builtin retry");
+        }else need(g_nativeDesktopMouseRequest.load()==prior&&g_msiNativeForegroundEdge==edge+2,
+            "no priority handoff for incomplete return, stale grant, other route or protected owner");
+        g_nativeDesktopMouseVisibilityEpoch=visibility+2;
+    }
+    g_externalPriorityDesktopMouseLoan={};g_externalPriorityPolicyEnabled=false;
+    g_externalPriorityVirtualSuspended=false;
+    simulatedLeaseState=1;
+    const auto shell=enter(xaml,true);
+    need(g_desktopMouseFseParked&&shell.explorer&&shell.xboxFseActive&&!shell.gameTargetPid&&!shell.game&&!decide(Mode::Auto,shell).on&&
+         hasConfirmedFocusRelease(Mode::Auto,shell),"FSE swipe while playing must not claim the controller as a desktop mouse");
+    const auto before=fseReads;
+    const auto policyBefore=ymcc::bootmode::policyReads;
+    for(unsigned i=0;i<5;++i){
+        foreground=(i%2)?&windowA:&windowB;++g_desktopMouseFocusEpoch;tick+=80;
+        (void)mouseModeObserveForeground();g_mouseFocusReads.finishRead()();
+        const auto next=mouseModeObserveForeground();
+        need(!decide(Mode::Auto,next).on&&sameConfirmedFocusRelease(Mode::Auto,shell,next),
+            "FSE switching windows keep the same release route");
+    }
+    need(fseReads<=before+1&&ymcc::bootmode::policyReads==policyBefore,"XAML window churn shares existing FSE probe cadence");
+    need(!decide(Mode::Auto,enter("GamingFallbackWindow",true)).on,"FSE fallback also keeps the game controller");
+    need(decide(Mode::Auto,enter(xaml,false)).on,"desktop XAML retains the normal policy after exiting FSE");
+    need(decide(Mode::Auto,enter(xaml,std::nullopt)).on,"unknown platform alone does not grant a switcher verdict");
+    need(!decide(Mode::Auto,enter("CabinetWClass",true)).on,"FSE includes File Explorer");
+    need(decide(Mode::Auto,enter("CabinetWClass",false)).on,"desktop File Explorer remains usable with a background game");
+    need(!decide(Mode::Auto,enter("Progman",true)).on,"FSE covers desktop surfaces too");
+    need(decide(Mode::On,enter(xaml,true,Mode::On)).on,"explicit mouse On is retained");
+    foregroundExplorer=false;foregroundImage="D:\\Other\\explorer.exe";
+    need(!decide(Mode::Auto,enter(xaml,true)).on,"FSE is independent of Explorer identity");
+    foregroundExplorer=true;foregroundImage="C:\\Windows\\explorer.exe";g_gameValveObservation.store({});
+    need(!decide(Mode::Auto,enter(xaml,true)).on,"FSE home without a game cannot start Auto");
+    g_gameValveObservation.store(game);
+    need(!decide(Mode::Auto,mouseModeObserveForeground()).on,"late game proof preserves the FSE verdict");
+    g_gameValveObservation.store({});
+    need(!decide(Mode::Auto,mouseModeObserveForeground()).on,"removing the game cannot restore Auto in FSE");
+    auto ordinary=mouseModeObserveForeground();
+    ordinary.exclusiveDesktop=false;ordinary.customRulesKnown=true;ordinary.customRule=1;
+    need(!decide(Mode::Auto,ordinary).on&&!decide(Mode::Off,ordinary).on,"FSE overrides whitelists without exclusive input");
+    fseActive=false;tick+=5000;
+    need(decide(Mode::Auto,mouseModeObserveForeground()).on&&!g_desktopMouseFseParked,"same HWND exit restores normal Auto");
+    if(g_mouseFocusReads.read)g_mouseFocusReads.finishRead()();
+    fseActive=true;
+    need(ymccBackgroundUi::queryFseActive(true)&&!ymccBackgroundUi::freshInactiveFse(tick)&&
+         !decide(Mode::Auto,mouseModeObserveForeground()).on,"admission supersedes a recent desktop reading");
+    fseActive=false;tick+=1000;
+    need(decide(Mode::Auto,mouseModeObserveForeground()).on,"desktop returns after cache expiry");
+    fseActive=true;tick+=1000;
+    need(!decide(Mode::Auto,mouseModeObserveForeground()).on,"same HWND reentry stops Auto");
+    if(g_mouseFocusReads.read)g_mouseFocusReads.finishRead()();
+    g_gameValveObservation.store(game);
+    g_desktopMouseBackendSelected=false;
+    need(!decide(Mode::Auto,enter(xaml,true)).on,"FSE also stops JoyXoff");
+    need(decide(Mode::Auto,enter(xaml,false)).on,"JoyXoff follows normal rules after FSE exit");
+    fseActive=std::nullopt;tick+=1500;
+    const auto missing=ymcc::bootmode::policyReads;
+    for(unsigned second=0;second<60;++second){
+        need(!ymccBackgroundUi::queryFseActive(false,true),"missing platform keeps desktop rules");
+        tick+=1000;
+    }
+    need(ymcc::bootmode::policyReads==missing+2,"absent API retries twice per idle minute");
+    fseActive=true;tick-=500;
+    need(ymccBackgroundUi::fseActive()&&ymcc::bootmode::policyReads==missing+3,
+         "UI refresh is independent of mouse-only backoff");
+    fseActive=std::nullopt;tick+=1500;
+    need(!ymccBackgroundUi::queryFseActive(false,true),"missing API may recover");
+    fseActive=true;++tick;
+    need(ymccBackgroundUi::queryFseActive(true)&&ymccBackgroundUi::queryFseActive(false,true),
+         "admission bypasses idle backoff and shares the fresh denial");
+    fseActive=false;tick+=1500;
+    need(!ymccBackgroundUi::fseActive(),"desktop returns after the shared cache expires");
+    {
+        const auto previousMode=g_mousePolicyMode.exchange(1);
+        const auto previousBackend=g_desktopMouseBackendSelected.exchange(true);
+        const auto initialBoundary=g_desktopMouseBoundary.load();
+        const auto initialWakes=g_mousePolicy.wakes;
+        ymccBackgroundUi::mouseFseChanged.store(desktopMouseFseChanged);
+        fseActive=true;tick+=1000;
+        need(ymccBackgroundUi::fseActive()&&g_desktopMouseBoundary==initialBoundary+1&&
+             g_mousePolicy.wakes==initialWakes+1,"UI FSE entry revokes automatic input before the next pump");
+        const auto priorReads=ymcc::bootmode::policyReads;
+        for(int i=0;i<250;++i)(void)ymccBackgroundUi::queryFseActive(false,true);
+        need(ymcc::bootmode::policyReads==priorReads&&g_mousePolicy.wakes==initialWakes+1,
+             "cached reads cannot wake the worker or refresh FSE");
+        need(ymccBackgroundUi::queryFseActive(true)&&g_mousePolicy.wakes==initialWakes+1&&
+             g_desktopMouseBoundary==initialBoundary+1,"repeated active admissions cannot revoke twice");
+        fseActive=false;
+        need(!ymccBackgroundUi::queryFseActive(true)&&g_mousePolicy.wakes==initialWakes+2&&
+             g_desktopMouseBoundary==initialBoundary+1,"exit only asks for a new decision");
+        for(int mode:{0,2}){
+            g_mousePolicyMode=mode;
+            fseActive=true;(void)ymccBackgroundUi::queryFseActive(true);
+            fseActive=false;(void)ymccBackgroundUi::queryFseActive(true);
+            need(g_mousePolicy.wakes==initialWakes+2&&g_desktopMouseBoundary==initialBoundary+1,
+                 "manual modes do not receive automatic FSE invalidations");
+        }
+        g_mousePolicyMode=1;g_desktopMouseBackendSelected=false;
+        fseActive=true;(void)ymccBackgroundUi::queryFseActive(true);
+        fseActive=false;(void)ymccBackgroundUi::queryFseActive(true);
+        need(g_mousePolicy.wakes==initialWakes+4&&g_desktopMouseBoundary==initialBoundary+1,
+             "JoyXoff receives both edges without changing YMCC lease");
+        ymccBackgroundUi::mouseFseChanged.store(nullptr);
+        g_mousePolicyMode=previousMode;g_desktopMouseBackendSelected=previousBackend;
+    }
+    g_desktopMouseBackendSelected=true;foregroundClassName.clear();g_gameValveObservation.store({});
+    fseActive=false;++g_desktopMouseFseScope;++g_desktopMouseFocusEpoch;
+    g_desktopMouseFocusIdentity.store({});g_mousePolicy={};
 }
 
 static void testBackgroundGameRoundTrip(){
@@ -909,6 +1198,26 @@ static void testBackgroundGameRoundTrip(){
         focused=completeIdentity();
         need(focused.identityKnown&&focused.pid==19&&focused.created==500&&!focused.game&&decide(Mode::Auto,focused).on,
             "matching PID, birth and executable name do not substitute for the full game path");
+        for(auto mode:{Mode::Auto,Mode::On}){
+            g_mousePolicy.selected=mode;
+            for(auto image:{"C:/Program Files/ASUS/Armoury Crate SE Service/GamepadCustomizePlugin/ExternalControllerHelper.exe",
+                            "C:/ROG/CommandCenter.exe","C:/ROG/ArmouryCrateSE.exe","C:/MSI/MSI Center M.EXE",
+                            "C:/AYA/AYASpace.exe","C:/GPD/GPD WinControls.exe","C:/OneX/OneXConsole.exe"}){
+                simulatedLeaseState=2;
+                focus(&windowA,31,600,false,image);
+                const auto frontend=completeIdentity();
+                need(frontend.identityKnown&&frontend.gameLibrary&&!frontend.game&&!decide(mode,frontend).on&&
+                    hasConfirmedFocusRelease(mode,frontend),"a confirmed OEM foreground releases either active mouse provider");
+                const auto before=reads;
+                for(int i=0;i<10;++i)need(!decide(mode,mouseModeObserveForeground()).on,"cached OEM focus remains blocked");
+                need(reads==before&&!g_mouseFocusReads.read,"stable OEM focus does not request another process read");
+                simulatedLeaseState=1;
+                focus(&windowB,12,100,true,"C:\\Windows\\explorer.exe");
+                const auto returnedDesktop=completeIdentity();
+                need(returnedDesktop.explorer&&decide(mode,returnedDesktop).on,"leaving OEM focus restores desktop mouse");
+            }
+        }
+        g_mousePolicy.selected=Mode::Auto;
     }
 }
 
@@ -1225,6 +1534,7 @@ static void test(){
         "late Auto completion does not invalidate an already qualified On decision");
     testColdForegroundStartup();
     testBackgroundGameRoundTrip();
+    testWin5GameSwitcher();
     testGameQualificationAfterRuleChange();
     testGameQualificationChangesDuringClassification();
     testLateGamePublicationWithoutFocusEvent(false);

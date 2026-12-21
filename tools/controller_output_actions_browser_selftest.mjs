@@ -103,6 +103,37 @@ try{
  check([...reached].every(Boolean)&&reached.size>15,'controller navigation stays on real keyboard targets across main/direction/numeric rows');
  await page.getByRole('button',{name:'B 返回',exact:true}).click();
  // The retired preset is absent; creating/editing custom F7 output is still supported.
+ for(const height of [720,800]){
+  const editor=await openEditor();
+  await editor.setViewportSize({width:1280,height});
+  await editor.locator('.new-action').click();
+  await editor.locator('.record-action').click();
+  await editor.waitForFunction(()=>window.__editorPreview.recording);
+  await editor.evaluate(()=>{const inputs=[{source:'controller',code:'start'}];for(const released of [false,true])window.__editorPreview.emit('shortcut.recording.gamepad',{inputs,released})});
+  await editor.locator('.creation-next').click();
+  await openPicker(editor);
+  const groups=editor.locator('.output-categories button');
+  assert.deepEqual(await groups.allTextContents(),['前端呼出','系统动作','键盘按键','输入功能']);
+  const grid=await groups.evaluateAll(items=>items.map(el=>[el.offsetLeft,el.offsetTop]));
+  check(grid[0][0]===grid[2][0]&&grid[1][0]===grid[3][0]&&grid[0][1]===grid[1][1]&&grid[2][1]>grid[0][1]&&grid[2][1]===grid[3][1],height+' two rows of categories');
+  const options=editor.locator('.output-choice');
+  assert.deepEqual(await options.allTextContents(),['Steam 键','Steam 三点键','呼出 YMCC']);
+  if(retain)await editor.screenshot({path:path.join(out,'frontend-'+height+'.png')});
+  for(const [index,button] of [[0,'steam'],[1,'steamQuickAccess'],[0,'steam'],[2,null]]){
+   await options.nth(index).click();
+   check(!await editor.locator('.parameter-grid .dd-trigger').count(),height+' direct selection without second dropdown');
+   if(await editor.locator('.creation-finish').count())await editor.locator('.creation-finish').click();
+   await editor.locator('[data-editor-action="apply"]').click();
+   const selected=await editor.evaluate(()=>window.__editorPreview.settings.input.buttonMapping.rules.shortcutRules.find(r=>r.origin==='custom'));
+   check(selected.actionId===(button?'input.frontendButton':'window.summon')&&(selected.params.button??null)===button,height+' saved '+(button??'YMCC'));
+   await openPicker(editor);
+   check(await options.nth(index).getAttribute('aria-pressed')==='true'&&await editor.locator('.output-choice[aria-pressed=true]').count()===1,height+' unique selected action');
+  }
+  await groups.last().click();
+  const other=await options.allTextContents();
+  check(other.includes('PS')&&other.includes('Xbox')&&other.includes('Gamebar【Win+G】')&&!other.some(label=>label.includes('Steam')),height+' input options retained');
+  await editor.close();
+ }
  const defaultPage=await openEditor();
  check(await defaultPage.locator('.rule-row').count()===8&&await defaultPage.locator('.rule-row').filter({hasText:'键盘 · F7'}).count()===0,'legacy true flag cannot restore the retired default F7 row; eight other defaults remain');
  await defaultPage.locator('.new-action').click();await defaultPage.locator('.record-action').click();await defaultPage.waitForFunction(()=>window.__editorPreview.recording);

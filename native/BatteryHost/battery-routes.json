@@ -897,7 +897,19 @@
       "kind": "oxp-x2-mini-pro-field-firmware",
       "bios": "0.22",
       "ecMajor": 0,
-      "ecMinor": 12
+      "ecMinor": 12,
+      "probeFirmware": [
+        {
+          "bios": "0.20",
+          "ecMajor": 3,
+          "ecMinor": 15
+        },
+        {
+          "bios": "0.25",
+          "ecMajor": 0,
+          "ecMinor": 13
+        }
+      ]
     },
     "min": 50
   },

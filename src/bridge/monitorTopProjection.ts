@@ -12,6 +12,7 @@ export function projectTopMonitorView(view: MonitorSnapshotView | null, now: num
     ...(top.cpuUsageValid === undefined ? {} : { cpuUsageValid: typeof signals.values.cpuUsage === 'number', cpuUsageTs: typeof signals.values.cpuUsage === 'number' ? top.cpuUsageTs : 0 }),
     tdpW: hwFresh ? top.tdpW : 0, freqMhz: hwFresh ? top.freqMhz : 0, tempC: hwFresh ? top.tempC : 0, cpuUsage: typeof signals.values.cpuUsage === 'number' ? signals.values.cpuUsage : 0,
     gpuPowerW: hwFresh ? top.gpuPowerW : 0, gpuClockMhz: hwFresh ? top.gpuClockMhz : 0,
+    thermalThrottleNow: hwFresh ? top.thermalThrottleNow : -1,
     thermalThrottleFound: hwFresh && top.thermalThrottleFound, thermalThrottleMax: hwFresh ? top.thermalThrottleMax : 0,
     virtualMemoryCommittedFound: hwFresh && top.virtualMemoryCommittedFound, virtualMemoryCommittedMb: hwFresh ? top.virtualMemoryCommittedMb : 0,
     virtualMemoryLoadFound: hwFresh && top.virtualMemoryLoadFound, virtualMemoryLoadPct: hwFresh ? top.virtualMemoryLoadPct : 0,

@@ -36,7 +36,9 @@ internal sealed class PinnedX2MiniProProtocol
         bool result = true;
         foreach (byte side in new byte[] { 0x01, 0x02, 0x07 })
         {
-            result &= SendZoneColor(mainColor, side, breathing);
+            // X2 compatibility: keep sticks/connector on FE. Only 05/06
+            // receive F0, even when the user changes the primary color.
+            result &= SendZoneColor(mainColor, side, false);
             ZoneDelay();
         }
         foreach (byte side in new byte[] { 0x05, 0x06 })

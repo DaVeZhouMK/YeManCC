@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 export async function shortcutEditorLayerFeedback(page, input, expected, reachByDirection, mode) {
-  const opener = page.getByRole('button', { name: '打开编辑器', exact: true });
+  const opener = page.getByRole('button', { name: '设置手柄快捷键', exact: true });
   const editor = page.locator('[data-gp-modal="controller-shortcut-editor"]');
   const top = page.locator('#shortcut-editor-test-modal button');
   const clear = () => page.evaluate(() => { window.__sectionFeedback.sounds.length = 0; });

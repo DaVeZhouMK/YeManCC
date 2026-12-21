@@ -47,7 +47,7 @@ export async function compileMonitorOwner(out,{inMemory=false,diskEditor=false}=
   const label=template==='off'?'rtss-hide':'rtss-show';state.effects.push('rtss:'+template);state.layout=template==='off'?'Empty.ovl':({'W':'YeManOBS-W-1.ovl','L':'YeManOBS-L-1.ovl','J':'YeManOBS-JJ-1.ovl'})[template];await state.hook(label);return {mode:'live'};
  }
  `.replace('ACTUAL_OWNER',JSON.stringify(root+'/src/bridge/bootModeGlobalPreferences.ts')).replace('ACTUAL_POWER',JSON.stringify(root+'/src/bridge/powerLifecycleState.ts')).replace('ACTUAL_STEAM',JSON.stringify(root+'/src/bridge/steamSettings.ts'));
- const editorExports=diskEditor?"export {monitorHudChoiceContext} from './src/bridge/monitorHudModel.ts';export {setSettingsDirectory} from './src/bridge/settingsRepository.ts';":"export {effectiveMonitorOutput} from './src/bridge/monitorHudVisibility.ts';export {monitorEditorContext,switchMonitorHudTemplate} from './src/bridge/monitorHudModel.ts';export {rememberOrdinaryBootPreferences} from './src/bridge/bootModeGlobalPreferences.ts';";
+ const editorExports=diskEditor?"export {monitorHudChoiceContext,monitorEditorContext,setCpuAlert} from './src/bridge/monitorHudModel.ts';export {setSettingsDirectory} from './src/bridge/settingsRepository.ts';":"export {monitorMasterChange} from './src/bridge/monitorOverview.ts';export {effectiveMonitorOutput,HUD_VISIBILITIES} from './src/bridge/monitorHudVisibility.ts';export {monitorEditorContext,switchMonitorHudTemplate,setCpuAlert} from './src/bridge/monitorHudModel.ts';export {rememberOrdinaryBootPreferences} from './src/bridge/bootModeGlobalPreferences.ts';";
  const build=await require('esbuild').build({stdin:{contents:editorExports+"export * as monitor from './src/bridge/monitorOutput.ts';export {normalizeMonitorOutput} from './src/bridge/monitorHudModel.ts';export {state} from 'monitor-owned-memory';",resolveDir:root,sourcefile:'monitor-owned-entry.ts',loader:'ts'},absWorkingDir:root,bundle:true,platform:'node',format:'esm',write:false,metafile:true,plugins:[{name:'monitor-memory',setup(b){
   b.onResolve({filter:/^\.\/performanceSchedule$/},args=>path.basename(args.importer)==='bootModePerformance.ts'
    ?{path:path.join(root,'tools/boot_modes_fixture/runtimePorts.ts')}:undefined);
@@ -70,7 +70,7 @@ export async function runLegacyMonitorEdits(out,native){
  const rows=[],moduleDirectory=path.join(root,'editor-runtime');
  const pair=file=>[file,file+'.bak'].map(name=>createHash('sha256').update(fs.readFileSync(name)).digest('hex'));
  const modes=['global','xbox','steam','xbox-steam'];
- for(const mode of modes)for(const from of ['A','B'])for(const action of ['switch','crosshair','always','peer']){
+ for(const mode of modes)for(const from of ['A','B'])for(const action of ['switch','crosshair','always','peer','cpu-alerts']){
   const key=mode+'-'+from+'-'+action,dir=path.join(root,key),to=from==='A'?'B':'A';
   assert(!fs.existsSync(dir),'Fresh monitor scenario required');
   const disk=await createDiskRuntime(dir,native,{moduleDirectory}),a=disk.a;
@@ -85,8 +85,16 @@ export async function runLegacyMonitorEdits(out,native){
   doc.boot=doc.current=mode;doc.bootEnabled=true;doc.revision=7;
   doc.global.monitor.preferences=legacy(to,5,true);
   doc.activeSnapshot.monitor.preferences=legacy(from,4,false);
+  const alerts=action==='cpu-alerts';
+  const on=from==='A';
+  const stale={popupEnabled:!on,cpuThrottleAlert:!on,cpuTemperatureAlert:!on,cpuTemperatureLimit:90};
+  if(alerts){
+   Object.assign(doc.global.monitor.preferences,stale);
+   if(mode!=='global')doc.scenes[mode].overrides.monitor={preferences:{...stale,enabled:false}};
+  }
   const seed=structuredClone(initial);
   seed.rtss.monitorOutput=legacy(to,5,true);
+  if(alerts)Object.assign(seed.rtss.monitorOutput,stale);
   seed.extensions.bootModes=doc;
   seed.extensions.unrelatedMonitorPeer={keep:17};
   const before=disk.read();
@@ -113,9 +121,15 @@ export async function runLegacyMonitorEdits(out,native){
     rows.push({key,rejected:true,hashes});continue;
    }finally{disk.faults.releaseWrite?.();await pending;}
   }
-  const edited=action==='switch'?await owner.monitor.saveMonitorHudTemplate(from,6,()=>true):await write();
+  const change={context:owner.monitorEditorContext(prefs),update(p){
+    owner.setCpuAlert(p,'cpuThrottleAlert',on);
+    owner.setCpuAlert(p,'cpuTemperatureAlert',on,on?85:undefined);
+    p.popupEnabled=on;
+  },matches:p=>p.popupEnabled===on&&p.cpuThrottleAlert===on&&p.cpuTemperatureAlert===on&&p.cpuTemperatureLimit===(on?85:90)};
+  const edited=alerts?(await owner.monitor.saveMonitorEditorChanges(new Map([['cpu-alerts',change]]))).saved:action==='switch'?await owner.monitor.saveMonitorHudTemplate(from,6,()=>true):await write();
   const check=(raw,stage)=>{
    const label=key+'/'+stage;
+   if(alerts)assert(change.matches(raw),label+' shared CPU alerts');
    assert.equal(raw.ymccVisibility,afterEdit,label);
    assert.equal(raw.ymcc.visibility,afterEdit,label);
    assert.equal(raw.ymccTemplate,selected,label);
@@ -150,6 +164,47 @@ export async function runLegacyMonitorEdits(out,native){
   }finally{fresh.boot.cancelBootModeLaunches();fresh.boot.cancelBootModeDeferredMouse();}
  }
  const result={pass:true,rows,scope:'Isolated native file IO, editor guard, boot policy and fresh repositories. Memory-only display, power and device ports.'};
+ if(!process.argv.includes('--keep-copies')){
+  const {gzipSync,gunzipSync}=await import('node:zlib');
+  const pending=[],lines=[];
+  let bytes=0;
+  function read(item){
+   const file=bootFixtureOutputFile(item.dir,item.name);
+   assert(fs.statSync(file).size<=1024*1024,'Oversized HUD settings');
+   const raw=fs.readFileSync(file);
+   assert.equal(createHash('sha256').update(raw).digest('hex'),item.sha,'HUD store changed');
+   return raw;
+  }
+  for(const row of rows){
+   const dir=path.join(root,row.key,'PowerControl');
+   const data=row.hashes.map((sha,i)=>{
+    const item={dir,name:'yeman-settings.json'+(i?'.bak':''),sha};
+    pending.push(item);
+    return read(item).toString('base64');
+   });
+   const line=JSON.stringify({key:row.key,main:data[0],backup:data[1]})+'\n';
+   bytes+=Buffer.byteLength(line);
+   assert(bytes<=16*1024*1024,'HUD archive exceeds 16 MiB uncompressed');
+   lines.push(line);
+  }
+  const archive='legacy-monitor-stores.jsonl.gz',file=bootFixtureOutputFile(root,archive);
+  const payload=Buffer.from(lines.join(''));
+  fs.writeFileSync(file,gzipSync(payload),{flag:'wx'});
+  assert(gunzipSync(fs.readFileSync(file),{maxOutputLength:bytes}).equals(payload),'HUD archive readback failed');
+  result.stores={archive,encoding:'base64',pairs:rows.length};
+  for(const item of pending)read(item);
+  for(const item of pending){
+   read(item);
+   fs.unlinkSync(bootFixtureOutputFile(item.dir,item.name));
+  }
+  for(const row of rows){
+   const dir=path.join(root,row.key);
+   for(const folder of [path.join(dir,'PowerControl'),dir]){
+    displayOwnerDirectory(folder);
+    if(!fs.readdirSync(folder).length)fs.rmdirSync(folder);
+   }
+  }
+ }
  fs.writeFileSync(report,JSON.stringify(result,null,2),{flag:'wx'});return result;
 }
 export async function runMonitorOwner(out,args=[]){

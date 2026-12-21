@@ -23,12 +23,19 @@ static inline std::wstring nativeIdentityNormalizeNameView(std::wstring_view pat
     // 两侧不一致会被误判为 Mismatch（把"大小写/扩展名规范"当成 PID 复用）。
     if (filename.size() > 4) {
         const auto suffix = filename.substr(filename.size() - 4);
-        wchar_t ext[4];
-        std::transform(suffix.begin(), suffix.end(), ext, ::towlower);
-        if (std::wstring_view(ext, 4) == L".exe") filename.remove_suffix(4);
+        if (suffix == L".exe") filename.remove_suffix(4);
+        else {
+            wchar_t ext[4];
+            std::transform(suffix.begin(), suffix.end(), ext, ::towlower);
+            if (std::wstring_view(ext, 4) == L".exe") filename.remove_suffix(4);
+        }
     }
     std::wstring name(filename);
-    std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+    // Keep CRT mapping for uppercase ASCII (including locale-sensitive I)
+    // and for all non-ASCII code units.
+    for (auto& c : name) {
+        if (c >= 128 || (c >= L'A' && c <= L'Z')) c = static_cast<wchar_t>(::towlower(c));
+    }
     return name;
 }
 

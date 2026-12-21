@@ -43,6 +43,22 @@ internal static class File
     internal static void AppendAllText(string path, string text, Encoding encoding) { if (FailWrite) throw new Exception("fake-write-failure"); Rows.Add(text); }
 }
 internal static class Directory { internal static void CreateDirectory(string path) { } }
+// Diagnostic collaborators only. File retention has its own real writer tests.
+internal static class HostCostLog
+{
+    internal static bool RejectAppend;
+    internal static object Snapshot() => new { fixture=true };
+    internal static bool Append(string directory, string line)
+    {
+        if (RejectAppend) return false;
+        File.AppendAllText(directory, line, Encoding.UTF8);
+        return true;
+    }
+}
+internal sealed class FixtureMotorObservation
+{
+    internal object? CaptureMotorTrace(object? controller) => null;
+}
 internal sealed class FakeStageEvidence
 {
     internal int Begins, Ends;
@@ -54,6 +70,9 @@ internal sealed record FakeCostTuple(string Persona, string RunId, ulong Epoch, 
 internal static class ScreenPadSubmissionEvidence { internal static object? Capture() => null; }
 internal sealed class ActualCostHost
 {
+    private readonly FixtureMotorObservation _gameOutputObservation = new();
+    private readonly object? _controller = null;
+    private void ResetVirtualSignalEvidenceSafely() { }
     private readonly string _hostInstanceId = "fixture-cost-host";
     private readonly FakeCostTuple? _tuple = new("dualshock4", "fixture-cost-run", 1, 1);
     private readonly long[] _costSubmitUsSamples = [1, 7, 3, 9];
@@ -172,6 +191,15 @@ internal static class HostCpuCostFixture
         var partialThreads = new[] { new FakeThread(7, 550), new FakeThread(8, 900) }; var partial = new FakeProcess(240, partialThreads, throwAt:1); rows = File.Rows.Count;
         host.Due(13000, partial); Check(File.Rows.Count == rows, "partial enumeration retains original no-row behavior"); Check(partial.Disposals == 1 && partialThreads[0].Disposals == 1, "exception releases acquired diagnostic objects");
         host.Due(14000, new(250, [new(7, 570)])); using (var row = Last()) Rate(row.RootElement, null, "baseline");
+        // The real bounded writer also returns false without throwing. Verify
+        // suppression and recovery separately from the diagnostic exception.
+        rows = File.Rows.Count;
+        HostCostLog.RejectAppend = true;
+        try { host.Due(15000, new(270, [new(7, 590)])); }
+        finally { HostCostLog.RejectAppend = false; }
+        Check(File.Rows.Count == rows, "rejected append did not publish a row");
+        host.Due(16000, new(280, [new(7, 600)]));
+        Check(File.Rows.Count == rows+1, "writer resumed after rejected append");
         Check(host._msiHostStageEvidence.Begins == host._msiHostStageEvidence.Ends, "stage finally balanced after errors");
     }
     private static void DisposalAndDeferredBoundary()

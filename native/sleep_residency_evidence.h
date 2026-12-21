@@ -189,6 +189,17 @@ inline json makeEvidence(const std::string& xml) {
         if (playback && *playback <= *duration) audio["playbackUs"] = *playback;
     }
     if (!audio.empty()) result["windowsAudio"] = std::move(audio);
+    // Optional Windows exit counters stay outside the action/validity fields.
+    // Use the existing parse only. Missing, duplicate and truncated data stay unknown.
+    if (!data.truncated) try {
+        json exitCounters;
+        for (const auto field : {"ExitLatencyInUs", "ModernSleepEnabledActionsBitmask", "ModernSleepAppliedActionsBitmask"}) {
+            const auto it = data.values.find(field);
+            if (it == data.values.end() || data.duplicates.count(it->first)) continue;
+            if (const auto value = unsignedValue(it->second)) exitCounters[field] = *value;
+        }
+        if (!exitCounters.empty()) result["windowsExit"] = std::move(exitCounters);
+    } catch (...) {} // Optional diagnostics cannot discard the completed-session evidence.
     return result;
 }
 

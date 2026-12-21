@@ -124,7 +124,8 @@ template<class Emit>bool tryRun(const Json& request,HANDLE cancel,Emit&& emit,in
                 // a receipt already refused by inspection is not retried.
                 if(!contract){
                     Json description,fallback;
-                    if(ymcc::deckysetup::readManagedContract(home,description,fallback,manifest).empty())
+                    if(ymcc::deckysetup::readManagedContract(home,description,fallback,manifest).empty()&&
+                       description.value("managedPackageSource",std::string{})!="receipt-after-stale-package")
                         contract.emplace(std::move(fallback));
                 }
                 if(contract&&!contract->is_null()){

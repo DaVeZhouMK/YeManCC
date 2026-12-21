@@ -69,8 +69,8 @@ struct EmptyGameProof {
 // Compare process age in FILETIME units once, then keep the deadline on the
 // monotonic clock. Re-observing the same process does not extend its window.
 inline std::uint64_t desktopColdStartDeadline(std::uint64_t created,std::uint64_t wallNow,
-                                              std::uint64_t tickNow) noexcept {
- constexpr std::uint64_t ticksPerMs=10000, startupMs=5000;
+                                              std::uint64_t tickNow,std::uint64_t startupMs=5000) noexcept {
+ constexpr std::uint64_t ticksPerMs=10000;
  if(!created||wallNow<created)return 0;
  const auto age=(wallNow-created)/ticksPerMs;
  return age<startupMs?tickNow+startupMs-age:0;
@@ -118,13 +118,22 @@ struct Context {
  int exclusiveInput=0; // 0 outside scope, 1 awaiting, 2 admitted; negative means output must stop
  std::uint64_t exclusiveSource=0;
  bool exclusiveOwnerBlocked=false;
+ // Session-wide exclusion, independent of HWND, provider and game inventory.
+ bool xboxFseActive=false;
  bool operator==(const Context&)const=default;
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
 inline bool awaitForeground(Mode m,const Context& c){
- return m==Mode::Auto&&!c.desktopOnly&&(c.foregroundPending||(!c.window&&!c.identityKnown))&&
+ return m==Mode::Auto&&!c.xboxFseActive&&!c.desktopOnly&&(c.foregroundPending||(!c.window&&!c.identityKnown))&&
   c.exclusiveInput>=0&&!c.virtualController&&!c.steam&&!c.ymcc&&c.powerReady&&
   !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
+}
+// A real foreground HWND is already being resolved asynchronously. Only
+// defer a cold shared-input Auto enable; never turn this into an OFF rule.
+inline bool pendingSharedDesktopStart(Mode m,const Context& c){
+ return m==Mode::Auto&&c.desktopOnly&&!c.exclusiveDesktop&&c.foregroundPending&&
+  !c.identityKnown&&c.window&&c.pid&&c.powerReady&&c.desktopDeckKnown&&!c.virtualController&&
+  !c.virtualStopPending&&!c.ymcc&&!c.steam&&!c.physicalDeck&&!c.xboxFseActive&&c.exclusiveInput>=0;
 }
 inline bool confirmedForegroundPlatform(const Context& c){return c.identityKnown&&!c.explorer&&c.gameLibrary;}
 inline bool confirmedForegroundBlacklist(Mode m,const Context& c){
@@ -132,7 +141,7 @@ inline bool confirmedForegroundBlacklist(Mode m,const Context& c){
   (c.desktopOnly?m!=Mode::Off:m==Mode::Auto&&c.window);
 }
 inline bool hasConfirmedFocusRelease(Mode m,const Context& c){
- return (confirmedForegroundPlatform(c)||confirmedForegroundBlacklist(m,c)||(m==Mode::Auto&&
+ return ((m==Mode::Auto&&c.xboxFseActive)||confirmedForegroundPlatform(c)||confirmedForegroundBlacklist(m,c)||(m==Mode::Auto&&
   ((!c.desktopOnly&&c.gameRunning)||(c.game&&c.identityKnown&&!c.explorer))))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
   !c.virtualController&&!c.virtualStopPending;
 }
@@ -162,7 +171,7 @@ inline bool sameYmccPause(const Context& before,const Context& now){
  return hasYmccPause(before)&&hasYmccPause(now)&&sameExplicitOffRoute(before,now);
 }
 inline bool canRetainDuringDesktopProofRenewal(Mode m,const Context& before,const Context& now){
- return m==Mode::Auto&&now.desktopProofWaitUntil&&now.desktopScoped()&&
+ return m==Mode::Auto&&!now.xboxFseActive&&now.desktopProofWaitUntil&&now.desktopScoped()&&
   before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
   before.compatibilityDesktop==now.compatibilityDesktop&&
   before.classificationKnown&&!now.classificationKnown&&!now.foregroundPending&&
@@ -180,6 +189,7 @@ inline Decision decide(Mode m,const Context& c){
  if(c.ymcc)return {false,"ymcc","ymcc_foreground_paused"};
  if(c.physicalDeck)return {false,"steam","physical_steamdeck"};
  if(!c.powerReady)return {false,"unknown","power_not_ready"};
+ if(m==Mode::Auto&&c.xboxFseActive)return {false,"game","xbox_fse_active"};
  if(c.exclusiveInput<0)return {false,"unknown","desktop_exclusive_input_lost"};
  if(c.desktopScoped()&&!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
  if(confirmedForegroundPlatform(c))return {false,"game-library","game_library_foreground"};
@@ -188,7 +198,9 @@ inline Decision decide(Mode m,const Context& c){
  if(m==Mode::On)return {true,"manual","manual_on"};
  if(c.desktopOnly){
   if(c.game&&c.identityKnown&&!c.explorer)return {false,"game","game_foreground"};
-  if(c.exclusiveDesktop&&c.desktopColdStartAt)return {false,"unknown","foreground_process_starting"};
+  if(c.desktopColdStartAt&&(c.exclusiveDesktop||
+     (c.foregroundClass=="UnityWndClass"&&!(c.customRulesKnown&&c.customRule>0))))
+   return {false,"unknown","foreground_process_starting"};
   if(c.identityKnown&&c.customRulesKnown&&c.customRule>0)
    return {true,"desktop","mouse_whitelist_foreground"};
   return {true,"desktop","desktop_foreground"};
@@ -345,11 +357,15 @@ class Runtime {
     // Keep the current provider while focus is unresolved. Repeated focus
     // events cannot renew the grace, and a provider switch cannot inherit it.
     const bool waitingForForeground=awaitForeground(m,context);
-    if(waitingForForeground){
+    // The reader wakes this worker on completion. Share the bounded focus
+    // deadline on a miss instead of launching and immediately retiring YMCC.
+    const bool sharedCold=pendingSharedDesktopStart(m,context)&&!releasePending&&
+        !confirmedState.value("on",false);
+    if(waitingForForeground||sharedCold){
      const auto now=std::chrono::steady_clock::now();
      if(focusDue==std::chrono::steady_clock::time_point::max())focusDue=now+std::chrono::milliseconds(ForegroundTransientGraceMs);
      focusExpired=now>=focusDue;
-     if(!focusExpired&&!forced.load())continue;
+     if(!focusExpired&&(sharedCold||!forced.load()))continue;
     }else {focusDue=std::chrono::steady_clock::time_point::max();focusExpired=false;}
    // A foreground read replaces cached evidence. Reconcile a changed or unknown
    // provider state; the read itself never becomes periodic backend probing.
@@ -515,6 +531,8 @@ class Runtime {
       if(!sameExplicitOffRoute(context,live))return false;
       explicitOffFocusChanged=true;
       }else if(d.on){
+       // A new pending focus must not borrow an earlier known window's enable.
+       if(!context.foregroundPending&&pendingSharedDesktopStart(m,live))return false;
        if((m!=Mode::On&&!context.desktopOnly)||!sameForegroundReleaseOwner(context,live)||!decide(m,live).on)return false;
       }else if(!sameYmccPause(context,live)&&!sameConfirmedFocusRelease(m,context,live))return false;
     }

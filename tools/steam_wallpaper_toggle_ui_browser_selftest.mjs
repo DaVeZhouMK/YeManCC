@@ -36,7 +36,7 @@ async function verifyBatteryToggle(page,height,playback,download,battery){
  const settled=async value=>page.waitForFunction(expected=>{const el=document.querySelector('[data-steam-wallpaper-setting="pause-on-battery"] [role="switch"]');return el?.getAttribute('aria-checked')===String(expected)&&!el.disabled;},value);
  const before={playback:await playback.getAttribute('aria-checked'),download:await download.getAttribute('aria-checked')};
  check(await battery.getAttribute('aria-checked')==='false','battery pause initially defaults OFF @'+height);
- check(await page.locator('[data-steam-wallpaper-setting="pause-on-battery"] .toggle-label').innerText()==='离电关闭','exact Chinese battery label @'+height);
+ check(await page.locator('[data-steam-wallpaper-setting="pause-on-battery"] .toggle-label').innerText()==='离电暂停','exact Chinese battery label @'+height);
  check(await battery.evaluate(el=>el.closest('[data-steam-wallpaper-setting]').previousElementSibling.matches('.steam-wallpaper-playback')),'battery setting immediately follows playback @'+height);
  check(await page.evaluate(()=>window.__wallpaperToggleTest.loadedEvents>0),'actual settings loaded before initial OFF @'+height);
  await battery.scrollIntoViewIfNeeded();const rect=await battery.boundingBox();
@@ -76,7 +76,7 @@ async function verifyBatteryToggle(page,height,playback,download,battery){
  saved=await readSaved();
  check(saved.steamWallpaperPauseOnBattery===false&&saved.videoBatteryPause===personalVideoPause,'saved OFF and old personal setting survive unrelated save @'+height);
  check(await playback.getAttribute('aria-checked')===before.playback,'battery preference never changes playback choice @'+height);
- await page.locator('[data-settings-section="library"]').click();await page.locator('[data-settings-section="wallpaper"]').click();
+ await page.locator('[data-settings-section="library"]').click();await page.locator('[data-settings-section="integration"]').click();
  check(await battery.getAttribute('aria-checked')==='false','return to wallpaper preserves battery OFF @'+height);
  await battery.scrollIntoViewIfNeeded();await page.screenshot({path:path.join(out,'battery-saved-off-'+height+'.png')});
  check(await page.evaluate(()=>window.__previewErrors.length===0),'no component errors in battery scenario @'+height);
@@ -100,11 +100,11 @@ try{
     publicationRevision:10,notificationPending:false,hardwareWritesAllowed:true,inputReady:true,hibernateAvailable:true};
    window.__uiPowerFixture.state=ready;window.__emitNativeEvent('power.lifecycleChanged',ready);
   });
-  await page.locator('[data-settings-section="wallpaper"]').click();
+  await page.locator('[data-settings-section="integration"]').click();
   const playback=page.getByRole('switch',{name:'动态壁纸播放',exact:true});
   const download=page.locator('[data-steam-wallpaper-setting="download"] [role="switch"]');
   await playback.waitFor();
-  const battery=page.getByRole('switch',{name:'离电关闭',exact:true});await battery.waitFor();
+  const battery=page.getByRole('switch',{name:'离电暂停',exact:true});await battery.waitFor();
   if(!batteryOnly){
   const backgroundBefore=await download.getAttribute('aria-checked');
   check(await playback.getAttribute('aria-checked')==='true','saved/default ON is presented');
@@ -133,7 +133,7 @@ try{
   await playback.click();
   await page.waitForFunction(()=>document.querySelector('[aria-label="动态壁纸播放"]').getAttribute('aria-checked')==='false'&&!document.querySelector('[aria-label="动态壁纸播放"]').disabled);
   await page.locator('[data-settings-section="library"]').click();
-  await page.locator('[data-settings-section="wallpaper"]').click();
+  await page.locator('[data-settings-section="integration"]').click();
   check(await playback.getAttribute('aria-checked')==='false','returning to wallpaper section preserves OFF');
   check(await page.evaluate(()=>window.__previewErrors.length===0),'no Vue component errors');
   }

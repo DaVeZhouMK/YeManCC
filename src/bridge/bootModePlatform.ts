@@ -1,9 +1,9 @@
 import { invoke } from './ipc';
-import { serializeBrightness, restoreBrightness, saveRestoreBrightness } from './brightnessRestore';
+import { serializeBrightness, restoreBrightness, saveRestoreBrightness, validBrightness } from './brightnessRestore';
 import { display, registry, shell, type ShellIntentAdmission } from './api';
 import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication } from './powerLifecycleState';
 import { PW, detectPowerModeReliable, getActiveScheme, setAcValueIndex, setDcValueIndex } from './yeman';
-import {loadSettings} from './settingsRepository';
+import {loadSettings, SettingsPowerSuperseded} from './settingsRepository';
 import {captureBootPreferenceWrite,assertBootPreferenceOwner,type BootPreferenceWrite} from './bootModeGlobalPreferences';
 export interface BootPlatformState {
     known: boolean;
@@ -25,7 +25,7 @@ export const bootPlatform = {
 export async function readBootSteamStartup(power: Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'> | undefined) {
     const expired = () => Error('电源状态已变化，Steam 开机状态未确认');
     if (!power?.current()) throw expired();
-    const value = await invoke<{ known: boolean; enabled: boolean; conflict: boolean;
+    const value = await invoke<{ known: boolean; enabled: boolean; conflict: boolean; launchFilePresent?: boolean;
         file?: { known: boolean; exists: boolean | null; bytes: number | null; canonical: boolean; encoding: string };
         service?: { known: boolean; installed: boolean; automatic: boolean; running: boolean; filesPresent?: boolean } }>('steam.startup.get', {}, { timeoutMs: 3000 });
     if (!await confirmSharedPowerPublication(power).catch(() => false)) throw expired();
@@ -40,7 +40,7 @@ export async function readBootSteamStartup(power: Pick<NonNullable<ReturnType<ty
         file: { known: fileKnown, exists: fileKnown ? file!.exists : null, bytes: fileKnown ? file!.bytes : null,
             canonical: fileKnown && file!.canonical, encoding: fileKnown ? file!.encoding : 'unknown' },
         service: { known: service?.known === true, installed: service?.installed === true,
-            filesPresent: service?.filesPresent === true,
+            filesPresent: service?.filesPresent === true && value.launchFilePresent === true,
             automatic: service?.automatic === true, running: service?.running === true } };
 }
 const VIDEO = '7516b95f-f776-4464-8c53-06167f40cc99', BRIGHTNESS = 'aded5e82-b909-4619-9949-f5d71dac0bcb';
@@ -53,24 +53,27 @@ export async function readBootDisplay() {
     const [modes, power] = await Promise.all([display.getModes(), detectPowerModeReliable()]);
     const current = modes.modes.find(mode => mode.id === modes.current);
     let brightness: number | null = null;
-    if (power && (await getActiveScheme()).toLowerCase() === PW.YEMAN) {
+    if (power) {
         brightness = await serializeBrightness(async () => {
-            if (!modes.powerCurrent() || await detectPowerModeReliable() !== power) return null;
+            // Queued game edits can outlive the active plan. A failed plan
+            // probe invalidates brightness only, not the display mode.
+            if (!modes.powerCurrent() || (await getActiveScheme()).toLowerCase() !== PW.YEMAN ||
+                await detectPowerModeReliable() !== power) return null;
             const saved = restoreBrightness(power);
             if (saved !== undefined) return saved;
             const value = brightnessValue(await registry.read('HKLM', brightnessPath, power === 'ac' ? 'ACSettingIndex' : 'DCSettingIndex'));
-            return await detectPowerModeReliable() === power ? value : null;
+            return (await getActiveScheme()).toLowerCase() === PW.YEMAN && await detectPowerModeReliable() === power ? value : null;
         }).catch(() => null);
     }
     if (!modes.powerCurrent()) throw Error('电源状态已变化，未确认开机画面模式');
     return { brightness, resolution: current ? `${current.width}x${current.height}` : 'native', hz: current ? String(current.refresh) : 'native', powerCurrent: modes.powerCurrent };
 }
 export async function applyBootBrightness(percent: number,options:BootPreferenceWrite={}): Promise<{ saved: boolean; applied: boolean; reason?: string }> {
-    if (!Number.isFinite(percent) || percent < 0 || percent > 100)
+    if (!validBrightness(percent))
         throw Error('亮度范围无效');
     const submitted=captureBootPreferenceWrite(options);
     const permit = captureSharedPowerPublicationPermit();
-    const expired = () => Error('电源状态已变化，未确认开机亮度操作');
+    const expired = () => new SettingsPowerSuperseded('电源状态已变化，未确认开机亮度操作');
     if (!permit) throw expired();
     const [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence] = permit.wire.powerScope;
     const admission: ShellIntentAdmission = { expectedPowerGeneration, expectedPowerSuspendSerial,
@@ -96,19 +99,19 @@ export async function applyBootBrightness(percent: number,options:BootPreference
         await current();
         if (restoreBrightness(power) !== undefined) {
             await confirm();
-            saveRestoreBrightness(power, Math.round(percent));
+            saveRestoreBrightness(power, percent);
             return { saved: true, applied: false, reason: '已保存模式亮度，退出游戏专属后恢复' };
         }
         // Same fixed power plan as YMCC's physical brightness shortcut; no arbitrary plan target.
-        const result = await (power === 'ac' ? setAcValueIndex : setDcValueIndex)(VIDEO, BRIGHTNESS, String(Math.round(percent)), undefined, submitted, admission);
+        const result = await (power === 'ac' ? setAcValueIndex : setDcValueIndex)(VIDEO, BRIGHTNESS, String(percent), undefined, submitted, admission);
         await confirm();
         if (result.exitCode !== 0)
             throw Error('亮度写入失败');
         const readback = await registry.read('HKLM', brightnessPath, power === 'ac' ? 'ACSettingIndex' : 'DCSettingIndex');
         await current();
-        if (brightnessValue(readback) !== Math.round(percent))
+        if (brightnessValue(readback) !== percent)
             throw Error('亮度回读不一致');
-        const scheme=await getActiveScheme();
+        const scheme = await getActiveScheme();
         await confirm();
         if (scheme.toLowerCase() !== PW.YEMAN)
             return { saved: true, applied: false, reason: '亮度已保存到野蛮系统电源，等待该电源计划启用' };
@@ -116,6 +119,16 @@ export async function applyBootBrightness(percent: number,options:BootPreference
         await confirm();
         if (active.exitCode !== 0)
             return { saved: true, applied: false, reason: '亮度已保存，电源计划重新应用未确认' };
+        // /setactive success alone cannot confirm the final plan or level.
+        // Observe a concurrent change without issuing a second activation.
+        const finalLevel = await registry.read('HKLM', brightnessPath, power === 'ac' ? 'ACSettingIndex' : 'DCSettingIndex');
+        await current();
+        const finalScheme = await getActiveScheme();
+        await confirm();
+        if (brightnessValue(finalLevel) !== percent)
+            return { saved: false, applied: false, reason: '电源计划重新应用后亮度已变化或无法确认' };
+        if (finalScheme.toLowerCase() !== PW.YEMAN)
+            return { saved: true, applied: false, reason: '亮度已保存，但当前电源计划已变化' };
         return { saved: true, applied: true };
     });
 }

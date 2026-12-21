@@ -33,6 +33,7 @@ proof are outside this sidecar's scope.
 From `G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC`:
 
 ```powershell
+node tools/virtual_assign_issue_budget_r118_selftest.mjs --mode current
 node tools/virtual_assign_issue_budget_r118_selftest.mjs --mode baseline
 node tools/virtual_assign_issue_budget_r118_selftest.mjs --mode candidate
 ```
@@ -42,9 +43,10 @@ Default mode is `candidate`. Optional paths are `--source MAIN_CPP`,
 
 `G:/YeManCC-Work/Build/Validation/VirtualInput-VirtualIssue-R118-20261016/before/native/main.cpp`
 
-Evidence defaults to:
-
-`G:/YeManCC-Work/Build/Validation/VirtualInput-VirtualIssue-R118-20261016/integrated-issue`
+Use current mode to run the local mainline without a historical baseline.
+The two baseline comparison fields are null for this mode. By default
+the runner reclaims scratch and skips the redundant full source snapshot.
+An explicit --out retains evidence directly in a fresh managed Sim directory.
 
 Each invocation builds only its generated fixture with MSVC `/W4 /WX` in Release
 (`/O2 /DNDEBUG /MT`) and Checked (`/Od /RTC1 /D_DEBUG /D_ITERATOR_DEBUG_LEVEL=2 /MTd`).
@@ -52,10 +54,8 @@ Each invocation builds only its generated fixture with MSVC `/W4 /WX` in Release
 passed; exit 1 means behavioral assertions failed, including the deliberately
 red old baseline; exit 2 means a compilation/infrastructure failure.
 
-`candidate/LATEST.json` and `baseline/LATEST.json` locate the individual runs.
-Root `LATEST.json` identifies the latest completed invocation, so a baseline run
-can intentionally leave it red. `COMPARISON.json` records the final paired
-comparison. Run directories contain byte snapshots, individual actual extracts,
+Use RESULT.json in the retained directory. Historical LATEST.json and
+COMPARISON.json files remain unchanged. Retained directories contain byte snapshots, individual actual extracts,
 line ranges and SHA-256 bindings, the generated translation unit, JSON header,
 build commands and logs, executable hashes, and all case observations/checks.
 The runner also verifies that the actual wrapper/helpers and budget

@@ -87,6 +87,45 @@ inline std::wstring installedMaintenanceImage(const wchar_t* name) {
     return ordinaryParents(std::filesystem::path(file)) && updaterecovery::secureDirectory(bin,false,true) && protectedReceipt(file,true) ? file : std::wstring{};
 }
 inline std::wstring installedUninstaller() { return installedMaintenanceImage(L"YeManCC-Uninstall.exe"); }
+// The bundled remover has a fixed installation root. A preview or a portable
+// copy in a different folder must never offer to remove the main installation.
+inline bool localMaintenanceTarget(const std::wstring& image) {
+    return _wcsicmp(image.c_str(), L"C:\\SOFT\\YeMan\\YeManCC\\YeManCC.exe") == 0;
+}
+inline HRSRC localMaintenanceResource() {
+    wchar_t image[MAX_PATH]{};
+    const auto length = GetModuleFileNameW(nullptr,image,MAX_PATH);
+    if(!length || length>=MAX_PATH || !localMaintenanceTarget(image) ||
+       !ordinaryParents(std::filesystem::path(image))) return nullptr;
+    return FindResourceW(nullptr, MAKEINTRESOURCEW(107), RT_RCDATA);
+}
+inline bool removalAvailable() {
+    return !installedUninstaller().empty() || localMaintenanceResource()!=nullptr;
+}
+inline std::wstring resolveUninstaller() {
+    auto installed=installedUninstaller();
+    if(!installed.empty())return installed;
+    const auto resource=localMaintenanceResource();
+    if(!resource)return {};
+    const auto length=SizeofResource(nullptr,resource);
+    if(!length||length>4*1024*1024)return {};
+    const auto loaded=LoadResource(nullptr,resource);
+    const auto data=loaded?static_cast<const char*>(LockResource(loaded)):nullptr;
+    if(!data)return {};
+    PWSTR base=nullptr;
+    if(FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData,0,nullptr,&base)))return {};
+    std::wstring dir(base); CoTaskMemFree(base);
+    dir+=L"\\YeManCC-LocalMaintenance";
+    if(!ordinaryParents(std::filesystem::path(dir))||!updaterecovery::secureDirectory(dir,true))return {};
+    const auto target=dir+L"\\YeManCC-Uninstall.exe";
+    const auto temporary=target+L".tmp-"+suffix();
+    if(!updaterecovery::writeProtectedFile(temporary,std::string(data,length)))return {};
+    if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH|MOVEFILE_REPLACE_EXISTING)){
+        DeleteFileW(temporary.c_str());
+        return {};
+    }
+    return protectedReceipt(target)?target:std::wstring{};
+}
 // The invoking owner retains the exact coordinator publication. File/ACL
 // checks may block, so recheck immediately before handing off to the shell.
 // A submitted independent maintenance process is not ours to kill or retry.

@@ -15,10 +15,8 @@ import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/contr
 import AppIcon from '@/components/AppIcon.vue';
 import { fanHostLifecycle } from '@/bridge/fanHost';
 import { residentNavigationRoutes } from '@/bridge/residentNavigation';
-import {
-  fanNavigationMotion,
-  fanNavigationSpinDuration,
-} from '@/bridge/fanFeature';
+import FanLevelIcon from '@/components/FanLevelIcon.vue';
+import { fanNavigationLevel } from '@/bridge/fanFeature';
 
 const router = useRouter();
 const route = useRoute();
@@ -181,7 +179,10 @@ async function quit() {
           <span class="nav-label">触控鼠标</span>
         </template>
         <template v-else>
-          <span class="nav-icon"><AppIcon :name="r.path === '/button-mapping' ? controllerGlyph : r.path === '/gyro-motion' ? (inputRuntime?.gyroEnabled ? 'gyro-on' : 'gyro-off') : r.icon" :stroke-width="['gauge', 'gamepad', 'rotate'].includes(r.icon) ? 1.2 : undefined" :class="{ spinning: r.path === '/fan' && fanNavigationMotion, 'nav-gyro-status':r.path==='/gyro-motion', 'nav-controller-status':r.path==='/button-mapping' }" :style="r.path === '/fan' ? { '--fan-spin-duration': fanNavigationSpinDuration } : undefined" /></span>
+          <span class="nav-icon">
+            <FanLevelIcon v-if="r.path === '/fan'" :level="fanNavigationLevel" />
+            <AppIcon v-else :name="r.path === '/button-mapping' ? controllerGlyph : r.path === '/gyro-motion' ? (inputRuntime?.gyroEnabled ? 'gyro-on' : 'gyro-off') : r.icon" :stroke-width="['gauge', 'gamepad', 'rotate'].includes(r.icon) ? 1.2 : undefined" :class="{ 'nav-gyro-status':r.path==='/gyro-motion', 'nav-controller-status':r.path==='/button-mapping' }" />
+          </span>
           <span class="nav-label">{{ r.title }}</span>
         </template>
       </button>
@@ -198,7 +199,7 @@ async function quit() {
 
 <style scoped>
 .nav-gyro-status{font-size:calc(23px * var(--nav-icon-scale));color:inherit}
-.nav-icon.nav-touch-mouse{font-size:calc(19.2px * var(--nav-icon-scale));line-height:1}
+.nav-icon.nav-touch-mouse{display:inline-flex;align-items:center;justify-content:center;font-size:calc(20px * var(--nav-icon-scale));line-height:1}
 .nav-controller-status{font-size:calc(23px * var(--nav-icon-scale));color:inherit}
 .nav-brand {
   flex-shrink: 0;
@@ -302,12 +303,6 @@ async function quit() {
 .nav-icon {
   font-size: calc(17px * var(--nav-icon-scale));
   line-height: 1;
-}
-.nav-icon .spinning {
-  animation: nav-fan-spin var(--fan-spin-duration, 1.1s) linear infinite;
-}
-@keyframes nav-fan-spin {
-  to { transform: rotate(360deg); }
 }
 .nav-label {
   font-size: 10px;

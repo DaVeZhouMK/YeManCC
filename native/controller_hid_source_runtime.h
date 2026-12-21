@@ -349,9 +349,17 @@ namespace ymccCommonHid {
 // Called under the existing read mutex. Epoch alone cannot distinguish a
 // cancelled sleep query or same-generation second suspend from old Raw data.
 static constexpr std::uint64_t commonRawMaxQueueAgeMs=250;
-static bool win5WakeRawAllowed(std::uint64_t queuedTick=~std::uint64_t{0}) {
-    const auto host=g_win5WakeReaderHost.load(std::memory_order_acquire);
-    const auto scopedHost=host && host==inputHostEpochToken() && g_realStickTest.virtualTargetEnabled?host:0;
+static bool win5WakeRawAllowed(std::uint64_t queuedTick=~std::uint64_t{0},
+        std::uint64_t rogReleasedHost=0) {
+    // The same MI05 occupant can survive OFF/ON. Fence queued reports and
+    // both Raw caches at a ROG SD handoff just as at a retained Win5 wake.
+    const auto wakeHost=g_win5WakeReaderHost.load(std::memory_order_acquire);
+    const auto rogHost=g_rogFseReaderHost.load(std::memory_order_acquire);
+    std::uint64_t scopedHost=0;
+    if((wakeHost || rogHost) && g_realStickTest.virtualTargetEnabled) {
+        const auto host=inputHostEpochToken();
+        if(host && (wakeHost==host || (rogHost==host && ymccBackgroundUi::fseActive())))scopedHost=host;
+    }
     static std::uint64_t priorHost=0,priorSerial=0,priorBoundary=0,floorTick=0;
     if(!scopedHost && !priorHost){
         if(!floorTick)return true;
@@ -363,7 +371,10 @@ static bool win5WakeRawAllowed(std::uint64_t queuedTick=~std::uint64_t{0}) {
     }
     const auto serial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
     const auto boundary=g_sleepPowerDispatch.observedSleepBoundarySequence();
-    if(scopedHost!=priorHost || serial!=priorSerial || boundary!=priorBoundary){
+    // A native UP and a session change both retire the already queued
+    // reports. Keep accepting genuinely newer input on the same Host.
+    const bool release=rogReleasedHost && scopedHost==rogReleasedHost && scopedHost==rogHost;
+    if(release || scopedHost!=priorHost || serial!=priorSerial || boundary!=priorBoundary){
         priorHost=scopedHost;priorSerial=serial;priorBoundary=boundary;floorTick=GetTickCount64();
         lane.clear();++dispatchGeneration;
         isolationDirect::backgroundRetirementPending.store(true,std::memory_order_release);
@@ -409,34 +420,66 @@ static bool commonControllerHidRead(XINPUT_GAMEPAD& pad,CommonControllerHidRead&
     }
     EligibilityEvidence eligibility;
     const bool allowed=contextKnown && eligible(&eligibility);
-    const bool cold=isolationDirect::coldScene();
+    bool rogSession=false;
+    const bool cold=isolationDirect::coldScene(&rogSession);
     // Do not borrow this reader from another physical source or arm it merely
     // because an idle pad read is neutral. Current XInput activity wins.
-    const bool xinputActive=cold && allowed && (ymcc::commonhid::basicActive(pad) || pad.bLeftTrigger || pad.bRightTrigger);
+    const bool xinputActive=cold && allowed && (rogSession ? pad.wButtons!=0 :
+        ymcc::commonhid::basicActive(pad) || pad.bLeftTrigger || pad.bRightTrigger);
     static Epoch coldXinputWitness;
-    if(cold && allowed && coldXinputWitness!=e)coldXinputWitness={};
-    if(xinputActive)coldXinputWitness=e;
-    const bool xinputProven=cold && allowed && coldXinputWitness==e;
+    static std::uint64_t witnessedRogHost=0;
+    const auto rogHost=cold && rogSession && allowed ? inputHostEpochToken() : 0;
+    static std::uint64_t rogUpTick=0;
     const auto now=cold?GetTickCount64():0;
-    const bool rawFirst=cold && allowed && !xinputActive && win5WakeRawAllowed() &&
+    if(witnessedRogHost!=rogHost || (cold && allowed && coldXinputWitness!=e)){
+        coldXinputWitness={};rogUpTick=0;
+    }
+    witnessedRogHost=rogHost;
+    if(xinputActive){coldXinputWitness=e;rogUpTick=0;}
+    // One XInput press does not establish permanent button delivery in FSE.
+    // Publish its UP first. Fence the old queue at UP instead of blocking
+    // all buttons for a queue timeout. An earlier cache cannot re-arm us.
+    if(rogHost && !xinputActive && coldXinputWitness==e){
+        if(!rogUpTick){
+            rogUpTick=now;
+            win5WakeRawAllowed(~std::uint64_t{0},rogHost);
+        }else if(now>rogUpTick && !lane.observedThrough(rogUpTick)){
+            coldXinputWitness={};rogUpTick=0;
+        }
+    }
+    const bool xinputProven=cold && allowed && coldXinputWitness==e;
+    const bool rogNativeButtons=rogSession && xinputProven;
+    if(rogNativeButtons && lane.hasSample()) {
+        lane.clear();
+        // The same Raw packet also fed the UI lane. BUS cannot mutate UI state.
+        isolationDirect::backgroundRetirementPending.store(true,std::memory_order_release);
+    }
+    const bool rawFirst=cold && allowed && !rogNativeButtons && !xinputActive && win5WakeRawAllowed() &&
         lane.readColdPrimary(e,pad,now,isolationDirect::key.coldIntent && isolationDirect::lane.selected(),sample);
     if(allowed)isolationDirect::observe(publishUi,e,rawFirst || xinputProven);
     else isolationDirect::withdraw();
     const bool rawAllowed=win5WakeRawAllowed();
     const bool samplesAllowed=isolationDirect::sampleReadAllowed(allowed);
     const bool wakeFallback=isolationDirect::key.wakeSuspend!=0;
-    const bool directUsed=!rawFirst && (wakeFallback || isolationDirect::key.coldIntent
+    const bool rogDirect=isolationDirect::key.rogFse;
+    const bool directUsed=!rawFirst && (rogDirect
+        ? isolationDirect::lane.readRogFallback(e,samplesAllowed,pad,GetTickCount64(),sample)
+        : wakeFallback || isolationDirect::key.coldIntent
         ? isolationDirect::lane.readWakeFallback(e,samplesAllowed,pad,GetTickCount64(),sample)
         : isolationDirect::lane.read(e,samplesAllowed,pad,sample,false));
     const bool used=rawFirst || directUsed || (!cold && lane.read(e,rawAllowed && (wakeFallback?allowed:samplesAllowed),pad,sample));
-    const auto nativeStickMask=applyWin5CachedRawSticks(e,pad,used && !directUsed && !wakeFallback?&sample:nullptr,allowed);
+    const auto nativeStickMask=rogDirect && directUsed
+        ? ymcc::commonhid::Lane::preserveNativeSticks(pad,sample)
+        : applyWin5CachedRawSticks(e,pad,used && !directUsed && !wakeFallback?&sample:nullptr,allowed);
     const auto observation=!sourceEligible?ReadObservation::OriginalSourceNotApplicable:
         !contextKnown?ReadObservation::ContextUnavailable:!allowed?ReadObservation::SessionInactive:
         used?ReadObservation::Selected:!lane.hasSample()?ReadObservation::AwaitingHid:ReadObservation::OriginalRetained;
     observeRead(observation,e,contextKnown,allowed,used,lane.hasSample(),&eligibility);
     // A trigger-only report can feed the virtual target without selecting its cached sticks or buttons.
-    const auto combinedTrigger=readCombinedTriggerFallback(lane,e,pad,
-        rawAllowed && allowed && !directUsed && (wakeFallback || samplesAllowed));
+    const auto combinedTrigger=rogDirect && directUsed
+        ? isolationDirect::lane.readCombinedTrigger(e,matchedCombinedTriggerHost(),pad,true)
+        : readCombinedTriggerFallback(lane,e,pad,
+            rawAllowed && allowed && !directUsed && (wakeFallback || samplesAllowed));
     if(used) {
         pad=inputCanonicalizeGamepad(sample.pad);
         receipt={sample.sequence,sample.observedTick,sample.independentTriggers,sample.completeBasic,sample.combinedTriggerRaw,sample.isolationSharedRead,nativeStickMask,
@@ -459,7 +502,7 @@ static bool commonControllerHidRead(XINPUT_GAMEPAD& pad,CommonControllerHidRead&
         witnessedWakeSuspend=wakeSuspend;witnessedWakeNotice=wakeNotice;
         try {appendNativeLifecycleLog("gamepad-common-hid-shared-read-first-selection",{{"schemaVersion",1},
             {"power",e.power},{"edge",edge},{"topology",e.topology},{"identity",e.identity},
-            {"readerRole",wakeFallback?"win5-kept-sd-wake":isolationDirect::key.coldIntent?"cold-fse":"original-isolation"},
+            {"readerRole",isolationDirect::key.role()},
             {"wakeSuspendSerial",wakeSuspend},{"wakeNotificationSequence",wakeNotice},
             {"occupant",e.occupant},{"slot",e.slot},{"reportSequence",sample.sequence},
             {"reportObservedTick",sample.observedTick},{"gameConsumptionProven",false}});}catch(...){ }
@@ -468,7 +511,7 @@ static bool commonControllerHidRead(XINPUT_GAMEPAD& pad,CommonControllerHidRead&
             {"selected",used},{"slot",e.slot},{"reportSequence",used?sample.sequence:0},
             {"reportObservedTick",used?sample.observedTick:0},{"triggerSource",used&&sample.independentTriggers?"hid-independent":"original-xinput"},
             {"transport",used&&sample.isolationSharedRead?"isolation-shared-hid-read":"raw-input"},
-            {"readerRole",directUsed&&isolationDirect::key.coldIntent?"cold-fse":directUsed&&wakeFallback?"win5-kept-sd-wake":"existing"},
+            {"readerRole",directUsed?isolationDirect::key.role():"existing"},
             {"power",e.power},{"topology",e.topology},{"identity",e.identity},
             {"scope","same-physical-source-data;original-mapping-isolation-and-host-owner"},
             {"gameConsumptionProven",false}});}catch(...){}
@@ -615,9 +658,17 @@ static bool commonControllerHidCapture(RAWINPUT* raw,UINT packetBytes) {
                 if(valid[report] && context(current) && current==e && eligible()) {
                     if(!boundDevice)boundDevice=deviceHandle;
                     if(boundDevice==deviceHandle) {
+                        const auto host=matchedCombinedTriggerHost();
+                        // Discard only this stale report before either cache or
+                        // the UI evaluator sees it. Keep later reports in order.
+                        if(isolationDirect::key.rogFse && isolationDirect::lane.staleRogRawButtons(
+                                e,host,queuedTick,frames[report].pad.wButtons)){
+                            observePipeline(PipelineStage::RetiredBatch);
+                            continue;
+                        }
                         rawReportPower=rawPower;
                         lane.observe(e,{frames[report].pad,++sequence,now,frames[report].independentTriggers,
-                            frames[report].completeBasic,frames[report].combinedTriggerRaw,false,matchedCombinedTriggerHost()});
+                            frames[report].completeBasic,frames[report].combinedTriggerRaw,false,host});
                         observePipeline(PipelineStage::Observed,sequence);
                         const ymcc::backgroundui::Epoch ui{e.power,e.topology,e.identity,e.occupant,e.slot,
                             rawPower.suspendSerial,rawPower.observedNotificationSequence};

@@ -25,8 +25,22 @@ struct Key {
     unsigned slot=4;
     std::wstring root,preferredPath,slotPath;
     std::uint64_t wakeSuspend=0,wakeNotice=0,wakeIntent=0,coldIntent=0;
+    bool rogFse=false;
     bool operator==(const Key&) const=default;
+    const char* role() const noexcept {
+        return rogFse?"rog-fse-sd":wakeSuspend?"win5-kept-sd-wake":coldIntent?"cold-fse":"original-isolation";
+    }
 };
+// Both interface classes on RC73XA name the same MI05 gamepad devnode.
+// Compare the complete instance component, leaving only the class GUID out.
+inline bool rogGamepadPaths(const std::wstring& hid,const std::wstring& slot) noexcept {
+    constexpr wchar_t prefix[]=LR"(\\?\hid#vid_0b05&pid_1b4c&mi_05&ig_00#)";
+    constexpr auto length=sizeof(prefix)/sizeof(*prefix)-1;
+    const auto end=hid.find(L'#',length);
+    return end!=std::wstring::npos && end>length && end+1<hid.size() &&
+        slot.find(L'#',length)==end && end+1<slot.size() &&
+        !_wcsnicmp(hid.c_str(),prefix,length) && !_wcsnicmp(hid.c_str(),slot.c_str(),end);
+}
 enum class ReadResult {Waiting,Frame,Failed};
 enum class DrainResult {Waiting,Drained,Failed};
 inline constexpr unsigned maxBindAttempts=4;

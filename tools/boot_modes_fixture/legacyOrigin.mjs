@@ -55,17 +55,20 @@ export async function runLegacyOriginCases({test,out,runtimeBundle}){
   reference.performance.controls.ac.tdpCeiling=49;reference.background.ui.theme='red-black';
   const doc=a.model.createBootModeDocument(reference);doc.global={};q.settings.extensions.bootModes=structuredClone(doc);
   const loaded=await a.boot.loadBootModes({editorOnly:true});
-  assert.deepEqual(loaded.document.unresolvedGlobal,a.model.BOOT_MODE_MODULES);
+  const required=a.model.BOOT_MODE_MODULES.filter(k=>!['output','wireless'].includes(k));
+  assert.deepEqual(loaded.document.unresolvedGlobal,required);
+  assert.deepEqual(loaded.document.global.output,{volume:null});
+  assert.deepEqual(loaded.document.global.wireless,{wifi:null,bluetooth:null});
   assert.equal(loaded.document.global.performance.controls,undefined);assert.equal(loaded.document.global.background.ui,undefined);
   assert.equal(loaded.baseline.performance.controls.ac.tdpCeiling,q.settings.performanceSchedule.controls.ac.tdpCeiling);
   for(const module of a.model.BOOT_MODE_MODULES){
-   assert(a.model.bootGlobalModuleUnresolved(loaded.document,module));
+   assert.equal(a.model.bootGlobalModuleUnresolved(loaded.document,module),required.includes(module));
    const again=a.model.normalizeBootModeDocument(loaded.document,reference);
    assert.deepEqual(again.global[module],loaded.document.global[module],'reference leaked into '+module);
   }
   const saved=await a.boot.saveBootModes(loaded.document),raw=q.settings.extensions.bootModes;
   assert.equal(raw.global.performance.controls,undefined);assert.equal(raw.global.input.persona,undefined);
-  assert.deepEqual(raw.unresolvedGlobal,a.model.BOOT_MODE_MODULES);assert.deepEqual(saved.unresolvedGlobal,raw.unresolvedGlobal);
+  assert.deepEqual(raw.unresolvedGlobal,required);assert.deepEqual(saved.unresolvedGlobal,raw.unresolvedGlobal);
   const before=structuredClone(q.settings);
   for(const invalid of [['bogus'],['performance','performance'],'performance']){
    const broken={...saved,unresolvedGlobal:invalid};q.settings.extensions.bootModes=broken;
@@ -285,7 +288,10 @@ export async function runLegacyOriginCases({test,out,runtimeBundle}){
  await test('legacy HUD switch recovers a corroborated timing change across four modes without changing saved audio',async()=>{
   if(process.argv.includes('--monitor-editor-legacy-files')){
    const {runLegacyMonitorEdits}=await import('./monitorOwner.mjs');
-   return runLegacyMonitorEdits(out,globalThis.__bootModeSaveNative);
+   const provided=globalThis.__bootModeSaveNative;
+   const native=provided??(await import('./diskSettings.mjs')).prepareDiskSettings(path.join(out,'native'),{storageRoot:out,tempRoot:out});
+   try{return await runLegacyMonitorEdits(out,native);}
+   finally{if(!provided)await native.close();}
   }
   const rows=[];
   for(const mode of ['global','xbox','steam','xbox-steam'])for(const switched of [false,true]){
@@ -322,7 +328,7 @@ export async function runLegacyOriginCases({test,out,runtimeBundle}){
     assert.equal(a.model.resolveBootMode(reopened,mode).monitor.preferences.ymccVisibility,timing);
     assert.equal(q.settings.rtss.monitorOutput.ymcc.visibility,timing);
     assert.deepEqual(q.calls.filter(c=>c.op==='monitor.apply').map(c=>c.value.ymcc.visibility),[timing]);
-    assert.deepEqual(a.model.BOOT_MODE_IDS.map(id=>a.model.resolveBootMode(reopened,id).audioOptimization.enabled),[false,false,true,true]);
+    assert.deepEqual(a.model.BOOT_MODE_IDS.map(id=>a.model.resolveBootMode(reopened,id).audioOptimization.enabled),[false,false,false,false]);
     rows.push({mode,switched,timing});
    }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();}
   }
@@ -404,6 +410,7 @@ export async function verifyBootEditorDocumentUpdates({model:m,boot:b,ports:p}){
  const submit=({value,source})=>b.saveBootModes(value,value.revision,undefined,source);
  const reorder=value=>Array.isArray(value)?value.map(reorder):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).reverse().map(key=>[key,reorder(value[key])])):value;
  const mutate={
+  output:v=>{v.volume=0;},wireless:v=>{v.wifi=false;},
   performance:v=>{v.controls.ac.tdpCeiling=71;},fan:v=>{v.preset=v.preset==='soft'?'aggressive':'soft';},charge:v=>{v.limit=79;},
   input:v=>{v.persona=v.persona==='elite'?'disabled':'elite';},gyro:v=>{v.motion.enabled=!v.motion.enabled;},touch:v=>{v.profiles.disabled={...(v.profiles.disabled||{}),transparency:37};},
   audioOptimization:v=>{v.enabled=!v.enabled;},frameGeneration:v=>{v.enabled=!v.enabled;},softwareLaunch:v=>{v.paths=['C:/games/new-config.exe'];},
@@ -433,7 +440,7 @@ export async function verifyBootEditorDocumentUpdates({model:m,boot:b,ports:p}){
   rows.push({mode,kind:'dirty-draft-reordered-receipt',savedRevision:saved.revision,ownSaveAcknowledged:true,hiddenDraftSettled:true});
   for(const module of m.BOOT_MODE_MODULES)for(const partial of [false,true]){
    p.reset();const missing=m.createBootModeDocument(base),other=m.BOOT_MODE_MODULES.find(name=>name!==module);
-   delete missing.global[module];if(partial)delete missing.global[other];
+   delete missing.global[module];if(['output','wireless'].includes(module))missing.unresolvedGlobal=[module];if(partial)delete missing.global[other];
    missing.current=mode;missing.boot=mode;p.settings.extensions.bootModes=structuredClone(missing);
    const {document:previous}=await b.loadBootModes({editorOnly:true});
    const state=editor(previous);m.adoptBootGlobalModule(state.context.draft.value,module,base[module]);
@@ -477,7 +484,7 @@ export async function verifyBootGlobalReset({model:m,boot:b,ports:p,base,reposit
  const functions=ast.statements.filter(node=>ts.isFunctionDeclaration(node)&&['confirm','saveScene','restoreScene'].includes(node.name?.text));
  assert(declarations.length>=1&&functions.length===3);
  const code=ts.transpileModule([...declarations,...functions].map(node=>node.getText(ast)).join('\n')+'\nglobalThis.resetGlobal=()=>{confirmation.value="baseline";confirm();};',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
- const partial={performance:{controls:{ac:{tdpCeiling:27}}},fan:{preset:'soft'},charge:{limit:83},input:{persona:'disabled'},gyro:{motion:{sensitivityX:67}},touch:{profiles:{disabled:{transparency:42}}},audioOptimization:{enabled:false},frameGeneration:{enabled:false},softwareLaunch:{paths:['C:/games/one-saved.exe']},steamAppearance:{states:{saved:false}},steamWallpaper:{download:false},steamDecky:{enabled:false},monitor:{preferences:{ymccEnabled:false}},display:{resolution:'native'},background:{ui:{backgroundOpacity:42}},sleep:{config:{enabled:false}}};
+ const partial={output:{volume:0},wireless:{wifi:false},performance:{controls:{ac:{tdpCeiling:27}}},fan:{preset:'soft'},charge:{limit:83},input:{persona:'disabled'},gyro:{motion:{sensitivityX:67}},touch:{profiles:{disabled:{transparency:42}}},audioOptimization:{enabled:false},frameGeneration:{enabled:false},softwareLaunch:{paths:['C:/games/one-saved.exe']},steamAppearance:{states:{saved:false}},steamWallpaper:{download:false},steamDecky:{enabled:false},monitor:{preferences:{ymccEnabled:false}},display:{resolution:'native'},background:{ui:{backgroundOpacity:42}},sleep:{config:{enabled:false}}};
  const rows=[];
  function context(document,reference){const state={props:{document:structuredClone(document),baseline:structuredClone(reference)},draft:{value:structuredClone(document)},confirmation:{value:''},notice:{value:''},selected:{value:'global'},blocked:{value:false},sceneName:{value:''},scenePreset:{value:''},cloneBootValue:m.cloneBootValue,bootGlobalModuleUnresolved:m.bootGlobalModuleUnresolved,adoptBootGlobalModule:m.adoptBootGlobalModule,emit:()=>{}};vm.runInNewContext(code,state);return state;}
  for(const currentMode of m.BOOT_MODE_IDS){
@@ -498,7 +505,7 @@ export async function verifyBootGlobalReset({model:m,boot:b,ports:p,base,reposit
    const expectedGlobal=structuredClone(document.global);
    // The save overlays durable ordinary mouse preferences, not live editor references.
    Object.assign(expectedGlobal.input,{mouse:'joyxoff',mouseBackend:'joyxoff',mousePolicy:'on'});
-   assert(m.bootGlobalModuleUnresolved(saved,module));assert.deepEqual(saved.global,expectedGlobal);
+   assert.equal(m.bootGlobalModuleUnresolved(saved,module),shape==='partial'||!['output','wireless'].includes(module));assert.deepEqual(saved.global,expectedGlobal);
    assert.deepEqual(p.settings.input,input);assert.deepEqual(p.settings.gameProfiles,games);
    assert.equal(p.settings.startupDesired.steamOverlayOnBoot,common.steamOverlayOnBoot);
    const fixture=createSettingsFixture(repositoryCode,{startupDesired:common,input,gameProfiles:games,extensions:{bootModes:saved}});
@@ -528,14 +535,19 @@ export async function verifyBootGlobalReset({model:m,boot:b,ports:p,base,reposit
 
 /** Four-mode storage matrix using actual model/save and repository reload.
  * Runtime/hardware owners stay isolated by the existing memory ports. */
-export async function verifyAllBootModuleStorage({model:m,boot:b,ports:p,native,storageRoot,only}){
+export async function verifyAllBootModuleStorage({model:m,boot:b,ports:p,native,storageRoot,only,keepCopies=false}){
+ const copies=[];
+ let copyBytes=0;
  const all=m.BOOT_MODE_IDS.flatMap(mode=>m.BOOT_MODE_MODULES.map(module=>mode+'/'+module));
  assert(only===undefined||all.includes(only),'Unknown exact all-module storage selection');
  if(native)assert(typeof native.invoke==='function'&&typeof native.safe==='function'&&typeof storageRoot==='string','Original owned native storage required');
  const path=native?(await import('node:path')).default:null;
  const nativeStorage=native?(await import('./diskSettings.mjs')).createNativeSettingsFixtureStorage:null;
+ const stores=native?native.safe(path.join(storageRoot,'stores')):null;
+ if(native)assert(!fs.existsSync(stores),'Expected fresh all-module stores');
  const code=await compileSettingsConsumer(process.cwd()),base=await b.captureBootModeSnapshot(),rows=[];
  const samples={
+  output:[{volume:null},{volume:0}],wireless:[{wifi:null,bluetooth:null},{wifi:false,bluetooth:true}],
   performance:[{controls:{ac:{tdpCeiling:31}}},{controls:{ac:{tdpCeiling:47}}}],
   fan:[{preset:'balanced'},{preset:'aggressive'}],charge:[{enabled:false,limit:80},{enabled:true,limit:90}],
   input:[{persona:'elite',outputTarget:{persona:'elite',buttonMappingEnabled:true}},{persona:'dualsense-edge',outputTarget:{persona:'dualsense-edge',buttonMappingEnabled:true}}],
@@ -586,10 +598,19 @@ export async function verifyAllBootModuleStorage({model:m,boot:b,ports:p,native,
     assert.notEqual(rawAfter,rawBefore,'Native storage case never changed the persisted document');
     assert.equal(rawBackup,rawBefore,'Native backup is not the actual pre-commit document');
     const beforeMode=JSON.parse(rawBefore).extensions.bootModes;
-    assert(!f.baseline.equalSettingsDocuments([beforeMode.global,beforeMode.scenes],[saved.global,saved.scenes]),'Only revision changed; template delta was not exercised');
-    const folder=path.join(storageRoot,'persisted',mode,module,stage);native.safe(path.join(folder,'yeman-settings.json'));fs.mkdirSync(folder,{recursive:true});
-    for(const suffix of ['', '.bak'])fs.copyFileSync(native.safe(f.state.file+suffix),path.join(folder,'yeman-settings.json'+suffix),fs.constants.COPYFILE_EXCL);
-    fileEvidence={main:path.join(folder,'yeman-settings.json'),backup:path.join(folder,'yeman-settings.json.bak'),actualDocumentChanged:true,backupEqualsPrecommit:true,liveStore:storage.directory};
+    assert(!f.baseline.equalSettingsDocuments([beforeMode.global,beforeMode.scenes],[saved.global,saved.scenes]),'Only revision changed; template delta was not exercised '+mode+'/'+module+'/'+stage);
+    fileEvidence={actualDocumentChanged:true,backupEqualsPrecommit:true,liveStore:storage.directory};
+    if(keepCopies){
+     const folder=path.join(storageRoot,'persisted',mode,module,stage);native.safe(path.join(folder,'yeman-settings.json'));fs.mkdirSync(folder,{recursive:true});
+     for(const suffix of ['', '.bak'])fs.copyFileSync(native.safe(f.state.file+suffix),path.join(folder,'yeman-settings.json'+suffix),fs.constants.COPYFILE_EXCL);
+     Object.assign(fileEvidence,{main:path.join(folder,'yeman-settings.json'),backup:path.join(folder,'yeman-settings.json.bak')});
+    }else{
+     const line=JSON.stringify({mode,module,stage,main:rawAfter,backup:rawBackup})+'\n';
+     copyBytes+=Buffer.byteLength(line);
+     assert(copyBytes<=16*1024*1024,'All-module storage archive exceeds 16 MiB uncompressed');
+     copies.push(line);
+     Object.assign(fileEvidence,{archive:native.safe(path.join(storageRoot,'persisted.jsonl.gz')),line:copies.length});
+    }
     firstNativeCommit=false;
    }
    const reopened=makeFixture(native?undefined:f.text()),settings=await reopened.repo.loadSettings();document=b.readStoredBootMode(settings,base);
@@ -599,7 +620,28 @@ export async function verifyAllBootModuleStorage({model:m,boot:b,ports:p,native,
    const before=m.cloneBootValue(document),resolved=m.resolveBootMode(document,mode);resolved[module].storageAliasProbe={changed:true};assert.deepEqual(document,before,'Resolved configuration aliased saved documents');
    p.settings.extensions.bootModes=m.cloneBootValue(document);completed.push({stage,revision:document.revision,atomicRepositoryWrites:1,dedicatedUnchanged:true,...(fileEvidence?{fileEvidence}:{})});
   }
-  if(mode==='global'){
+  if(m.isCommonBootModule(module)){
+   m.setBootModeModuleScope(document,mode,module,true);
+   assert.equal(m.mutableBootModeModule(document,mode,module),document.global[module]);
+   document.global[module]=m.cloneBootValue(own);
+   if(module==='frameGeneration'){
+    document.global.frameGeneration.removed=true;
+    const migrated=m.normalizeBootModeDocument(document,base);
+    assert.deepEqual(migrated.global.softwareLaunch.hidden,['steamscale']);
+    assert.deepEqual(migrated.global.frameGeneration,{enabled:false});
+    document=migrated;
+   }
+   await commitAndReopen('common-edit');
+   for(const id of m.BOOT_MODE_IDS)assert.deepEqual(m.resolveBootMode(document,id)[module],module==='frameGeneration'?{enabled:false}:own);
+   assert.deepEqual(document.scenes,originalScenes);
+   if(mode!=='global'){
+    m.setBootModeModuleScope(document,mode,module,false);
+    document.global[module]=m.cloneBootValue(global);
+    if(module==='frameGeneration')document.global.softwareLaunch=m.cloneBootValue(originalGlobal.softwareLaunch);
+    await commitAndReopen('common-restore');
+    assert.deepEqual(document.scenes,originalScenes);
+   }
+  }else if(mode==='global'){
    document.global[module]=m.cloneBootValue(own);await commitAndReopen('global-edit');assert.deepEqual(document.scenes,originalScenes);
   }else{
    m.setBootModeModuleScope(document,mode,module,false);const remembered=m.cloneBootValue(document.scenes[mode].rememberedOverrides[module]);
@@ -617,6 +659,42 @@ export async function verifyAllBootModuleStorage({model:m,boot:b,ports:p,native,
   }
   assert.equal(p.calls.filter(call=>call.op==='app.launch'||call.op==='steam.launch'||call.op==='performance.apply'||call.op==='input.cas').length,0,'Storage check executed a feature owner');
   rows.push({mode,module,completed,ordinaryGlobalOrIndependentRestored:true,dedicatedInputAndGamesUnchanged:true,commonStartupRetained:true,resolutionNeverAliases:true});
+ }
+ if(copies.length){
+  const {gzipSync,gunzipSync}=await import('node:zlib');
+  const archive=native.safe(path.join(storageRoot,'persisted.jsonl.gz')),bytes=Buffer.from(copies.join(''));
+  fs.writeFileSync(archive,gzipSync(bytes),{flag:'wx'});
+  assert(gunzipSync(fs.readFileSync(archive),{maxOutputLength:copyBytes}).equals(bytes),'Boot archive readback failed');
+  // Only retire the final pair after all assertions and the archive readback.
+  // The earlier stages remain addressable by their original archive line.
+  const pending=[],folders=new Set();
+  const verify=({file,raw})=>{
+   const stat=fs.lstatSync(file);
+   assert(stat.isFile()&&stat.nlink===1&&!path.relative(file,fs.realpathSync.native(file)),'Unexpected settings file');
+   assert(fs.readFileSync(file).equals(Buffer.from(raw)),'Live settings differ from archived final stage');
+  };
+  for(const {mode,module,completed} of rows){
+   const {stage,fileEvidence}=completed.at(-1);
+   const last=JSON.parse(copies[fileEvidence.line-1]);
+   assert(last.mode===mode&&last.module===module&&last.stage===stage);
+   const dir=path.join(stores,mode,module);
+   assert.equal(dir,fileEvidence.liveStore);
+   assert.equal(path.dirname(path.dirname(dir)),stores);
+   assert.deepEqual(fs.readdirSync(dir).sort(),['yeman-settings.json','yeman-settings.json.bak']);
+   for(const [suffix,raw] of [['',last.main],['.bak',last.backup]]){
+    const pair={file:native.safe(path.join(dir,'yeman-settings.json'+suffix)),raw};
+    verify(pair);
+    pending.push(pair);
+   }
+   folders.add(dir);
+   folders.add(path.dirname(dir));
+  }
+  for(const pair of pending){verify(pair);fs.unlinkSync(pair.file);}
+  for(const dir of [...folders,stores].sort((a,b)=>b.length-a.length))fs.rmdirSync(dir);
+  for(const row of rows)for(const {fileEvidence} of row.completed){
+   delete fileEvidence.liveStore;
+   fileEvidence.storeReclaimed=true;
+  }
  }
  return {rows,actualRows:rows.length,repositoryWrites:rows.reduce((sum,row)=>sum+row.completed.length,0),hardwareActions:0,physicalOrNativeFileProof:!!native,...(native?{actualNativeFileTerminal:true,physicalProof:false,selection:only??null}:{})};
 }

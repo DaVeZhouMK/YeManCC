@@ -1,7 +1,19 @@
 // Actual folded view versus the frozen view, including unterminated bounded
 // bytes, embedded zeros, non-ASCII bytes, large offsets and lvalue mutation.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import crypto from 'node:crypto';
-const root=process.cwd().replaceAll('\\','/'),out=path.resolve(process.env.YMCC_GPU_ROUTING_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/gpu-family-routing-20261016').replaceAll('\\','/');fs.mkdirSync(out+'/bounds',{recursive:true});
+import {withHwinfoFixtureOutput,retireMonitorScratch,withFinalCheck,monitorReportJson,resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
+import {createFixtureCaseScratch} from './boot_modes_fixture/harness.mjs';
+const root=process.cwd().replaceAll('\\','/');
+const reference=process.argv[2]==='--reference-only';
+assert(process.argv.length===(reference?3:2),'Use [--reference-only]');
+const original=reference?'tools/fixtures/monitor_text_fold_before_20261016.h':
+ path.join(process.env.YMCC_GPU_ROUTING_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/gpu-family-routing-20261016','before/native/monitor_text_fold.h');
+const before=resolveHwinfoInput(original).replaceAll('\\','/');
+const explicit=process.env.YMCC_TEXT_BOUNDS_OUT??process.env.YMCC_GPU_ROUTING_OUT;
+const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const current=root+'/native/monitor_text_fold.h';
+const pins=[sha(before),sha(current)];
 const code=String.raw`
 #define MonitorFoldedText BeforeFoldedText
 #define monitorTextFieldView beforeTextFieldView
@@ -34,7 +46,23 @@ int main(int argc,char**argv){if(argc!=2)return 2;json checks=json::array();auto
  std::ofstream(argv[1])<<json({{"ok",true},{"checks",checks.size()},{"cases",checks},{"hardwareReads",false}}).dump(2);std::cout<<"TEXT_ROUTING_BOUNDS "<<checks.size()<<" checks\n";
 }
 `;
-const file=out+'/bounds/test.cpp';fs.writeFileSync(file,code.replace('__BEFORE__',out+'/before/native/monitor_text_fold.h').replace('__CURRENT__',root+'/native/monitor_text_fold.h').replace('__JSON__',root+'/deps/json/json.hpp'));
-const batch=out+'/bounds/compile.cmd';fs.writeFileSync(batch,`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\nif errorlevel 1 exit /b %ERRORLEVEL%\r\ncl /nologo /std:c++20 /EHsc /utf-8 /MT /O2 "${file}" /Fo"${out}/bounds/test.obj" /Fe"${out}/bounds/test.exe"\r\nif errorlevel 1 exit /b %ERRORLEVEL%\r\n"${out}/bounds/test.exe" "${out}/TEXT-BOUNDS-RESULT.json"\r\nexit /b %ERRORLEVEL%\r\n`);
-const run=spawnSync('cmd.exe',['/d','/s','/c','""'+batch+'""'],{windowsVerbatimArguments:true,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:2e6});fs.writeFileSync(out+'/TEXT-BOUNDS.log',(run.stdout||'')+(run.stderr||''));console.log(((run.stdout||'')+(run.stderr||'')).slice(-2400));assert.equal(run.status,0);
-const r=JSON.parse(fs.readFileSync(out+'/TEXT-BOUNDS-RESULT.json','utf8'));r.headerSha256=crypto.createHash('sha256').update(fs.readFileSync('native/monitor_text_fold.h')).digest('hex');fs.writeFileSync(out+'/TEXT-BOUNDS-RESULT.json',JSON.stringify(r,null,2)+'\n');
+withHwinfoFixtureOutput(explicit,'text-routing-bounds',(owner,_env,measure)=>{
+ const scratch=createFixtureCaseScratch(owner);
+ return withFinalCheck(()=>{
+  const dir=scratch.root,{vc,env}=monitorWorkspaceMsvc(dir);
+  const run=(exe,args)=>{
+   const result=spawnSync(exe,args,{cwd:dir,env,encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:2097152});
+   assert.ifError(result.error);
+   assert.equal(result.status,0,(result.stdout+result.stderr).slice(-1600));
+  };
+  fs.writeFileSync(path.join(dir,'test.cpp'),code.replace('__BEFORE__',before).replace('__CURRENT__',current).replace('__JSON__',root+'/deps/json/json.hpp'),{flag:'wx'});
+  run(vc,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2','test.cpp','/Fotest.obj','/Fetest.exe']);
+  run(path.join(dir,'test.exe'),['report.json']);
+  const result=JSON.parse(fs.readFileSync(path.join(dir,'report.json')));
+  assert(result.ok&&result.checks>0&&result.cases.length===result.checks);
+  assert.deepEqual([sha(before),sha(current)],pins);
+  Object.assign(result,{referenceOnly:reference,beforeSha256:pins[0],headerSha256:pins[1]});
+  if(explicit)fs.writeFileSync(path.join(owner,'TEXT-BOUNDS-RESULT.json'),monitorReportJson(result),{flag:'wx'});
+  console.log(JSON.stringify({checks:result.checks,referenceOnly:reference,headerSha256:pins[1]}));
+ },()=>retireMonitorScratch(scratch,measure));
+});

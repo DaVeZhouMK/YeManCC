@@ -97,6 +97,30 @@ struct Session {
 
 enum class Reading { Unavailable, Up, Down };
 
+// Common HID replaces the basic controls of the same admitted pad. The
+// ordinal Guide still comes from the selected XInput slot. Require the
+// matching receipt before treating the mixed frame as a single device.
+inline constexpr bool rogGuideReadEligible(std::string_view source, bool commonHid,
+        std::uint64_t sequence, bool physicalReader, unsigned primary, unsigned selected) noexcept {
+    if (primary >= 4 || primary != selected || (commonHid && physicalReader)) return false;
+    if (commonHid) return source == "xinput-hid" && sequence != 0;
+    if (physicalReader) return source == "rog-medium-xinput";
+    return source == "xinput" || source == "xinput-any-connected";
+}
+
+// A bound built-in Guide remains visible to the recorder and gesture recognizer.
+// Suppress only its physical copy in the virtual output. A deliberate frontend
+// pulse is applied separately after frame composition.
+inline bool ownsRogGuide(Route route, bool bound, const Source& verified, const Source& read) noexcept {
+    return route == Route::XboxAlly && bound && verified.valid() && read == verified;
+}
+inline constexpr std::uint16_t physicalButtons(std::uint16_t buttons, bool guide, bool neutral,
+                                                bool owned) noexcept {
+    constexpr std::uint16_t bit = 0x0400;
+    if (owned) return static_cast<std::uint16_t>(buttons & ~bit);
+    return static_cast<std::uint16_t>(buttons | (guide && !neutral ? bit : 0));
+}
+
 // A callback may arrive between UI samples. Never turn a missing UP, a
 // detached device, or an old foreground's release into a new click.
 struct GuideEdges {

@@ -119,6 +119,14 @@ inline bool filesPresent(const State& state) {
         return !(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) && (data.nFileSizeHigh||data.nFileSizeLow);
     });
 }
+inline bool launchFilePresent(const std::wstring& powerControl) {
+    if(powerControl.empty())return false;
+    const auto bat=powerControl+L"\\YeManSteam.bat";
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    return GetFileAttributesExW(bat.c_str(),GetFileExInfoStandard,&data) &&
+        !(data.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        (data.nFileSizeHigh||data.nFileSizeLow);
+}
 inline bool available() {
     WindowsPorts ports;return filesPresent(ports.read());
 }

@@ -19,6 +19,8 @@ function checkImports(text,file,root,pins){
   const spec=node.moduleSpecifier?.text;if(!spec)continue;
   if(!spec.startsWith('.'))throw Error('UNREVIEWED_EXTERNAL_PRODUCT_IMPORT:'+spec);
   if(injectedImports.has(spec))continue;
+  if(config.id==='consumer-lifecycle'&&spec==='./powerLifecycleState')continue;
+  if(config.id==='clock-demand'&&['./powerLifecycleState','./bootModeGlobalPreferences','./settingsRepository','./monitorOutputCoordinator'].includes(spec))continue;
   const candidate=path.resolve(path.dirname(file),spec.endsWith('.ts')?spec:spec+'.ts');
   const relative=path.relative(root,candidate).replaceAll('\\','/');
   if(!pins[relative])throw Error('UNREVIEWED_PRODUCT_IMPORT_EDGE:'+relative);

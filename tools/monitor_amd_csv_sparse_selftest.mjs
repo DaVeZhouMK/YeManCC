@@ -1,12 +1,28 @@
 // Real CSV values plus frozen/current production parser; no hardware or app IO.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import{spawnSync}from'node:child_process';
-const root=process.cwd().replaceAll('\\','/'),task=path.resolve(process.env.YMCC_AMD_CSV_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/d3d-sparse-groups-20261016').replaceAll('\\','/'),out=task+'/native';fs.mkdirSync(out,{recursive:true});
-const csv=JSON.parse(fs.readFileSync(task+'/CSV-SAMPLES.json')),analysis=JSON.parse(fs.readFileSync(task+'/CSV-ANALYSIS.json'));
-assert.equal(crypto.createHash('sha256').update(fs.readFileSync(analysis.source)).digest('hex'),analysis.sha256);
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';
+import {checkAmdCsv} from './monitor_amd_csv_consumer_selftest.mjs';
+import {publicationParts,runPublicationParser} from './fixtures/monitor_native_publication.mjs';
+import {withFreshFixtureOutput,monitorReportJson,resolveHwinfoBaseline,readPinnedMonitorJson} from './fixtures/hwinfo_fixture_output.mjs';
+const current=process.argv[2]==='--current-only';
+assert.equal(process.argv.length,current?3:2);
+const root=process.cwd().replaceAll('\\','/');
+const task=path.resolve(process.env.YMCC_AMD_CSV_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/d3d-sparse-groups-20261016');
+const csv=readPinnedMonitorJson(path.join(task,'CSV-SAMPLES.json'),56291,'69086423a1a05995468030eea11d38d3c3407e70d495a43c049c05fb5dc358fd');
+const analysis=readPinnedMonitorJson(path.join(task,'CSV-ANALYSIS.json'),7401,'d0cd629bfdf117fa5fda796985903ede2829aeb7c27c5f382f62130cc29641a3');
+resolveHwinfoBaseline(analysis.source,analysis.sha256);
+const old={};
+if(!current){
+ const pins=readPinnedMonitorJson(path.join(task,'BASELINE-PINS.json'),942,'c1b5c21f859ae86782792f2632a97e302e60e73104ced2253bb29a483228e3d4');
+ for(const file of ['main.cpp','monitor_memory_network.h','monitor_gpu_selection.h']){
+  const key='native/'+file;
+  const bytes=fs.readFileSync(resolveHwinfoBaseline(path.join(task,'before',key),pins[key]));
+  assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'),pins[key]);
+  old[file]=bytes.toString('utf8');
+ }
+}
 const mapping=[['GPU D3D 专用显存 [MB]','GPU D3D Memory Dedicated','MB'],['GPU D3D 共享显存 [MB]','GPU D3D Memory Dynamic','MB'],['显存使用 [MB]','GPU Memory Usage','MB'],['GPU 频率 [MHz]','GPU Clock','MHz']],group='iGPU [#0]: AMD Radeon 8060S';
 const samples=csv.samples.map((r,index)=>({sample:index+1,time:r[1],rows:mapping.map(([label,name,unit])=>{const i=csv.header.indexOf(label);assert(i>=0&&!label.includes('\ufffd'));assert.equal(csv.metadata.at(-1)[i],group);const v=r[i];assert(v!==''&&Number.isFinite(Number(v)));return{name,unit,value:Number(v)};})}));
-fs.writeFileSync(task+'/CSV-GPU-ROWS.json',JSON.stringify({source:analysis.source,sha256:analysis.sha256,group,mapping,samples,scope:'Original CSV numbers; explicit localized-to-English labels; fixture-assigned sensor index'},null,2));
-const generated=fs.readFileSync(task+'/parser/memory-publication.cpp','utf8'),cut=(s,a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i);return s.slice(i,j);};
+assert.equal(samples.length,11);
 const harness=String.raw`
 #include <new>
 #include <cstdlib>
@@ -44,9 +60,60 @@ int main(int argc,char**argv){assert(argc==3);const bool modern=MODERN;json inpu
 #endif
  json r={{"ok",failures==0},{"checks",checks},{"examples",examples},{"work",{{"parserReads",200},{"heapAllocations",allocations},{"defaultD3DValues",init},{"touchedD3DEntries",entries}}},{"hardwareReads",false},{"newTimers",false}};std::ofstream(argv[1])<<r.dump(2);std::cout<<"CSV/sparse: "<<checks.size()<<" checks, "<<failures<<" failed; initialized="<<init<<", touched="<<entries<<"\n";return failures?2:0;}
 `;
-const result={};for(const side of ['before','after']){const source=fs.readFileSync(side==='before'?task+'/before/native/main.cpp':'native/main.cpp','utf8');let prefix=generated.slice(0,generated.indexOf('struct NativeMonitorHw {'))+cut(source,'struct NativeMonitorHw {','\n};')+'\n};\n'+cut(source,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO(')+'\n'+cut(source,'static std::string nativeMonitorTopPayloadText(','\nstatic void nativeMonitorLoop()');
-let memory=fs.readFileSync(side==='before'?task+'/before/native/monitor_memory_network.h':'native/monitor_memory_network.h','utf8');assert(memory.includes('double dedicated=-1,dynamic=-1;'));memory=memory.replace('double dedicated=-1,dynamic=-1;','double dedicated=(++d3dValueInitializations,-1.0),dynamic=-1;');if(side==='after'){assert(memory.includes('entries_[count_++]={group,-1,-1};'));memory=memory.replace('entries_[count_++]={group,-1,-1};','++d3dEntryInitializations;entries_[count_++]={group,-1,-1};');}fs.writeFileSync(out+'/'+side+'-memory.h',memory);
-let gpu=fs.readFileSync(side==='before'?task+'/before/native/monitor_gpu_selection.h':'native/monitor_gpu_selection.h','utf8').replace('#include "monitor_memory_network.h"','#include "'+out+'/'+side+'-memory.h"');fs.writeFileSync(out+'/'+side+'-gpu.h',gpu);prefix=prefix.replace(root+'/native/monitor_memory_network.h',out+'/'+side+'-memory.h').replace(root+'/native/monitor_gpu_selection.h',out+'/'+side+'-gpu.h');const file=out+'/'+side;fs.writeFileSync(file+'.cpp','#include <cstddef>\nstatic std::size_t d3dValueInitializations=0,d3dEntryInitializations=0;\n'+prefix+'\n#define MODERN '+(side==='after'?1:0)+'\n'+harness);
-fs.writeFileSync(file+'.cmd',`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /I"${root}/native" "${file}.cpp" /Fo"${file}.obj" /Fe"${file}.exe"\r\nif errorlevel 1 exit /b 1\r\n"${file}.exe" "${file}.json" "${task}/CSV-GPU-ROWS.json"\r\nexit /b %errorlevel%\r\n`.replaceAll('\\r\\n','\r\n').replaceAll('\\\\','\\'));
-const p=spawnSync('cmd.exe',['/d','/c',file+'.cmd'],{encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:4e6});fs.writeFileSync(file+'.log',(p.stdout||'')+(p.stderr||''));console.log(side,((p.stdout||'')+(p.stderr||'')).slice(-3500));assert.equal(p.status,0);result[side]=JSON.parse(fs.readFileSync(file+'.json'));}
-const summary={ok:true,csvSha256:analysis.sha256,csvSamples:samples.length,checks:Object.fromEntries(Object.entries(result).map(([k,v])=>[k,v.checks.length])),work:Object.fromEntries(Object.entries(result).map(([k,v])=>[k,v.work])),source:analysis.source,scope:'Actual frozen/current parser and publisher; original CSV numbers with explicit label mapping, synthetic high slots/overflow, initialization/allocation counts only; no live acquisition'};fs.writeFileSync(task+'/NATIVE-RESULT.json',JSON.stringify(summary,null,2));console.log(JSON.stringify(summary,null,2));
+
+// Compile only the retained or current production regions. The original
+// before and after checks share one harness and differ only in their inputs.
+async function run(out){
+const reports={};
+let currentReport;
+for(const side of current?['after']:['before','after']){
+ const modern=side==='after';
+ const load=file=>modern?fs.readFileSync('native/'+file,'utf8'):old[file];
+ const memory=load('monitor_memory_network.h'), gpu=load('monitor_gpu_selection.h');
+ const replace=(text,key,value)=>{
+  assert.equal(text.split(key).length,2,key);
+  return text.replace(key,()=>value);
+ };
+ runPublicationParser({
+  variable:null,name:'amd-csv-'+side,receipt:'amd-csv-'+side+'.json',
+  buildSource({generated,main}){
+   const {structure,parser,publisher}=publicationParts(modern?main:old['main.cpp']);
+   const header=generated.slice(0,generated.indexOf('struct NativeMonitorHw {'));
+   let mem=replace(memory,'double dedicated=-1,dynamic=-1;','double dedicated=(++d3dValueInitializations,-1.0),dynamic=-1;');
+   if(modern)mem=replace(mem,'entries_[count_++]={group,-1,-1};','++d3dEntryInitializations;entries_[count_++]={group,-1,-1};');
+   const embed=h=>h.replace('#pragma once','');
+   let prefix=replace(header,'#include "'+root+'/native/monitor_memory_network.h"',embed(mem));
+   prefix=replace(prefix,'#include "'+root+'/native/monitor_gpu_selection.h"',replace(embed(gpu),'#include "monitor_memory_network.h"',''));
+   const data=JSON.stringify({samples:samples.map(({sample,rows})=>({sample,rows}))});
+   assert(!data.includes(')CSV"'));
+   const body=replace(harness,'assert(argc==3);const bool modern=MODERN;json input;std::ifstream(argv[2])>>input;',
+    'assert(argc==2);const bool modern=MODERN;json input=json::parse(R"CSV('+data+')CSV");');
+   return ['#include <cstddef>','static std::size_t d3dValueInitializations=0,d3dEntryInitializations=0;',
+    prefix,structure,parser,publisher,'#define MODERN '+Number(modern),body].join('\n');
+  },
+  verify(r){
+   assert.equal(r.ok,true);
+   assert.equal(r.checks.length,modern?47:46);
+   assert(r.checks.every(c=>c.ok===true));
+   assert.equal(r.work.parserReads,200);
+   assert.equal(r.hardwareReads,false);
+   assert.equal(r.newTimers,false);
+   if(modern){
+    currentReport=r;
+    assert.equal(memory,load('monitor_memory_network.h'));
+    assert.equal(gpu,load('monitor_gpu_selection.h'));
+   }
+   reports[side]={...r,sourceSha256:Object.fromEntries([['memory',memory],['gpu',gpu]].map(([key,data])=>[key,crypto.createHash('sha256').update(data).digest('hex')]))};
+   return {ok:true,side,csvSha256:analysis.sha256,csvSamples:samples.length,checks:r.checks.length,work:r.work};
+  }
+ });
+}
+const consumer=current?await checkAmdCsv(currentReport,{current:true,origin:'current-native'}):undefined;
+if(out){
+ const report={ok:true,current,csvSha256:analysis.sha256,csvSamples:samples.length,reports,consumer};
+ fs.writeFileSync(path.join(out,'AMD-CSV-RESULT.json'),monitorReportJson(report),{flag:'wx'});
+}
+}
+const requested=process.env.YMCC_AMD_CSV_OUT;
+if(requested)await withFreshFixtureOutput(requested,run,{boundedOutput:true});
+else await run(null);

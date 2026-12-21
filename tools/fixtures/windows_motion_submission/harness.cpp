@@ -1,4 +1,23 @@
 #include "windows_motion_submission.h"
+#include "sleep_power_state.h"
+#include "game_feedback_receipt.h"
+// Only ordinary motion frames enter this fixture. Hardware and OneX commands
+// have no request scope. Unexpected command branches must reject.
+namespace ymcc::inputHost::sharedPower {struct Scope {
+    bool current()const{return false;}
+    ymcc::sleeppower::SharedPowerV1 power()const{return {};}
+};}
+static std::shared_ptr<ymcc::inputHost::sharedPower::Scope> t_inputHostRequestPower;
+static bool t_inputHostRequestHardwareRequired=false;
+static void* t_inputHostOneXStartWrite=nullptr;
+static void* t_inputHostDeferredPhysicalHideWrite=nullptr;
+static bool t_inputHostDeferredPhysicalHideRefreshIssueActive=false;
+static bool inputHostOneXStartMayIssue(){return false;}
+static bool inputHostOneXStartCurrent(){return false;}
+static bool inputHostDeferredPhysicalHideReserveRefreshIssue(){return false;}
+static bool inputHostDeferredPhysicalHideWriteCurrent(){return false;}
+struct InputFrameSubmission;
+static bool inputHostFrameSharedPowerCurrent(const InputFrameSubmission&){return true;}
 #include "input_frame_submission.h"
 #include "legion_motion_source.h"
 #include "json.hpp"
@@ -181,7 +200,7 @@ static void publicationCases(){
     const auto pending=wm::forProcessing(wm::forPublication(raw,pendingFence),cpu);
     reset();activeCase="pending-private-motion";auto f=frame();attach(f,&pending);json response;
     check(!request(f,"before-envelope",&response)&&writes==0&&f.reason==fsb::Verdict::SourcePublicationPending,"publication-request","actual envelope guard withholds pending private motion");
-    check(response.value("detail",std::string{})=="windows-motion-publication-not-committed"&&!response.value("deviceWriteAttempted",true),"publication-response","pending output has an accurate no-write response");
+    check(response.is_object()&&response.value("detail",std::string{})=="windows-motion-publication-not-committed"&&!response.value("deviceWriteAttempted",true),"publication-response","pending output has an accurate no-write response");
     f=frame();attach(f,&pending);const auto early=beforeAssembly(f);
     check(early.value("frameContextRetired",false)&&early.value("publicationReason",std::string{})=="windows-motion-publication-not-committed"&&!early.value("deviceWriteAttempted",true),"publication-assembly","actual preassembly reports withheld publication without writing");
     const auto grant=wm::PublicationFence::committed(pending);

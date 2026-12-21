@@ -6,7 +6,11 @@ assert.ok(out);
 const main = fs.readFileSync(new URL('../native/main.cpp', import.meta.url), 'utf8');
 const first = main.indexOf('enum class BrowserProfileResult');
 const last = main.indexOf('static void recoverWebViewProcess(', first);
-assert.ok(first >= 0 && last > first);
+const startup = main.indexOf('static constexpr UINT WM_RTSS_BROWSER_PREPARED', first);
+const worker = main.indexOf('static DWORD WINAPI browserProfileIsolationThread(', startup);
+assert.ok(first >= 0 && first < startup && startup < worker && worker < last);
+assert.doesNotMatch(main.slice(worker, last), /rtss|WaitForSingleObject/i);
+assert.match(main.slice(startup, worker), /prepareStartupRtssExclusions\(power\)/);
 assert.match(main, /case WM_WEBVIEW_RECOVERY_RESTART:\s+if \(h == g_hwnd\) reconcileBrowserProfileRecovery\(\);/);
 assert.match(main, /if \(w == WEBVIEW_RECOVERY_TIMER_ID\) \{[\s\S]{0,160}reconcileBrowserProfileRecovery\(\);/);
 assert.match(main, /if \(current && !\(\*current\)\(\)\) return false;\s*fspath::rename\(profile, target, ec\);/);
@@ -59,7 +63,8 @@ static BOOL fixturePost(HWND,UINT,WPARAM w,LPARAM l){++posts;return !losePost&&w
 #define KillTimer fixtureKillTimer
 #define Sleep fixtureSleep
 #define PostMessageW fixturePost
-${main.slice(first,last)}
+${main.slice(first,startup)}
+${main.slice(worker,last)}
 static void runWorker(){auto work=std::move(queued);queued={};work();}
 static void setReady(bool next){ready=next;++scope;}
 static void intent(unsigned generation){g_webviewGeneration=generation;g_browserProfileIntent=generation;g_browserProfileAttemptsLeft=24;g_browserProfileIsolated=false;}

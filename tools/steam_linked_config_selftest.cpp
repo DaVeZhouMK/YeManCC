@@ -1,4 +1,19 @@
+// Keep the real filesystem and lock implementation. Only the optional
+// fixed-app existence probe is simulated in the capacity variant.
+#ifdef YMCC_LINKED_TEST_FIXED_PRESENT
+#include "sleep_legacy_resume_journal.h"
+static unsigned fixedProbes;
+static DWORD fixtureFixedAttributes(const wchar_t* path) {
+    if (std::wstring_view(path) != LR"(C:\SOFT\Lossless.Scaling\LosslessScaling.exe)") std::abort();
+    ++fixedProbes;
+    return FILE_ATTRIBUTE_NORMAL;
+}
+#define GetFileAttributesW fixtureFixedAttributes
+#endif
 #include "steam_linked_config.h"
+#ifdef YMCC_LINKED_TEST_FIXED_PRESENT
+#undef GetFileAttributesW
+#endif
 #include <fstream>
 #include <iostream>
 
@@ -39,6 +54,12 @@ int wmain(int argc, wchar_t** argv) try {
     if (!fs::create_directory(root)) return 2;
     const Store store(root);
     const auto ready = [] { return true; };
+    const auto library = [&](const std::string& program) {
+        std::vector<File> pins;
+        return store.pinLibraryStartup(toWide(program), pins);
+    };
+    require(library(R"(C:\fixture\library.exe)") && !fs::exists(store.directory),
+            "library startup with no custom directory remains read only");
     const auto absent = store.get();
     require(absent["ok"] == true && absent["custom"].empty() &&
         absent["fixed"]["steamscale"]["token"] == "steamscale:absent" && !fs::exists(store.directory), "absent inventory is read only");
@@ -68,7 +89,37 @@ int wmain(int argc, wchar_t** argv) try {
     const auto active = store.path(id, true), inactive = store.path(id, false);
     require(bytes(active) == exe + "\r\n" && store.get()["custom"].at(0)["token"] == token, "published bytes and readback token match");
     require(store.edit(add(R"(c:/FIXTURE/Example.exe)"), ready)["status"] == "unchanged", "normalized duplicate add is a no-op");
+    const auto matches = [&](const std::string& program, const Json& expected) {
+        std::vector<File> pins;
+        return store.pinStartup({{"id",id},{"token",expected}},toWide(program),pins);
+    };
+    require(matches(exe,token) && !matches(exe,token+"old") && !matches(R"(C:\fixture\Steam.exe)",token),
+            "common startup needs exact enabled file and token");
+    {
+        std::vector<File> heldSelection;
+        require(store.pinStartup({{"id",id},{"token",token}},toWide(exe),heldSelection) &&
+            store.edit(toggle(id, token, false), ready)["status"] != "applied", "startup holds selection through dispatch");
+    }
+    require(!library(exe), "an enabled custom owner supersedes a library request");
+    {
+        std::vector<File> heldLibrary;
+        const std::string other = R"(C:\fixture\library.exe)";
+        require(store.pinLibraryStartup(toWide(other), heldLibrary) &&
+                store.edit(add(other), ready)["status"] == "unavailable",
+                "library startup prevents a new custom owner through dispatch");
+        require(!matches(exe,token), "contended inventory cannot confirm custom startup");
+    }
+    require(library(R"(C:\fixture\library.exe)"), "inventory gate releases on dispatch completion");
+    const auto sibling = store.path("second-owner", false);
+    write(sibling, R"(c:/FIXTURE/Example.exe)");
+    require(!matches(exe,token), "late disabled same-path record revokes custom startup");
+    fs::remove(sibling);
+    write(sibling, R"(C:\fixture\other.exe)");
+    require(matches(exe,token), "unrelated disabled record does not revoke startup");
+    fs::remove(sibling);
     const auto deactivated = store.edit(toggle(id, token, false), ready);
+    require(!matches(exe,token), "disabled selection cannot launch");
+    require(!library(R"(c:/FIXTURE/EXAMPLE.EXE)"), "a disabled custom owner blocks fallback through the library");
     require(deactivated["status"] == "applied" && bytes(inactive) == exe + "\r\n" && !fs::exists(active), "rename disables and preserves bytes");
     require(store.edit(remove(id, token), ready)["status"] == "conflict" && fs::exists(inactive), "stale active token cannot delete disabled variant");
     require(store.edit(add(exe), ready)["status"] == "applied" && !fs::exists(inactive), "add of same disabled path reactivates it");
@@ -132,6 +183,15 @@ int wmain(int argc, wchar_t** argv) try {
     const auto utfDisabled = std::find_if(final.begin(), final.end(), [](const Json& item) { return item["id"] == "utf16"; });
     require(utfDisabled != final.end() && store.edit(remove("utf16", (*utfDisabled)["token"]), ready)["row"].is_null() &&
         !fs::exists(store.path("utf16", false)), "confirmed removal deletes only the selected variant");
+    const auto broken = store.path("broken", true);
+    write(broken, "relative-path");
+    const auto partial = store.get();
+    require(partial["ok"] == true && partial.value("unreadableCustom", 0) == 1 &&
+            !partial["custom"].empty() && bytes(broken) == "relative-path",
+            "unreadable entry reported alongside valid selections without rewriting it");
+    write(broken, exe);
+    require(store.get().value("unreadableCustom", 0) == 0, "repaired entry clears warning on the next read");
+    fs::remove(broken);
     const std::string collisionFirst = R"(Q:\Fixture\s65v54\addon.exe)", collisionSecond = R"(Q:\Fixture\egpbze\addon.exe)";
     const auto collided = store.path("d8fe242a", true);
     require(store.edit(add(collisionFirst), ready)["id"] == "d8fe242a" &&
@@ -140,6 +200,59 @@ int wmain(int argc, wchar_t** argv) try {
     require(store.edit(add(fixed[0].exe), ready)["status"] == "conflict" &&
         store.edit(add(R"(C:\fixture\CssLoader-Standalone-Headless.exe)"), ready)["status"] == "unavailable",
         "custom edits cannot claim fixed or CSSLoader owners");
+    // Leave room for one custom launch alongside the two fixed rows and
+    // unrelated files. Acquiring the editor lock must not consume that slot.
+    const Store crowded(root / L"crowded");
+    fs::create_directories(crowded.directory);
+    for (const auto& slot : fixed) write(crowded.directory / slot.file, slot.exe);
+    for (size_t i = fixed.size(); i < maxEntries - 1; ++i)
+        write(crowded.directory / (L"other-" + std::to_wstring(i)), "preserve");
+    const auto last = crowded.edit(add(exe), ready);
+    require(last.at("status") == "applied" && crowded.get().at("ok") == true,
+            "last data slot is readable without the edit gate");
+    const auto lastId = last.at("id").get<std::string>();
+    const auto lastToken = last.at("row").at("token");
+    require(crowded.get({}, true).at("ok") == true, "settled read still works after filling last data slot");
+    {
+        std::vector<File> pins;
+        require(crowded.pinStartup({{"id",lastId},{"token",lastToken}},toWide(exe),pins),
+                "full inventory can confirm the saved custom startup");
+    }
+    {
+        std::vector<File> pins;
+        require(crowded.pinLibraryStartup(L"C:\\fixture\\library.exe",pins),
+                "full inventory can confirm an unrelated library path");
+    }
+    require(crowded.edit(add(exe),ready).at("status") == "unchanged",
+            "full inventory accepts an unchanged existing item");
+    const std::string extra = R"(C:\fixture\extra.exe)";
+    require(crowded.edit(add(extra),ready).at("status") == "unavailable" &&
+            !fs::exists(crowded.path(customId(toWide(extra)),true)) && crowded.get().at("ok") == true,
+            "new custom row cannot push inventory beyond the read limit");
+    const auto disabled = crowded.edit(toggle(lastId,lastToken,false),ready);
+    require(disabled.at("status") == "applied" && crowded.get({},true).at("ok") == true,
+            "full inventory can disable a custom startup");
+    require(crowded.edit(remove(lastId,disabled.at("row").at("token")),ready).at("status") == "applied" &&
+            crowded.edit(add(extra),ready).at("status") == "applied",
+            "removing an item frees exactly one slot");
+#ifdef YMCC_LINKED_TEST_FIXED_PRESENT
+    const auto fixedToken = crowded.get("steamscale").at("row").at("token");
+    require(crowded.edit(off(fixedToken),ready).at("status") == "applied",
+            "full inventory can still disable Lossless Scaling");
+    const auto padding = crowded.directory / L"another-file";
+    write(padding,"preserve");
+    auto enable = off("steamscale:absent");
+    enable["enabled"] = true;
+    require(crowded.edit(enable,ready).at("status") == "unavailable" && fixedProbes == 0 &&
+            crowded.get({},true).at("ok") == true && !fs::exists(crowded.directory / fixed[0].file),
+            "full inventory rejects a fixed add before probing the program");
+    fs::remove(padding);
+    require(crowded.edit(enable,ready).at("status") == "applied" && fixedProbes == 1 &&
+            crowded.get({},true).at("ok") == true, "fixed add uses the last free data slot");
+#endif
+    write(crowded.directory / L"external-overflow","preserve");
+    require(crowded.get().at("ok") == false && crowded.get({},true).at("ok") == false,
+            "actual inventory overflow remains rejected");
     const auto reparse = store.path("reparse", true);
     if (CreateSymbolicLinkW(reparse.c_str(), collided.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
         require(readRecord(reparse).state == Presence::Unknown && store.edit(remove("reparse", "stale"), ready)["status"] == "conflict" &&

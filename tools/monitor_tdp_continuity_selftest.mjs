@@ -5,11 +5,12 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const root=process.cwd(), req=createRequire(path.join(root,'package.json'));
-const out=path.resolve(process.env.YMCC_TDP_CONTINUITY_OUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/live-jitter-20261015');
-fs.mkdirSync(out,{recursive:true});
+import {withMonitorModelOutput,importMonitorBundle,monitorReportJson,resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+await withMonitorModelOutput(process.env.YMCC_TDP_CONTINUITY_OUT,'tdp-continuity',async out=>{
+
 const {build}=req('esbuild');
-await build({stdin:{contents:"export {createTdpRuntimeStore} from './src/bridge/tdpRuntimeState';export {createAppliedTdpFeed} from './src/bridge/monitorAppliedTdp';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'cjs',outfile:path.join(out,'tdp-continuity.cjs'),plugins:process.env.YMCC_MONITOR_TDP_SOURCE?[{name:'explicit-recheck-baseline',setup(build){build.onLoad({filter:/monitorAppliedTdp\.ts$/},a=>path.resolve(a.path)===path.resolve(root,'src/bridge/monitorAppliedTdp.ts')?{contents:fs.readFileSync(process.env.YMCC_MONITOR_TDP_SOURCE,'utf8'),loader:'ts',resolveDir:root+'/src/bridge'}:undefined)}}]:[]});
-const {createTdpRuntimeStore,createAppliedTdpFeed}=req(path.join(out,'tdp-continuity.cjs'));
+const bundle=await build({stdin:{contents:"export {createTdpRuntimeStore} from './src/bridge/tdpRuntimeState';export {createAppliedTdpFeed} from './src/bridge/monitorAppliedTdp';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'esm',write:false,plugins:process.env.YMCC_MONITOR_TDP_SOURCE?[{name:'explicit-recheck-baseline',setup(build){build.onLoad({filter:/monitorAppliedTdp\.ts$/},a=>path.resolve(a.path)===path.resolve(root,'src/bridge/monitorAppliedTdp.ts')?{contents:fs.readFileSync(resolveHwinfoInput(process.env.YMCC_MONITOR_TDP_SOURCE),'utf8'),loader:'ts',resolveDir:root+'/src/bridge'}:undefined)}}]:[]});
+const {createTdpRuntimeStore,createAppliedTdpFeed}=await importMonitorBundle(bundle,'tdp-continuity');
 const checks=[];
 function harness(){
  let now=0,id=0,bindings=0;const timers=new Map(),store=createTdpRuntimeStore(()=>1700000000000+now);
@@ -70,5 +71,6 @@ for(const boundary of ['failed','unknown','power','invalidate','suspend']){
  checks.push('Multiple monitors share one source and one grace timer; last detach releases both and reopening does not revive old watts');
 }
 const result={ok:true,checks,scope:'Production common display feed and raw runtime store, deterministic receipts; no real hardware/installed modifications.'};
-fs.writeFileSync(path.join(out,'TDP-CONTINUITY-RESULT.json'),JSON.stringify(result,null,2));
+if(out)fs.writeFileSync(path.join(out,'TDP-CONTINUITY-RESULT.json'),monitorReportJson(result),{flag:'wx'});
 console.log('TDP continuity PASS',checks.length);
+});

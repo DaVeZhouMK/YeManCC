@@ -2,13 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import {withCostOutput} from './fixtures/inputhost_cost_output.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const out = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve(repo,
-  '../../../Build/Validation/MSI-ProducerContract', new Date().toISOString().replace(/[:.]/g, '-'));
-if (fs.existsSync(out)) throw Error('Use a new output directory to preserve prior evidence: ' + out);
-fs.mkdirSync(out, { recursive: true });
+const args=process.argv.slice(2);
+if(args.length>1||args[0]?.startsWith('--'))throw Error('Invalid cost fixture arguments');
+await withCostOutput(repo,args[0],async(out,retained,run)=>{
 const sha = b => crypto.createHash('sha256').update(b).digest('hex');
 const programPath = path.join(repo, 'InputHost/Program.cs');
 const program = fs.readFileSync(programPath), text = program.toString('utf8');
@@ -51,12 +50,6 @@ for (const name of ['MsiCostWindowDiagnostics.cs', 'MsiCostWindowDispatcher.cs',
 }
 fs.writeFileSync(path.join(out, 'NuGet.Config'), '<configuration><packageSources><clear /></packageSources></configuration>\n');
 fs.writeFileSync(path.join(out, 'Fixture.csproj'), '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0-windows</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors><UseSharedCompilation>false</UseSharedCompilation><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>\n');
-const env = { ...process.env, DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false', DOTNET_CLI_TELEMETRY_OPTOUT: '1' };
-function run(args, log) {
-  const r = spawnSync('dotnet', args, { cwd: out, env, encoding: 'utf8', timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
-  fs.writeFileSync(path.join(out, log), (r.stdout ?? '') + (r.stderr ?? ''));
-  if (r.error || r.status !== 0) throw Error(log + ': ' + (r.error ?? r.status));
-}
 const profiles = [];
 for (const profile of ['Release', 'Debug']) {
   run(['build', 'Fixture.csproj', '-c', profile, '--nologo'], profile + '-build.log');
@@ -73,4 +66,5 @@ fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify({ pass: true, sou
   virtualSignalResetBoundary: 'explicit inert recorder; virtual-signal reset semantics are outside this producer fixture',
   queueAndResetBytesTransformed: false, cadenceClockSeam: 'Environment.TickCount64 -> FixtureClock.Tick', actualMethodSha256: sha(methods.join('\n')), sourceStableDuringRun: true,
   limit: 'Diagnostic producer protocol with injected runtime, flag, SDK and sink; no real virtual submit, ACK, jitter or hardware acceptance.' }, null, 2) + '\n');
-console.log(out);
+if(retained)console.log(out);
+});

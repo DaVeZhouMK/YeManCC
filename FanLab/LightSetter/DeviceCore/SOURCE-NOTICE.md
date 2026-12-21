@@ -31,7 +31,8 @@ They do not change the frozen extraction or its lock above. Exact inputs:
 | Devices/OneXPlayer/OneXAOKZOE.cs | 30661f7bfba6b67ba9f025be97158c274fe28cabdcd0faac08ca3fb94c34d718 |
 | Devices/IDevice.cs | f608b6f5a165e8b74a48d09d81fa5316c72273c0efd721327b1d2deccf1d5a47 |
 
-The adapter preserves `OneXPlayerX2MiniPro.SetLedColor` and
+YMCC uses FE for 01/02/07 and F0 only for 05/06 in breathing mode. The fixed HC source sends F0 to all five.
+The adapter preserves the zones of `OneXPlayerX2MiniPro.SetLedColor` and
 `SetLedBrightness`: main zones 01/02/07, secondary zones 05/06, brightness
 zones 01/02/07/05/06, and 200 ms after each zone, including the last.
 `OneXAOKZOE.SendV1SolidColor` selects FE solid or F0 breathing; its RGB

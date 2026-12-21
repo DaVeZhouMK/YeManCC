@@ -18,28 +18,29 @@ struct Selector {
                 gyroMatrixId, accelMatrixId, matrixSourceSha256;
     bool resolved = true;
 } g_hcMotionSelector;
-struct Meta { bool gyroHcLegacyFields, accelHcLegacyFields; } sensorMeta;
+struct Meta { bool gyroHcLegacyFields, accelHcLegacyFields; std::string gyroFamily, accelFamily; } sensorMeta;
 double hcCandidateGx=1, hcCandidateGy=2, hcCandidateGz=3, hcCandidateAx=4, hcCandidateAy=5, hcCandidateAz=6;
 std::optional<int> controllerMotion;
 bool inputCaptureNewHcMotionSelectorBound() { return true; }
 bool inputCaptureLegacyHcMotionSelectorBound() { return false; }
 int calls;
 json inputCaptureMotionCapabilityReceipt(Meta, bool active) { return {{"active",active}}; }
-json inputCaptureCandidateMatrixReceipt(Meta m) {
+json inputCaptureCandidateMatrixReceipt(Meta m, bool compactSample) {
     ++calls;
     json r;
     for (bool gyro : {true,false}) {
         r[gyro?"gyro":"accel"]={{"id",gyro?"g":"a"},{"sourceSha256","hash"},
             {"sourceScope","scope"},{"sourcePath","path"},{"validationScope","test"},
-            {"provider","sensorapi"},{"legacyFieldOverride",gyro?m.gyroHcLegacyFields:m.accelHcLegacyFields}};
+            {"provider",gyro?m.gyroFamily:m.accelFamily},{"legacyFieldOverride",gyro?m.gyroHcLegacyFields:m.accelHcLegacyFields}};
     }
+    if (compactSample) ymcc::inputCaptureRecipeLog::compact(r);
     return r;
 }
 int main() {
-    for (int i=0; i<16; ++i) {
+    for (int i=0; i<32; ++i) {
         calls=0;
         g_hcMotionSelector.selectorId=std::to_string(i/8);
-        sensorMeta={bool(i&2),bool(i&4)};
+        sensorMeta={bool(i&2),bool(i&4),"sensorapi",(i&16)?"winrt":"sensorapi"};
         if(i&1) controllerMotion=1; else controllerMotion.reset();
         json rec;
         // INSERT_SAMPLE
@@ -54,7 +55,7 @@ def run():
     source = (ROOT / 'native/main.cpp').read_text(encoding='utf-8-sig')
     start = source.index('json hcCandidateObj =', source.index('if (wantFullSample)'))
     end = source.index('json eventObj =', start)
-    delta = source.index('static std::string g_lastSampleSelectorFp;', end)
+    delta = source.index('auto& sampleRecipe = hcCandidateObj.at("recipeReceipt");', end)
     stop = source.index('const char testLaneFlagText[]', delta)
     sample = source[start:end] + source[delta:stop]
     with tempfile.TemporaryDirectory(prefix='ymcc-recipe-') as folder:
@@ -65,17 +66,17 @@ def run():
                        cwd=work, check=True, timeout=90)
         output = subprocess.check_output([work / 'test.exe'], cwd=work, timeout=10)
     rows = [json.loads(line) for line in output.splitlines()]
-    if len(rows) != 16:
+    if len(rows) != 32:
         raise AssertionError('missing sample')
     for i, row in enumerate(rows):
         expected = {
             axis: dict(id=axis[0], sourceSha256='hash', sourceScope='scope', sourcePath='path',
-                       validationScope='test', provider='sensorapi', legacyFieldOverride=bool(i & flag))
+                       validationScope='test', provider=('winrt' if axis == 'accel' and i & 16 else 'sensorapi'), legacyFieldOverride=bool(i & flag))
             for axis, flag in [('gyro', 2), ('accel', 4)]
         }
         actual = row['hcMatrixCandidate']
         receipt = actual['recipeReceipt']
-        if ('accelSharedRecipeSchema' in receipt) != (bool(i & 2) == bool(i & 4)):
+        if ('accelSharedRecipeSchema' in receipt) != (not (i & 16) and bool(i & 2) == bool(i & 4)):
             raise AssertionError(f'wrong sharing decision at {i}')
         restored = dict(actual, recipeReceipt=expand_recipe_receipt(receipt))
         if restored != dict(gyro=dict(gx=1, gy=2, gz=3), accel=dict(x=4, y=5, z=6),
@@ -86,7 +87,7 @@ def run():
             raise AssertionError(f'wrong selector delta at {i}')
         if i % 2 == 0 and row['hcSelectorCandidate']['effectiveRecipeReceipt'] != expected:
             raise AssertionError(f'incomplete selector at {i}')
-    print('PASS: 16 samples, 8 selector deltas, one recipe per sample')
+    print('PASS: 32 samples, 16 selector deltas, one recipe per sample')
 
 
 if __name__ == '__main__':

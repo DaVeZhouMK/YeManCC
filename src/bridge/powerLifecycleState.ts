@@ -1280,7 +1280,7 @@ export function createSharedPowerLifecycleSource(deps:SharedPowerLifecycleDepend
 }
 
 const shared=createSharedPowerLifecycleSource({
-  read:signal=>invoke('power.lifecycle',{}, {timeoutMs:3000,signal}),
+  read:signal=>invoke('power.lifecycle',{includeHibernate:false}, {timeoutMs:3000,signal}),
   listen:(name,listener)=>typeof window==='undefined'?()=>{}:on(name,listener),
 });
 export const onSharedPowerLifecycle=shared.onSharedPowerLifecycle;
@@ -1300,7 +1300,7 @@ export async function confirmSharedPowerPublication(
 ): Promise<boolean> {
   if (signal?.aborted || !permit.current()) return false;
   const accept = beginSharedPowerLifecycleReadback({ confirmReady: true });
-  const fact = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, { timeoutMs: 3000, signal });
+  const fact = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', { includeHibernate: false }, { timeoutMs: 3000, signal });
   if (signal?.aborted) return false;
   accept(fact);
   const [generation, suspendSerial, notificationSequence] = permit.wire.powerScope;

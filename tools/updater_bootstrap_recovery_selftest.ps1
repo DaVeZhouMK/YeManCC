@@ -93,6 +93,36 @@ foreach($phase in @('preparing','applying-middle','receipt-before','committed','
 }}
 # Reuse the production consumer's nonzero result; old Apply callers still throw.
 $missingSourceObservation=[ordered]@{}
+foreach($kind in 'bad-receipt','stale-stage','combined','old-schema','receipt-only','unrelated','wrong-script','bad-archive'){
+ Check ('future-driver-'+$kind) {
+  $c=New-Case ('future-'+$kind)
+  $receipt=Join-Path $c.pc '.ymcc-input-managed.json'
+  $settings=Join-Path $c.pc 'yeman-settings.json'
+  $before=(Get-FileHash $settings).Hash
+  if($kind -ne 'stale-stage'){[IO.File]::WriteAllText($receipt,'{"schemaVersion":')}
+  if($kind -in 'stale-stage','combined'){
+   $stage=Join-Path $c.installed ('module-bootstrap-'+[guid]::NewGuid().ToString('N'))
+   Put $stage '.ymcc-bootstrap-stage.json' '{"schemaVersion":0}'|Out-Null
+  }
+  if($kind -eq 'old-schema'){[IO.File]::WriteAllText($receipt,'{"schemaVersion":0,"packageVersion":"0.0.35"}')}
+  if($kind -eq 'receipt-only'){
+   foreach($f in $c.manifest.files){Copy-Item (Join-Path $c.source ('PowerControl/'+$f.path)) (Join-Path $c.pc $f.path) -Force}
+   [IO.File]::Move((Join-Path $c.installed 'Packages/YeManCC.zip'),(Join-Path $c.root 'not-available.zip'))
+  }
+  if($kind -eq 'unrelated'){$keep=Put $c.installed 'module-bootstrap-personal/keep.txt' 'unowned'}
+  if($kind -eq 'wrong-script'){Add-Content (Join-Path $c.pc 'redist/ymcc-input-payload-apply.ps1') '# unexpected'}
+  if($kind -eq 'bad-archive'){Put $c.installed 'Packages/YeManCC.zip' 'invalid zip'|Out-Null}
+  $r=Invoke-ApplyConsumer $c
+  if($kind -in 'wrong-script','bad-archive'){
+   Need ($r.exitCode -ne 0 -and !(Current $c)) 'unverified incoming package accepted'
+  }else{
+   Need ($r.exitCode -eq 0 -and (Current $c)) ('verified package blocked: '+$r.stderr)
+   Need ((Invoke-ApplyConsumer $c).exitCode -eq 0) 'reopen failed'
+  }
+  Need ((Get-FileHash $settings).Hash -eq $before) 'user settings changed'
+  if($kind -eq 'unrelated'){Need ([IO.File]::ReadAllText($keep) -ceq 'unowned') 'unrelated path changed'}
+ }
+}
 Check 'missing full source archive rejects stale modules without changing originals or backups'{
  $c=New-Case 'missing-full-source'
  $manifestPath=Join-Path $c.installed 'YeManCC/module-package.json';$scriptPath=Join-Path $c.pc 'redist/ymcc-input-payload-apply.ps1'

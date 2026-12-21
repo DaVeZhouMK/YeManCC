@@ -13,11 +13,14 @@ node tools/ymcc_sim/global/touch-surface-signals/touch-surface.mjs --work-dir <s
 node --test tools/ymcc_sim/global/touch-surface-signals/touch-surface.test.mjs
 ```
 
-Without a work directory, the runner retains an exclusive execution directory
-under the simulation core Workspace. `YMCC_TOUCH_WORK_DIR` gives the tool tests
-an explicit outside-repository parent. Reusing that parent never reuses an older
-executable, import audit, or result. The formal native executable is still
-shared with the bridge only within the same invocation.
+Without a work directory the runner uses managed scratch, cleans up on exit
+and returns a null suiteEvidence path. For persistent evidence use a fresh
+absolute path below Sim/Temp or the owning Sim/Runs directory. The fixed
+execution subdirectory is exclusive: a repeated request cannot overwrite it
+or append another build. YMCC_TOUCH_WORK_DIR selects that parent for tests.
+Only suite receipts and an optional fresh JSON output persist. The offline
+workspace MSVC compiler, linker and import checker use disposable build
+outputs. The bridge reuses the audited native executable within this run only.
 The descriptor uses `--work-dir {outDir}/touch-work --output
 {outDir}/touch-surface-result.json`, resultFiles `['touch-surface-result.json']`.
 All conservative source fingerprints are enumerated statically and checked

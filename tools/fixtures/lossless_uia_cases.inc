@@ -12,6 +12,33 @@
         expect(leaf::initCalls==leaf::uninitCalls&&leaf::clientsLive==0&&leaf::elementsLive==0&&leaf::conditionsLive==0,"uia-client-elements-condition-and-com-apartment-returned");
         expect(leaf::subscriptions==2&&leaf::removed==2&&leaf::unexpected==0,"real-automation-listen-and-unlisten-call-both-property-leaves");
         expect(leaf::processOpened==leaf::processClosed,"actual-owned-process-handles-returned-after-uia-heal");
+        // A window with only ScaleButton keeps polling. A failed status search is
+        // different from a successful miss and must retry in the same pass.
+        leaf::reset();
+        leaf::statusLookup=[](unsigned n){
+            if(n<=3)return S_OK; // no match on initial attach (2) and first retry (1)
+            if(n==4)return E_FAIL;
+            return S_FALSE; // use the normal fixture element
+        };
+        std::atomic<unsigned> empty{0},live{0};
+        auto retry=monitor([&]{return selectRuntime({identity},false);});
+        const auto receive=[&](const RuntimeReceipt& r){
+            if(r.readable&&r.button==L"Scale"){if(r.status.empty())++empty;else ++live;}
+        };
+        retry->configure(true,false,receive);
+        expect(until([&]{return empty.load()==1;}),"missing-status-preserves-readable-button");
+        expect(leaf::statusFinds==2&&leaf::subscriptions==1,"first-attach-keeps-fresh-independent-read");
+        retry->configure(true,false,receive);
+        expect(until([&]{return leaf::statusFinds>=3;}),"same-window-missing-status-rechecked");
+        retry->configure(true,false,receive);
+        expect(until([&]{return live.load()==1;},2400),"failed-status-query-retries-and-publishes-fresh-status");
+        expect(leaf::statusFinds==5&&leaf::subscriptions==3,"missing-status-once-error-twice");
+        retry->configure(true,false,receive);
+        expect(until([&]{return leaf::statusFinds>=7;}),"status-reappears-and-rebinds-with-fresh-read");
+        retry->stop();
+        expect(leaf::subscriptions==5&&leaf::removed==5&&empty==1&&live==1,"one-publication-per-state-and-both-listeners-returned");
+        expect(leaf::clientsLive==0&&leaf::elementsLive==0&&leaf::conditionsLive==0&&leaf::unexpected==0,"retry-returns-owned-uia-resources");
+        leaf::statusLookup={};
       }}
       ,{"runtime-uia-cancel-during-client-start",[]{
         namespace leaf=ymcc::losslessUiaFixture;leaf::reset();Gate gate;

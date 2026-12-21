@@ -182,5 +182,60 @@ await check('late shortcut clear across unseen sleep preserves the save and drop
  }finally{f.stop();}
 });
 
+function activeGyro(f){
+ f.state.input.outputTarget.gyroEnabled=true;
+ f.state.input.gyroMotion={preset:'fps',activePreset:'fps',enabled:true,virtualPadLink:false,provider:'inert',
+  motionMode:'on',motionTrigger:'RB',gyroWeight:1.3,outputStick:'right',motionSensitivityX:1.7,steeringDeadzone:0.25,
+  presets:{racing:{gyroWeight:2.1,motionMode:'on',motionTrigger:'',motionInput:'joystick-steering'}}};
+}
+await check('gyro tuning projects native suppress, persists UI mode, preserves hidden fields and sibling presets',async()=>{
+ const f=await fixture();try{
+  activeGyro(f);
+  const view=(await f.read()).global.tuning;
+  assert.equal(view.values.motionMode,'suppress');assert.equal(view.values.motionTrigger,'RB');
+  assert.equal(view.values.aimingSightsMultiplier,'0.3');assert.equal(view.values.gyroWeight,'1.3');
+  const change=async(key,value)=>{
+   const n=f.counts.inputSaves;
+   const r=await f.edit('gyro.'+key,value);
+   assert.equal(r.ok,true,JSON.stringify(r));assert.equal(f.counts.inputSaves,n+1);
+   assert.equal((await f.read()).global.tuning.values[key],value);
+  };
+  await change('motionMode','on');assert.equal(f.state.input.gyroMotion.motionTrigger,null);
+  assert.equal(f.state.input.gyroMotion.steeringDeadzone,0.25);
+  assert.equal(f.state.input.gyroMotion.presets.fps.steeringDeadzone,0.25);
+  await change('motionMode','off');assert.equal(f.state.input.gyroMotion.motionTrigger,'RB');
+  await change('motionTrigger','RT');await change('motionMode','suppress');
+  assert.equal(f.state.input.gyroMotion.motionMode,'on');assert.equal(f.state.input.gyroMotion.motionTrigger,'RT');
+  await change('aimingSightsTrigger','LB');await change('aimingSightsMultiplier','0');await change('aimingSightsTrigger','');
+  assert.equal(f.state.input.gyroMotion.aimingSightsTrigger,null);
+  await change('motionInput','joystick-steering');await change('steeringDeadzone','0.8');
+  await change('steeringMaxAngle','80');await change('steeringPower','0.2');
+  await change('velocityMode','velocity');await change('velocityScale','4.5');
+  await change('outputStick','left');await change('gyroWeight','2.8');
+  const live=f.state.input.gyroMotion;
+  assert.equal(live.presets.fps.motionMode,'suppress');assert.equal(live.presets.fps.gyroWeight,2.8);
+  assert.equal(live.presets.fps.motionSensitivityX,1.7);assert.equal(live.presets.fps.provider,undefined);
+  assert.equal(live.provider,'inert');assert.equal(live.virtualPadLink,false);
+  assert.equal(live.presets.racing.gyroWeight,2.1);
+  for(const kind of ['racing','fps'])assert.equal((await f.edit('gyroPreset',kind)).ok,true);
+  assert.equal(f.state.input.gyroMotion.gyroWeight,2.8);assert.equal(f.state.input.gyroMotion.motionTrigger,'RT');
+  assert.equal(f.counts.saves,0);
+ }finally{f.stop();}
+});
+await check('gyro controls reject conditional fields, invalid steps, stale input, Steam and disabled endpoints',async()=>{
+ const f=await fixture();try{
+  activeGyro(f);
+  for(const [key,value] of [['gyroWeight','3.1'],['gyroWeight','1.05'],['gyroWeight','nan'],['gyroWeight',''],['motionTrigger',''],
+    ['motionMode','invalid'],['aimingSightsMultiplier','1.2'],['velocityScale','3'],['steeringPower','2'],['provider','x'],['__proto__','x']]){
+    assert.equal((await f.edit('gyro.'+key,value)).ok,false,key);
+  }
+  const old=await f.read();f.state.input.revision++;
+  assert.equal((await f.edit('gyro.gyroWeight','2',old)).ok,false);
+  f.state.input.gyroMotion.activePreset='steam';
+  assert.equal((await f.read()).global.tuning,undefined);assert.equal((await f.edit('gyro.outputStick','left')).ok,false);
+  activeGyro(f);f.state.input.outputTarget.gyroEnabled=false;
+  assert.equal((await f.edit('gyro.motionInput','player-space')).ok,false);assert.equal(f.counts.inputSaves,0);
+ }finally{f.stop();}
+});
 assert(cases.length>0&&[...selected].every(name=>cases.includes(name)),'Unknown global controls case');
 fs.writeFileSync(path.join(task,'validation/GLOBAL-CONTROLS.json'),JSON.stringify({pass:true,cases:cases.length,results:cases,...(selected.size?{selection:'exact-case',selectedCases:[...selected]}:{}),actualProductionHostRelayAdapter:true,memoryIoBoundaries:true,physicalHardwareWrites:0,realConfigWrites:0},null,2));console.log('Global controls PASS '+cases.length);

@@ -27,18 +27,36 @@
 | --- | --- | --- |
 | ASUS ROG Ally | Ally、Ally X、Xbox Ally、Xbox Ally X，4 组 | ATKACPI `0x00120057`；先检查接口存在，写后要求成功回执；无上限回读 |
 | Lenovo Legion Go | Go、Go 2、Go S Z1/Z2，4 组 | `LENOVO_OTHER_METHOD` 的 Get/SetFeatureValue，固定养护开关；不暴露任意百分比 |
-| MSI Claw 旧协议 | A1M、A2VM、BZ2EM，3 组 | 枚举 MSI_ACPI；Get_Data/Set_Data 块 215 的成功读改写；100% 仅清最高位、保留低位；必须写后回读 |
+| MSI Claw 旧协议 | A1M、A2VM、BZ2EM，3 组 | 枚举 MSI_ACPI；Get_Data/Set_Data 块 215 的成功读改写；100% 仅清最高位、保留低位。仅完整 32 字节且 flag=1 的 0x80 可作为未知上限手动应用，必须写后独立回读 |
 | MSI Claw G3E | CG3EM / MS-1T91，1 组 | 独立 selector 0 Get_AP/Set_AP、32 字节、byte 5=`target OR 0x80`；100%=0xE4；保留其他字节并独立 Get_AP 回读；初始 0x80 为未知但允许明确应用，禁止未知自动恢复 |
 | AYANEO CEc | 2/2S、3、AIR 多派生、FLIP 多派生、KUN、NEXT2 等，16 组；GEEK 为既有板名别名 | ACPI EC `0x1E`，暂停 `0x55`、恢复 `0xAA`；软件阈值、3% 滞回 |
 | AYANEO CEii | AIR Plus AMD/Mendocino/Intel/Nxx、Slide，5 组 | 直接 EC RAM **`0xD1D1`**，暂停 `0x01`、恢复 `0x65`；独立于 CEc |
 | OneXPlayer X1 AMD 家族 | X1 AMD、Mini、Pro、Apex，4 组 | 直接 EC RAM `0x04A3`；要求 EC `major >= 1 && minor >= 3` |
 | OneXPlayer X1 Intel | 1 组 | 同寄存器；要求 EC `major >= 0 && minor >= 67` |
+| OneXPlayer X2 Mini Pro | 主板和系统型号均为 ONEXPLAYER X2Mini PRO | 原厂配置指定 EC16 `0x04E5`。保留 BIOS 0.22 配 EC 0.12。BIOS 0.20 配 EC 3.15、BIOS 0.25 配 EC 0.13 按下方规则首次验证。 |
+| OneXPlayer 3、Super X | 各自独立的 WMI 或双通道规则 | 沿用各自协议与校验，不引入 X2 Mini Pro 的寄存器。 |
 | Valve Steam Deck | 精确 Steam Deck 身份，1 组 | B030/板号 0x0A；1010、1050、1090、1100/板号 0x05；只写上限的一个字节；要求现有 InpOut 驱动，组件不安装驱动 |
 | GPD WIN Mini 2025 HX370 | G1617-02 + HX370，1 组 | BIOS 2.10 + EC 2.7，ACPI EC `0x1D`；不外推至 365、8840U、WIN 4/5/Max |
 
 精确身份、CPU 限制和固件条件均在后端再次校验。未知 EC `255.255` 不通过；不会复用主线未知 ONE-NETBOOK → X1AMD 的兜底分类。机型匹配后仍需电池存在、厂商接口/驱动可用、协议状态可识别才开放设置；ASUS 无阈值回读、G3E 已识别的 0x80 未设置状态按各自规则处理，不能捏造当前值。
 
-以下保留研究记录，**未开放 Windows 写入**：OneXPlayer 更广 Linux 表（Fly/F1、G1、Super X 等）、AOKZOE A1X、SuiPlay 0X1。Linux `0xA3` 与 Windows 直接 RAM `0x04A3` 不能混同。X2、X2MiniPro、3 不继承 X1；X2Mini PRO 的 Linux/HC 证据冲突仍待实机核对。其余 AOKZOE、OrangePi、AYN、ZOTAC 等记为尚未建立路线，不表示硬件一定不支持。
+以下保留研究记录，**未开放 Windows 写入**：OneXPlayer 更广 Linux 表（Fly/F1、G1 等）、AOKZOE A1X、SuiPlay 0X1。Linux `0xA3` 与 Windows 直接 RAM `0x04A3` 不能混同。X2、X2MiniPro、3 不继承 X1 充电规则。其余 AOKZOE、OrangePi、AYN、ZOTAC 等记为尚未建立路线，不表示硬件一定不支持。
+
+### OneXPlayer 与 AOKZOE 的固件兼容验证
+
+先核对主板、系统型号与接口。不同品牌共用手柄协议并不能证明充电寄存器相同。新增固件组合时，按同一台设备实测的 BIOS 字符串、EC 主版本和次版本逐组登记，禁止把不同样本的版本拼接起来。保留已有的 X1 版本条件、OP3 和 Super X 专用接口。未知固件或无电池时不允许通过充电控制写入。
+
+X2 Mini Pro 的两组新增固件使用 `probeFirmware`。每次读取两次同一阈值，要求一致且属于 50% 到 100% 的 5% 档位。首次选择不同档位并手动应用时，原有的状态校验、写入前复读、睡眠与所有权检查继续生效。回读与目标一致后保存 `thresholdWriteVerified`，仅同一设备身份和路线可以复用。旧偏好、跨固件偏好或仅读取不能授权首次自动写入。日志中 `charge-firmware-probe` 表示双读通过，`charge-firmware-verified` 表示寄存器回读符合目标。实际停充效果需另外观察。
+
+#### 未登记的 X2 Mini Pro 固件
+
+`ClassifyFirmware` 只在厂商、主板、系统型号与 Ryzen AI Max+ 395 同时匹配时启用。对 BIOS 采用严格的 `0.xx` 格式，与一条已登记记录的末两位差最多 2，且 EC 主版本相同。这个窗口是兼容策略，实际支持范围还需实机反馈。已登记 BIOS 配另一组 EC、未知 EC、标签附加文字、CPU 不符或跨机型均不能靠此规则放行。
+
+- EC 相同且 BIOS 临近时，走前述双读和首次手动应用流程。
+- 新 BIOS 且 EC 次版本恰好增加 1 时，先显示候选读数并禁用调节。保持当前进程，离开设置页，用原厂工具调整一次上限，退出工具后回到设置页，核对读数。程序仅能观察到同一进程两次前台设置读取的稳定阈值不同，无法识别是谁改变了阈值。自动轮询、开机读取和恢复不会单独解锁。无电池、休眠或读取异常会清空本次观察。
+- 固件首次写入仍需手动选择不同档位、前值复核及写后回读。设置身份键包括完整 BIOS 与 EC，换固件不复用旧的验证结果。记录 `charge-compatibility`、`charge-compatibility-observation` 与 `charge-firmware-verified` 可用于区分候选、观察和回读阶段。
+
+日志批量核对可运行 `python tools/battery_firmware_sessions.py <新建的会话文件.json> <日志目录>`，再运行 `node tools/battery-field-firmware-audit.mjs <会话文件.json> <新建的分析文件.json>`。筛选器只保留有导出进程标识、出生时间、时间窗内唯一启动记录的会话。同一进程多次导出只计一次。输出的当前规则判断不能代替现场读写记录。
 
 ## 生命周期与异常处理
 
@@ -121,6 +139,14 @@ ZIP SHA256：`87f8ea1f821e92d2193b625994265d64a64b1280e710781c0cf36e74988c61c6`�
 
 [本次交付验证记录](../../../../Build/Validation/BatteryCharge-20261013/mainline-delivery-result.json)。
 
+
+## 2026-12-19 微星 Claw 家族充电回包
+
+A8（MS-1T8K，E1T8KAMS.106 和 .108）、初代 MS-1T41、MS-1T52 的日志均记录了块 215 成功回包中只有启用位的 0x80。A8 同一 BIOS 还出现 0xD0（80%）和 0xE4（100%）。该值随状态变化，不能按 BIOS 固定推断。MS-1T42 共用已登记的 A2VM 路由，现场缺少有效类时仍禁止写入。MS-1T91 保持独立 AP 协议。
+
+- 完整成功回包中的 0x80 仅表示阈值未知。设置页允许手动应用，未操作时不会用保存值覆盖未知状态。启动、恢复和运行时重放没有首次写入权限。
+- 写前核对原始状态和电源许可，写后独立读取实际值。未确认写入保留恢复记录。现有导出中的 battery-charge-host.log 包含 msi-packet 和 msi-charge-readback，可对照目标、前后原始值和读回结果。回读不能证明电池在目标电量停止充电。
+- 历史修正记录保留当时的范围。旧协议现在仅对上述完整回包开放手动设置，异常值和截断的 0x80 仍拒绝。
 
 ## 2026-10-14 MSI 实测失败后的修正
 

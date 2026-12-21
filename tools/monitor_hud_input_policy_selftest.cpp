@@ -139,6 +139,38 @@ struct CarrierTestAccess {
             expect(GetWindowRect(h,&actual)&&EqualRect(&actual,&s->panel)&&actual.right==work.right&&actual.bottom==work.bottom,
                    "release reaches bottom right with matching input and rendered panel");
         }
+        for(bool crosshair:{false,true}){
+            for(bool placed:{false,true}){
+                const auto version=s->seq+1;
+                Json a={{"layout","rtssClassic"},{"position",5},{"crosshair",crosshair?"dot":"none"},{"dragLocked",false},{"dragRevision",version}};
+                if(placed){a["dragX"]=.25;a["dragY"]=.4;}
+                Json frame={{"hudId",s->id},{"nonce",s->nonce},{"show",true},{"seq",version},{"expiresAt",wallNow()+7000},
+                    {"data",{{"source","ymcc-uniform"}}},{"preferences",{{"ymcc",a}}}};
+                expect(carrier.frame(s->id,s->nonce,frame),"accept classic preset");
+                s->layout=true;s->position=5;s->width=603;s->height=22;
+                carrier.refresh(s);
+                const auto work=s->placementArea;
+                const auto w=work.right-work.left,h=work.bottom-work.top;
+                RECT actual{};
+                expect(GetWindowRect(s->inputWindow,&actual)&&EqualRect(&actual,&s->panel),"classic input follows panel");
+                expect(actual.top==work.top+(placed?std::lround(.4*h):0)&&actual.left==work.left+(placed?std::lround(.25*w):(w-603)/2),
+                    "unplaced classic is flush and centered, saved drag wins");
+                std::printf("classic crosshair=%d saved=%d left=%ld top=%ld width=%ld height=%ld\n",crosshair,placed,actual.left,actual.top,actual.right-actual.left,actual.bottom-actual.top);
+            }
+        }
+        for(bool crosshair:{false,true}){
+            const auto version=s->seq+1;
+            Json a={{"layout","steamOs"},{"position",5},{"crosshair",crosshair?"dot":"none"},
+                    {"dragLocked",false},{"dragX",.25},{"dragY",.4},{"dragRevision",version}};
+            Json frame={{"hudId",s->id},{"nonce",s->nonce},{"show",true},{"seq",version},{"expiresAt",wallNow()+7000},
+                    {"data",{{"source","ymcc-uniform"}}},{"preferences",{{"ymcc",a}}}};
+            expect(carrier.frame(s->id,s->nonce,frame),"accept SteamOS bar");
+            s->layout=true;s->position=5;s->width=603;s->height=40;
+            carrier.refresh(s);
+            const auto work=s->placementArea;
+            expect(s->drag.position.locked&&!s->drag.position.placed,"SteamOS rejects unlock and stale drag");
+            expect(s->panel.top==work.top&&s->panel.left==work.left+(work.right-work.left-603)/2,"SteamOS pinned top center");
+        }
         carrier.shutdown();
         return passed;
     }

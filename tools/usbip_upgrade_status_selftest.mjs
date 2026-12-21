@@ -74,6 +74,13 @@ try {
   const built = await build({ entryPoints: [path.join(repo, 'src/bridge/usbipUpgradeStatus.ts')],
     bundle: true, write: false, platform: 'node', format: 'esm' });
   api = await import('data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64'));
+  await check('Future paired SDK versions survive the status wire', () => {
+    for (const targetVersion of ['0.9.8.2','0.10.0.0','1.0.0.0']) {
+      const result=api.parseUsbipUpgradeStatus(snapshot('update-found',1,'A',{installedVersion:'0.9.8.1',targetVersion}));
+      assert.equal(result.valid,true);
+      assert.equal(result.status.targetVersion,targetVersion);
+    }
+  });
   await check('All 14 native phases are accepted; complete and newer-preserved have truthful wording', () => {
     assert.equal(api.USBIP_UPGRADE_PHASES.length, 14);
     for (const phase of api.USBIP_UPGRADE_PHASES) {
@@ -413,7 +420,7 @@ try {
       assert.equal(remountedState().phase, 'current', 'fresh request works on a new instance');
     } finally { unmount(); }
   });
-  await check('Real component and all three view SFCs compile; details are in active Settings device tab', () => {
+  await check('Real component and all three view SFCs compile; active Settings shows only actionable USB/IP errors', () => {
     for (const file of files.filter(f => f.endsWith('.vue'))) {
       const source = fs.readFileSync(path.join(repo, file), 'utf8'); const { descriptor, errors } = parse(source, { filename: file });
       assert.deepEqual(errors, []); compileScript(descriptor, { id: 'usbip-proof', inlineTemplate: true });
@@ -421,8 +428,9 @@ try {
         id: 'usbip-proof', scoped: style.scoped }).errors, []);
       if (file.includes('/views/')) {
         const settings = file.endsWith('SettingsView.vue');
-        assert.equal(source.split(settings ? '<UsbipUpgradeStatus />' : '<UsbipUpgradeStatus errors-only />').length, 2);
+        assert.equal(source.split('<UsbipUpgradeStatus errors-only />').length, 2);
         if (settings) assert.match(source, /<section v-if="active" class="card usbip-settings-card"/);
+        if (settings) assert.ok(source.includes('.usbip-settings-card:not(:has(.usbip-upgrade-status)){display:none'), 'Hide the entire empty USB/IP card');
         assert.doesNotMatch(source, /usbipPrompt|backendInstallPrompt|usbip-prompt|USBIP_RELEASES_URL/); }
       else { assert.doesNotMatch(source, /gamepad\.state|setInterval|shell\.open|<button|<a\b|tabindex|data-gp-modal|position:\s*fixed/);
         assert.match(source, /on\('gamepad\.driverSetup'/); assert.match(source, /onDeactivated\(controller.stop\)/); }

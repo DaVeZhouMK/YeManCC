@@ -12,30 +12,14 @@ import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const requestedEvidenceRoot=process.env.YMCC_RUNTIME_SOURCE_TEST_OUT;
 if(requestedEvidenceRoot)assert(path.isAbsolute(requestedEvidenceRoot),'Explicit source-preparation output must be absolute');
-function preparationRoot() {
- if(requestedEvidenceRoot){
-  const explicit=path.resolve(requestedEvidenceRoot);
-  fs.mkdirSync(path.dirname(explicit),{recursive:true});
-  fs.mkdirSync(explicit);
-  return explicit;
- }
- const base=path.resolve(repo,'../../../Build/Validation/VirtualController-Lifecycle-20261019/player-switch-lock12');
- fs.mkdirSync(base,{recursive:true});
- const parent=fs.realpathSync(base);
- const owned=fs.mkdtempSync(path.join(parent,'runtime-source-tools-tests-'));
- test.after(()=>{
-  assert.equal(path.dirname(fs.realpathSync(owned)),parent);
-  assert(!fs.lstatSync(owned).isSymbolicLink());
-  fs.rmSync(owned,{recursive:true,maxRetries:3});
- });
- return owned;
-}
-const root=preparationRoot();
+import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+test('virtual controller source preparation',async suite=>{
+await withMotionOutput(path.resolve(repo,'../../..'),requestedEvidenceRoot,async(root,retained)=>{
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const main=path.join(root,'main.cpp'),[capability,start,,stop,ui]=virtualControllerRuntimeHeaders;
 function memory(files){return readVirtualControllerSource(main,{readFile:file=>{const data=files[path.basename(file)];if(data===undefined)throw Error('MISSING:'+path.basename(file));return Buffer.from(data);}});}
 
-test('allowlist matches the explicit execution, target, CLI writer and recovery modules',()=>{
+await suite.test('allowlist matches the explicit execution, target, CLI writer and recovery modules',()=>{
  assert.deepEqual(virtualControllerRuntimeHeaders,[
   'virtual_controller_capability_runtime.h','virtual_controller_start_runtime.h',
   'virtual_controller_onex_start_runtime.h',
@@ -43,11 +27,11 @@ test('allowlist matches the explicit execution, target, CLI writer and recovery 
   'virtual_target_return_runtime.h','hidhide_cli_writer_runtime.h','virtual_target_return_cold_runtime.h',
   'virtual_runtime_recovery_runtime.h','virtual_recovery_fallback_runtime.h']);
 });
-test('legacy main remains byte-identical without moved includes',()=>{
+await suite.test('legacy main remains byte-identical without moved includes',()=>{
  const source='static bool oldMain() { return true; }\r\n';
  const result=memory({'main.cpp':source});assert.equal(result.source,source);assert.equal(result.inputs.length,1);
 });
-test('recursive finite expansion preserves bodies and real non-allowlisted includes',()=>{
+await suite.test('recursive finite expansion preserves bodies and real non-allowlisted includes',()=>{
  const fn='static bool realStart() {\r\n    return true;\r\n}';
  const result=memory({'main.cpp':`// before\r\n#include "${start}"\r\n// after\r\n`,[start]:`#pragma once\n#include "${stop}"\n#include "virtual_switch_execution_return_runtime.h"\n${fn}\n`,[stop]:'#pragma once\n#include "msi_persona_mode_handoff_runtime.h"\nstatic void realStop() {}\n'});
  assert.equal(extract(result.source,'realStart').code,fn);
@@ -58,7 +42,7 @@ test('recursive finite expansion preserves bodies and real non-allowlisted inclu
  assert.equal(result.manifest.expandedSha256,sha(result.source));
  for(const row of result.inputs)assert.equal(row.sha256,sha(row.data));
 });
-test('target duty expansion keeps real storage and process headers as compiler inputs',()=>{
+await suite.test('target duty expansion keeps real storage and process headers as compiler inputs',()=>{
  const adapter='virtual_target_return_runtime.h';
  const result=memory({'main.cpp':`#include "${adapter}"\n`,[adapter]:'#pragma once\n#include "virtual_target_return_session.h"\n#include "virtual_target_return_process.h"\nstatic bool targetDuty() {return true;}\n'});
  assert.equal(result.inputs.length,2);
@@ -67,7 +51,7 @@ test('target duty expansion keeps real storage and process headers as compiler i
  assert(extract(result.source,'targetDuty').code);
 });
 
-test('nested cold bridge expands while algorithm, PnP reader and Session stay real includes',()=>{
+await suite.test('nested cold bridge expands while algorithm, PnP reader and Session stay real includes',()=>{
  const target='virtual_target_return_runtime.h',cold='virtual_target_return_cold_runtime.h';
  const env='struct ColdEnvironment { bool current() const { return true; } };';
  const leaf='static bool coldLeaf() { return true; }';
@@ -76,28 +60,28 @@ test('nested cold bridge expands while algorithm, PnP reader and Session stay re
  for(const name of ['virtual_target_return_session.h','virtual_target_return_cold_execution.h','virtual_target_return_pnp_absence.h'])assert(result.source.includes('#include "'+name+'"'));
  assert.equal(result.manifest.includes.length,2);assert.equal(result.manifest.expandedSha256,sha(result.source));
 });
-test('comments and raw literals cannot fabricate include edges',()=>{
+await suite.test('comments and raw literals cannot fabricate include edges',()=>{
  const source=`/*\n#include "${start}"\n*/\nstatic auto text=R"x(\n#include "${stop}"\n)x";\n// #include "${ui}"\n`;
  assert.equal(memory({'main.cpp':source}).source,source);
 });
-test('missing allowed include fails closed',()=>assert.throws(()=>memory({'main.cpp':`#include "${start}"\n`}),/MISSING/));
-test('path traversal cannot expand a lookalike adjacent module',()=>assert.throws(()=>memory({'main.cpp':`#include "../${start}"\n`}),/NOT_ADJACENT/));
-test('include cycles and repeated sources fail instead of hiding definitions',()=>{
+await suite.test('missing allowed include fails closed',()=>assert.throws(()=>memory({'main.cpp':`#include "${start}"\n`}),/MISSING/));
+await suite.test('path traversal cannot expand a lookalike adjacent module',()=>assert.throws(()=>memory({'main.cpp':`#include "../${start}"\n`}),/NOT_ADJACENT/));
+await suite.test('include cycles and repeated sources fail instead of hiding definitions',()=>{
  assert.throws(()=>memory({'main.cpp':`#include "${start}"\n`,[start]:`#pragma once\n#include "${start}"\n`}),/CYCLE/);
  assert.throws(()=>memory({'main.cpp':`#include "${start}"\n#include "${start}"\n`,[start]:'#pragma once\n'}),/REPEATED/);
 });
-test('duplicate function definitions retain the original strict extractor failure',()=>{
+await suite.test('duplicate function definitions retain the original strict extractor failure',()=>{
  const result=memory({'main.cpp':`static bool same() { return true; }\n#include "${start}"\n`,[start]:'#pragma once\nstatic bool same() { return true; }\n'});
  assert.throws(()=>extract(result.source,'same'),/Expected one function definition/);
 });
-test('multiline semantic anchors preserve LF or CRLF and reject ambiguous matches',()=>{
+await suite.test('multiline semantic anchors preserve LF or CRLF and reject ambiguous matches',()=>{
  const before='a\nb\n',after='x\ny\n';
  assert.equal(replaceUniqueSourceText('pre\r\n'+before,before,after,'LF'),'pre\r\n'+after);
  assert.equal(replaceUniqueSourceText(before.replaceAll('\n','\r\n'),before,after,'CRLF'),after.replaceAll('\n','\r\n'));
  assert.throws(()=>replaceUniqueSourceText(before+before.replaceAll('\n','\r\n'),before,after,'duplicate'),/NONUNIQUE_SOURCE_ANCHOR/);
  assert.throws(()=>replaceUniqueSourceText('absent',before,after,'missing'),/NONUNIQUE_SOURCE_ANCHOR/);
 });
-test('snapshot archives every contributor plus expanded identity without overwriting',()=>{
+await suite.test('snapshot archives every contributor plus expanded identity without overwriting',()=>{
  const result=snapshotVirtualControllerSource(main,path.join(root,'tiny-snapshot'),{readFile:file=>Buffer.from(path.basename(file)==='main.cpp'?`#include "${capability}"\n`:'#pragma once\nstatic bool policy() {return true;}\n')});
  assert.equal(result.manifest.inputs.length,2);
  for(const row of result.manifest.inputs)assert.equal(sha(fs.readFileSync(row.snapshot)),row.sha256);
@@ -120,7 +104,7 @@ const preparedTools=['tools/virtual_controller_runtime_source.mjs','tools/input_
  const original=path.join(repo,relative),snapshot=path.join(root,'prepared-tools',relative),bytes=fs.readFileSync(original);fs.mkdirSync(path.dirname(snapshot),{recursive:true});fs.writeFileSync(snapshot,bytes,{flag:'wx'});return {relative,original,snapshot,sha256:sha(bytes)};
 });
 fs.writeFileSync(path.join(root,'SOURCE-PREP-INPUTS.json'),JSON.stringify({sourceExpansion:production.manifest,compilerHeaderInputs,tools:preparedTools},null,2)+'\n');
-test('actual production modules all contribute; old nested includes stay compiler inputs',()=>{
+await suite.test('actual production modules all contribute; old nested includes stay compiler inputs',()=>{
  assert.equal(production.inputs.length,1+virtualControllerRuntimeHeaders.length);
  assert(production.source.includes('#include "managed_host_launch_environment.h"'));
  for(const row of compilerHeaderInputs)assert.equal(sha(fs.readFileSync(row.snapshot)),row.sha256);
@@ -129,7 +113,7 @@ test('actual production modules all contribute; old nested includes stay compile
  assert(production.source.includes('#include "msi_persona_mode_handoff_runtime.h"'));
  for(const symbol of ['inputHostStart','inputHostStopLocked','inputHostStop','inputHostSteamDeckSelfOutputBlocked','inputHostMachineTargetRejectionReason','msiUiBoundTargetAdmitted','virtualUiBoundPersona','focusIsolationPlanTick'])assert(extract(production.source,symbol).code);
 });
-test('actual driver prepares the same TU, existing mutations and three target duty mutations',async t=>{
+await suite.test('actual driver prepares the same TU, existing mutations and three target duty mutations',async t=>{
  const text=fs.readFileSync(path.join(repo,'tools/input_coordinator_lifecycle_selftest.mjs'),'utf8');
  const begin=text.indexOf('let inert=source;const substitutions=[];'),end=text.indexOf("fs.writeFileSync(path.join(snapshot,'native/main.inert.cpp'),inert)");
  assert(begin>=0&&end>begin);
@@ -217,6 +201,18 @@ test('actual driver prepares the same TU, existing mutations and three target du
   for(const header of ['hidhide_cli_job_guard.h','hidhide_cli_writer_store.h'])assert(result.inert.includes('#include "'+header+'"'),'real data/Job classes stay compiler inputs');
 
 
+  const topology=fs.readFileSync(path.join(productionRoot,'native/external_controller_priority_runtime.h'),'utf8');
+  const usbSymbol='externalPriorityUsbPortKindWithEvidence';
+  const usb=extract(result.inert,usbSymbol).code;
+  assert.equal(extract(result.inert,'externalPriorityUsbPortKind').code,extract(topology,'externalPriorityUsbPortKind').code);
+  assert.match(usb,/if\(evidence \|\| \(desiredAccess!=0 && desiredAccess!=GENERIC_WRITE\)\)/);
+  assert.match(usb,/return fixtureRogDeferredUsbPortKind\(root\);/);
+  assert.doesNotMatch(usb,/externalPriorityUsbHopKind|CM_Locate_DevNodeW|CreateFileW/);
+  assert.equal(result.substitutions.find(row=>row.symbol===usbSymbol).afterSha256,sha(usb));
+  const coldSignature=extract(production.source,'inputHostTargetReturnColdAbsence');
+  assert.equal(coldSignature.code[coldSignature.bodyOffset],'{');
+  assert.equal(extract(result.inert,coldSignature.symbol).code.slice(0,coldSignature.bodyOffset+1),
+               coldSignature.code.slice(0,coldSignature.bodyOffset+1),'Keep the full cold-read signature including defaults');
   const coldLeaves=['inputHostTargetReturnColdAbsence','inputHostTargetReturnColdHidden'];
   assert.equal(result.substitutions.filter(row=>coldLeaves.includes(row.symbol)).length,2,'Only the two explicit cold read leaves are adapted');
   for(const symbol of coldLeaves){
@@ -245,31 +241,38 @@ test('actual driver prepares the same TU, existing mutations and three target du
   assert.equal(result.fragments.length,2);
  });
 });
-test('actual focus fixture preparation retains four real gates and all source snapshots',()=>{
+await suite.test('actual focus fixture preparation retains four real gates and all source snapshots',()=>{
  const file=path.join(repo,'tools/custom_steam_library_virtual_input_selftest.mjs'),text=fs.readFileSync(file,'utf8');
  const begin=text.indexOf('const preparationInputs='),end=text.indexOf('function run(name, mutant = false)');assert(begin>0&&end>begin);
- const prepare=new Function('repo','root','fs','path','assert','snapshotVirtualControllerSource','createHash',text.slice(begin,end)+';return {generated:generate(),expanded,outputGates,replacements,preparationInputs};');
+ const prepare=new Function('repo','root','fs','path','assert','snapshotVirtualControllerSource','createHash','retained','readVirtualControllerSource',text.slice(begin,end)+';return {generated:generate(),expanded,outputGates,replacements,preparationInputs};');
  const out=path.join(root,'focus');fs.mkdirSync(out);
- const result=prepare(repo,out,fs,path,assert,snapshotVirtualControllerSource,crypto.createHash);
+ const result=prepare(repo,out,fs,path,assert,snapshotVirtualControllerSource,crypto.createHash,retained,readVirtualControllerSource);
  for(const row of result.preparationInputs)assert.equal(sha(fs.readFileSync(row.snapshot)),row.sha256);
  assert.equal(result.outputGates.match(/return gamepadUiOutputIsolationEligible\(\);/g)?.length,4);
  assert(!result.outputGates.includes('CustomSteamLibraryInputPhase'));
  assert(!result.generated.includes('//__PRODUCTION_'));
  assert.equal(result.expanded.inputs.length,1+virtualControllerRuntimeHeaders.length);
- for(const row of result.expanded.manifest.inputs)assert.equal(sha(fs.readFileSync(row.snapshot)),row.sha256);
+ assert.equal(fs.existsSync(path.join(out,'source/native/runtime-expanded.cpp')),retained);
+ for(const [i,row] of result.expanded.manifest.inputs.entries())assert.equal(sha(retained?fs.readFileSync(row.snapshot):result.expanded.inputs[i].data),row.sha256);
  fs.writeFileSync(path.join(out,'prepared-fixture.cpp'),result.generated);
 });
-test('actual target policy preparation extracts Start and binds moved raw headers',()=>{
+await suite.test('actual target policy preparation extracts Start and binds moved raw headers',()=>{
  const text=fs.readFileSync(path.join(repo,'tools/virtual_target_policy_native_selftest.mjs'),'utf8');
  const begin=text.indexOf(' const expanded='),end=text.indexOf(" // Keep the shared harness source read-only;");assert(begin>0&&end>begin);
  const out=path.join(root,'policy');fs.mkdirSync(out);const receipt={inputs:[]};
  const write=(rel,bytes)=>{const dest=path.join(out,rel);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,bytes);};
- const prepare=new Function('repo','out','fs','path','assert','sha','extract','snapshotVirtualControllerSource','receipt','write',text.slice(begin,end)+';return {prefix,consumers,expanded};');
- const result=prepare(repo,out,fs,path,assert,sha,extract,snapshotVirtualControllerSource,receipt,write);
+ const prepare=new Function('repo','out','fs','path','assert','sha','extract','snapshotVirtualControllerSource','receipt','write','retained','readVirtualControllerSource',text.slice(begin,end)+';return {prefix,consumers,expanded};');
+ const result=prepare(repo,out,fs,path,assert,sha,extract,snapshotVirtualControllerSource,receipt,write,retained,readVirtualControllerSource);
+ assert.equal(fs.existsSync(path.join(out,'source/main.cpp')),false);
+ assert.equal(fs.existsSync(path.join(out,'source/native/main.cpp')),retained);
+ assert.equal(fs.existsSync(path.join(out,'source/native/runtime-expanded.cpp')),retained);
+ assert.equal(sha(result.expanded.source),result.expanded.manifest.expandedSha256);
  assert(result.prefix.includes('if (!ymcc::controllerPersona::currentOutput(requestedPersona)) return false;'));
  const fullStart=extract(result.expanded.source,'inputHostStart').code;
  assert.equal(result.prefix,fullStart.slice(0,fullStart.indexOf('    msiControllerVisibilityObserverStart();'))+'    ++boundaryCalls; return true;\n}');
  assert.equal(result.expanded.inputs.length,1+virtualControllerRuntimeHeaders.length);
  for(const name of virtualControllerRuntimeHeaders)assert(receipt.inputs.some(row=>row.path==='native/'+name));
 });
-process.on('exit',()=>console.log('SOURCE_PREPARATION_EVIDENCE='+root));
+if(retained)console.log('SOURCE_PREPARATION_EVIDENCE='+root);
+});
+});

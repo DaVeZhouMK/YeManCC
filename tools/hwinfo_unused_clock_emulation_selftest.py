@@ -7,12 +7,15 @@ import argparse,sys,struct,json,hashlib
 
 root=Path(__file__).resolve().parents[1]
 default_out=(root/'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-unused-clock-20261016').resolve()
-p=argparse.ArgumentParser();p.add_argument('--out',type=Path,default=default_out);args=p.parse_args();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
-sys.path.insert(0,str(out/'python-libs'))
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from hwinfo_emulation_fixture import emulation_output, save_receipt
+receipt_dir=emulation_output()
+sys.path.insert(0,str(default_out/'python-libs'))
 import unicorn
 from unicorn.x86_const import *
 import pefile
-prior=out.parent/'hwinfo-producer-budget-20261016';image=prior/'HWiNFO64-static-inspection.exe';raw=image.read_bytes();proof=json.loads((prior/'UPSTREAM-EVIDENCE.json').read_text(encoding='utf-8'))
+prior=default_out.parent/'hwinfo-producer-budget-20261016';image=prior/'HWiNFO64-static-inspection.exe';raw=image.read_bytes();proof=json.loads((prior/'UPSTREAM-EVIDENCE.json').read_text(encoding='utf-8'))
 assert hashlib.sha256(raw).hexdigest()==proof['inspectionCopySha256']
 assert proof['localMatchesOfficialRelease'] and not proof['ranHwinfoBinary']
 pe=pefile.PE(data=raw,fast_load=True);base=pe.OPTIONAL_HEADER.ImageBase
@@ -84,5 +87,5 @@ for label,available,statuses,read_status in [
     else:assert before['counterInitializations']==before['counterReads']==before['waitHelperCalls']==0
     cases.append({'name':label,'before':before,'after':after})
 result={'ok':True,'checks':len(cases),'imageSha256':hashlib.sha256(raw).hexdigest(),'blockSha256':hashlib.sha256(page).hexdigest(),'emulatorVersion':unicorn.__version__,'cases':cases,'realHwinfoExecuted':False,'realGPUOrWindowsAPICalls':False,'hardwareSampling':False,'cpuPercentageBenchmark':False,'scope':'Pinned original x64 instruction block in an emulator, all external calls stubbed; stops at common continuation before normal clocks. Wait argument is 30, not a measured CPU time or a 30ms assertion.'}
-(out/'EMULATED-BRANCH-RESULT.json').write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
+save_receipt(receipt_dir,'EMULATED-BRANCH-RESULT.json',result)
 print(json.dumps({'ok':True,'cases':len(cases),'successBefore':cases[0]['before'],'successAfter':cases[0]['after']},indent=2))

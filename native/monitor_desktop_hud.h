@@ -95,6 +95,7 @@ struct Config {
  void (*stackRepair)(const Json&)=nullptr;
  void (*windowShown)(const Json&)=nullptr;
  void (*dragEnded)(const Json&)=nullptr;
+ HWND (*coveringLosslessOutput)(HWND display,HWND foreground) noexcept=nullptr;
 };
 class Carrier {
 #if defined(YMCC_RADIAL_NATIVE_TEST) || defined(YMCC_MONITOR_NOTICE_NATIVE_TEST)
@@ -134,7 +135,7 @@ class Carrier {
    unsigned long long lastPlacementProposal=0;
    Json placementPower,placementTapPower,radialContactPower;
    unsigned long long placementStartSeq=0,placementTapStartSeq=0;
-   int configuredPosition=1;
+   int configuredPosition=1;bool classicTopPreset=false;
    TemplateGesture templateGesture;
    int width=0,height=0,position=1;unsigned long long seq=0,expires=0;
    DWORD policyGamePid=0;hudvisibility::Mode visibility=hudvisibility::Mode::Always;bool policyWaiting=false;unsigned long long visibilityRevision=0;
@@ -142,6 +143,7 @@ class Carrier {
    Json inputWithdrawal; // Last actual input withdrawal only; no periodic collection.
    std::string url,reason="creating";unsigned long long paintedSeq=0;
    unsigned stackReceipts=0;
+   unsigned long long losslessCheckSeq=0;
    hudserialization::DesktopLayoutKey<Json> layoutKey;
    std::optional<Viewport> lastViewport;
    unsigned long long viewportRetrySeq=0;
@@ -693,7 +695,9 @@ class Carrier {
    const auto area=[](const RECT& v){return hudplacement::Area{static_cast<int>(v.left),static_cast<int>(v.top),static_cast<int>(v.right),static_cast<int>(v.bottom)};};
    auto p=hudplacement::place(area(r),area(r),!s->global,s->width,s->height,s->position);
    if(s->global&&!s->notice&&!s->drag.position.placed){
-     RECT reserved{};if(summonArea(reserved))p=hudplacement::avoidInitialOverlap(p,area(reserved),s->width,s->height);
+     // Only the unplaced dedicated top-center preset bypasses the summon margin.
+     if(s->classicTopPreset&&s->position==5)p.y=p.area.top;
+     else {RECT reserved{};if(summonArea(reserved))p=hudplacement::avoidInitialOverlap(p,area(reserved),s->width,s->height);}
    }
    s->placementArea={p.area.left,p.area.top,p.area.right,p.area.bottom};
    if(s->drag.position.placed){
@@ -725,6 +729,14 @@ class Carrier {
    const bool geometryChanged=wasHidden||old.left!=p.x||old.top!=p.y||old.right-old.left!=outputWidth||old.bottom-old.top!=outputHeight;
    if(s->crosshair&&!s->notice&&!s->drag.position.placed&&(panelChanged||geometryChanged))interaction(s);
    if(!placementCurrent())return;
+   // WGC can leave the game focused below a separate topmost output.
+   // Probe at most once per admitted HUD frame, never per drag/location event.
+   HWND coveringOutput=nullptr;
+   if(!geometryChanged&&!raise&&s->global&&!s->notice&&config.coveringLosslessOutput&&s->losslessCheckSeq!=sequence){
+     s->losslessCheckSeq=sequence;
+     coveringOutput=config.coveringLosslessOutput(s->hwnd,foreground);
+     if(!placementCurrent()||GetForegroundWindow()!=foreground)return;
+   }
    if(geometryChanged){
      SetWindowPos(s->hwnd,HWND_TOPMOST,p.x,p.y,outputWidth,outputHeight,SWP_NOACTIVATE|SWP_SHOWWINDOW);
      if(!placementCurrent())return;
@@ -735,11 +747,11 @@ class Carrier {
        if(!placementCurrent())return;
      }
      if(s->device)s->device->Commit();
-   }else if(hudplacement::needsRaise(s->global,raise,!raise&&s->global&&hudstack::foregroundOccludes(s->hwnd,foreground))){
+   }else if(coveringOutput||hudplacement::needsRaise(s->global,raise,!raise&&s->global&&hudstack::foregroundOccludes(s->hwnd,foreground))){
      // A returning borderless game can promote itself AFTER the foreground
      // event. Repair on that event or a confirmed overlap in the existing
      // data cadence; never raise an already-front HUD or steal game input.
-     // Only the ordinary placement path has proved actual foreground overlap.
+     // Only the ordinary placement path has proved actual window overlap.
      // Event-only raises are not evidence that the display was covered.
      const bool record=!raise&&!s->notice&&config.stackRepair;
      const bool topmost=record&&(GetWindowLongPtrW(s->hwnd,GWL_EXSTYLE)&WS_EX_TOPMOST);
@@ -748,13 +760,13 @@ class Carrier {
        const auto error=raised?ERROR_SUCCESS:GetLastError();
        if(!placementCurrent())return;
        const bool changed=GetForegroundWindow()!=foreground;
-       const bool covered=raised&&!changed&&hudstack::foregroundOccludes(s->hwnd,foreground);
+       const bool covered=raised&&!changed&&hudstack::foregroundOccludes(s->hwnd,coveringOutput?coveringOutput:foreground);
        // Once per outcome and original style, reset on the shared sleep hold.
        const unsigned result=!raised?0u:changed?1u:covered?2u:3u;
-       const unsigned bit=1u<<(result+(topmost?4u:0u));
+       const unsigned bit=1u<<(result+(topmost?4u:0u)+(coveringOutput?8u:0u));
        if(!(s->stackReceipts&bit)){
          s->stackReceipts|=bit;
-         try{config.stackRepair({{"id",s->id},{"seq",sequence},{"wasTopmost",topmost},
+         try{config.stackRepair({{"id",s->id},{"seq",sequence},{"wasTopmost",topmost},{"cover",coveringOutput?"lossless-output":"foreground"},
            {"result",!raised?"raise-failed":changed?"foreground-changed":covered?"still-covered":"no-longer-detected"},
            {"win32Error",error}});}catch(...){/* Diagnostics cannot interrupt placement. */}
        }
@@ -852,8 +864,10 @@ class Carrier {
  static void observed(void* context,DWORD event,HWND hwnd,HWND foreground,HWND root) noexcept {
    auto* owner=static_cast<Carrier*>(context);const auto& s=owner->current;
    if(!s||!s->hwnd||s->closed) return;
-   const bool ownHud=hwnd==s->hwnd||IsChild(s->hwnd,hwnd)||hwnd==s->inputWindow||(s->inputWindow&&IsChild(s->inputWindow,hwnd));
    const bool related=s->global?(hwnd==foreground||hwnd==root):hwnd==s->target->window;
+   // Unrelated location changes need no child-window queries.
+   if(!related&&event!=EVENT_SYSTEM_FOREGROUND)return;
+   const bool ownHud=hwnd==s->hwnd||IsChild(s->hwnd,hwnd)||hwnd==s->inputWindow||(s->inputWindow&&IsChild(s->inputWindow,hwnd));
    if(!hudplacement::relevant(ownHud,event==EVENT_SYSTEM_FOREGROUND,related))return;
    s->queuedRaise=s->queuedRaise||hudstack::raiseEvent(event);
    if(!s->queued){s->queued=true;if(!PostMessageW(s->hwnd,updateMessage,0,0))s->queued=false;}
@@ -1166,8 +1180,10 @@ public:
      const auto it=prefs.find("ymcc");return it==prefs.end()?emptyObject:*it;
    };
    const Json* appearance=&appearanceOf(*preferences);
-   huddrag::Position drag;drag.locked=appearance->value("dragLocked",false);drag.revision=appearance->value("dragRevision",0ULL);
-   if(appearance->contains("dragX")&&appearance->contains("dragY")&&(*appearance)["dragX"].is_number()&&(*appearance)["dragY"].is_number()){
+   const auto presetLayout=appearance->value("layout",std::string{});
+   const bool steamOsBar=presetLayout=="steamOs";
+   huddrag::Position drag;drag.locked=steamOsBar||appearance->value("dragLocked",false);drag.revision=appearance->value("dragRevision",0ULL);
+   if(!steamOsBar&&appearance->contains("dragX")&&appearance->contains("dragY")&&(*appearance)["dragX"].is_number()&&(*appearance)["dragY"].is_number()){
      drag.x=(*appearance)["dragX"].get<double>();drag.y=(*appearance)["dragY"].get<double>();drag.placed=std::isfinite(drag.x)&&std::isfinite(drag.y)&&drag.x>=0&&drag.x<=1&&drag.y>=0&&drag.y<=1;
    }
    std::optional<Json> reentryPreferences;
@@ -1186,6 +1202,7 @@ public:
    }
    s->drag.adopt(drag);
    s->configuredPosition=configuredPosition;
+   s->classicTopPreset=configuredPosition==5&&(presetLayout=="rtssClassic"||presetLayout=="steamOs");
    const auto rejection=payload.find("templateRejected");
    if(s->templateGesture.pending&&rejection!=payload.end()&&rejection->is_number_unsigned())
      s->templateGesture.reject(rejection->get<unsigned long long>());

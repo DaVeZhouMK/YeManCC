@@ -338,6 +338,22 @@ int main(int argc,char** argv){
         "rules, power and inventory independently revoke game absence");
     {
         using namespace ymcc::gameApplications;
+        const auto verifyEmulator=[&](std::wstring_view name){
+            const auto& rules=emulators();
+            const bool expected=std::any_of(rules.begin(),rules.end(),[&](const auto& rule){return patternMatches(name,rule);});
+            verify(ymcc::mousePolicy::matchesMouseEmulator(name)==expected,"mouse emulator candidates match full catalog");
+        };
+        for(const auto& pattern:emulators()){
+            verifyEmulator(pattern);
+            verifyEmulator(pattern+L".exe");
+            if(pattern.ends_with(L"*"))verifyEmulator(pattern.substr(0,pattern.size()-1)+L"suffix");
+            for(std::size_t i=0;i<pattern.size();++i){
+                verifyEmulator(std::wstring_view(pattern).substr(0,i));
+                auto other=pattern;other[i]=L'X';verifyEmulator(other);
+            }
+        }
+        for(wchar_t c:{L'?',L'*',L'\0',L'\x7f',L'\x80',L'\uffff'})verifyEmulator(std::wstring(1,c)+L"emu");
+        verifyEmulator(L"");
         const auto& catalog=gameLibraries();
         verify(std::equal(catalog.begin(),catalog.end(),kGameLibraryRules.begin(),kGameLibraryRules.end()),
             "library catalog order and values remain unchanged for non-Auto consumers");

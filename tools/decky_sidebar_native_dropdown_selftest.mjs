@@ -29,6 +29,17 @@ check('selected pending menu defers trigger focus while disabled and restores it
 // Fresh component openings with real hook dependency/cleanup semantics. These
 // are the original anchored consumer, not a second detached selection model.
 function guardedDropdown(){let cursor=0,values=[],effects=[],cleanups=new Map(),selected=[],opens=0,cancels=0;const options=[{data:'a',label:'A'},{data:'b',label:'B'},{data:'off',label:'Disabled',disabled:true}];const props={label:'触摸板',selectedOption:'a',rgOptions:options,disabled:false,opened:false,onMenuWillOpen(){opens++;return false;},onCancel(){cancels++;},onChange(option){selected.push(option.data);}};const React={createElement:(type,props,...children)=>({type,props,children}),useRef(initial){const n=cursor++;return values[n]??={current:initial};},useEffect(fn,deps){const n=cursor++,old=values[n];if(!old||deps.some((v,i)=>v!==old[i])){values[n]=deps;effects.push(()=>{cleanups.get(n)?.();cleanups.set(n,fn());});}}};const m={exports:{}};vm.runInNewContext(transformSync(source,{loader:'tsx',format:'cjs',jsxFactory:'SP_REACT.createElement'}).code,{module:m,exports:m.exports,SP_REACT:React,DFL});const render=()=>{cursor=0;const tree=m.exports.AnchoredDropdown({...props});while(effects.length)effects.shift()();return tree;};return {props,selected,render,option(data){return render().children[1].children[0].find(o=>o.children[0]===options.find(o=>o.data===data).label);},counts:()=>({opens,cancels}),unmount(){for(const stop of cleanups.values())stop?.();}};}
+check('a trigger-only status is not an inline choice or a native command',()=>{
+ const f=guardedDropdown();
+ Object.assign(f.props,{selectedOption:'idle',selectedLabel:'未启用加速',opened:true});
+ const tree=f.render(),trigger=tree.children[0],list=tree.children[1].children[0];
+ assert.equal(trigger.props.rgOptions.find(o=>o.data===trigger.props.selectedOption).label,'未启用加速');
+ assert.deepEqual(Array.from(list,n=>n.children[0]),['A','B','Disabled']);
+ trigger.props.onChange({data:'idle'});assert.equal(f.selected.length,0);
+ Object.assign(f.props,{selectedOption:'b',selectedLabel:'B 已变速'});
+ const live=f.render();assert.equal(live.children[0].props.rgOptions.find(o=>o.data==='b').label,'B 已变速');
+ assert.equal(live.children[1].children[0][1].children[0],'B');f.option('b').props.onActivate();assert.deepEqual(f.selected,['b']);f.unmount();
+});
 check('one opening admits only one native A or mouse option activation before a React render',()=>{const f=guardedDropdown();f.props.opened=true;const b=f.option('b');b.props.onActivate();b.props.onActivate();assert.deepEqual(f.selected,['b']);f.unmount();});
 check('disabled native trigger and options never emit an open or selection intent',()=>{const f=guardedDropdown();f.props.opened=true;f.props.disabled=true;const t=f.render();t.children[0].props.onMenuWillOpen();f.option('b').props.onActivate();assert.equal(f.counts().opens,0);assert.equal(f.selected.length,0);f.unmount();});
 check('a stale closed native selection cannot open a menu and submit a value',()=>{const f=guardedDropdown(),t=f.render();t.children[0].props.onChange({data:'b'});assert.equal(f.counts().opens,0);assert.equal(f.selected.length,0);f.unmount();});

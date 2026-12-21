@@ -52,6 +52,7 @@ class Owner {
     std::mutex requestGate_;
     bool attempted_=false, stopped_=false;
     std::shared_ptr<State> state_;
+    std::weak_ptr<State> automatic_;
     std::thread thread_;
     static void run(const std::shared_ptr<State>& state,const fs::path& executable,ULONGLONG started,Limits limits,
         bool explicitOpen=false,const fs::path& selected={},const std::function<bool()>& startCurrent={}) noexcept {
@@ -129,6 +130,7 @@ public:
                 if(power&&(!powerLink||power->cancelled()))SetEvent(state->stop.value);
                 run(state,executable,started,limits,false,{},startCurrent);
             });
+            automatic_=state_;
             return true;
         }catch(...){if(state_)state_->finished.store(true);return false;}
     }
@@ -175,6 +177,14 @@ public:
         std::thread previous;
         {std::lock_guard lock(gate_);previous=std::move(thread_);}
         if(previous.joinable())previous.join();
+    }
+    // Pin the original done event through the wait, even if an explicit
+    // request replaces state_. Explicit passes never extend the startup gate.
+    std::shared_ptr<void> automaticCompletion() const {
+        std::lock_guard lock(gate_);
+        const auto state=automatic_.lock();
+        if (!state || state->finished.load()) return {};
+        return std::shared_ptr<void>(state,state->done.value);
     }
     bool finished()const noexcept{std::lock_guard lock(gate_);return state_&&state_->finished.load();}
     unsigned launches()const noexcept{std::lock_guard lock(gate_);return state_?state_->launches.load():0;}

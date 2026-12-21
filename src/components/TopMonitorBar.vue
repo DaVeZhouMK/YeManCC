@@ -431,13 +431,13 @@ onBeforeUnmount(() => {
   border-right: none;
 }
 .tm-label {
-  font-size: 9px;
+  font-size: 12px;
   line-height: 1;
   color: var(--text-dim);
   letter-spacing: 0.5px;
 }
 .tm-value {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   line-height: 1.1;
   color: var(--text);

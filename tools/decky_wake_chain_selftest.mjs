@@ -1,8 +1,9 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
 import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';import {seed} from './fixtures/decky_game_memory_store.mjs';
-export async function wakeChainTests(root,out,{fanDirected=false}={}){
- const native=fanDirected?null:JSON.parse(fs.readFileSync(path.join(out,'native-wake-commit.json'),'utf8'));
- if(!fanDirected){assert.equal(native?.passed,true,'Native wake commit receipt must have passed');assert.equal(native.productionBlockExtracted,true);assert.equal(native.bindingCalls,2);assert.equal(native.preflights,1);}
+export async function wakeChainTests(root,out,{fanDirected=false,storm=null}={}){
+ if(storm)assert(!fanDirected&&typeof storm.run==='function'&&out===null);
+ const native=fanDirected||storm?null:JSON.parse(fs.readFileSync(path.join(out,'native-wake-commit.json'),'utf8'));
+ if(!fanDirected&&!storm){assert.equal(native?.passed,true,'Native wake commit receipt must have passed');assert.equal(native.productionBlockExtracted,true);assert.equal(native.bindingCalls,2);assert.equal(native.preflights,1);}
  const req=createRequire(path.join(root,'package.json')),{build}=req('esbuild'),compiled=await build({entryPoints:[path.join(root,'decky-plugin/src/mirrorClient.ts')],bundle:true,write:false,platform:'node',format:'esm'}),{MirrorClient}=await import('data:text/javascript;base64,'+Buffer.from(compiled.outputFiles[0].contents).toString('base64'));
  const source=fs.readFileSync(path.join(root,'src/bridge/deckyMirrorHost.ts'),'utf8'),flush=async()=>{for(let i=0;i<260;i++)await Promise.resolve();};
  const powerSubscription=/stops\.push\(onSharedPowerLifecycle\(snapshot=>\{\s*if\(!observing\|\|ended\)return;\s*const next=powerSnapshotSource\(snapshot\);/g;
@@ -15,6 +16,7 @@ export async function wakeChainTests(root,out,{fanDirected=false}={}){
   const f=await createMirrorHostFixture({initial:seed(),hostSource,invoke:async(command,args)=>{
     if(command==='deckySidebar.mirrorAttach')return {connected:false,owner:'YMCC-native',pid:8612};
     if(command==='deckySidebar.mirrorReply'){
+      if(storm&&args.message.type==='snapshot')storm.last=structuredClone(args.message);
       if(holdReply&&args.message.type==='reply'){heldReply=structuredClone(args);return true;}
       if(current&&!current.closed&&args.connection===current.connection&&args.message.runId===current.runId)current.receive('message',args.message);return true;
     }
@@ -24,27 +26,27 @@ export async function wakeChainTests(root,out,{fanDirected=false}={}){
     performanceReceipt:patch=>[23,27].includes(patch.tdp)?{ok:true,proof:'write-ack',requested:patch.tdp,accepted:patch.tdp}:undefined,
   }});
   f.state.power={...f.state.power,generation:176,phase:'ready',hardwareWritesAllowed:true,
-   ...(fanDirected?{known:true,suspendSerial:0,observedNotificationSequence:0,publicationRevision:0}:{})};
+   ...(fanDirected||storm?{known:true,suspendSerial:0,observedNotificationSequence:0,publicationRevision:0}:{})};
   let publicationRevision=0;
   const publishPower=()=>{
     f.state.power={...f.state.power,known:true,publicationRevision:++publicationRevision,notificationPending:false};
     f.emit('power.lifecycleChanged',structuredClone(f.state.power));
   };
   class Socket{
-    handlers=new Map;sent=[];closed=false;connection=String(++connectionSequence);runId=bootstrap.runId;
+    readyState=0;handlers=new Map;sent=[];closed=false;connection=String(++connectionSequence);runId=bootstrap.runId;
     constructor(url){this.url=url;sockets.push(this);current=this;}
     addEventListener(name,fn){const list=this.handlers.get(name)||[];list.push(fn);this.handlers.set(name,list);}
     receive(name,value){for(const fn of this.handlers.get(name)||[])fn({data:JSON.stringify(value)});}
-    open(){f.emit('deckySidebar.mirrorPeer',{connection:this.connection,runId:this.runId,connected:true,revision:0});this.receive('open');}
+    open(){this.readyState=1;f.emit('deckySidebar.mirrorPeer',{connection:this.connection,runId:this.runId,connected:true,revision:0});this.receive('open');}
     forward(request){f.emit('deckySidebar.mirrorRequest',{connection:this.connection,runId:this.runId,request});}
     send(text){
       const request=JSON.parse(text);this.sent.push(request);
       if(request.command==='snapshot'||actionPort==='forward')this.forward(request);
       else if(actionPort==='delay')inFlight={socket:this,request};
     }
-    close(){if(this.closed)return;this.closed=true;f.emit('deckySidebar.mirrorPeer',{connection:this.connection,runId:this.runId,connected:false,revision:0});this.receive('close');}
+    close(){if(this.closed)return;this.closed=true;this.readyState=3;f.emit('deckySidebar.mirrorPeer',{connection:this.connection,runId:this.runId,connected:false,revision:0});this.receive('close');}
   }
-  client=new MirrorClient({bootstrap:()=>bootstrap,socket:url=>new Socket(url),schedule:(fn,delay)=>{const id=++timerId;timers.set(id,{fn,delay});return id;},cancel:id=>timers.delete(id),clientId:'wake-chain',buildId:'c'.repeat(64),tdpActionSettled:facts=>clientSettlements.push(facts)});
+  client=new MirrorClient({...(storm?{now:()=>storm.now}:{}),bootstrap:()=>bootstrap,socket:url=>new Socket(url),schedule:(fn,delay)=>{const id=++timerId;timers.set(id,{fn,delay});return id;},cancel:id=>timers.delete(id),clientId:'wake-chain',buildId:'c'.repeat(64),tdpActionSettled:facts=>clientSettlements.push(facts)});
   let fan,app,unsubscribe;
   try{
    if(fanDirected){
@@ -53,6 +55,8 @@ export async function wakeChainTests(root,out,{fanDirected=false}={}){
    }
    f.ready();await flush();client.setVisible(true);sockets[0].open();await flush();
    check(client.snapshot().connected&&client.snapshot().snapshot?.ready===true,'initial production Host and Client reach ready snapshot');
+   if(storm)return await storm.run({f,client,bootstrap,sockets,timers,ownerWrites,publishPower,flush,check,
+     peer:()=>current,allowWrites:()=>{actionPort='forward';}});
    const pending=client.mutate('performance.setControls',{patch:{tdp:25}}).then(()=>null,e=>e);await flush();
    check(sockets[0].sent.filter(m=>m.command==='performance.setControls').length===1,'one uncertain pre-wake user intent exists in old transport');
    f.state.power={...f.state.power,generation:177,phase:'suspended',hardwareWritesAllowed:false};f.powerChanged(true);publishPower();await flush();
@@ -164,6 +168,7 @@ export async function wakeChainTests(root,out,{fanDirected=false}={}){
   }finally{unsubscribe?.();app?.stop();client?.dispose();f.stop();await fan?.close();}
  }
  const positive=await exercise();
+ if(storm)return {passed:true,checks,...positive};
  if(fanDirected){
   const negative=await exercise(source,{cutFanWake:true});
   return {passed:true,checks,positive,negative,productionAppSharedCallback:true,productionNativeBlock:false,physicalHardwareWrites:0,actualWindowsSleep:false};

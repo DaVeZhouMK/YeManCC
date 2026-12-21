@@ -33,12 +33,13 @@ export function checkPreferenceRoundTrips(model) {
         for (const module of ['monitor','audioOptimization'])
           model.setBootModeModuleScope(doc, id, module, true, reference);
         const local = doc.scenes[id].overrides;
-        local.audioOptimization.enabled = !enabled;
+        assert.equal(local.audioOptimization, undefined);
+        local.audioOptimization = { enabled: !enabled }; // stale pre-v3 override
         local.monitor.preferences.ymccTemplate = template;
         local.monitor.preferences.ymccVisibility = visibility === 'always' ? 'game-running' : 'always';
         cycle(doc, id, 'audioOptimization', (resolved, own, mode) => {
           const monitor = resolved.monitor.preferences;
-          assert.equal(resolved.audioOptimization.enabled, own ? !enabled : enabled);
+          assert.equal(resolved.audioOptimization.enabled, enabled);
           assert.equal(monitor.ymccVisibility, visibility);
           assert.equal(monitor.ymcc.visibility, visibility);
           assert.equal(monitor.ymccTemplate, mode === id ? template : 'A');

@@ -57,7 +57,9 @@ export function normalizeGameTitle(value: string): string {
 
 export function detectedGameName(game: Pick<DetectedGame, 'title' | 'name'> | null | undefined): string {
   if (!game) return '';
-  return cleanGameTitle(game.title || '') || cleanGameTitle(game.name || '');
+  const title = cleanGameTitle(game.title || '');
+  // Drop a trailing distribution-site watermark, keeping a standalone URL intact.
+  return title.replace(/\s+[-–—]\s+www\.(?:[a-z0-9-]+\.)+[a-z]{2,24}$/i, '').trim() || cleanGameTitle(game.name || '');
 }
 
 export type GameStatusListener = (game: DetectedGame | null) => void;

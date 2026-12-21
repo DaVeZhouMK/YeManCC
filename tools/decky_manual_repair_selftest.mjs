@@ -53,7 +53,7 @@ function admitManualSources(root,io){
   assert(!wake.includes('deckySidebarResumeAfterIntent('),'legacy window commit must not claim the first Decky wave');
   ordered(delivery.delivery,['sharedPowerLifecycleCurrent(power)','power.suspendSerial','deckySidebarResumeAfterIntent(power,"public-ready")'],'public wake before Decky fanout');
  }else need(readyFanout,['dispatch(3,"decky",[&]{deckySidebarResumeAfterIntent(generation,"committed-ready");})'],'wake shared consumer');
- for(const signature of ['bool requestLaunchAdmissionRefresh(','bool requestConnectionCheck(','bool requestPreparationRefresh(','bool requestBindingRefresh('])need(block(runtime,signature,signature),['pendingSafetyStop_.active(intent_)','stopping_','!state_.enabled'],'Runtime current owner');
+ for(const signature of ['bool requestLaunchAdmissionRefresh(','bool requestConnectionCheck(','bool requestPreparationRefresh(','bool requestBindingRefresh('])need(block(runtime,signature,signature),['exitFenced_.load(std::memory_order_acquire)','stopping_','!state_.enabled'],'Runtime current owner');
  for(const [signature,counter] of [['bool requestPreparationRefresh(','lastPreparationGeneration_'],['bool requestBindingRefresh(','lastBindingGeneration_']])need(block(runtime,signature,signature),['!generation','generation<='+counter], 'Runtime generation fence');
  if(!scopedReady)assert(ready.indexOf('requestBindingRefresh(generation)')<ready.indexOf('requestConnectionCheck()'),'binding invalidation must precede new connection observation');
  const automatic=block(main,'static void deckySidebarObserveAutomaticRepair(','automatic observation');

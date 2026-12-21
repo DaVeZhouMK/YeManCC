@@ -461,7 +461,10 @@ entry_admission = re.search(
 assert entry_admission, 'shared body must consume the conditional entry admission'
 assert len(re.findall(r'\bsgAdmitSuspendNotification\s*\(', mask_cpp(power_prefix))) == 1, 'entry admission must be classified once'
 entry_ignore = re.search(
-    r'if\s*\(\s*w\s*==\s*PBT_APMSUSPEND\s*&&\s*sgIgnoreLateSuspendNotification\s*\(\s*suspendAdmission\s*\)\s*\)\s*return\s+TRUE\s*;',
+    r'if\s*\(\s*w\s*==\s*PBT_APMSUSPEND\s*&&\s*sgIgnoreLateSuspendNotification\s*\(\s*suspendAdmission\s*\)\s*\)\s*'
+    r'\{\s*if\s*\(\s*suspendAdmission\.repeatsConfirmedSuspend\s*\)\s*'
+    r'sleepBatteryHistory::confirmedRepeat\(\s*g_sharedPowerSuspendSerial\.load\(std::memory_order_acquire\),\s*'
+    r'g_sgConfirmedSuspendReceiptSequence,\s*powerReceipt\.fileTime100ns\);\s*return\s+TRUE\s*;\s*\}',
     mask_cpp(power_prefix))
 assert entry_ignore and entry_admission.end() <= entry_ignore.start(), 'late suspend must return before independent consumers'
 slow_suspend_leaves = ['sleepRecoveryAutoPrepareSuspend(']
@@ -602,7 +605,7 @@ static void sgCancelEntryFailureRetry(const char*,SgRetryKind=SgRetryKind::Entry
 enum class SgWork : uint8_t {Suspend,WakeAutomatic,WakeSuspend,WakeHibernate};
 /* actual-sg-work-item */
 static std::atomic<uint64_t> g_sharedPowerSuspendSerial{1};
-struct SgSleepTask {unsigned long long generation=0;SgSleepMode mode=SgSleepMode::Unknown;SgRetryKind retryKind=SgRetryKind::None;unsigned retryAttempt=0;ULONGLONG retryEntryFileTime=0;bool unexpectedWakeConsumed=false;} g_sgTask;
+struct SgSleepTask {unsigned long long generation=0;SgSleepMode mode=SgSleepMode::Unknown;SgRetryKind retryKind=SgRetryKind::None;unsigned retryAttempt=0;ULONGLONG retryEntryFileTime=0;bool unexpectedWakeConsumed=false; ULONGLONG standaloneEntry=0, standaloneSequence=0, standaloneSerial=0;} g_sgTask;
 /* actual-internal-sleep-request-state */
 struct SgSleepTarget {bool markerOwned=false;unsigned long long powerGeneration=0;};
 struct SgResumeResult {int count=0;};
@@ -2281,7 +2284,14 @@ if args.broadcast_consumer_only:
 if 'powerConsumer(' in handlers and 'void appendNativeLifecycleLog(' not in preamble:
     preamble+='\nvoid appendNativeLifecycleLog(const char* event,const json& details){facts.emplace_back(event,details);}\n'
 if 'namespace sleepBatteryHistory' not in preamble:
-    preamble+='\nnamespace sleepBatteryHistory { static void outcome(const char*,ULONGLONG) noexcept {} }\n'
+    preamble+='''
+namespace sleepBatteryHistory {
+static void outcome(const char*,ULONGLONG) noexcept {}
+static void retry(ULONGLONG,const char*,bool,ULONGLONG=0,ULONGLONG=0) noexcept {}
+}
+'''
+if 'void sgBluetoothSuspend(' not in preamble:
+    preamble+='\nstatic void sgBluetoothSuspend(ULONGLONG,ULONGLONG) noexcept {}\n'
 
 # Bind exact actual function/handler text before compiling; no neighboring fan case.
 assert 'WM_FAN_KERNEL_POWER_FACT' not in handlers and 'fanHostQueueSuspend' not in handlers

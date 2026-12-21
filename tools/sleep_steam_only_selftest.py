@@ -150,6 +150,7 @@ struct Pending {Trigger kind;unsigned long long generation=0,sequence=0,notBefor
 // Host-state ports only; the event producer and bounded queue bodies are exact.
 struct Control {std::mutex mx;std::condition_variable cv;bool stop=false;std::deque<Pending> pending;
  std::atomic<bool> startupPending{false},enabled{false},active{false};
+ std::uint64_t lastQamWakeEdge=0;
  unsigned long long latestPower=0,deferredWake=0,capacityDeferredWake=0,runningLossWakeRelay=0,sequence=0,observationSequence=0;std::shared_ptr<void> observationEvent;};
 static std::shared_ptr<Control> fixtureControl=std::make_shared<Control>();
 static std::shared_ptr<Control> current(){return fixtureControl;}
@@ -859,10 +860,27 @@ json fakeSteamLiveRun(json request,const std::function<bool()>& admit={},const s
      {"reason",postMutationGuardFailure?"steam-interactive-ui-active":windowPreparation?"steam-original-window-prepared-input-unverified":uiReadbackStale?"steam-input-ui-focus-readback-pending":"steam-input-context-refocused"}};
    if(!nativeReturnFixture.is_null())response["nativeReturn"]=nativeReturnFixture;return response;}
  assert(op=="sleep.reconcile");if(admit&&!admit())return {{"ok",false},{"reason","admission-denied"},{"mutated",false}};
+ // Exercise the actual Native -> Steam request before the simulated reply.
+ // A numeric power value would fail the JS gate even with a valid capture.
+ if(request.value("contactRecovery",false)){
+   const auto& proof=request.at("contactProof");
+   assert(proof.at("connected")==true&&proof.at("power")==std::to_string(currentPowerGeneration()));
+   assert(proof.at("appid")==request.at("appids").at(0)&&proof.at("pid")==selected.pid&&
+          proof.at("created")==std::to_string(selected.processCreated));
+   const auto& client=request.at("sleepSessionProcess");
+   assert(client.at("pid")==steamPid&&client.at("created")==std::to_string(steamCreated));
+   if(currentPowerGeneration()==12523239&&scopeCalls==0)
+     std::cout<<"WIN5_WAKE_REQUEST "<<request.dump()<<"\n";
+ }else assert(!request.contains("contactProof"));
  // Valve ScopeRunningApps derives membership from local Running state; it
  // cannot promote ReadyToLaunch by changing the test double's running flag.
  if(request.value("contactRecovery",false)&&localStatus==11){++scopeCalls;return {{"ok",false},{"mutated",true},{"runtimeAccepted",false},{"reason","steam-contact-rescope-not-confirmed"}};}
  ++scopeCalls;if(!keepMissingList)running=true;auto response=json{{"ok",!rejectListMutation},{"mutated",listRejectReason=="steam-rescope-not-confirmed"||!keepMissingList},{"runtimeAccepted",!rejectListMutation},{"reason",rejectListMutation?listRejectReason:"steam-association-current"}};
+ if(request.value("contactRecovery",false)){
+   const json card={{"appid",request.at("appids").at(0)},{"overviewAvailable",true},{"gameidString",steamOverviewGameid},
+     {"appType",0x40000000},{"localDisplayStatus",localStatus},{"localRunning",localStatus==1||localStatus==4},{"inRunningList",running}};
+   response["after"]={{"overviews",json::array({card})}};
+ }
  if(request.value("contactRecovery",false))response["contactRecovery"]=contactReconcileReceiptOverride.is_null()?json{{"requested",true},{"proofAccepted",true},{"accepted",!rejectListMutation}}:contactReconcileReceiptOverride;
  return response;
 }
@@ -2537,6 +2555,8 @@ static void fixtureRunDenseTrackerConsumers(){
    json discovery;const auto discovered=DenseTrackerRuntimeSeam::discoverGame(client,1,discovery);
    if(discovered.pid!=game.pid)std::cerr<<discovery.dump()<<'\n';
    assert(discovered.pid==game.pid);
+   assert(discovery.at("trackerStatus")=="tracked"&&discovery.at("trackerLog").is_object());
+   assert(discovery.at("nativePrimary").at("nativePrimaryVerified")==true&&discovery.at("nativePrimary").at("originalAllowed")==true);
    begin();assert(SleepSteamRecovery::captured.game.pid==game.pid);
    if(ending){dense+="["+at+"] "+(ending==1?"AppID 2399932135 no longer tracking PID "+std::to_string(original.pid)+", exit code 0":ending==2?"Remove 2399932135 from running list":"Client version: 1")+"\n";assert(sgWriteFileAtomic(steamRoot+L"\\logs\\gameprocess_log.txt",dense));}
    const auto inspected=SleepSteamRecovery::inspect(7);
@@ -2586,6 +2606,36 @@ static void fixtureRunDenseTrackerConsumers(){
    }
    assert(!ConsoleTailScope::storage(SteamLogKind::Console)&&*delayed==std::string(128,'A'));
    pass("console tail storage rereads replacements and keeps outstanding readers immutable");
+   std::string gameStorage;
+   {
+    ConsoleTailScope both(storage,&gameStorage);
+    const auto game=SteamLogKind::GameProcess;
+    const auto originalConsole=storage;
+    auto readGame=[&](){
+     auto tail=SleepRecoveryApi::readTailCore<true>(file,128,ConsoleTailScope::storage(game));
+     assert(tail.status==SleepRecoveryApi::TailStatus::Ok);
+     return ConsoleTailScope::publish(game,std::move(tail.bytes));
+    };
+    assert(sgWriteFileAtomic(file,std::string(100,'G')));
+    auto retained=readGame();
+    assert(sgWriteFileAtomic(file,std::string(100,'H')));
+    {auto newer=readGame();assert(*newer==std::string(100,'H'));}
+    assert(gameStorage==std::string(100,'H')&&storage==originalConsole);
+    const auto reused=gameStorage.data();
+    assert(sgWriteFileAtomic(file,std::string(70,'I')));
+    {auto current=readGame();assert(current->data()==reused&&*current==std::string(70,'I'));}
+    assert(*retained==std::string(100,'G')&&*delayed==std::string(128,'A'));
+    {ConsoleTailScope nested(storage);assert(!ConsoleTailScope::storage(game));}
+    assert(ConsoleTailScope::storage(game)==&gameStorage);
+    gameStorage.clear();
+    std::thread release([owned=std::move(retained)]() mutable {owned.reset();});release.join();
+    assert(gameStorage.empty()&&storage==originalConsole);
+    delayed=readGame();
+    assert(DeleteFileW(file.c_str()));
+   }
+   assert(!ConsoleTailScope::storage(SteamLogKind::GameProcess)&&*delayed==std::string(70,'I'));
+   delayed.reset();assert(gameStorage.empty());
+   pass("game-process buffer reuses released bytes only within an active worker, isolated from console reads");
   }
   for(int kind=0;kind<2;++kind){reset();const auto client=SleepSteamRecovery::session();const SleepSteamRecovery::Game game{selected.pid,selected.processCreated,selected.path};
    const auto file=steamRoot+L"\\logs\\gameprocess_log.txt";
@@ -2972,6 +3022,26 @@ int wmain(int argc,wchar_t** argv){std::cout<<std::unitbuf;assert(argc==9);base=
     if(receiptMode)assert(checkedContact["ok"]==false&&checkedContact["reason"]=="steam-contact-rescope-not-confirmed");
   }
   pass("R47 native requires a consistent positive contact receipt; missing/wrong-type/contradictory proof cannot be accepted");
+  reset();localStatus=11;begin();auto reloginStopped=SleepSteamRecovery::inspect(7);
+  onSteamCall=[](const auto& op){if(op=="sleep.reconcile")localStatus=1;};
+  const auto pendingCard=SleepSteamRecovery::reconcile(reloginStopped,7,g_sleepRecoveryAutoConfigEpoch);
+  assert(scopeCalls==1&&running&&!pendingCard.at("accepted").get<bool>()&&pendingCard.at("reason")=="steam-contact-rescope-not-confirmed");
+  auto launching=SleepSteamRecovery::inspect(7);
+  assert(!launching.at("steamRecovery").at("associationVerified").get<bool>()&&scopeCalls==1);
+  localStatus=4;auto launched=SleepSteamRecovery::inspect(7);
+  assert(launched.at("steamRecovery").at("associationVerified").get<bool>()&&scopeCalls==1);
+  pass("SSGL startup acknowledgement and state 1 plus list cannot confirm recovery before the exact Running read");
+  reset();generation=12523239;running=true;inputContextAvailable=true;controllersObserved=false;
+  foregroundPid=selected.pid;steamOverlayApp=steamFocusedApp=2399932135U;SleepRecoveryAuto::set({{"enabled",true}});
+  g_powerLifecycle=PowerLifecycle::Suspending;sleepRecoveryAutoCaptureSuspend(generation);while(!jobs.empty())job();
+  g_powerLifecycle=PowerLifecycle::Ready;sleepRecoveryAutoArm(generation);
+  for(auto elapsed:{94ULL,1766ULL}){tick=elapsed;sleepRecoveryAutoTick();job();assert(scopeCalls==0&&inputCalls==0);}
+  running=false;localStatus=11;tick=3328;sleepRecoveryAutoTick();job();
+  assert(SleepRecoveryAuto::state.associationHistory.at("firstCurrentAssociationElapsedMs")==94&&
+         SleepRecoveryAuto::state.associationHistory.at("firstLossAfterCurrentElapsedMs")==3328);
+  assert(scopeCalls==1&&!running&&inputCalls==0);
+  complete(false);assert(!SleepRecoveryAuto::get()["steamRecovery"].value("associationVerified",false)&&scopeCalls==1&&inputCalls==0);
+  pass("Win5 wake 12523239 sends the exact contact power and both process identities, and a stopped reply stays unconfirmed");
   reset();localStatus=11;onSteamCall=[](const auto& op){if(op=="sleep.reconcile")localStatus=4;};begin();job();assert(scopeCalls==1&&SleepRecoveryAuto::get()["steamRecovery"]["contactConnected"]==true);complete(false);assert(SleepRecoveryAuto::get()["steamRecovery"]["associationVerified"]==true&&inputCalls==0);pass("R47 exact contact proof permits one Valve scope and requires Running readback before any input path");
   reset();localStatus=11;steamOverviewGameid="wrong";begin();job();assert(g_sleepRecoveryAutoPending);complete(false);assert(scopeCalls==0&&SleepRecoveryAuto::get()["phase"]=="blocked");tick=999999;sleepRecoveryAutoTick();assert(jobs.empty());pass("backend-not-running without exact contact proof is visible blocked, terminal, and never loops/restarts Steam");
  reset();steamAvailable=false;begin();job();complete(false);assert(SleepRecoveryAuto::get()["phase"]=="blocked"&&scopeCalls==0);pass("missing Steam read channel remains unknown/blocked, never auto-enables CDP");
@@ -4097,6 +4167,7 @@ reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;capt
    const auto rejected=SleepSteamRecovery::selectPreSleepSteamTarget(SleepSteamRecovery::session(),sgNowFileTime(),
        {selected.pid,selected.processCreated,selected.path},{},held);
    assert(!rejected.game.pid&&rejected.evidence["reason"]=="steam-capture-held-original-not-bound"&&inputCalls==0&&scopeCalls==0);
+   assert(rejected.evidence.at("heldOriginalBlockerV1")=="not-tracked");
  }
  pass("a held but untracked original cannot transfer its lease to the other tracked process or trigger Steam work");
  // The existing reverse join starts only when the preferred PID cannot be pinned.
@@ -4140,6 +4211,22 @@ reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;capt
  assert(ambiguousCapture["reason"]=="steam-original-target-native-primary-unverifiable"&&ambiguousCapture["nativePrimaryRejectedCount"]==2);
  sleepRecoveryAutoPrepareSuspend();assert(!SleepSteamRecovery::preparedPending&&!SleepSteamRecovery::prepared.game.pid);
  pass("two tracked members of one AppID without native primary proof remain unbound, never resolved by foreground/title heuristics");
+ {
+  reset();
+  const auto at=SleepSteamRecovery::localSecond(selected.processCreated);
+  const auto file=steamRoot+L"\\logs\\gameprocess_log.txt";
+  assert(sgWriteFileAtomic(file,readFile(file)+logRow(8840,L"E:\\GAME\\Start.exe",2399932135U,selected.processCreated)+
+      logRow(13980,L"E:\\GAME\\Helper.exe",2399932135U,selected.processCreated)));
+  assert(sgWriteFileAtomic(steamRoot+L"\\logs\\console_log.txt","["+at+"] Game process added : AppID 2399932135 \"fixture\", ProcID 8840, IP 0.0.0.0:0\n"));
+  const auto rejected=fixtureRejectedCaptureEvidence();
+  // The controlled tracker port supplies parsed logs only, no capture attempt.
+  assert(rejected.at("preferredNativePrimary").at("nativePrimaryPid")==8840&&
+         rejected.at("preferredNativePrimary").at("trackedMemberCount")==3&&
+         rejected.at("heldOriginalBlockerV1")=="group-unobserved"&&
+         !rejected.contains("groupRejectionCode")&&
+         !rejected.contains("heldGroupCount"));
+  pass("three tracked members with a different primary and no held group cannot transfer capture to the launcher");
+ }
  reset();real=selected;captureProcesses[real.pid]=real;captureWindowPids.insert(real.pid);fixtureUnpinnablePreferred(14904,real.processCreated,L"C:\\Fixtures\\MSI Center M.exe");
  captureExcludes.push_back(L"tmnt");captureWhitelist.push_back(L"tmnt");SleepRecoveryAuto::set({{"enabled",true}});sleepRecoveryAutoPrepareSuspend();
  assert(SleepSteamRecovery::prepared.game.pid==real.pid&&selected.pid==14904);
@@ -4571,6 +4658,14 @@ reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;capt
   dense.back()="bad-time Game process updated : AppID 2399932135 \"fixture\", ProcID 12932, IP 0.0.0.0:0";
   assert(!nativePrimaryProcessInventory(dense,"2026-10-11 10:30:00","2026-10-11 10:40:00").complete);
   pass("late removal, replacement and malformed evidence cannot be skipped after a valid primary");
+  for(unsigned noise:{0U,7U,8U,9U,256U}){
+    const auto prefix=std::string(noise,'G')+"\r\n";
+    const auto found=nativePrimaryProcessInventoryText(prefix+added+"\n"+prefix+"Game proces","2026-10-11 10:30:00","2026-10-11 10:40:00");
+    assert(found.complete&&found.rows.at(2399932135U).line==2&&found.rows.at(2399932135U).pid==12932);
+    const auto bad=nativePrimaryProcessInventoryText(prefix+added+"\n"+std::string(noise,'G')+"bad "+added,"2026-10-11 10:30:00","2026-10-11 10:40:00");
+    assert(!bad.complete&&bad.reason=="steam-native-primary-diagnostic-malformed");
+  }
+  pass("console marker scan preserves physical lines and malformed records after noisy prefixes");
   const auto exactCap=std::string(nativePrimaryMaximumBytes-added.size()-1,'x')+"\n"+added;
   auto atCap=nativePrimaryProcessInventoryText(exactCap,"2026-10-11 10:30:00","2026-10-11 10:40:00");
   assert(atCap.complete&&atCap.rows.at(2399932135U).pid==12932);

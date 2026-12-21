@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$RtssDirectory)
+param([Parameter(Mandatory)][string]$RtssDirectory, [switch]$RetireLegacyBridge)
 
 $ErrorActionPreference = 'Stop'
 # RTSS executable profiles only; independent of YMCC game detection and policy.
@@ -20,12 +20,29 @@ namespace YMCC { public static class RtssExclusionIni {
     static extern uint GetPrivateProfileString(string section, string key, string fallback, StringBuilder value, uint size, string path);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     public static extern bool MoveFileEx(string source, string destination, uint flags);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+    public static extern uint GetPrivateProfileInt(string section, string key, int fallback, string path);
     public static bool InjectionDisabled(string path) {
         var value = new StringBuilder(16);
         return GetPrivateProfileString("Hooking", "EnableHooking", "", value, 16, path) == 1 && value[0] == '0';
     }
 }}
 "@
+}
+if ($RetireLegacyBridge) {
+    $config = Join-Path $profiles 'Config'
+    if (Test-Path -LiteralPath $config -PathType Leaf) {
+        foreach ($item in @($profiles,$config)) {
+            if ([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected RTSS configuration link' }
+        }
+        $key = 'YMCCOverlayBridge.dll'
+        if ([YMCC.RtssExclusionIni]::GetPrivateProfileInt('Plugins',$key,0,$config) -ne 0) {
+            if (-not [YMCC.RtssExclusionIni]::WritePrivateProfileString('Plugins',$key,'0',$config) -or
+                [YMCC.RtssExclusionIni]::GetPrivateProfileInt('Plugins',$key,1,$config) -ne 0) {
+                throw 'Failed to disable legacy YMCC RTSS plugin'
+            }
+        }
+    }
 }
 $changed = $false
 foreach ($name in $blockedExecutables) {

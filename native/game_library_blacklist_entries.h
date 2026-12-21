@@ -1,4 +1,5 @@
 // Canonical library/platform category, shared by detector, library and mouse policy.
+#ifndef YMCC_OEM_FRONTENDS_ONLY
 L"steam",
 L"steamwebhelper",
 L"steamerrorreporter",
@@ -30,4 +31,19 @@ L"wgc",
 L"wgc_api",
 L"steamcommunity_302",
 L"steamcommunity_302.caddy",
-L"steamcommunity_302.cli"
+L"steamcommunity_302.cli",
+#endif
+
+// Handheld frontends and their dedicated UI/OSD components. Match only
+// exact folded stems, never vendor prefixes, install folders or child PIDs.
+L"armourycrate", L"armourycratese", L"armoury crate", L"armoury crate se",
+L"armourycrate.usersessionhelper", L"armourycratese.usersessionhelper", L"commandcenter",
+// Armoury Crate SE's GamepadCustomizePlugin owns a separate foreground window.
+L"externalcontrollerhelper",
+L"msi center", L"msi center m", L"msicenter", L"msicenterm",
+L"msi_center_m", L"msi_center_m_launcher", L"msi_center_m_server",
+L"msi_center_m_server_controlmode", L"msi_center_m_server_userscenario",
+L"mcmosdinfo", L"msi center osd info",
+L"ayaspace", L"aya space", L"ayaspace2", L"ayaspace3",
+L"gpd wincontrols", L"gpdwincontrols", L"wincontrols", L"motionassistant", L"motion assistant",
+L"onexconsole", L"one xconsole", L"onexplayer", L"onexplayercenter"

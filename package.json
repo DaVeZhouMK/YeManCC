@@ -1,11 +1,12 @@
 {
   "name": "yemancc",
   "private": true,
-  "version": "0.0.52",
+  "version": "0.0.53",
   "packageManager": "pnpm@11.16.0",
   "type": "module",
   "description": "YeManCC — 野蛮系统控制中心 (Vue3 + QiangQiang WebView2 shell)",
   "scripts": {
+    "test:decky-recovery": "python tools/decky_recovery_suite.py",
     "build:decky-sidebar": "node tools/build-decky-sidebar-plugin.mjs",
     "test:decky-sidebar": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/decky_sidebar_build_verify.ps1 -Selftests",
     "version:write": "node scripts/write-version.mjs",
@@ -43,7 +44,7 @@
     "test:controller-shortcut-ui-merge-browser": "node tools/controller_shortcut_ui_merge_browser_selftest.mjs",
     "test:startup-readiness": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/startup_readiness_selftest.ps1",
     "test:m2": "esbuild tools/m2_selftest.ts --bundle --platform=node --format=cjs --outfile=../../Build/Validation/SelfTests/m2_selftest.cjs --alias:@=./src && node ../../Build/Validation/SelfTests/m2_selftest.cjs",
-    "test:rtss-overlay": "node tools/run_bundled_mock_selftest.mjs rtss-overlay",
+    "test:rtss-overlay": "node tools/run_bundled_mock_selftest.mjs rtss-overlay --monitor-isolation-only",
     "test:rtss-frame-limit": "node tools/run_bundled_mock_selftest.mjs rtss-overlay --frame-limit-publication-only",
     "test:rtss-overlay-native": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/rtss_overlay_native_selftest.ps1",
     "test:quick-app-ui-browser": "node tools/quick_app_ui_browser_selftest.mjs",

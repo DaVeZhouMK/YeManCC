@@ -31,7 +31,15 @@ function acceptViewport(value:unknown){
 }
 const offViewport=on<HudViewport & {id:number}>('desktopHud.viewport',value=>{if(trusted&&!disposed&&value.id===hudId)acceptViewport(value);});
 const identity={hudId,nonce};
-function clearInteractionFeedback(){delete document.documentElement.dataset.hudDragging;container.classList.remove('radial-holding','radial-hold-ready','radial-monitor-return');}
+function clearInteractionFeedback(){
+  delete document.documentElement.dataset.hudDragging;
+  // DOMTokenList.remove can rewrite even an empty class attribute on every
+  // locked/hidden frame after a hold. Preserve unrelated transition classes.
+  const classes=container.classList;
+  if(classes.contains('radial-holding')||classes.contains('radial-hold-ready')||classes.contains('radial-monitor-return')){
+    classes.remove('radial-holding','radial-hold-ready','radial-monitor-return');
+  }
+}
 const close=()=>{
   if(disposed)return;
   // Terminal locally even if Native has not received or acknowledged close yet.

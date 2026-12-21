@@ -71,6 +71,41 @@ inline BOOL destroy(HWND h){if(isWindow(h)){window(h).exists=false;window(h).vis
 #define UnhookWinEvent mem::unhook
 #define DestroyWindow mem::destroy
 #include "screen_touchpad_display_policy.h"
+#include "sleep_power_state.h"
+#include <memory>
+// Isolated compositor and inactive custom controls; no real input sources.
+namespace ymcc::screeninput {
+struct Surface { HRESULT error=S_OK; bool ensureMousePass(){return true;} void quiesce(){} };
+
+}
+namespace ymcc::customtouch {
+struct Item {HWND window=nullptr,outline=nullptr; int kind=0,id=0; screeninput::Surface surface;};
+inline std::vector<std::shared_ptr<Item>> items;
+inline UINT64 refreshEpoch=1;
+inline std::atomic<bool> editing=false;
+inline std::atomic<bool> inheritedMasterEnabled=true;
+inline void drain(){}
+inline void shutdown(){}
+inline void (*resumeDisplayAfterEditing)()=nullptr;
+template<class F> bool probeControls(const F& current,bool){return current();}
+inline bool needsRefresh(){return false;}
+inline void repaint(){}
+inline void quiesce(){}
+inline unsigned heldKeys(){return 0;}
+inline unsigned openSources(){return 0;}
+inline unsigned liveWindows(){return 0;}
+inline bool ownsKey(WORD){return false;}
+inline bool visible(){return false;}
+inline bool contactHeld(){return false;}
+inline unsigned feedbackMask(){return 0;}
+inline bool itemWanted(const Item&){return false;}
+inline bool draw(Item&){return true;}
+inline void syncVisibility(bool){}
+inline void releaseMapped(){}
+inline void release(){}
+inline bool finish(bool,bool){return false;}
+template<class F> bool detachInputsCurrent(F current){return current();}
+}
 #include "touch-core.inc"
 namespace ymcc::screenpads {
 #include "touch-state.inc"
@@ -86,11 +121,13 @@ inline void buttonsRelease(){buttonContacts={};}
 inline void buttonsNativeInputDisable(){++mem::closes;}
 inline void cursorStop(){cursorVisible=false;}
 inline void nativeInputCancel(){++mem::closes;}
-inline void nativeInputClose(int){++mem::closes;}
+inline std::vector<int> closedSides;
+inline void (*closeObserver)(int)=nullptr;
+inline void nativeInputClose(int side){++mem::closes;closedSides.push_back(side);if(closeObserver)closeObserver(side);}
 inline void syncOutlineFeedback(int=-1){}
 inline void syncContactVisuals(int=-1,bool=false){++mem::visuals;}
-inline bool renderOutline(int,int){return true;}
-inline bool renderButton(int,int){return true;}
+inline bool renderOutline(int,int,bool=false,DWORD* =nullptr){return true;}
+inline bool renderButton(int,int,bool=false,DWORD* =nullptr){return true;}
 inline void buttonsRepaint(int){}
 
 inline void hideContactVisual(Visual& v){v.visible=false;ShowWindow(v.window,SW_HIDE);}
@@ -99,11 +136,23 @@ inline void cursorShutdown(){cursorVisible=false;}
 inline void buttonsShutdown(){buttonContacts={};}
 inline void shutdownContactVisuals(){for(auto& v:contactVisuals)v.visible=false;}
 
-struct Bitmap {void reset(){}};inline std::array<Bitmap,2> outlineBitmaps{};inline std::array<std::array<Bitmap,2>,2> outlineFrames{};inline std::array<int,2> outlineUploads{};
+struct Bitmap {void reset(){}};inline std::array<Bitmap,2> outlineBitmaps{};inline std::array<std::array<Bitmap,2>,2> outlineFrames{};struct Upload {bool ready=true;int width=300,height=300,padding=0;};
+inline std::array<Upload,2> outlineUploads{};inline std::array<Upload,7> buttonUploads{};
 inline void refresh(bool=false){++mem::refreshes;} // Window/compositor boundary does not create real HWNDs.
+inline UINT64 buttonRefreshEpoch=1;
+struct Fence {bool pending=false,idleSuspended=false,resetIdle=false;};
+inline Fence displayTransitionFence;
+inline ymcc::screeninput::Surface nativeInputSurfaces[2],nativeButtonSurfaces[7];
+inline Fence ownerDisplayRefresh;
+enum class DisplayExportPhase {WaitingForPowerReady,Inactive};
+inline void cancelOwnerDisplayRefresh(bool=false){ownerDisplayRefresh={};}
+inline void queueOwnerDisplayRefresh(bool,bool){ownerDisplayRefresh.pending=true;}
+inline void publishOwnerDisplayExport(DisplayExportPhase){}
+inline void retireOwnerExport(){}
+template<class F> inline bool buttonsNativeInputDisableCurrent(F&& current){if(!current())return false;buttonsNativeInputDisable();return current();}
 #include "touch-autohide-state.inc"
 inline AutoHideState autoHide;inline void autoHideSync(bool reset=false);
-inline void autoHideTouch();inline void autoHideStop();
+inline void autoHideTouch(bool freshDown=false);inline void autoHideStop();
 }
 #include "touch-output.inc"
 namespace ymcc::screenpads {
@@ -179,10 +228,29 @@ int main(int argc,char** argv){try{
  ownerOnSuspend();check("suspend-invalidates-old-resume-epoch",!consumeOwnerRebind(oldEpoch)&&!ownerRebindQueued,{{"epoch",oldEpoch}},"ownerOnSuspend/consumeOwnerRebind");
  queueOwnerResumeRebind();check("fresh-resume-closes-old-sources-once",consumeOwnerRebind(ownerLifecycleEpoch)&&!ownerRebindQueued,{{"epoch",ownerLifecycleEpoch}},"consumeOwnerRebind");
  check("duplicate-rebind-consumption-rejected",!consumeOwnerRebind(ownerLifecycleEpoch),{{"duplicate",true}},"consumeOwnerRebind");
+ {
+  closedSides.clear();
+  const auto closes=mem::closes,refreshes=mem::refreshes;
+  const bool queued=queueOwnerResumeRebind();
+  inputPowerAllowed=[](){return false;};
+  const bool accepted=consumeOwnerRebind(ownerLifecycleEpoch);
+  inputPowerAllowed=nullptr;
+  check("resume-power-withdrawal-before-close",queued&&!accepted&&!ownerRebindQueued&&mem::closes==closes&&mem::refreshes==refreshes,
+   {{"admitted",false}},"consumeOwnerRebind/sharedInputAllowed");
+  const bool retry=queueOwnerResumeRebind();
+  closeObserver=[](int side){if(side==0)++ymcc::customtouch::refreshEpoch;};
+  const bool stale=consumeOwnerRebind(ownerLifecycleEpoch);
+  closeObserver=nullptr;
+  check("resume-custom-epoch-change-stops-second-close",retry&&!stale&&!ownerRebindQueued&&mem::closes==closes+2&&closedSides==std::vector<int>{0}&&mem::refreshes==refreshes,
+   {{"changedDuringClose",0}},"consumeOwnerRebind/nativeInputClose");
+  const bool fresh=queueOwnerResumeRebind()&&consumeOwnerRebind(ownerLifecycleEpoch);
+  check("resume-current-retry-refreshes-once",fresh&&!ownerRebindQueued&&closedSides==std::vector<int>{0,0,1}&&mem::refreshes==refreshes+1,
+   {{"retry",true}},"consumeOwnerRebind/refresh");
+ }
  setup();available=false;autoHideSync(true);check("native-unavailable-gate-excludes-touch-visual",autoHide.visibleMask==0,{{"available",false}},"permitted/autoHideVisibleMask");available=true;
  setup();autoHideSync(true);const auto id=autoHide.timer;const auto inputVisible=IsWindowVisible(windows[0]);mem::tick=16000;autoHideTimerProc(owner.load(),WM_TIMER,id,0);
  check("auto-hide-hides-visual-not-input",autoHide.hidden&&inputVisible&&IsWindowVisible(windows[0])&&!IsWindowVisible(outlines[0]),{{"time",16000}},"autoHideTimerProc/autoHideSync/autoHideSetHidden");
- autoHideTouch();const auto newTimer=autoHide.timer;check("first-touch-wakes-with-new-timer",!autoHide.hidden&&IsWindowVisible(outlines[0])&&newTimer!=id,{{"event","touch"}},"autoHideTouch");
+ autoHideTouch(true);const auto newTimer=autoHide.timer;check("first-touch-wakes-with-new-timer",!autoHide.hidden&&IsWindowVisible(outlines[0])&&newTimer!=id,{{"event","touch"}},"autoHideTouch");
  autoHideTimerProc(owner.load(),WM_TIMER,id,0);check("queued-old-timer-cannot-hide-new-gesture",autoHide.timer==newTimer&&!autoHide.hidden,{{"oldTimer",id}},"autoHideTimerProc");
  output(core.event(0,7,0,20,20,200,200,mem::tick));mem::tick+=15000;autoHideTimerProc(owner.load(),WM_TIMER,newTimer,0);
  check("stationary-held-contact-prevents-idle-hide",!autoHide.hidden&&core.pads[0].down&&!autoHide.timer,{{"held",true}},"autoHideContactHeld/autoHideSync");

@@ -42,7 +42,13 @@ if(requested){
  }
 }
 import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
-await withCalibrationRun(workspace,true,async scratch=>{
+import {withFreshFixtureOutput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+const allocate=run=>requested
+ ? withFreshFixtureOutput(requested,(_dir,_env,_measure,writer)=>
+     withHwinfoFixtureOutput(null,'native-scratch',dir=>run(path.resolve(dir),writer),{logCleanup:()=>{}}),
+   {boundedOutput:true})
+ : withCalibrationRun(workspace,true,(scratch,_retire,writer)=>run(scratch,writer));
+await allocate(async (scratch,writer)=>{
 const parent=path.dirname(scratch);
 const original=fs.lstatSync(scratch,{bigint:true});
 function requireOwnedScratch(){
@@ -54,8 +60,7 @@ const removeTree=target=>fs.rmSync(target,{recursive:true,maxRetries:5,retryDela
 const temporary=path.join(scratch,'tmp');
 fs.mkdirSync(temporary);
 const out=requested??path.join(scratch,'out');
-fs.mkdirSync(path.dirname(out),{recursive:true});
-fs.mkdirSync(out);
+if(!requested)fs.mkdirSync(out);
 const localOutput=keepEvidence?null:fs.lstatSync(out,{bigint:true});
 let reclaimedPhases=0;
 function reclaimLocalPhase(target){
@@ -93,7 +98,8 @@ const before=sources.map(file=>({path:file,sha256:sha(file)})),positives=[],faul
 const mainInput=before.find(row=>row.path===path.join(repo,'native/main.cpp'));
 if(!mainInput)throw Error('CONTROLLER_INPUT_MAIN_PIN_MISSING');
 const checkMain=phase=>{if(sha(mainInput.path)!==mainInput.sha256)throw Error('CONTROLLER_INPUT_MAIN_CHANGED:'+phase);};
-const call=(exe,argv,dir,log,timeout=120000)=>{const result=spawnSync(exe,argv,{cwd:dir,env:childEnv,windowsHide:true,encoding:'utf8',timeout,maxBuffer:8*1024*1024});const text=(result.stdout??'')+(result.stderr??'')+(result.error?.stack??'');fs.writeFileSync(path.join(dir,log),text);if(!keepEvidence&&result.status!==0&&!(log==='execute.log'&&result.status===1))console.error(log+': '+text.slice(-4000));return result;};
+const call=(exe,argv,dir,log,timeout=120000)=>{const result=spawnSync(exe,argv,{cwd:dir,env:childEnv,
+ stdio:writer!==undefined&&exe===process.execPath&&['frame','pipe','power','msi-read'].includes(path.basename(argv[2]??''))&&argv[1]==='--out'?[writer,'pipe','pipe']:'pipe',windowsHide:true,encoding:'utf8',timeout,maxBuffer:8*1024*1024});const text=(result.stdout??'')+(result.stderr??'')+(result.error?.stack??'');fs.writeFileSync(path.join(dir,log),text);if(!keepEvidence&&result.status!==0&&!(log==='execute.log'&&result.status===1))console.error(log+': '+text.slice(-4000));return result;};
 const load=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 try {
  let baseline;
@@ -115,7 +121,7 @@ try {
  }else{
  const generated=call(process.execPath,[path.join(repo,'tools/hc_capability_catalog_generate.mjs'),'--check','--out',path.join(out,'catalog-check')],out,'catalog-check.log');checkMain('catalog-check');if(generated.status!==0)throw Error('CONTROLLER_TOTAL_CATALOG_NOT_CURRENT');reclaimLocalPhase(path.join(out,'catalog-check'));
  for(const [id,script]of [['frame','input_frame_submission_selftest.mjs'],['pipe','input_frame_pipe_issue_selftest.mjs'],['power','input_power_gate_r122_selftest.mjs'],['msi-read','msi_canonical_submission_r123_selftest.mjs']]) {
-  const target=path.join(out,id),execution=call(process.execPath,[path.join(repo,'tools',script),'--out',target,...(id==='pipe'?['--case-group','original']:[])],out,id+'.log');
+  const target=path.join(out,id),execution=call(process.execPath,[path.join(repo,'tools',script),'--out',target,...(id==='pipe'?['--case-group','original',...(keepEvidence?[]:['--memory-runtime'])]:[])],out,id+'.log');
   checkMain(id);if(execution.status!==0){console.error(String(execution.stderr||execution.stdout||execution.error).slice(-1400));throw Error('CONTROLLER_ACTUAL_CONSUMER_FAILED:'+id);}
   const report=load(path.join(target,'LATEST.json'));
   const configs=report.results??report.profiles,expected=id==='pipe'?['Release','Checked']:['Release-diagnostic-off','Release-diagnostic-on','Checked-diagnostic-off','Checked-diagnostic-on'];

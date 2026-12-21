@@ -35,13 +35,13 @@ export const isUiVisible=()=>true;
 export const getUiVisibilityState=()=>({visible:true,phase:'active',generation:1});
 export const onUiVisibilityChange=()=>()=>{};
 export const residentNavigationRoutes=(routes:any)=>routes;
-export const useVirtualTargetPolicy=()=>({value:null});
+export const useVirtualTargetPolicy=()=>({value:(window as any).__bootDeck===true?{steamDeckSelfOutputBlocked:true,reason:'physical-steamdeck-self-output-blocked'}:null});
 export const currentVirtualTargetPolicy=()=>null;
 export const virtualTargetOptions=(items:any)=>items;
 export const virtualTargetSelectionError=()=>null;
 export const virtualTargetShortcutError=()=>null;
 export const requireVirtualTargetAllowed=()=>{};
-export const STEAM_DECK_SELF_OUTPUT_MESSAGE='';
+export const STEAM_DECK_SELF_OUTPUT_MESSAGE='真实 Steam Deck 不可选择 SteamDeck 虚拟输出';
 export const subscribePolicyGameStatus=()=>()=>{};
 export const ROUTES=[{path:'/boot',title:'开机模式'}];
 export const getSettingsSnapshot=async()=>copy(settings);
@@ -50,8 +50,7 @@ export const subscribeSettings=()=>()=>{};
 export const fs=new Proxy({}, {get:(_target,key)=>async()=>{throw new Error('Unexpected memory filesystem call: '+String(key));}});
 export const settingsStore=new Proxy({}, {get:(_target,key)=>async()=>{throw new Error('Unexpected settings store call: '+String(key));}});
 import {ref} from 'vue';
-export const fanNavigationMotion=false;
-export const fanNavigationSpinDuration='1s';
+export const fanNavigationLevel=null;
 export const topMonitorData=ref({tdpW:15,freqMhz:2800,tempC:55,hasBattery:true,chargeW:-8,batteryPercent:75});
 export const startTopMonitor=async()=>{};
 export const stopTopMonitor=async()=>{};
@@ -80,7 +79,29 @@ export async function createTask(name:string){
  if(name!=='Steamcommunity_302'||networkTaskPresent)throw Error('Unexpected network task creation');
  record('common.write.networkTask.create',name);networkTaskPresent=networkTaskEnabled=2;return true;
 }
+// Browser-only ports. Never open an OS picker or execute a selected path.
+export const STEAM_ADDONS=[
+ {key:'steamscale',name:'小黄鸭缩放插帧（Lossless Scaling）',exe:'C:/fixture/LosslessScaling.exe'},
+ {key:'steamcheat',name:'游戏修改器合集（Game-Cheats-Manager）',exe:'C:/fixture/Game Cheats Manager.exe'}
+];
+export const dialog={async openFile(){record('fixture.picker');return null;}};
+export async function launchSteamAddon(exe:string,options:any){
+ if(!options?.userInitiated||!options.isCurrent())return false;
+ record('fixture.launch',exe);options.onNativeDispatch?.();options.onDispatched?.();return true;
+}
 export async function invoke(command:string,args:any){
+ if(command==='cpu.topology'&&state.ccdTopology){record('fixture.ccdProbe',args);return copy(state.ccdTopology);}
+ if(command==='steam.links.config.edit'){
+  record('fixture.linkedEdit',args);
+  const config=await invokeRuntimePort('steam.links.config.get',{});
+  const row=args.op==='fixed'?config.fixed[args.key]:config.custom.find((item:any)=>item.id===args.id);
+  if(!row?.token||row.token!==args.expected)return {status:'conflict'};
+  if(args.op==='delete')config.custom=config.custom.filter((item:any)=>item.id!==args.id);
+  else {row.enabled=args.enabled;row.token='fixture:'+args.requestId;}
+  state.commonApps=config;
+  if(args.key==='steamscale'){state.addon=args.enabled;state.linkedToken=row.token;}
+  return {status:'applied',key:args.key,id:args.id,row:args.op==='delete'?null:row};
+ }
  if(command!=='updateAccel.bootTask')return invokeRuntimePort(command,args);
  if('enabled' in args){record('common.write.networkTask',args);networkTaskEnabled=args.enabled?(networkTaskPresent&1||networkTaskPresent&2):0;}
  else if('restore' in args){if(args.expectedPresent!==networkTaskPresent||args.expectedEnabled!==networkTaskEnabled||args.expectedCoordinated!==0)return {ok:false};record('common.write.networkTask',args);networkTaskEnabled=args.restore;}
@@ -98,8 +119,16 @@ export async function searchState(){record('common.read.searchState');return 'fu
 export async function readBootMirrorState(){record('common.read.bootMirror');return (window as any).__bootCommonFixture?.taskOn === true;}
 export async function readBootRtssState(){record('common.read.rtss');return false;}
 export async function readHardwareGpuSchedule(){record('common.read.gpuSchedule');return false;}
+export {getSettingsRecoveryState} from './runtimePorts';
 export async function readSettingsSection(section:string){
  record('common.read.settings',section);
+ if(section==='performanceSchedule'&&(window as any).__bootMemory?.holdSmtRead){
+  const m=(window as any).__bootMemory,prior=copy(settings[section]);
+  m.holdSmtRead=false;
+  await new Promise<void>(resolve=>m.releaseSmtRead=resolve);
+  delete m.releaseSmtRead;
+  return prior;
+ }
  if(section==='startupDesired')Object.assign(calls[calls.length-1],{readyAtRead:!!captureSharedPowerPublicationPermit()});
  return copy(settings[section]||{});
 }
@@ -190,4 +219,23 @@ export async function restoreAllYemanTasks(){record('common.write.restoreTasks')
 export class IpcTimeoutError extends Error {
   readonly code = 'IPC_TIMEOUT';
   constructor(readonly command:string) { super(`IPC command timed out: ${command}`); }
+}
+
+export const onSettingsCacheCleared=()=>()=>{};
+export async function getContinuousPerformanceSnapshot(scope:string,_side:unknown,_game:unknown,access:string){
+ const fixture=(window as any).__bootMemory?.smtPort;
+ if(!fixture||scope!=='global'||access!=='read-only')throw Error('Browser fixture has no live CPU');
+ const hyperThreadMode=settings.performanceSchedule.hyperThreadPolicy;
+ if(fixture.holdRead)await new Promise<void>(resolve=>fixture.releaseRead=resolve);
+ return {smtAvailable:true,hyperThreadMode,identity:{scope,hyperThreadMode}};
+}
+export async function updateContinuousPerformanceControls(identity:any,patch:any,current:()=>boolean){
+ const fixture=(window as any).__bootMemory?.smtPort;
+ if(!fixture||identity.scope!=='global'||!current()||identity.hyperThreadMode!==settings.performanceSchedule.hyperThreadPolicy||
+    Object.keys(patch).join()!=='hyperThreadMode'||!['default','off'].includes(patch.hyperThreadMode))
+  throw Error('Browser fixture forbids live CPU changes');
+ fixture.writes.push(patch.hyperThreadMode);
+ (window as any).__bootMemory.setSmtFixture(patch.hyperThreadMode);
+ if(fixture.holdResult)await new Promise<void>(resolve=>fixture.releaseResult=resolve);
+ return {hyperThreadMode:patch.hyperThreadMode};
 }

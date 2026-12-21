@@ -505,7 +505,7 @@ if (typeof window !== 'undefined') {
   };
   window.addEventListener('ipc:input-host.crash', onInputHostCrash);
   window.addEventListener('input-host:crash', onInputHostCrash);
-  window.addEventListener('input:motion-telemetry', ((e: CustomEvent<{ hostFrame?: { hostActive?: boolean; firstFrame?: boolean }; inputReceiptPowerScope?: unknown }>) => {
+  const observeHostFrame = ((e: CustomEvent<{ hostFrame?: { hostActive?: boolean; firstFrame?: boolean }; inputReceiptPowerScope?: unknown }>) => {
     const hostFrame = e.detail?.hostFrame;
     const active = hostFrame?.hostActive === true && hostFrame?.firstFrame === true;
     if (isNativeRuntime === true) {
@@ -513,7 +513,10 @@ if (typeof window !== 'undefined') {
       if (!gyroTelemetryReceiptCurrent(e.detail, power)) return;
       inputHostTargetActiveScope = active ? sharedPowerOperationKey(power) : undefined;
     } else inputHostTargetActiveScope = active ? 'browser' : undefined;
-  }) as EventListener);
+  }) as EventListener;
+  window.addEventListener('input:motion-telemetry', observeHostFrame);
+  // The compact event has no sensor data. Keep it away from gyro and mapping views.
+  window.addEventListener('ipc:input.hostFrameState', observeHostFrame);
   onUiVisibilityChange(({ visible }, visibilitySource) => {
     // 取证：uiVisible 是执行门 browserLoopAllowed() 的一半；翻转必须留痕。
     traceGamepadAdmission('ui-visible-change', '', {
@@ -888,6 +891,9 @@ function moveGameRuleFocus(menu: HTMLElement, base: HTMLElement, dy: number): HT
   if (activeIndex < 0) return null;
 
   const marker = base.dataset.gpRuleFocus || '';
+  if (body.closest('.dual-tools') && base.closest('.game-rule-actions')) {
+    return controls[activeIndex + Math.sign(dy)] || null;
+  }
   const editorKind = body.querySelector<HTMLElement>('[data-gp-rule-editor-kind]')?.dataset.gpRuleEditorKind;
   const markerKind = marker.endsWith('blacklist')
     ? 'blacklist'
@@ -1001,9 +1007,9 @@ function moveGameMenuFocus(menu: HTMLElement, base: HTMLElement, dy: number,
     'actions-2',
     'actions-3',
     'resolution',
+    'rules-entry',
     'brightness',
     'volume',
-    'rules-entry',
     'footer',
   ];
   const rulesPanel = menu.querySelector<HTMLElement>('[data-gp-game-rules][data-gp-expanded="true"]');
@@ -1076,6 +1082,12 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
   const baseIdx = cur ? navEls.indexOf(cur) : -1;
   if (baseIdx < 0) {
     cancelPerformanceSliderEdit();
+    // An async save can blur the button for a render. A direction should still
+    // move from that same visible button. Never advance past a new entry point.
+    if (before === document.body && recoverGamepadFocus(navEls, true)) {
+      moveFocus(dx, dy, modal, fanEditor, fanEditHeldMs);
+      return;
+    }
     if (recoverGamepadFocus(navEls)) playDirectionalFocusChange(before);
     return;
   }
@@ -1083,6 +1095,14 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
   const moveTo = (target: HTMLElement) => {
     if (focusGamepadElement(target)) playDirectionalFocusChange(before);
   };
+
+  // A flyout inherits the brightness/volume row from its anchor. Navigate
+  // its own list before the Y menu's semantic rows can swallow Up/Down.
+  if (modal?.matches('[data-gp-menu-list]') && modal.contains(base) && !openGamepadDropdown(modal)) {
+    const next = navEls[baseIdx + Math.sign(dy)];
+    if (dy && next && modal.contains(next)) moveTo(next);
+    return;
+  }
 
   // Performance editors share a scoped row map even inside the top game menu.
   const performanceTarget = performancePanelTarget(navEls, base, {
@@ -1156,6 +1176,12 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
     el !== base && el.closest<HTMLElement>('[data-gp-vertical-lane]')?.dataset.gpVerticalLane === verticalLane &&
     (Number(el.dataset.gpRow) - Number(base.dataset.gpRow)) * dy > 0,
   ) : [];
+  // The results table and its editor sit side by side. At the last
+  // checkpoint only Right should enter the editor, even if it extends lower.
+  if (verticalLane === 'ts-results' && dy > 0 && !laneCandidates.length) {
+    sendKeyFeedback('FailedNav', base);
+    return;
+  }
   const explicitCandidates = menuRowKey && dx !== 0
     ? navEls.filter(el => el.closest<HTMLElement>('[data-gp-game-row]')?.dataset.gpGameRow === menuRowKey)
     : laneCandidates.length > 0 ? [base, ...laneCandidates] : pageCandidates;
@@ -1291,20 +1317,20 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fa
         ? ({
             controls: 'custom-entry',
             'custom-entry': 'actions-1',
-            'rules-entry': 'footer',
+            'rules-entry': 'brightness',
             'actions-1': 'actions-2',
             'actions-2': 'resolution',
-            resolution: 'brightness',
+            resolution: 'rules-entry',
             brightness: 'volume',
-            volume: 'rules-entry',
+            volume: 'footer',
           } as Record<string, string>)[currentRow]
         : ({
-            footer: 'rules-entry',
+            footer: 'volume',
             'actions-2': 'actions-1',
             'actions-1': 'custom-entry',
-            'rules-entry': 'volume',
+            'rules-entry': 'resolution',
             volume: 'brightness',
-            brightness: 'resolution',
+            brightness: 'rules-entry',
             resolution: 'actions-2',
             'custom-entry': 'controls',
           } as Record<string, string>)[currentRow];

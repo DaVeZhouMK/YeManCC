@@ -195,16 +195,8 @@ inline Json capture(const std::wstring& registeredGlobalPath,std::uint64_t obser
         if(!global.is_absolute()||global.filename()!=L"Global"||global.parent_path().filename()!=L"Profiles"){
             result["status"]="invalid-registered-path";return result;
         }
-        const auto root=global.parent_path().parent_path();result["status"]="observed";
-        result["files"].push_back(captureFile(root/L"Plugins"/L"Client"/L"OverlayEditor.cfg","Plugins/Client/OverlayEditor.cfg"));
+        result["status"]="observed";
         result["files"].push_back(captureFile(global,"Profiles/Global"));
-        std::string configBytes;
-        auto config=captureFile(global.parent_path()/L"Config","Profiles/Config",&configBytes);
-        if(config["status"]=="captured"){
-            try { config["sharedOsdVisibility"]=sharedVisibility(decode(configBytes)); }
-            catch(...) { config["sharedOsdVisibility"]="decode-error"; }
-        } else config["sharedOsdVisibility"]="unavailable";
-        result["files"].push_back(std::move(config));
         return result;
     }catch(...){return Json();} // No diagnostic exception may escape.
 }

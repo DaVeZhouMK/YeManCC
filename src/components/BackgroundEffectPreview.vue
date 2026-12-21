@@ -8,7 +8,9 @@ import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { videoPreviewBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import { dragBackgroundPosition, normalizeBackgroundPosition, type BackgroundPosition } from '@/bridge/backgroundPosition';
 
-const props = defineProps<{ opacity: number; blur: number; theme: string; mediaUrl?: string; mediaKind?: string; position?: BackgroundPosition; savedPosition?: BackgroundPosition; saving?: boolean }>();
+import { panAllowed } from '@/bridge/wallpaperModes';
+import { powerSourceMode } from '@/bridge/powerSource';
+const props = defineProps<{ caption?:string; seconds?:number; pauseVideo?:boolean; opacity: number; theme: string; mediaUrl?: string; mediaKind?: string; position?: BackgroundPosition; savedPosition?: BackgroundPosition; saving?: boolean }>();
 const emit = defineEmits<{ 'update:position': [value: BackgroundPosition]; change: [value: BackgroundPosition, accepted?: () => void]; 'cancel-edit': [baseline: BackgroundPosition] }>();
 const entry = ref<HTMLButtonElement | null>(null), editing = ref(false), editDraft = ref<BackgroundPosition | null>(null);
 const centerButton = ref<HTMLButtonElement | null>(null);
@@ -21,10 +23,35 @@ const onScreen = ref(false), active = ref(true), uiVisible = ref(isUiVisible()),
 const reduced = window.matchMedia('(prefers-reduced-motion:reduce)'), reduceMotion = ref(reduced.matches);
 const position = computed(() => normalizeBackgroundPosition(editDraft.value || props.position));
 const hasMedia = computed(() => Boolean(props.mediaUrl) && !mediaError.value);
-const running = computed(() => active.value && onScreen.value && uiVisible.value && !reduceMotion.value);
+const running = computed(() => active.value && onScreen.value && uiVisible.value && !reduceMotion.value &&
+  (props.mediaKind !== 'video' || !props.pauseVideo || powerSourceMode.value==='ac'));
+const expanded=ref(false);
+const expandButton = ref<HTMLButtonElement | null>(null);
+function exitExpanded(event:Event) {
+  if (!expanded.value || (event instanceof KeyboardEvent && event.key!=='Escape'))return;
+  event.preventDefault();event.stopImmediatePropagation();expanded.value=false;
+}
+watch(expanded, (value,_,cleanup)=>{
+  // Moving the preview between Teleport hosts blurs its buttons in Chromium.
+  const from = document.activeElement;
+  if (from instanceof HTMLElement && root.value?.contains(from) && from.classList.contains('focused')) {
+    void nextTick(() => {
+      const target = expandButton.value;
+      if (target && active.value && uiVisible.value && expanded.value === value &&
+          (document.activeElement === document.body || document.activeElement === from) &&
+          isGamepadFocusCandidate(target) && gamepadTargetInCurrentLayer(target)) focusGamepadElement(target);
+    });
+  }
+  if (!value)return;
+  window.addEventListener('keydown',exitExpanded,true);
+  window.addEventListener('ipc:gamepad-back',exitExpanded,true);
+  cleanup(()=>{window.removeEventListener('keydown',exitExpanded,true);window.removeEventListener('ipc:gamepad-back',exitExpanded,true)});
+});
 const mediaStyle = computed(() => ({
-  opacity: String(Number.isFinite(props.opacity) ? Math.min(.8, Math.max(.2, props.opacity)) : .64),
-  filter: props.blur > 0 ? `blur(${Math.min(24, props.blur)}px)` : 'none',
+  opacity: String(Number.isFinite(props.opacity) ? Math.min(1, Math.max(.2, props.opacity)) : 1),
+  animationDuration: props.seconds ? props.seconds+'s' : undefined,
+  animationTimingFunction: props.seconds ? 'steps('+props.seconds*16+',end)' : undefined,
+  animationPlayState: running.value && panAllowed.value && !editing.value && !dragging.value ? 'running' : 'paused',
   objectPosition: `${position.value.x}% ${position.value.y}%`,
 }));
 const centered = computed(() => position.value.x === 50 && position.value.y === 50);
@@ -238,19 +265,24 @@ onBeforeUnmount(() => { active.value = false; suspend(); intersection?.disconnec
 
 <template>
   <div class="background-effect-preview" :data-theme="theme">
-    <div ref="root" class="wallpaper-preview-frame" :class="{ 'is-running': running, 'is-draggable': hasMedia, 'is-dragging': dragging, 'is-editing': editing }"
+    <Teleport to="body" :disabled="!expanded">
+    <div ref="root" class="wallpaper-preview-frame" :data-gp-modal="expanded?true:undefined" :data-expanded="expanded" :class="{ 'is-running': running, 'is-draggable': hasMedia, 'is-dragging': dragging, 'is-editing': editing }"
       role="group" tabindex="-1" :aria-busy="saving || undefined" aria-label="动态预览，拖动调整壁纸位置" @focusout="focusout"
       @pointerdown="startDrag" @pointermove="moveDrag" @pointerup="endDrag" @pointercancel="cancelDrag" @lostpointercapture="cancelDrag"
       @keydown="keydown" @keyup="commitKeyboard">
       <video v-if="hasMedia && mediaKind === 'video'" ref="video" class="wallpaper-preview-media" :src="mediaUrl" :style="mediaStyle"
         muted loop playsinline preload="metadata" disablepictureinpicture tabindex="-1" aria-hidden="true"
         @canplay="playback" @playing="previewPlaying" @pause="previewStopped" @ended="previewStopped" @error="previewError" />
-      <img v-else-if="hasMedia" ref="image" class="wallpaper-preview-media" :src="mediaUrl" :style="mediaStyle" alt="" draggable="false" @error="mediaError = true" />
-      <div v-else class="wallpaper-preview-ambient" :style="{ opacity: mediaStyle.opacity, filter: mediaStyle.filter }" aria-hidden="true"><span /></div>
-      <button ref="entry" type="button" class="wallpaper-preview-label" :disabled="!hasMedia" :aria-pressed="editing" aria-label="动态预览，按 A 调整壁纸位置" data-key-feedback-own-cue @click="toggleEdit">动态预览</button>
-      <span class="wallpaper-preview-hint">{{ editing ? '方向键 / 摇杆移动 · A 保存 · B 取消' : hasMedia ? '拖动调整位置 · A 手柄调整' : mediaError ? '壁纸暂不可用 · 动态效果' : '默认动态效果' }}</span>
+      <img v-else-if="hasMedia" ref="image" class="wallpaper-preview-media" :class="{drift:seconds}" :src="mediaUrl" :style="mediaStyle" alt="" draggable="false" @error="mediaError = true" />
+      <div v-else class="wallpaper-preview-ambient" :style="{ opacity: mediaStyle.opacity }" aria-hidden="true"><span /></div>
+      <button ref="entry" type="button" class="wallpaper-preview-label" :disabled="!hasMedia" :aria-pressed="editing" aria-label="动态预览，按 A 调整壁纸位置" data-key-feedback-own-cue @click="toggleEdit">{{editing?'保存位置':caption||'动态预览'}}</button>
+      <button ref="expandButton" type="button" class="expand-wall" :aria-label="expanded?'返回设置':'放大预览'" @pointerdown.stop @click="expanded=!expanded">
+        <svg viewBox="0 0 24 24"><path :d="expanded?'M5 5L19 19M19 5L5 19':'M4 10V4H10 M14 4H20V10 M20 14V20H14 M10 20H4V14'"/></svg>
+      </button>
+      <span v-if="editing||mediaError" class="wallpaper-preview-hint">{{ editing ? '方向键 / 摇杆移动 · A 保存 · B 取消' : hasMedia ? '拖动调整位置 · A 手柄调整' : mediaError ? '壁纸暂不可用 · 动态效果' : '默认动态效果' }}</span>
     </div>
-    <div class="wallpaper-preview-position"><span>{{ hasMedia ? `位置 ${Math.round(position.x)}% · ${Math.round(position.y)}%` : '选择壁纸后可拖动调整位置' }}</span><button ref="centerButton" type="button" :disabled="!hasMedia || centered" data-key-feedback-own-cue @click="center">居中</button></div>
+    </Teleport>
+    <div v-if="editing" class="wallpaper-preview-position"><span>{{ hasMedia ? `位置 ${Math.round(position.x)}% · ${Math.round(position.y)}%` : '选择壁纸后可拖动调整位置' }}</span><button ref="centerButton" type="button" :disabled="!hasMedia || centered" data-key-feedback-own-cue @click="center">居中</button></div>
   </div>
 </template>
 
@@ -269,4 +301,14 @@ onBeforeUnmount(() => { active.value = false; suspend(); intersection?.disconnec
 .is-running .wallpaper-preview-ambient span{animation-play-state:running}
 @keyframes wallpaper-preview-drift{from{transform:translate(-4%,-3%) rotate(-6deg)}to{transform:translate(4%,3%) rotate(6deg)}}
 @media(prefers-reduced-motion:reduce){.wallpaper-preview-ambient span{animation:none;will-change:auto}}
+ .background-effect-preview .wallpaper-preview-frame{aspect-ratio:1.19;height:auto;max-height:none}
+.wallpaper-preview-frame[data-expanded=true]{position:fixed;inset:0;width:100%;height:100%;aspect-ratio:auto;z-index:50000}
+.wallpaper-preview-frame .wallpaper-preview-label{top:auto;bottom:9px;max-width:80%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:#081625b0;color:white;font-size:15px}
+.wallpaper-preview-frame.is-editing .wallpaper-preview-label{bottom:44px}
+.expand-wall{position:absolute;right:10px;top:10px;width:34px;height:34px;background:#0b172883;border:0;border-radius:8px;cursor:pointer;color:white}
+.expand-wall svg{width:22px;fill:none;stroke:currentColor;stroke-width:1.8}
+@media(prefers-reduced-motion:no-preference){
+.wallpaper-preview-frame img.drift{width:160%;height:160%;max-width:none;animation-name:wall-glide;animation-direction:alternate;animation-iteration-count:infinite}
+}
+@keyframes wall-glide{from{transform:translate3d(0,-37.5%,0)}to{transform:translate3d(-37.5%,0,0)}}
 </style>

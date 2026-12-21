@@ -43,7 +43,11 @@ namespace ymcc::desktopMouse {enum class DeckState {Unknown,Clear,Owned};}
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{0},g_desktopMouseSafety{0},g_desktopMouseSummonUntil{0},g_desktopMouseFocusEpoch{0};
 static std::atomic<std::uint64_t> g_nativeDesktopMouseVisibilityEpoch{0},g_desktopMouseBootProfileEpoch{0};
 static bool desktopMouseYmccPresentation(){return false;}
-static std::atomic<bool> g_desktopMouseBackendSelected{false};
+static std::atomic<bool> g_desktopMouseBackendSelected{false},g_desktopMouseFseParked{false};
+namespace ymccBackgroundUi {
+ static bool fse=false;
+ static bool queryFseActive(bool,bool){return fse;}
+}
 static std::atomic<bool> g_desktopMouseFeeding{false};
 static bool applicationPowerReady=true,applicationPhysicalDeck=false;
 static std::string mouseModeSelectedBackend(){return "joyxoff";}
@@ -58,18 +62,42 @@ static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return
 static bool applicationIsolationSupported=false;
 static bool nativeDesktopMouseSupported(){return applicationIsolationSupported;}
 static bool applicationExternalPriorityOwnsInput=false;
+static std::atomic<bool> g_externalPriorityPolicyEnabled{false};
 static std::atomic<std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan>> g_externalPriorityDesktopMouseLoan;
 static unsigned applicationMouseCandidateReads=0;
 static bool externalPriorityOwnsNativeInput(){return applicationExternalPriorityOwnsInput;}
-struct NativeDesktopMouseRequest { std::atomic<int> input{0}; };
+static std::atomic<std::uint64_t> g_msiNativeForegroundEdge{1};
+static std::atomic<std::uint64_t> g_desktopPriorityEvidence{1};
+static std::atomic<std::uint64_t> g_desktopPriorityBinding{0};
+struct NativeDesktopMouseRequest {
+    mutable std::atomic<std::uint64_t> priorityMiss{0};
+ std::uint64_t power=0,suspend=0;
+ std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan> externalLoan;
+ static constexpr unsigned kSourceDisconnected=1,kLeaseReturned=2;
+ int mode=0;
+ std::wstring reader;
+ std::atomic<unsigned> reconnect{0};
+ std::atomic<int> input{0};
+};
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
-static int nativeDesktopMouseState(){const auto r=g_nativeDesktopMouseRequest.load();return r?r->input.load():applicationIsolationSupported?1:0;}
+static int nativeDesktopMouseState(std::shared_ptr<const NativeDesktopMouseRequest>* observed=nullptr){
+ const auto r=g_nativeDesktopMouseRequest.load();
+ if(observed)*observed=r;
+ return r?r->input.load():applicationIsolationSupported?1:0;
+}
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){return false;}
+struct NativeDesktopMouseCandidate {
+ static constexpr unsigned kWakeStart=2;
+ std::uint64_t ticket;
+ std::wstring route;
+};
 static auto nativeDesktopMouseStartCandidate(const std::shared_ptr<const NativeDesktopMouseRequest>&,std::uint64_t){
  ++applicationMouseCandidateReads;
- struct Candidate{std::uint64_t ticket;};return std::shared_ptr<const Candidate>{};
+ return std::shared_ptr<const NativeDesktopMouseCandidate>{};
 }
-static auto nativeDesktopMouseCandidate(std::uint64_t power){return nativeDesktopMouseStartCandidate({},power);}
+static auto nativeDesktopMouseCandidate(std::uint64_t power,const std::wstring* =nullptr,unsigned=0,bool=false){
+ return nativeDesktopMouseStartCandidate({},power);
+}
 static std::string inputHostConfiguredPersona(){return "disabled";}
 static struct {
  ymcc::desktopMouse::DeckState result=ymcc::desktopMouse::DeckState::Unknown;
@@ -641,6 +669,7 @@ namespace requestRegression {
  static std::mutex g_gamepadReadMx,g_inputCaptureGamepadSnapshotMx;
  static struct {struct {bool valid() const {return false;}} source;} g_win5MenuSample;
  static std::atomic<unsigned> g_win5MenuSourceRevision{0};
+ namespace gpdMenuFse { static void update(decltype(g_win5MenuSample.source)) {} }
  static int g_gamepadConnectionEdge=0,g_inputCaptureGamepadSnapshot=0,g_curPad=0,g_prevPad=0;
  static void oemVirtualPublishController(int){}
  static constexpr unsigned XINPUT_GAMEPAD_B=0x2000,GP_HOLD_TIMER_ID=1;
@@ -1023,8 +1052,19 @@ static void desktopColdForegroundPending(){
  applicationForeground.foregroundPending=false;
  applicationForeground.identityKnown=true;
  applicationForeground.foregroundImage="c:\\windows\\explorer.exe";
+ ymccBackgroundUi::fse=true;
+ const auto fse=mouseModeObserveForeground();
+ need(g_desktopMouseFseParked&&fse.exclusiveOwnerBlocked&&!decide(Mode::Auto,fse).on&&applicationMouseCandidateReads==before+1,
+      "FSE blocks a resolved source and parks candidate sampling");
+ g_nativeDesktopMouseRequest.store(std::make_shared<NativeDesktopMouseRequest>());
+ const auto returning=mouseModeObserveForeground();
+ need(!g_desktopMouseFseParked&&!decide(Mode::Auto,returning).on&&applicationMouseCandidateReads==before+1,
+      "FSE keeps outstanding return evidence without permitting takeover");
+ g_nativeDesktopMouseRequest.store({});
+ need(mouseModeObserveForeground().xboxFseActive&&g_desktopMouseFseParked,"return parks sampling again");
+ ymccBackgroundUi::fse=false;
  const auto resolved=mouseModeObserveForeground();
- need(!resolved.exclusiveOwnerBlocked&&applicationMouseCandidateReads==before+2,
+ need(!g_desktopMouseFseParked&&!resolved.exclusiveOwnerBlocked&&applicationMouseCandidateReads==before+2,
       "first resolved observation immediately looks up the source");
  applicationForeground=oldForeground;applicationWindow=oldWindow;
  g_desktopMouseDeckProof.result=oldDeck;
@@ -1364,6 +1404,33 @@ int main(int argc,char** argv){try{
     const auto before=applyAutoOverrides(observed,image,overrides);
     applyAutoOverrideName(observed,foldedForegroundExecutable(image),!image.empty(),overrides);
     need(observed==before,"shared-executable-preserves-custom-override-precedence-and-empty-image");
+   }
+   for(const auto& stem:ymcc::gameApplications::kGameLibraryRules){
+    std::wstring upper(stem);
+    std::transform(upper.begin(),upper.end(),upper.begin(),[](wchar_t x){return static_cast<wchar_t>(towupper(x));});
+    Context known;known.identityKnown=true;
+    need(manualMouseGameLibraryName(upper)&&classifyExecutableFacts(known,stem,{},{},false).gameLibrary,
+         "initial and length shortcut preserves every platform for both modes");
+    const auto collision=std::wstring(stem)+std::wstring(64,L'x');
+    need(!classifyExecutableFacts(known,collision,{},{},false).gameLibrary,"length mask collisions require full names");
+   }
+   for(const auto* raw:{L"C:/ASUS/ArmouryCrateSE.EXE",L"CommandCenter.exe",L"ExternalControllerHelper.EXE",L"ArmouryCrate.exe",L"MSI Center M.exe",L"MCMOSDInfo.exe",
+       L"AYASpace.exe",L"GPD WinControls.exe",L"MotionAssistant.exe",L"OneXConsole.exe"}){
+    Context c;c.identityKnown=true;c.window=1;c.created=11;c.customRule=1;c.customRulesKnown=true;
+    const auto facts=classifyApplicationFacts(c,raw,{L"*"},{L"*"},true);
+    need(facts.gameLibrary&&!facts.game&&manualMouseGameLibraryName(autoOverrideName(raw)),
+         "OEM frontend stays a platform with stale game proof, configured names and whitelist");
+    applyApplicationFacts(c,GameContextRules{},facts);
+    for(bool desktop:{false,true})for(auto mode:{Mode::On,Mode::Auto}){
+     c.desktopOnly=desktop;
+     need(!decide(mode,c).on&&hasConfirmedFocusRelease(mode,c),"OEM overrides manual and auto on both providers");
+    }
+   }
+   for(const auto* raw:{L"C:/AYASpace/game.exe",L"ExternalControllerHelper-game.exe",L"MSI Center Racing.exe",L"OneXConsole-game.exe",L"ArmouryCrateSE.exe.exe"}){
+    Context c;c.identityKnown=true;
+    auto facts=classifyApplicationFacts(c,raw,{L"*"},{},false);
+    need(!facts.gameLibrary&&facts.game&&!manualMouseGameLibraryName(autoOverrideName(raw)),
+         "OEM folder, prefix and repeated suffix never exclude a different game");
    }
    need(focus("C:\\games\\explicit-tool.EXE").game,"actual-fallback-classifies-mixed-case");
    need(!focus("C:\\games\\title.exe.exe").game,"actual-target-rejects-different-full-path");

@@ -30,7 +30,7 @@ import {gyroMotionParamsForPreset} from '@/bridge/gyroPresetModel';
 import {equalSettingsDocuments} from '@/bridge/settingsBaseline';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGyroPresentationGate, gyroStickPreviewSample } from '@/bridge/gyroPresentation';
-import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState } from '@/bridge/virtualOutputStatus';
+import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputPresentation, type VirtualOutputRuntimeState } from '@/bridge/virtualOutputStatus';
 import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, getSharedPowerLifecycle, gyroTelemetryReceiptCurrent, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 
 const simulationOpen = ref(false);
@@ -164,7 +164,7 @@ const virtualPadLink = ref(true);
 const shortcutGyroEnabled = ref<boolean | null>(null);
 let offVirtualOutput: (() => void) | null = null;
 let offVirtualPower: (() => void) | null = null;
-const virtualOutputRuntime = ref<VirtualOutputRuntimeState | null>(null);
+const virtualOutputRuntime = shallowRef<VirtualOutputRuntimeState | null>(null);
 let virtualPower: SharedPowerLifecycleSnapshot | null = null;
 let virtualScope: SharedPowerWriteScope | null = null;
 let lastReadyVirtualScope: SharedPowerWriteScope | null = null;
@@ -202,13 +202,16 @@ watch(useInputShortcutRuntime(), state => {
   shortcutVirtualTarget.value = state?.active ? { persona: state.persona, enabled: state.virtualEnabled } : null;
   retireVirtualTarget(previous);
 }, { immediate: true, flush: 'sync' });
-const virtualControllerStatus = computed(() => {
+const virtualControllerStatus = computed<VirtualOutputPresentation>((previous) => {
   const persona = shortcutVirtualTarget.value?.persona ?? virtualPersona.value;
   const requested = shortcutVirtualTarget.value?.enabled ?? virtualPadEnabled.value;
   const observed = virtualOutputPresentation(virtualOutputRuntime.value, requested, persona);
-  if (!baseVirtualTargetKnown.value || shortcutTargetUnconfirmed.value) return { text: '虚拟手柄状态待确认', detail: '等待当前手柄配置。', tone: 'pending' as const };
-  if (observed.tone === 'on') return { ...observed, text: '虚拟手柄正常启用' };
-  return observed;
+  const next: VirtualOutputPresentation = !baseVirtualTargetKnown.value || shortcutTargetUnconfirmed.value
+    ? { text: '虚拟手柄状态待确认', detail: '等待当前手柄配置。', tone: 'pending' }
+    : observed.tone === 'on' ? { ...observed, text: '虚拟手柄正常启用' } : observed;
+  // Keep each receipt current without redrawing the page for axis-only changes.
+  return previous && previous.text === next.text && previous.tone === next.tone && previous.detail === next.detail
+    ? previous : next;
 });
 const virtualControllerReady = computed(() => virtualControllerStatus.value.tone === 'on');
 const gyroRequested = computed(() => shortcutGyroEnabled.value ?? enabled.value);
@@ -346,6 +349,10 @@ const gyroOrientation = ref<{w:number;x:number;y:number;z:number} | null>(null);
 const gyroConnected = ref(false);
 const deckBuiltIn = ref(false);
 const deckRawZero = ref(false);
+// Only the onboard Steam route can operate without a virtual target.
+// This presentation must never grant a virtual output or simulation permit.
+const deckSteamDirect = computed(() => deckBuiltIn.value && preset.value === 'steam' &&
+  virtualControllerStatus.value.tone === 'off');
 const deckMotionLabel = computed(() => deckRawZero.value ? '原始六轴全零' :
   gyroConnected.value ? '有读数' : '等待读数');
 let gyroConnectedTimer: ReturnType<typeof window.setTimeout> | null = null;
@@ -1729,14 +1736,18 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
       <h1>陀螺仪</h1>
       <div class="gyro-heading-status" role="status" aria-live="polite" aria-atomic="true">
         <span class="gyro-virtual-status" :class="{ on: gyroConnected }"><i aria-hidden="true"/>{{ deckBuiltIn ? 'Steam Deck 内置陀螺仪 · ' + deckMotionLabel : (gyroConnected ? '陀螺仪信号有' : '陀螺仪信号无') }}</span>
-        <span class="gyro-virtual-status" :class="virtualControllerStatus.tone" :title="virtualControllerStatus.detail"><i aria-hidden="true"/>{{virtualControllerStatus.text}}</span>
+        <span v-if="!deckSteamDirect" class="gyro-virtual-status" :class="virtualControllerStatus.tone" :title="virtualControllerStatus.detail"><i aria-hidden="true"/>{{virtualControllerStatus.text}}</span>
       </div>
-      <button type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" data-key-feedback-own-cue :disabled="!virtualControllerReady" :title="virtualControllerStatus.detail" @click="openSimulation"><InlineIcon v-if="virtualControllerReady" name="play"/>{{virtualControllerReady ? '模拟陀螺仪' : virtualControllerStatus.tone === 'pending' ? '等待手柄就绪' : virtualControllerStatus.tone === 'warning' ? '虚拟手柄不可用' : '未启用虚拟手柄'}}</button>
+      <button v-if="!deckSteamDirect" type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" data-key-feedback-own-cue :disabled="!virtualControllerReady" :title="virtualControllerStatus.detail" @click="openSimulation"><InlineIcon v-if="virtualControllerReady" name="play"/>{{virtualControllerReady ? '模拟陀螺仪' : virtualControllerStatus.tone === 'pending' ? '等待手柄就绪' : virtualControllerStatus.tone === 'warning' ? '虚拟手柄不可用' : '未启用虚拟手柄'}}</button>
     </header>
     <GameProfileModeBanner v-if="editingGame" :game-name="editingGame"><template #actions><button class="gyro-profile-exit" data-gyro-profile-exit data-gp-row="-1" data-gp-col="2" :disabled="controlsLocked" @click="requestProfileRemoval">退出专属</button></template></GameProfileModeBanner>
     <section class="card gyro-overview-card" aria-label="陀螺仪状态与预设">
       <div class="field-stack">
-        <div class="gyro-power-row">
+        <div v-if="deckSteamDirect" class="deck-steam-status" :class="{ on: gyroConnected }" role="status">
+          <span>内置陀螺仪</span>
+          <strong>{{ gyroConnected ? '读取成功' : deckMotionLabel }}</strong>
+        </div>
+        <div v-else class="gyro-power-row">
           <button
             type="button"
             class="gyro-power-btn"
@@ -1801,6 +1812,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
         <Slider v-bind="rangeBindings.aimingSightsMultiplier" :model-value="gyroRangeValue('aimingSightsMultiplier')" label="变速触发键倍率" :min="0" :max="2" :step="0.1" :value-text="aimingSightsMultiplierText" :disabled="controlsLocked || !aimingSightsTrigger" :gp-row="4" :gp-col="0" />
       </div>
         </div>
+        <p v-else-if="deckSteamDirect" class="steam-preset-hint">使用 Steam Deck 内置陀螺仪，无需开启虚拟手柄。请在 Steam 中设置体感触发方式。</p>
         <p v-else class="steam-preset-hint">请在 Steam 内设置触发方式，支持 SteamDeck 和 PS5 虚拟手柄</p>
         <div v-if="preset !== 'steam'" class="field-stack">
         <div class="field-grid">
@@ -1828,7 +1840,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
         <h4>输出</h4>
         <div class="field-stack">
           <div v-if="preset !== 'steam'" class="field"><span>输出到</span><SegButton :model-value="outputStick" :options="stickOptions" full :disabled="controlsLocked" :gp-row="12" :commit="(value, event) => commitPresetChoice('outputStick', value, event)" /></div>
-          <p v-else class="gyro-steam-output">Steam 体感输出</p>
+          <p v-else class="gyro-steam-output">{{ deckSteamDirect ? '由 Steam 管理体感映射' : 'Steam 体感输出' }}</p>
         <Slider v-if="preset !== 'steam'" v-bind="rangeBindings.gyroWeight" :model-value="gyroRangeValue('gyroWeight')" label="陀螺仪权重【倍率】" :min="1" :max="3" :step="0.1" :value-text="gyroRangeValue('gyroWeight').toFixed(1)" :disabled="controlsLocked" :gp-row="8" :gp-col="0" />
         </div>
       </div>
@@ -1992,6 +2004,12 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
 .calib-auto :deep(.toggle-row) {
   padding: 0;
 }
+.deck-steam-status {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  min-height:38px; padding:0 12px; font-size:12px; border-radius:var(--radius-ctrl);
+  background:var(--bg-input); color:var(--text-dim);
+}
+.deck-steam-status.on { color:var(--accent); }
 .gyro-power-row {
   display: flex;
   align-items: stretch;

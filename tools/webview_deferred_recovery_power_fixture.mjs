@@ -24,7 +24,7 @@ fs.writeFileSync(out, String.raw`
 #include "sleep_power_state.h"
 using json = nlohmann::json;
 using ymcc::sleeppower::SharedPowerV1;
-enum class WebViewDeferredRecovery {None,Reload,RecreateController};
+${section('enum class WebViewDeferredRecovery :', '};')+'};'}
 static constexpr UINT_PTR WEBVIEW_RECOVERY_TIMER_ID=1,WEBVIEW_RECOVERY_ACTION_TIMER_ID=2;
 ${section('static constexpr UINT WEBVIEW_RECOVERY_TIMEOUT_MS', 'static ULONGLONG g_webviewRecoveryActionDue')}
 static ULONGLONG tick=1000,awake=10000000,g_webviewRecoveryActionDue=0;
@@ -41,7 +41,12 @@ static std::function<void()> onReload,onHide;
 static HRESULT reloadResult=S_OK;
 struct View {HRESULT Reload(){++reloads;if(onReload)onReload();return reloadResult;}};
 static auto g_view=std::make_shared<View>();
-struct Environment {void* Get(){return this;} explicit operator bool()const{return true;}} g_env;
+static unsigned resets=0, environments=0;
+static bool queueRuntimeWebViewEnvironment(unsigned long long gen,const std::function<bool()>* current){
+ if(!(*current)()||gen!=g_webviewGeneration)return false;
+ ++environments;return true;
+}
+struct Environment {void Reset(){++resets;} void* Get(){return this;} explicit operator bool()const{return true;}} g_env;
 static bool queueRuntimeWebViewController(void*,const std::function<bool()>& current){if(!current())return false;++creates;return true;}
 static void hideMainForWebViewRebuild(){++hides;if(onHide)onHide();}
 static void closeWebViewControllers(){++closes;}
@@ -61,6 +66,8 @@ ${section('static void clearWebViewRecoveryTimers() {','static void enterWebView
 static void failWebViewRecovery(const char*){++failures;clearWebViewRecoveryTimers();g_webviewRecoveryInProgress=false;}
 ${section('static bool recreateWebViewController(const std::function<bool()>& current) {','enum class RuntimeWebViewStage')}
 static void expect(bool ok,const char* name){std::cout<<(ok?"PASS ":"FAIL ")<<name<<std::endl;if(!ok)std::exit(1);}
+static void beginWebViewRecovery(const char*,const char*,size_t){++g_webviewGeneration;g_webviewRecoveryInProgress=true;}
+${section('static void recoverUnavailableWebView(', 'static void setupWebView(ICoreWebView2Controller* ctrl, unsigned long long generation) {')}
 int main(){
  scheduleWebViewRecoveryAction(WebViewDeferredRecovery::Reload);
  ready=false;++scope;tick+=100;executeWebViewRecoveryAction();
@@ -91,5 +98,16 @@ int main(){
  expect(reloads==1&&creates==1,"obsolete recovery generation cannot target replacement");
  failTimer=true;scheduleWebViewRecoveryAction(WebViewDeferredRecovery::Reload);
  expect(failures==2&&!actionTimer&&!watchdog,"admitted timer failure keeps recovery bounded");
+ failTimer=false;
+ const auto old=g_webviewGeneration.load();
+ recoverUnavailableWebView(old,"disconnected",RPC_E_DISCONNECTED);
+ recoverUnavailableWebView(old,"late duplicate",RPC_E_DISCONNECTED);
+ expect(g_webviewGeneration==old+1&&actionTimer&&!resets&&!environments,"lost startup view queues exactly one new generation");
+ onHide=[]{ready=false;++scope;};tick+=100;executeWebViewRecoveryAction();onHide={};
+ expect(!resets&&!environments&&!watchdog,"sleep during environment recovery parks before COM release");
+ ready=true;reconcileWebViewRecoveryActionPower();tick+=100;executeWebViewRecoveryAction();
+ expect(resets==1&&environments==1&&watchdog&&creates==1,"wake rebuilds the environment instead of reusing a dead browser");
+ recoverUnavailableWebView(g_webviewGeneration,"second failure",E_POINTER);
+ expect(failures==3&&!actionTimer&&!watchdog,"failed retry stops at degraded state without a loop");
 }
 `, { flag: 'wx' });

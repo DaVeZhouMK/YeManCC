@@ -223,6 +223,20 @@ template<class F> static json measure(F fn) {
 }
 int main(int argc, char** argv) {
     check(argc == 2 || argc == 3, "output path and optional replay supplied");
+    {
+        auto gap=seed();gap.fpsText.clear();gap.fpsGap={"foreign-target","matched-zero"};
+        install(gap,true,true);
+        check(!after::monitorSnapshotServeFn().contains("fpsGap"),"ordinary IPC has no export diagnostics");
+        check(after::monitorSnapshotServeFn(false,true).at("fpsGap").at("displayed")=="matched-zero","active empty export has row tags");
+        remainingChecks=1;
+        check(!after::monitorSnapshotServeFn(false,true).contains("fpsGap"),"revoked power cannot export old tags");
+        remainingChecks=-1;
+        install(gap,true,false);
+        check(!after::monitorSnapshotServeFn(false,true).contains("fpsGap"),"inactive FPS export has no tags");
+        gap.fpsText=seed().fpsText;
+        install(gap,true,true);
+        check(!after::monitorSnapshotServeFn(false,true).contains("fpsGap"),"current packet never reports a gap");
+    }
     // Reject both an already invalid scope and a loss during serialization.
     for(int permitted : {0,1}){
         const auto saved=seed();

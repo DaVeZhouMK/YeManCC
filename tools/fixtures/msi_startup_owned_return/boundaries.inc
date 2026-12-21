@@ -11,7 +11,7 @@ static bool g_reboundAvailable=false,g_reboundReleaseOk=true;
 static unsigned g_reboundReleases=0,g_reboundClears=0;
 static void resetMsiReboundBoundary(){g_reboundSource={};g_reboundAvailable=false;g_reboundReleaseOk=true;g_reboundReleases=g_reboundClears=0;}
 // These startup cases supply no historical application logs.
-static bool msiCrashNativeLegacyRecord(msiRecovery::Record&){return false;}
+[[maybe_unused]] static bool msiCrashNativeLegacyRecord(msiRecovery::Record&){return false;}
 static bool msiCrashReturnNativeConfiguration(const msiRecovery::Record& record){
     if(record.transactionId.rfind("native-foreground:",0)==0 || record.transactionId.rfind("native-legacy:",0)==0)
         throw std::runtime_error("native configuration return requires a separate fixture");

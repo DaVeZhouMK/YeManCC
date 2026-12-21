@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const pin=(file,bytes=fs.readFileSync(file))=>({path:path.resolve(file),bytes:bytes.length,sha256:sha(bytes)});
 
-export function prepareRealPipe({options,seen,repo,mainFile,headerRoot,runnerPath}){
+export async function prepareRealPipe({options,seen,repo,mainFile,headerRoot,runnerPath}){
  assert(options.prepareOnly,'--real-pipe-case requires --prepare-only; execute through existing owned executor');
  assert(seen.has('out'),'explicit --out required for private real-pipe preparation');
  assert(!seen.has('caseGroup')&&!options.cases.length,'--real-pipe-case is exclusive with --case-group and --case');
@@ -33,10 +33,11 @@ export function prepareRealPipe({options,seen,repo,mainFile,headerRoot,runnerPat
  }else assert(!headerText.includes('struct SlowReadAllowance'),'old variant requires the real pre-allowance header');
  // All validation above precedes output creation and imports no original
  // fake fixture preparation, default snapshots or execution modules.
- const run=path.resolve(options.out),outputAncestor=path.dirname(run);
+ const run=path.resolve(options.out);
  assert(!fs.existsSync(run),'fresh owned --out required');
  const inputs=[pin(sourceFile,sourceBytes),pin(headerFile,headerBytes),pin(mainFile),pin(runnerPath),pin(fileURLToPath(import.meta.url))];
- fs.mkdirSync(outputAncestor,{recursive:true});fs.mkdirSync(run);
+ const {withFrameOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
+ return withFrameOutput(run,async ()=>{
  const write=(relative,bytes)=>{
   const file=path.join(run,relative);fs.mkdirSync(path.dirname(file),{recursive:true});
   fs.writeFileSync(file,bytes,{flag:'wx'});return pin(file,Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes));
@@ -72,4 +73,5 @@ export function prepareRealPipe({options,seen,repo,mainFile,headerRoot,runnerPat
   executorManifest:path.join(run,'OWNED-EXECUTION.json')};
  write('PREPARED.json',JSON.stringify(report,null,2)+'\n');
  console.log(JSON.stringify({status:report.status,run,selectedCases:report.selectedCases,variant,compilerInvocations:0,businessExecutions:0}));
+ },'pipe');
 }

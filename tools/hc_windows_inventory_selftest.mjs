@@ -2,16 +2,25 @@ import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} fro
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {closeBrace} from './fixtures/hc_remaining_model_capabilities/expectations.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const runner=fileURLToPath(import.meta.url),repo=path.resolve(path.dirname(runner),'..'),workspace=path.resolve(repo,'../../..');
-const control=process.argv[2]||'';if(!['','--ignore-owner','--ignore-cancellation','--generation-only'].includes(control)||process.argv.length>3)throw Error('Unknown arguments');
-const root=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/WindowsInventory-20261018');
-const out=path.join(root,new Date().toISOString().replace(/[:.]/g,'-')+(control||'-baseline'));fs.mkdirSync(out,{recursive:true});
+const args=process.argv.slice(2);
+const outputIndex=args.indexOf('--out');
+let requested;
+if(outputIndex!==-1){
+ requested=args[outputIndex+1];
+ if(!requested||requested.startsWith('--'))throw Error('Missing evidence directory');
+ args.splice(outputIndex,2);
+}
+const control=args[0]??'';
+if(!['','--ignore-owner','--ignore-cancellation','--generation-only'].includes(control)||args.length>1)throw Error('Unknown control');
+await withMotionOutput(workspace,requested,async(out,retained)=>{
 const sha=b=>createHash('sha256').update(b).digest('hex'),inputs=[];
 const freeze=p=>{const b=fs.readFileSync(p);inputs.push({path:p,sha256:sha(b)});return b;};
 const result={schema:1,status:'running',control,configurations:[],sourceBindings:[],newProductDlls:[],hardwareIo:false,normalAppStarted:false,wholeNativeThreadProcExecuted:false};
 const save=()=>fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(result,null,2)+'\n');save();
 try{
- const source=freeze(path.join(repo,'native/main.cpp')).toString('utf8');fs.writeFileSync(path.join(out,'main.cpp.snapshot'),source);
+ const source=freeze(path.join(repo,'native/main.cpp')).toString('utf8');if(retained)fs.writeFileSync(path.join(out,'main.cpp.snapshot'),source,{flag:'wx'});
  let fixture=freeze(path.join(repo,'tools/fixtures/hc_windows_inventory/harness.cpp')).toString('utf8');
  const block=source.match(/^struct WindowsInventoryPermit \{[\s\S]*?^static .* g_windowsSensorInventory;$/m)?.[0];if(!block)throw Error('Inventory cache owner');
  fixture=fixture.replace('// @@INVENTORY_TYPES@@',block).replace('// @@CACHED_STATUS@@',['inputCaptureWindowsInventoryTicket','inputCaptureWindowsSensorStatus'].map(name=>extract(source,name).code).join('\n'));
@@ -60,5 +69,6 @@ try{
   }
  }
  result.inputIntegrity=inputs.map(p=>({...p,unchanged:sha(fs.readFileSync(p.path))===p.sha256}));if(result.inputIntegrity.some(p=>!p.unchanged))throw Error('Frozen inputs changed during execution');
- result.status=control?'negative-control-detected':'pass';save();console.log(JSON.stringify({status:result.status,out,configurations:result.configurations.map(({configuration,checks,failures})=>({configuration,checks,failures}))},null,2));
-}catch(error){result.status='fail';result.error=error.stack;save();console.error(error.stack);console.error(out);process.exitCode=1;}
+ result.status=control?'negative-control-detected':'pass';save();console.log(JSON.stringify({status:result.status,out:retained?out:null,configurations:result.configurations.map(({configuration,checks,failures})=>({configuration,checks,failures}))},null,2));
+}catch(error){result.status='fail';result.error=error.stack;save();console.error(error.stack);if(retained)console.error(out);process.exitCode=1;}
+});

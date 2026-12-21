@@ -2316,6 +2316,55 @@ static void sleepDuringWorkerSettlement(const fs::path& root,bool whileWaitingFo
 int wmain(int argc, wchar_t **argv) {
   try {
     mediaSleepFixture::bind();
+    if(argc==3&&std::wstring_view(argv[1])==L"--catalog-startup"){
+      const auto base=fs::absolute(argv[2]);
+      check(!fs::exists(base),"fresh catalog fixture root");
+      batteryFixtureSource(1);
+      check(ymcc::powerSource::channel::startPublisher()&&ymcc::powerSource::channel::publish(ymcc::powerSource::snapshot()),"isolated AC publisher");
+      wchar_t image[32768]{};
+      check(GetModuleFileNameW(nullptr,image,32768)>0,"self image");
+      for(const std::string mode:{"baseline","release","stop","manual","timeout"}){
+        const auto root=base/wide(mode);
+        Queue queue(root);queue.enqueue(Json::array({target(570)}));
+        atomicWrite(root/L"fixture.json",{{"mode","complete"}});
+        fs::copy_file(image,root/L"CustomSteamLibrary.exe");
+        atomicWrite(root/L"package-manifest.json",{{"backgroundSharedSleepProtocol",1},{"backgroundSteamSourceProtocol",1},{"backgroundMediaProtocol",1},{"backgroundManualProtocol",1}});
+        SetEnvironmentVariableW(L"YEMAN_STEAM_BIG_PICTURE_DATA_ROOT",root.c_str());
+        std::shared_ptr<void> done(CreateEventW(nullptr,TRUE,FALSE,nullptr),CloseHandle);
+        check(bool(done),"catalog completion event");
+        std::atomic<int> probes{0},samples{0};
+        ResourcePorts ports{[]{return 1;},[&](uint64_t){++samples;return std::optional<double>{0.0};}};
+        if(mode!="baseline")ports.startupCatalogCompletion=[&]{++probes;return done;};
+        const auto start=GetTickCount64();
+        {
+          Controller owner(root,root/L"CustomSteamLibrary.exe",[](const Json&){},
+              Limits{5000,10000,20000,50,start-processStartedTick+100},ports);
+          owner.background({{"enabled",true},{"pauseReason",""}});
+          if(mode!="baseline"){
+            check(waitUntil([&]{return probes.load()>0;},1500),"owner reached catalog wait");
+            for(int i=0;i<4;++i)owner.background({{"recheck",true}});
+            Sleep(200);
+            check(!fs::exists(root/L"started.json")&&!samples.load(),"no child or CPU probe while catalog active");
+            if(mode=="release")SetEvent(done.get());
+            if(mode=="manual"){
+              owner.background({{"manual",true}});
+              const auto request=stringField(queue.document(),"inventoryRequestId");
+              check(!request.empty(),"manual inventory requested");
+              owner.background({{"inventoryRequestId",request},{"recheck",true}});
+            }
+          }
+          if(mode!="stop"){
+            check(waitUntil([&]{return owner.snapshot().value("phase",std::string{})=="completed";},mode=="timeout"?10500:3500),"work resumed after catalog gate");
+            check(fs::exists(root/L"started.json"),"owned worker executed");
+          }
+        }
+        const auto elapsed=GetTickCount64()-start;
+        if(mode=="stop")check(elapsed<2500&&!fs::exists(root/L"started.json"),"stop interrupts wait");
+        if(mode=="timeout")check(elapsed>=8100&&elapsed<11000,"bounded grace");
+        std::cout<<mode<<" elapsed="<<elapsed<<" probes="<<probes.load()<<" samples="<<samples.load()<<std::endl;
+      }
+      return 0;
+    }
     if(argc==3&&std::wstring_view(argv[1])==L"--sleep-before-child-resume"){
       sleepBeforeChildResume(fs::absolute(argv[2]));
       std::cout<<Json({{"ok",true},{"checks",checks}}).dump()<<std::endl;return 0;

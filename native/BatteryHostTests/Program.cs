@@ -26,7 +26,8 @@ internal sealed class Ports(ushort expected,byte initial) : IEcAccess
     public byte Value=initial;
     public int Writes;
     public bool IgnoreWrite;
-    public byte Read(ushort register){if(register!=expected)throw new Exception("wrong EC address space");return Value;}
+    public Action? BeforeRead;
+    public byte Read(ushort register){if(register!=expected)throw new Exception("wrong EC address space");BeforeRead?.Invoke();return Value;}
     public void Write(ushort register,byte value){if(register!=expected)throw new Exception("write outside reviewed EC address");Writes++;if(!IgnoreWrite)Value=value;}
     public void Dispose(){}
 }
@@ -533,11 +534,16 @@ internal static class Program
             {
                 Check(fired,"MSI final edge not reached: "+edge);
                 Check(Writes()==(allowed?1:0),"MSI expired pre-dispatch write reached firmware: "+routeId+"/"+edge+"/"+change);
-                Check(after.Ok==allowed,"MSI admission result inconsistent");
-                Check(allowed?debt is null:debt is {Software:false,OwnedRaw:null},"MSI firmware debt incorrectly cleared/created");
+                // The submitted case revokes Ready after the device receives the
+                // packet. The readback cannot confirm or retire that transaction.
+                bool confirmed=change=="stable";
+                Check(after.Ok==confirmed,"MSI admission result inconsistent");
+                Check(confirmed?debt is null:debt is {Software:false,OwnedRaw:null},"MSI firmware debt incorrectly cleared/created");
+                if(submitted)Check(after.Verification=="unconfirmed"&&!rig.Store.Data.ContainsKey(Controller.SettingsFile),
+                    "MSI committed a preference after Ready was lost");
                 Check(Raw()==(allowed?0xbc:legacy is null?0xe4:0xd0),"MSI admission changed an unexpected byte");
                 int writes=Writes();ready=true;present=true;controller.Resume();
-                if(!allowed)controller.StartSaved();
+                if(!confirmed)controller.StartSaved();
                 Check(Writes()==writes,"MSI rejected or submitted write replayed after Ready");
                 Check(opens==Closes(),"MSI endpoints not returned");
                 if(legacy is not null)Check(legacy.Bags.All(b=>b.Disposed),"MSI WMI objects leaked");
@@ -809,13 +815,122 @@ internal static class Program
         Test("OneX firmware rejection records observed facts without opening providers",()=>{
             _=OneXFieldFeedbackFixture.Run();
         });
+        Test("OneX bounded firmware families and independent observations",()=>{
+            var id=Rig.X2MiniProFieldIdentity();var route=Policy.Resolve(id)!;
+            var same=id with{Bios="0.23"};
+            var next=id with{Bios="0.26",EcMinor=14};
+            var ports=new Ports(0x04e5,90);int opens=0;bool present=true;
+            var store=new MemoryStore();
+            Controller New(Identity i)=>new(i,store,r=>new EcProvider(r,direct=>{Check(direct);opens++;return ports;}),()=>(present,true,80));
+            foreach(var wrong in new[]{next with{Processor="Intel(R) Arc(TM) G3"},next with{Bios="0.25"},
+                next with{EcMinor=15},next with{EcMinor=255},next with{EcMajor=1},next with{Bios="0.35"},
+                next with{Bios="0.26 ES"},next with{BoardProduct="ONEXPLAYER X2"},next with{Manufacturer="AOKZOE"},
+                next with{SystemProduct="ONEXPLAYER APEX AIR"},same with{Bios="1.23"}})
+            {
+                Check(Policy.ClassifyFirmware(route,wrong)==Policy.Compatibility.None);
+                var bad=New(wrong);var denied=bad.ReadForGet(null);
+                Check(!denied.Supported&&!bad.ApplyFromSettings(denied.Fence,80,null).Ok&&opens==0);bad.Shutdown();
+            }
+            Check(Policy.ClassifyFirmware(route,same)==Policy.Compatibility.SameEc);
+            var c=New(same);var read=c.ReadForGet(null);
+            Check(read.Supported&&read.Verification=="probe-readback"&&!c.Apply(read.Fence,85).Ok&&ports.Writes==0);
+            Check(c.ApplyFromSettings(read.Fence,85,null).Ok&&ports.Writes==1);c.Shutdown();
+            Check(Policy.ClassifyFirmware(route,next)==Policy.Compatibility.AdjacentEc);
+            c=New(next);c.StartSaved();
+            var first=c.ReadForGet(null,true);
+            Check(!first.Supported&&first.Verification=="probe-observe"&&first.Choices.Length==0);
+            Check(!c.ApplyFromSettings(first.Fence,80,null).Ok&&ports.Writes==1);
+            ports.Value=95;Check(!c.Read().Supported&&!c.ReadForGet(null).Supported);
+            c.Suspend();c.Resume();Check(!c.ReadForGet(null,true).Supported);
+            present=false;Check(!c.ReadForGet(null,true).Supported);present=true;ports.Value=80;
+            Check(!c.ReadForGet(null,true).Supported);
+            ports.Value=255;Check(!c.ReadForGet(null,true).Ok);
+            ports.Value=85;Check(!c.ReadForGet(null,true).Supported);
+            ports.Value=95;var ready=c.ReadForGet(null,true);
+            Check(ready.Supported&&ready.Verification=="probe-readback"&&ports.Writes==1);
+            Check(!c.Apply(ready.Fence,80).Ok&&ports.Writes==1);
+            Check(c.ApplyFromSettings(ready.Fence,80,null).Ok&&ports.Writes==2);
+            c.Shutdown();ports.Value=100;c=New(next);c.StartSaved();
+            Check(ports.Value==80&&ports.Writes==3);c.Shutdown();
+        });
+        Test("OneX X2 Mini Pro paired firmware admission",()=>{
+            var baseline=Rig.X2MiniProFieldIdentity();
+            var route=Policy.Resolve(baseline)!;
+            var candidates=new[]{baseline with{Bios="0.20",EcMajor=3,EcMinor=15},baseline with{Bios="0.25",EcMinor=13}};
+            foreach(var id in candidates)
+            {
+                var store=new MemoryStore();var io=new Ports(0x04e5,80);
+                int opens=0;bool present=true;
+                Controller New(Identity device)=>new(device,store,r=>new EcProvider(r,direct=>{
+                    Check(direct);opens++;return io;
+                }),()=>(present,true,74));
+                var c=New(id);
+                Check(Policy.RequiresThresholdProbe(route,id)&&!Policy.FirmwareAllowed(route,id));
+                present=false;Check(!c.Read().Ok&&opens==0);present=true;
+                io.BeforeRead=()=>present=false;
+                Check(!c.Read().Ok&&opens==1&&io.Writes==0,"battery loss after first sample");
+                present=true;
+                int reads=0;
+                io.BeforeRead=()=>{if(++reads==2)io.Value=85;};
+                var unstable=c.Read();
+                Check(!unstable.Ok&&!unstable.Supported&&reads==2&&io.Writes==0,"two different valid thresholds");
+                io.BeforeRead=null;io.Value=80;opens=0;
+                var s=c.ReadForGet(null);
+                Check(s.Ok&&s.CurrentLimit==80&&s.Verification=="probe-readback"&&opens==2&&io.Writes==0);
+                Snapshot Set(bool manual,int target,string fence)=>YeManBatteryHost.Program.DispatchBattery(c,
+                    JsonSerializer.SerializeToElement(new{op="set",fence,target,settingsApply=manual}));
+                Check(!Set(false,85,s.Fence).Ok&&io.Writes==0);
+                Check(!Set(true,80,s.Fence).Ok&&io.Writes==0&&store.Data.Count==0);
+                io.Value=95;
+                Check(!Set(true,85,s.Fence).Ok&&io.Writes==0);
+                foreach(byte bad in new byte[]{0,49,81,101,255}){
+                    io.Value=bad;Check(!c.Read().Ok&&io.Writes==0);
+                }
+                io.Value=90;
+                var result=Set(true,85,c.Read().Fence);
+                Check(result.Ok&&result.CurrentLimit==85&&result.Verification=="readback"&&io.Writes==1);
+                c.Shutdown();
+                io.Value=100;c=New(id);c.StartSaved();Check(io.Writes==2&&io.Value==85);
+                c.Shutdown();
+                c=New(candidates.Single(x=>x!=id));c.StartSaved();
+                Check(io.Writes==2&&c.Read().Verification=="probe-readback");
+                c.Shutdown();
+                store.Data.Clear();
+                store.Save(Controller.SettingsFile,new Preference(1,id.Key,route.RouteId,70,true));
+                c=New(id);c.StartSaved();Check(io.Writes==2);
+                io.IgnoreWrite=true;
+                Check(!Set(true,95,c.Read().Fence).Ok&&io.Writes==3);
+                Check(store.Load<Preference>(Controller.SettingsFile)?.ThresholdWriteVerified==false);
+                c.Shutdown();
+                store.Data.Clear();io.IgnoreWrite=false;
+                c=New(id);
+                store.FailSave=Controller.SettingsFile;
+                Check(!Set(true,95,c.Read().Fence).Ok&&io.Writes==4&&io.Value==95);
+                Check(!store.Data.ContainsKey(Controller.SettingsFile)&&store.Data.ContainsKey(Controller.RecoveryFile));
+                c.Shutdown();store.FailSave=null;
+                io.Value=100;c=New(id);c.StartSaved();
+                Check(io.Writes==4&&io.Value==100,"a failed preference save must not enable replay");
+                c.Shutdown();
+            }
+            foreach(var id in new[]{baseline with{Bios="0.25"},baseline with{Bios="0.20",EcMinor=15},
+                candidates[0] with{Bios="0.25"},candidates[1] with{Bios="0.20"},
+                candidates[0] with{Bios="0.20.1"},candidates[0] with{EcMajor=255},
+                candidates[1] with{SystemProduct="ONEXPLAYER 3"},candidates[0] with{Manufacturer="AOKZOE"}})
+            {
+                int opens=0;
+                var c=new Controller(id,new MemoryStore(),r=>{opens++;return new Fake(r);},()=>(true,true,70));
+                var read=c.Read();
+                Check(!read.Supported&&!c.ApplyFromSettings(read.Fence,80,null).Ok&&opens==0);
+                c.Shutdown();
+            }
+        });
         Test("OneX X2 Mini Pro exact field route and EC threshold readback",()=>{
             var id=Rig.X2MiniProFieldIdentity();
             var binding=Policy.ResolveCapability(id);
             Check(binding?.Descriptor.DeviceId=="ymcc.device.OneXPlayerX2MiniPro"&&binding.Consumer.RouteId==EcProvider.X2MiniProRouteId);
             var route=binding!.Consumer;
             Check(route.Choices.SequenceEqual(Enumerable.Range(10,11).Select(n=>n*5))&&!route.Software);
-            using(var production=Providers.Open(route,"unused"))Check(production is EcProvider&&production.CanReadLimit);
+            using(var production=Providers.Open(route,"unused",id))Check(production is EcProvider&&production.CanReadLimit);
             var io=new Ports(0x04e5,80);
             var opens=0;
             var store=new MemoryStore();
@@ -833,7 +948,7 @@ internal static class Program
             controller.Shutdown();
 
             var countBefore=opens;
-            foreach(var wrong in new[]{id with {Bios="0.23"},id with {EcMajor=255},id with {EcMinor=13},
+            foreach(var wrong in new[]{id with {Bios="0.99"},id with {EcMajor=255},id with {EcMinor=13},
                 id with {BoardProduct="ONEXPLAYER X2Mini"},id with {SystemProduct="ONEXPLAYER 3"},
                 id with {SystemProduct=""},id with {Manufacturer="Other"},id with {BoardProduct="ONEXPLAYER APEX",SystemProduct="ONEXPLAYER APEX"}}){
                 var rejected=New(wrong,new());
@@ -1106,17 +1221,66 @@ internal static class Program
             foreach(var board in legacy.SelectMany(r=>r.Identity.Values))Check(Policy.Resolve(id with {BoardProduct=board})?.RouteId=="msi-claw-wmi");
             Check(Policy.Resolve(id with {BoardProduct="MS-1T91-UNKNOWN"}) is null);
         });
-        Test("field regression: legacy 0x80 remains invalid, CG3EM reads actual AP byte 5",()=>{
+        Test("field regression: truncated legacy 0x80 remains invalid, CG3EM reads actual AP byte 5",()=>{
             using var legacy=new MsiProvider((_,_)=>new byte[]{1,128});try{legacy.Read();throw new Exception("legacy unknown threshold accepted");}catch(IOException){}
             var f=new MsiApFixture();using var p=new MsiApProvider(f);Check(p.Read().Limit==100&&p.Read().Raw==0xe4&&f.Writes==0);
             Check(f.Methods.All(m=>m is "Get_WMI" or "Get_AP"));
+        });
+        foreach(var (board,bios) in new[]{("MS-1T41","E1T41IMS.10E"),("MS-1T42","E1T42IMS.10E"),
+            ("MS-1T52","E1T52IMS.114"),("MS-1T8K","E1T8KAMS.106"),("MS-1T8K","E1T8KAMS.108")})
+            Test("MSI block 215 flag-only manual settings and readback "+bios,()=>{
+                var id=new Identity("Micro-Star International Co., Ltd.",board,board=="MS-1T8K"?"Claw A8 BZ2EM":"Claw","",bios,255,255);
+                Check(Policy.Resolve(id)?.RouteId=="msi-claw-wmi");
+                foreach(int target in new[]{50,60,75,80,95,100})
+                {
+                    var f=new MsiFixture("missing-data"){Raw=0x80};var store=new MemoryStore();
+                    Controller New()=>new(id,store,_=>new MsiProvider(f),()=> (true,true,74));
+                    var c=New();var before=c.ReadForGet(null,true);
+                    Check(before is {Ok:true,Supported:true,CurrentLimit:null,Verification:"unknown"}&&before.Choices.Contains(target));
+                    Snapshot Set(bool settings)=>YeManBatteryHost.Program.DispatchBattery(c,
+                        JsonSerializer.SerializeToElement(new {op="set",settingsApply=settings,fence=before.Fence,target}));
+                    Check(!Set(false).Ok&&f.Writes==0&&store.Data.Count==0);
+                    var after=Set(true);
+                    Check(after.Ok&&after.Verification=="readback"&&after.CurrentLimit==target&&f.Writes==1);
+                    Check(f.Raw==(target==100?0:0x80|target)&&!store.Data.ContainsKey(Controller.RecoveryFile));
+                    f.Raw=0x80;var restarted=New();restarted.StartSaved();restarted.Suspend();restarted.Resume();restarted.Tick();
+                    var state=restarted.Read();Check(f.Writes==1&&state.CurrentLimit is null&&state.RequestedLimit==target);
+                    Check(!restarted.Apply(state.Fence,target).Ok&&f.Writes==1);
+                    Check(f.Bags.All(b=>b.Disposed));
+                }
+            });
+        Test("A8 block 215 rejects invalid or incomplete replies without writing",()=>{
+            foreach(var (raw,len,flag) in new[]{(128,2,true),(128,31,true),(128,33,true),(128,32,false),(129,32,true),(147,32,true),(229,32,true),(255,32,true)})
+            {
+                var f=new MsiFixture{Raw=(byte)raw,ReplyLength=len,FailedRead=!flag};var r=new Rig("msi-claw-wmi");
+                var c=new Controller(r.Id with {BoardProduct="MS-1T8K"},r.Store,_=>new MsiProvider(f),()=> (true,true,74));
+                var s=c.Read();Check(!s.Ok&&!s.Supported&&!c.ApplyFromSettings(s.Fence,80,null).Ok&&f.Writes==0&&r.Store.Data.Count==0);
+            }
+        });
+        Test("A8 block 215 stale fence, ignored and interrupted writes remain unconfirmed",()=>{
+            foreach(var fault in new[]{"stale","changed-before-set","ignored","lost","revoked","journal"})
+            {
+                var f=new MsiFixture{Raw=128,IgnoreWrite=fault=="ignored",ThrowAfterWrite=fault=="lost"};var r=new Rig("msi-claw-wmi");
+                Controller New()=>new(r.Id with {BoardProduct="MS-1T8K"},r.Store,_=>new MsiProvider(f),()=> (true,true,74));
+                var c=New();var before=c.Read();
+                if(fault=="stale")f.Raw=0xe4;
+                if(fault=="journal")r.Store.FailSave=Controller.RecoveryFile;
+                f.BeforeReturn=phase=>{if(fault=="changed-before-set"&&phase=="read"&&f.Reads==2)f.Raw=0xd0;};
+                var after=c.ApplyFromSettings(before.Fence,80,()=>{if(fault=="revoked"&&f.Writes>0)throw new IOException("expired");});
+                Check(!after.Ok&&!r.Store.Data.ContainsKey(Controller.SettingsFile));
+                int submitted=fault is "ignored" or "lost" or "revoked"?1:0;
+                Check(f.Writes==submitted);
+                if(submitted==1)Check(after.Verification=="unconfirmed"&&r.Store.Data.ContainsKey(Controller.RecoveryFile));
+                New().StartSaved();Check(f.Writes==submitted);
+            }
         });
         Test("captured .105 AP 0x80 is unknown but permits explicit verified Apply",()=>{
             foreach(var target in new[]{50,60,80,100}){
                 var f=new MsiApFixture();Convert.FromHexString("010000C680800000000000000000000000000000000000000000000000000000").CopyTo(f.Packet,0);
                 var r=new Rig("msi-claw-cg3em-ap");var c=new Controller(r.Id,r.Store,_=>new MsiApProvider(f),()=> (true,true,74));
                 var before=c.Read();Check(before.Ok&&before.Supported&&before.CurrentLimit is null&&before.Verification=="unknown"&&f.Writes==0&&r.Store.Data.Count==0);
-                var after=c.Apply(before.Fence,target);Check(after.Ok&&after.CurrentLimit==target&&after.Verification=="readback"&&f.Writes==1);
+                Check(!c.Apply(before.Fence,target).Ok&&f.Writes==0&&r.Store.Data.Count==0);
+                var after=c.ApplyFromSettings(before.Fence,target,null);Check(after.Ok&&after.CurrentLimit==target&&after.Verification=="readback"&&f.Writes==1);
                 Check(f.Sent[0][3]==0xc6&&f.Sent[0][4]==0x80&&f.Sent[0][5]==(0x80|target));
                 Check(!r.Store.Data.ContainsKey(Controller.RecoveryFile));
             }
@@ -1124,7 +1288,7 @@ internal static class Program
         Test("captured 0x80 ignored write remains unknown and journalled across restart",()=>{
             var f=new MsiApFixture{IgnoreWrite=true};f.Packet[5]=0x80;var r=new Rig("msi-claw-cg3em-ap");
             Controller New()=>new(r.Id,r.Store,_=>new MsiApProvider(f),()=> (true,true,74));
-            var c=New();var after=c.Apply(c.Read().Fence,80);
+            var c=New();var after=c.ApplyFromSettings(c.Read().Fence,80,null);
             Check(!after.Ok&&!after.Supported&&after.CurrentLimit is null&&after.Verification=="unconfirmed"&&f.Writes==1);
             Check(r.Store.Data.ContainsKey(Controller.RecoveryFile));New().StartSaved();Check(f.Writes==1);
         });
@@ -1134,7 +1298,7 @@ internal static class Program
             var c=New();Check(c.Apply(c.Read().Fence,80).Ok);f.Packet[5]=0x80;var writes=f.Writes;
             var restarted=New();restarted.StartSaved();restarted.Suspend();restarted.Resume();restarted.Tick();Check(f.Writes==writes);
             var state=restarted.Read();Check(state.CurrentLimit is null&&state.Verification=="unknown");
-            Check(restarted.Apply(state.Fence,60).Ok&&f.Writes==writes+1);
+            Check(restarted.ApplyFromSettings(state.Fence,60,null).Ok&&f.Writes==writes+1);
         });
         Test("G3E saved 95 is sampled once after resume without replaying it",()=>{
             var f=new MsiApFixture();var r=new Rig("msi-claw-cg3em-ap");bool ready=true;
@@ -1154,7 +1318,7 @@ internal static class Program
             var skipped=YeManBatteryHost.Program.DispatchBattery(restarted,request.RootElement);
             Check(skipped.Ok&&skipped.CurrentLimit is null&&skipped.Verification=="unknown"&&skipped.RequestedLimit==95&&f.Writes==writes);
             Check(saved==r.Store.Data[Controller.SettingsFile]&&!r.Store.Data.ContainsKey(Controller.RecoveryFile));
-            var reapplied=restarted.Apply(skipped.Fence,95);
+            var reapplied=restarted.ApplyFromSettings(skipped.Fence,95,null);
             Check(reapplied.Ok&&reapplied.CurrentLimit==95&&reapplied.Verification=="readback"&&f.Writes==writes+1);
         });
         Test("G3E resume does not sample without a saved owner or with an unconfirmed transaction",()=>{
@@ -1169,8 +1333,8 @@ internal static class Program
         Test("unknown AP still checks stale fence and journals before the first write",()=>{
             var f=new MsiApFixture();f.Packet[5]=0x80;var r=new Rig("msi-claw-cg3em-ap");
             var c=new Controller(r.Id,r.Store,_=>new MsiApProvider(f),()=> (true,true,74));var before=c.Read();
-            f.Packet[5]=0xe4;Check(!c.Apply(before.Fence,80).Ok&&f.Writes==0);f.Packet[5]=0x80;
-            r.Store.FailSave=Controller.RecoveryFile;Check(!c.Apply(c.Read().Fence,80).Ok&&f.Writes==0);
+            f.Packet[5]=0xe4;Check(!c.ApplyFromSettings(before.Fence,80,null).Ok&&f.Writes==0);f.Packet[5]=0x80;
+            r.Store.FailSave=Controller.RecoveryFile;Check(!c.ApplyFromSettings(c.Read().Fence,80,null).Ok&&f.Writes==0);
         });
         Test("AP writes preserve every non-charge byte and retain the flag for 100 percent",()=>{
             foreach(int target in new[]{20,60,80,100}){
@@ -1208,7 +1372,7 @@ internal static class Program
             var f=new MsiApFixture{ReturnValue=false};using var p=new MsiApProvider(f);try{p.Read();throw new Exception("Boolean rejection accepted");}catch(IOException){}Check(f.Writes==0);
         });
         Test("unsupported charge get records one admission result",()=>WithBatteryLog(readRows=>{
-            var id=new Identity("GPD","G1618-05","G1618-05","AMD RYZEN AI MAX+ 395 w/ Radeon 8060S","2.20",2,20);
+            var id=new Identity("GPD","UnknownBoard","UnknownBoard","AMD RYZEN AI MAX+ 395 w/ Radeon 8060S","2.20",2,20);
             int opens=0;bool current=true;
             var c=new Controller(id,new MemoryStore(),_=>{opens++;throw new IOException("unexpected device open");},()=> (true,true,75),requestCurrent:()=>current);
             var first=LogBatteryRequest(c,"get");
@@ -1246,14 +1410,22 @@ internal static class Program
         }));
         Test("Win5 field identity never inherits Mini charging even when a battery is present",()=>{
             var id=new Identity("GPD","G1618-05","G1618-05","AMD RYZEN AI MAX+ 395 w/ Radeon 8060S","2.20",2,20);
-            foreach(var present in new[]{false,true}){
-                var opens=0;var c=new Controller(id,new MemoryStore(),_=>{opens++;throw new Exception("Win5 must not open a guessed provider");},()=> (present,true,75));
-                Check(Policy.Resolve(id) is null);
-                var state=c.Read();Check(!state.Ok&&!state.Supported&&state.BatteryPresent==present&&state.CurrentLimit is null&&state.Choices.Length==0);
-                Check(state.Reason=="此设备暂无可确认的充电上限接口");
+            foreach(var observed in new[]{id,id with {Bios="2.10",EcMinor=7}}){
+                var route=Policy.Resolve(observed)!;
+                Check(route.RouteId==GpdChargeProvider.RouteId,"Mini firmware must not replace Win5 GPDTool route");
+                var opens=0;var c=new Controller(observed,new MemoryStore(),r=>{
+                    Check(r.RouteId==GpdChargeProvider.RouteId);
+                    opens++;return new Fake(r);
+                },()=> (false,true,75));
+                var state=c.Read();
+                Check(!state.Ok&&!state.Supported&&!state.BatteryPresent&&state.CurrentLimit is null);
                 Check(!c.Apply(state.Fence,80).Ok);c.StartSaved();c.Suspend();c.Resume();c.Tick();Check(opens==0);
+                var onBattery=new Controller(observed,new MemoryStore(),r=>{
+                    Check(r.RouteId==GpdChargeProvider.RouteId);
+                    opens++;return new Fake(r);
+                },()=> (true,true,75));
+                Check(onBattery.Read().Ok&&opens==1);
             }
-            Check(Policy.Resolve(id with {Bios="2.10",EcMinor=7}) is null,"Mini firmware numbers must not admit Win5");
         });
         Test("RC73XA field identity exposes choices but DSTS low bits never become a threshold",()=>{
             var id=new Identity("ASUSTeK COMPUTER INC.","RC73XA","ROG Xbox Ally X RC73XA_RC73XA","AMD Ryzen AI Z2 Extreme","RC73XA.317",3,14);

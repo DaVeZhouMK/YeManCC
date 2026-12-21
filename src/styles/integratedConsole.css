@@ -52,7 +52,7 @@ body .integrated-game-menu .quick-game-controls button svg{width:17px;height:17p
 body .integrated-game-menu .quick-control-state{font-size:11px;color:var(--text-dim)}
 body .integrated-game-menu :is(.custom-top-head,.game-rules-head){min-height:43px;padding:9px 11px;border:1px solid var(--console-line);border-radius:9px;background:var(--console-surface-alt);box-shadow:none}
 body .integrated-game-menu :is(.custom-top-head.active,.game-rules-head.active){border-color:var(--accent-border);background:var(--accent-surface)}
-body .integrated-game-menu :is(.custom-top-label strong,.game-rules-head strong){font-size:14px;font-weight:650;color:var(--text)}
+body .integrated-game-menu :is(.custom-top-label strong,.game-rules-head strong,.quick-action.quick-fsr strong,.quick-action[data-gp-game-control="trainer-menu"] strong){font-size:14px;font-weight:650;color:var(--text)}
 body .integrated-game-menu .custom-top-label small{font-size:12px}
 body .integrated-game-menu :is(.custom-top-body,.game-rules-body){padding:9px;margin-top:8px;gap:10px;border:1px solid var(--console-line);border-radius:10px;background:var(--console-surface);box-shadow:none}
 body .integrated-game-menu .game-setting-bubble{background:var(--console-surface-alt);padding:9px;border:1px solid var(--console-line);border-radius:9px}
@@ -79,3 +79,54 @@ body :is(.quick-dialog,.trainer-menu){border-color:var(--console-line);backgroun
 .app-root .integrated-page-body .card-header-row{align-items:center;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid var(--console-line)}
 .app-root .integrated-page-body .card-header-row>.card-title{margin:0;padding-bottom:0;border-bottom:0;min-width:0}
 .app-root .integrated-page-body .card-header-row>.toggle-row{padding:0;min-height:32px;flex:0 0 auto}
+
+ /* Y drawer. The open trigger is marked without changing row measurements. */
+.integrated-game-menu :is(.dd-caret,.game-rules-chevron,.game-rules-head small){display:none}
+.integrated-game-menu button[aria-expanded]{position:relative}
+.integrated-game-menu button[aria-expanded=true]::after{content:"";position:absolute;top:0;left:50%;transform:translateX(-50%);width:26px;height:4px;border-radius:0 0 4px 4px;background:var(--accent);pointer-events:none}
+body .integrated-game-menu .quick-speed{display:flex;padding:0;align-items:stretch}
+.integrated-game-menu .quick-speed .dd-trigger{width:100%;height:100%;padding:9px;gap:8px;justify-content:flex-start;background:none;border:0;white-space:normal;text-align:left}
+.integrated-game-menu .quick-speed .factor{display:grid;gap:2px;font-size:13px}
+.integrated-game-menu .quick-speed .factor small{font-size:12px;color:var(--text-dim)}
+.integrated-game-menu .quick-speed .dd-trigger svg{width:16px;height:16px;color:var(--accent)}
+body .game-speed-list.dd-menu{padding:6px;background:var(--bg-solid);border-radius:11px;box-shadow:0 12px 32px #0009}
+body .game-speed-list .dd-option{padding:6px 10px;min-height:35px;border-radius:7px;background:var(--console-surface-alt)}
+body .integrated-game-menu .dual-tools .game-rules-head{min-height:48px;padding:8px 11px}
+body .integrated-game-menu .dual-tools .game-rules-body{position:absolute;z-index:16;bottom:calc(100% + 8px);left:0;width:calc(50% - 4px);padding:6px;gap:4px;background:var(--bg-solid);max-height:min(360px,52vh);overflow:auto;border:1px solid #344457;border-radius:11px;box-shadow:0 12px 32px #0009}
+body .integrated-game-menu .dual-tools .game-rule-actions{grid-template-columns:1fr;gap:4px}
+body .integrated-game-menu .dual-tools .game-rule-actions button{min-height:42px;justify-content:flex-start;text-align:left;color:var(--text);font-size:14px;border:1px solid transparent}
+.dual-tools .game-rule-actions small{margin-left:auto;font-size:11px;color:var(--text-dim)}
+.dual-tools .game-rule-actions svg{color:var(--accent)}
+.dual-tools .game-rule-actions .danger svg{color:#ff676d}
+.dual-tools .game-rule-actions .allow svg{color:#43d99c}
+body .integrated-game-menu .dual-tools .game-rules-body:has(.game-rule-dropdown){width:100%}
+
+/* Shared with the Y menu. Keep the rail and the separate output surfaces
+   (HUD, crosshair, game preview) independent of the settings typography. */
+:root {
+  --ymcc-action-base: 14px;
+  --ymcc-action-text: calc(var(--ymcc-action-base) * var(--text-factor, 1));
+  --ymcc-note-text: calc(13px * var(--text-factor, 1));
+}
+:where(.app-content, [data-gp-modal], [role="dialog"], [role="alertdialog"], .dd-menu) {
+  --panel-text-min: var(--ymcc-action-text);
+  --btn-font-size: var(--ymcc-action-text);
+}
+:where(.app-content, [data-gp-modal], [role="dialog"], [role="alertdialog"], .dd-menu)
+  :is(small, .muted, .toggle-desc, .hint, .desc, .description, .seg-detail, .small-note,
+      .quick-sub, .card-subtitle, .dd-selected-sub, .radial-entry-actions button > span, .shortcut-empty, .save-note, .slider-val small,
+      .range-ends, .saving-ticks, .core-topology, .strategy, .turbo-badge, .gyro-state, .sc-action) {
+  --panel-text-min: var(--ymcc-note-text);
+}
+:is(.app-content, [data-gp-modal], [role="dialog"], [role="alertdialog"])
+  :is(button, .dd-trigger, .slider-label, .launch-name, .display-control-label, .toggle-label) {
+  font-weight: 650;
+}
+
+.app-main .game-recognition-status { --panel-text-min:var(--ymcc-note-text); }
+.app-main .game-recognition-status .controller-key { --panel-text-min:0px; }
+.controller-page:lang(en) .controller-unified-header .controller-page-title {font-size:16px;gap:4px}
+.controller-page:lang(en) .controller-heading-actions {gap:6px}
+.controller-page:lang(en) .controller-heading-actions .toggle-row {gap:3px}
+.controller-page:lang(en) .controller-channel-list {grid-template-columns:1.2fr 1.2fr .6fr;gap:4px}
+.controller-page:lang(en) .controller-channel {gap:3px;padding-inline:3px}

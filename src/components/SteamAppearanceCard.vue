@@ -19,7 +19,7 @@ const snapshot = computed(() => draft.value.snapshot);
 const busy = computed(() => draft.value.locked), reading = ref(false), editorOpen = ref(false);
 const editorOrigin = shallowRef<KeyFeedbackScope | null>(null);
 const observationBlocked = computed(() => busy.value || draft.value.saving || draft.value.pendingCount > 0);
-const notice = computed(() => draft.value.message), editButton = ref<HTMLButtonElement | null>(null);
+const notice = computed(() => draft.value.message === 'Appearance observation retired' ? '' : draft.value.message), editButton = ref<HTMLButtonElement | null>(null);
 const appearanceReadBudget = createSteamReadBudget();
 let appearanceReadTimer: ReturnType<typeof setTimeout> | null = null;
 type GuardProgress = 'resume' | 'account-recheck' | 'manual-entry';
@@ -121,7 +121,11 @@ const enabled = computed(() => {
   }
   return count;
 });
-const masterOn = computed(() => enabled.value > 0);
+const masterOn = computed(() => enabled.value === STEAM_APPEARANCE_THEMES.length);
+const themeRows = computed(() => STEAM_APPEARANCE_THEMES.map(theme => ({
+  ...theme, configured: draft.value.changes[theme.name] ??
+    snapshot.value?.themes.find(row => row.name === theme.name)?.configured ?? STEAM_APPEARANCE_DEFAULT_ENABLED
+})));
 const backendMatches = computed(() => !!snapshot.value?.backendReady && snapshot.value.configuredMatchesBackend &&
   snapshot.value.themes.every(row => row.installed && !row.error && row.backendEnabled === row.configured));
 const idleConfirmed = computed(() => !!snapshot.value?.backendIdle && snapshot.value.steamRunning &&
@@ -217,7 +221,10 @@ function refreshFromCard(event: MouseEvent) {
     if (epoch === observationEpoch && cardActionCurrent()) accepted('DefaultOk');
   });
 }
-async function reset(mode: 'preset' | 'previous', accepted?: () => void) { if (await steamAppearanceDraft.reset(mode)) accepted?.(); }
+async function reset(mode: 'preset' | 'previous', accepted?: () => void) {
+  const epoch = observationEpoch;
+  if (await steamAppearanceDraft.reset(mode) && epoch === observationEpoch && cardActionCurrent()) accepted?.();
+}
 async function openEditor(event: MouseEvent) {
   const target = event.currentTarget;
   if (!cardActionCurrent() || !(target instanceof HTMLElement) ||
@@ -403,23 +410,36 @@ onBeforeUnmount(() => { alive = false; retireObservation(); stopPower?.(); stopV
 <template>
   <section class="card steam-appearance-card" aria-label="Steam 自定义外观">
     <div class="appearance-card-head">
-      <div><h3>Steam 自定义外观</h3><p>使用 YMCC 自带预设，即时切换效果。</p></div>
+      <div><h3>Steam 自定义外观</h3></div>
       <div class="appearance-header-status">
-        <SwitchControl class="appearance-master" :model-value="masterOn" label="全部外观效果" title="全部外观效果" :disabled="busy" :gp-row="1" :gp-col="1" @update:model-value="setAll" />
+        <SwitchControl class="appearance-master" :model-value="masterOn" :mixed="enabled>0 && !masterOn" label="全部外观效果" title="全部外观效果" :disabled="busy" :gp-row="1" :gp-col="1" @update:model-value="setAll" />
         <span class="appearance-count" :aria-label="`${enabled} 项效果${draft.pendingCount ? '已选择，待应用' : snapshot ? '已配置开启' : '默认开启，状态待确认'}，共 ${STEAM_APPEARANCE_THEMES.length} 项`">{{ enabled }} / {{ STEAM_APPEARANCE_THEMES.length }}</span>
       </div>
     </div>
+    <div class="theme-grid">
+      <div v-for="(theme,i) in themeRows" :key="theme.name" :title="theme.description">
+        <span>{{theme.label}}</span>
+        <SwitchControl :model-value="theme.configured" :label="theme.label" :disabled="busy"
+          :gp-row="2+Math.floor(i/2)" :gp-col="i%2" @update:model-value="v => setOne(theme.name,v)" />
+      </div>
+    </div>
     <div class="appearance-card-controls">
-      <button ref="editButton" class="appearance-edit" data-gp-row="2" data-gp-col="0" data-key-feedback-own-cue @click="openEditor">编辑外观 <span>›</span></button>
-      <button class="appearance-refresh" :disabled="busy" data-gp-row="2" data-gp-col="1" data-key-feedback-own-cue @click="refreshFromCard">{{ busy ? '处理中…' : '重新应用' }}</button>
+      <button ref="editButton" class="appearance-edit" data-gp-row="6" data-gp-col="0" data-key-feedback-own-cue @click="openEditor">恢复预设</button>
+      <button class="appearance-refresh" :disabled="busy" data-gp-row="6" data-gp-col="1" data-key-feedback-own-cue @click="refreshFromCard">{{ busy ? '处理中…' : '重新应用' }}</button>
     </div>
     <div class="appearance-status-line"><span class="appearance-status-dot" :class="{ ready }"></span><span>{{ status }}</span><span v-if="reading"> · 检测中</span></div>
     <p v-if="notice" class="appearance-notice" role="status">{{ notice }}</p>
-    <SteamAppearanceEditor v-if="editorOpen" :snapshot="snapshot" :changes="draft.changes" :busy="busy" :notice="notice" :pending="draft.pendingCount > 0" :saving="draft.saving" :feedback-origin="editorOrigin" @close="closeEditor" @change="setOne" @refresh="refresh" @reset="reset" />
+    <SteamAppearanceEditor v-if="editorOpen" :snapshot="snapshot" :busy="busy" :feedback-origin="editorOrigin" @close="closeEditor" @reset="reset" />
   </section>
 </template>
 
 <style scoped>
 .steam-appearance-card{margin-top:12px}.appearance-card-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.appearance-card-head h3{font-size:14px;margin:0 0 6px;font-weight:500}.appearance-card-head p{font-size:11px;color:var(--text-dim);margin:0}.appearance-count{font-size:11px;color:var(--accent);white-space:nowrap;background:color-mix(in srgb,var(--accent) 9%,transparent);padding:5px 8px;border-radius:6px}.appearance-card-controls{display:flex;align-items:center;gap:8px;margin-top:16px}.appearance-card-controls>button{border-radius:var(--radius-ctrl);padding:9px 11px;background:var(--bg-input);border:1px solid color-mix(in srgb,var(--text-dim) 20%,transparent);color:var(--text);font-size:12px;cursor:pointer;min-height:36px}.appearance-header-status{display:flex;align-items:center;gap:9px;flex-shrink:0}.appearance-card-controls>button{flex:1;justify-content:center}.appearance-edit{display:flex;align-items:center;gap:12px}.appearance-edit>span{color:var(--text-dim);font-size:18px;line-height:12px}.appearance-refresh{white-space:nowrap}.appearance-status-line{display:flex;align-items:center;gap:6px;font-size:10px;color:var(--text-dim);margin-top:11px}.appearance-status-dot{width:5px;height:5px;border-radius:50%;background:var(--text-dim)}.appearance-status-dot.ready{background:var(--ok)}.appearance-notice{font-size:11px;line-height:1.5;color:var(--accent);margin:9px 0 0;overflow-wrap:anywhere}.appearance-card-controls>button:disabled{opacity:.45;cursor:wait}.appearance-card-controls>button:focus-visible,.appearance-card-controls>button.focused{outline:none;box-shadow:var(--focus-ring)}
 @media(max-width:460px){.appearance-card-controls{flex-wrap:wrap}.appearance-card-controls>button{flex:1}.appearance-edit{flex:1;justify-content:space-between}}
+.appearance-card-head h3{font-size:17px;margin:0}
+.theme-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin:14px 0 16px}
+.theme-grid>div{display:flex;align-items:center;justify-content:space-between;gap:6px;background:#172331;border:1px solid #2a3949;border-radius:9px;padding:0 10px;min-height:60px;font-size:15px}
+.theme-grid>div:last-child{grid-column:span 2}
+.appearance-card-controls .appearance-refresh{background:linear-gradient(#208fc6,#1477a9);border-color:#39b5f4;color:white}
+.appearance-header-status .appearance-count{order:-1;white-space:nowrap}
 </style>

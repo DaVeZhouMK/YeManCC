@@ -26,7 +26,7 @@ try{
  const runtime=await import('./audit-runtime.mjs');
  if(spec.id==='consumer-lifecycle')await checkProductReceipts(globalThis.__monitorRetainedExports,runtime.trace);
  const ports=spec.id==='consumer-lifecycle'?['IPC start/stop/snapshot/takeover','virtual timer/clock','snapshot/TDP publication','text-file access throws']:
-  spec.id==='clock-demand'?['IPC unavailable','notification host inert','policy game access throws','preview window/channel injected','clock/carrier/router ports inert','output preferences memory only; placement save throws','monitorData subscriptions memory only; unowned snapshot reuse disabled','Intl formatting counter only']:
+  spec.id==='clock-demand'?['IPC unavailable','power lifecycle unavailable','settings reads and placement writes throw','boot origin only','notification host inert','policy game access throws','preview window/channel injected','clock/carrier/router ports inert','output preferences memory only; placement save throws','monitorData subscriptions memory only; unowned snapshot reuse disabled','Intl formatting counter only']:
   ['pure HUD data input; no external product port'];
  for(const name of ports)runtime.recordPort(name,'reviewed fixture terminal; actual product consumer retained');
  audit=runtime.writeAudit();

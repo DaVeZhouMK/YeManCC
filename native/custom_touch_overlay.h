@@ -49,6 +49,7 @@ inline bool (*save)(const Json&,const Json&,const std::function<bool()>&)=nullpt
 inline void (*changed)()=nullptr;inline void (*showOwner)(bool)=nullptr;
 inline bool (*resumeDisplayAfterEditing)()=nullptr;
 inline bool dryRun=false;
+inline constexpr int guideKind=14; // 13 remains the keyboard item.
 inline const char* glyphIds[]={"face-Y","face-X","face-B","face-A","gamepad-LT","gamepad-LB","gamepad-RB","gamepad-RT","gamepad-back","gamepad-start","gamepad-dpad"};
 inline const char* legacyId(int index){static const char* ids[]={"summon-y","native-steam","native-qam","native-rear-1","native-rear-2","native-rear-3","native-rear-4"};return index>=0&&index<7?ids[index]:"";}
 // The BUS reads only the parent's atomic/public power contract. HWND teardown
@@ -105,11 +106,12 @@ inline void rebuildPadLocked(){
     pad={};for(const auto& item:items){if(!item->contact||item->feedbackOnly||item->generation!=inputGeneration||!item->pressed)continue;
         switch(item->kind){case 0:pad.buttons|=0x8000;break;case 1:pad.buttons|=0x4000;break;case 2:pad.buttons|=0x2000;break;case 3:pad.buttons|=0x1000;break;
         case 4:pad.lt=255;break;case 5:pad.buttons|=0x0100;break;case 6:pad.buttons|=0x0200;break;case 7:pad.rt=255;break;
+        case guideKind:pad.guide=true;break;
         case 8:pad.buttons|=0x0020;break;case 9:pad.buttons|=0x0010;break;
         case 10:if(item->x<-.3f)pad.buttons|=4;if(item->x>.3f)pad.buttons|=8;if(item->y<-.3f)pad.buttons|=2;if(item->y>.3f)pad.buttons|=1;break;
         case 11:pad.lx=(short)std::lround(item->x*32767);pad.ly=(short)std::lround(item->y*32767);break;
         case 12:pad.rx=(short)std::lround(item->x*32767);pad.ry=(short)std::lround(item->y*32767);break;default:break;}}
-    hasPadInput.store(pad.buttons||pad.lt||pad.rt||pad.lx||pad.ly||pad.rx||pad.ry,std::memory_order_release);
+    hasPadInput.store(active(pad),std::memory_order_release);
 }
 inline bool draw(Item& item){
     using namespace ymcc::screenpads;
@@ -224,7 +226,7 @@ inline void input(Item& item,UINT message,UINT32 contact,float x,float y,bool ca
         if(message==WM_POINTERDOWN){
             if(item.contact||!inside||!itemWanted(item))return;
             bool mapped=item.kind==13;
-            if(item.kind<13&&targetAllowed()&&!ownUi){ymcc::sleeppower::SharedPowerV1 power;
+            if(item.kind!=13&&targetAllowed()&&!ownUi){ymcc::sleeppower::SharedPowerV1 power;
                 if(capturePower&&powerCurrent&&capturePower(power)){std::lock_guard<std::mutex> lock(padMutex);mapped=transportReady;
                     if(mapped){if(powerBound&&!powerCurrent(touchPower)){pad={};hasPadInput.store(false);++inputGeneration;}touchPower=power;powerBound=true;item.generation=inputGeneration;}}}
             item.contact=contact;item.feedbackOnly=ownUi||!mapped;item.haptic.begin(x,y,(int)width,(int)height,now);pulse=strength>0;
@@ -238,7 +240,7 @@ inline void input(Item& item,UINT message,UINT32 contact,float x,float y,bool ca
             const float length=std::hypot(item.x,item.y);if(length>1){item.x/=length;item.y/=length;}
         }
     }
-    if(item.kind<13){std::lock_guard<std::mutex> lock(padMutex);rebuildPadLocked();}
+    if(item.kind!=13){std::lock_guard<std::mutex> lock(padMutex);rebuildPadLocked();}
     else{std::array<bool,256> desired{};for(const auto& key:items)if(key->kind==13&&key->contact&&key->pressed&&!key->feedbackOnly)for(WORD vk:key->keys)desired[vk]=true;
         if(!sendDesired(desired)){for(auto& key:items)if(key->kind==13){key->contact=0;key->pressed=false;}sendDesired({});}}
     ++eventCount;syncFeedback(pulse);if(wasPressed!=(item.contact!=0))draw(item);autoHideTouch(message==WM_POINTERDOWN&&!canceled);
@@ -303,7 +305,12 @@ inline void refresh(){
         for(int i=0;i<13;++i){auto r=positions[i];const LONG width=r.right-r.left,height=r.bottom-r.top;
             const LONG x=std::clamp(r.left,mi.rcWork.left,std::max(mi.rcWork.left,mi.rcWork.right-width));
             const LONG y=std::clamp(r.top,mi.rcWork.top,std::max(mi.rcWork.top,mi.rcWork.bottom-height));
-            add(i<11?glyphIds[i]:i==11?"stick-left":"stick-right",i<11?glyphIds[i]:i==11?"左摇杆":"右摇杆",i,x,y,width,height);
+            add(i<11?glyphIds[i]:i==11?"stick-left":"stick-right",i==9?"Menu":i<11?glyphIds[i]:i==11?"左摇杆":"右摇杆",i,x,y,width,height);
+            if(i==9){
+                const LONG guideWidth=MulDiv(68,buttons,100);
+                const LONG guideX=std::max(mi.rcWork.left,x-MulDiv(12,native.scale,100)-guideWidth);
+                add("gamepad-guide","Xbox",guideKind,guideX,y,guideWidth,height);
+            }
         }
     }
     items=next;for(const auto& item:old)if(std::find(next.begin(),next.end(),item)==next.end()){dispose(item);

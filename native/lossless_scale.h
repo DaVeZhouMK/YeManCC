@@ -103,14 +103,18 @@ class NoFocusAutomation {
     Ptr<IUIAutomation> ui_;Ptr<IUIAutomation2> ui2_;
     std::vector<Ptr<IUIAutomationElement>> watched_;Ptr<IUIAutomationPropertyChangedEventHandler> handler_;
     static std::wstring name(IUIAutomationElement* element){BSTR b=nullptr;if(!element||FAILED(element->get_CurrentName(&b)))return {};std::wstring s=b?b:L"";SysFreeString(b);return s;}
-    Ptr<IUIAutomationElement> control(HWND window,const wchar_t* id,const std::function<bool()>& current={}){
+    Ptr<IUIAutomationElement> control(HWND window,const wchar_t* id,const std::function<bool()>& current={},bool* absent=nullptr){
+        if(absent)*absent=false;
         Ptr<IUIAutomationElement> root,element;Ptr<IUIAutomationCondition> condition;
         if((current&&!current())||FAILED(ui_->ElementFromHandle(window,&root)))return element;
         if(current&&!current())return element;
         VARIANT value;VariantInit(&value);value.vt=VT_BSTR;value.bstrVal=SysAllocString(id);
         const auto hr=ui_->CreatePropertyCondition(UIA_AutomationIdPropertyId,value,&condition);VariantClear(&value);
         if(current&&!current())return element;
-        if(SUCCEEDED(hr))root->FindFirst(TreeScope_Descendants,condition.Get(),&element);
+        if(SUCCEEDED(hr)){
+            const auto result=root->FindFirst(TreeScope_Descendants,condition.Get(),&element);
+            if(absent)*absent=result==S_OK&&!element;
+        }
         if(current&&!current())element.Reset();
         return element;
     }
@@ -127,21 +131,44 @@ public:
         BOOL focus=TRUE;
         return SUCCEEDED(ui2_->put_AutoSetFocus(FALSE))&&SUCCEEDED(ui2_->get_AutoSetFocus(&focus))&&!focus;
     }
-    bool listen(HWND window,IUIAutomationPropertyChangedEventHandler* handler){
-        unlisten();handler_=handler;PROPERTYID property=UIA_NamePropertyId;unsigned subscribed=0;
-        for(const auto* id:{L"ScaleButton",L"StatusString"}){
-            auto element=control(window,id);
-            if(element&&SUCCEEDED(ui_->AddPropertyChangedEventHandlerNativeArray(element.Get(),TreeScope_Element,nullptr,handler,&property,1))){watched_.push_back(element);++subscribed;}
-        }
-        return subscribed==2;
-    }
     void unlisten(){if(ui_&&handler_)for(const auto& element:watched_)ui_->RemovePropertyChangedEventHandler(element.Get(),handler_.Get());watched_.clear();handler_.Reset();}
-    ScaleSnapshot observe(HWND window,const std::wstring& title,const std::function<bool()>& current={}){
-        ScaleSnapshot s;auto button=control(window,L"ScaleButton",current);if(!button)return s;
-        if(current&&!current())return s;
+private:
+    bool subscribe(const Ptr<IUIAutomationElement>& element){
+        PROPERTYID property=UIA_NamePropertyId;
+        if(!element||FAILED(ui_->AddPropertyChangedEventHandlerNativeArray(element.Get(),TreeScope_Element,nullptr,handler_.Get(),&property,1)))return false;
+        watched_.push_back(element);
+        return true;
+    }
+    bool readButton(HWND window,ScaleSnapshot& s,const std::function<bool()>& current){
+        auto button=control(window,L"ScaleButton",current);
+        if(!button||(current&&!current()))return false;
         s.button=scaleTrim(name(button.Get()));
-        if(current&&!current())return {};
+        if(current&&!current())return false;
         s.state=scaleButtonState(s.button);s.readable=!s.button.empty();
+        return true;
+    }
+public:
+    // The passive observer retries both subscriptions on its original cadence.
+    // Only a successful, empty search can finish the current read without a
+    // second tree walk. Never carry an absence or a button value into another poll.
+    bool listen(HWND window,IUIAutomationPropertyChangedEventHandler* handler,
+                const std::function<bool()>& current={},ScaleSnapshot* missingStatusRead=nullptr){
+        if(missingStatusRead)*missingStatusRead={};
+        unlisten();handler_=handler;
+        const bool button=subscribe(control(window,L"ScaleButton",current));
+        if(current&&!current())return false;
+        ScaleSnapshot sample;
+        const bool read=missingStatusRead&&button&&readButton(window,sample,current)&&sample.readable;
+        if(current&&!current())return false;
+        bool absent=false;
+        auto status=control(window,L"StatusString",current,&absent);
+        if(current&&!current())return false;
+        if(absent&&read)*missingStatusRead=std::move(sample);
+        const bool subscribed=subscribe(status);
+        return button&&subscribed;
+    }
+    ScaleSnapshot observe(HWND window,const std::wstring& title,const std::function<bool()>& current={}){
+        ScaleSnapshot s;if(!readButton(window,s,current))return {};
         s.status=name(control(window,L"StatusString",current).Get());
         if(current&&!current())return {};
         s.profileMatches=scaleProfileMatches(s.status,title);s.paused=scalePaused(s.status);return s;

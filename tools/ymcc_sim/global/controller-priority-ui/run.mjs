@@ -1,5 +1,6 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import {fileURLToPath} from 'node:url';
-import {MODULE,REPO,ENTRY,common,reviewedSources,reviewedTools,baseTools} from './adapter.mjs';import {runProcess,sourcePath} from '../runner.mjs';
+import {priorityShell} from '../controller-priority/adapter.mjs';
+import {MODULE,REPO,ENTRY,browserModules,common,reviewedSources,reviewedTools,baseTools} from './adapter.mjs';import {runProcess,sourcePath} from '../runner.mjs';
 const sha=data=>crypto.createHash('sha256').update(data).digest('hex'),hash=file=>sha(fs.readFileSync(file));
 const write=(file,value)=>fs.writeFileSync(file,JSON.stringify(value,null,2)+'\n'),read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 const need=(ok,code)=>{if(!ok)throw Error(code);};const sorted=values=>[...new Set(values)].sort();
@@ -7,7 +8,11 @@ const walk=root=>fs.readdirSync(root,{withFileTypes:true}).flatMap(entry=>{const
 export function verifyUi(stdout,stderr,exitCode,{negative=false}={}){
  need(Number.isInteger(exitCode),'UI_EXIT_MISSING');
  if(negative){need(exitCode!==0&&/AssertionError|ERR_ASSERTION/.test(stderr)&&/current-ui-selftest\.mjs:/.test(stderr),'UI_ORIGINAL_ASSERTION_DID_NOT_REJECT');return{status:'EXPECTED_REJECTION',originalAssertionFailed:true};}
- const marker=stdout.indexOf('{\n  "suite": "External controller priority UI"');need(marker>=0,'UI_ORIGINAL_REPORT_MISSING');const row=JSON.parse(stdout.slice(marker).trim());
+ const marker=stdout.search(/\{\r?\n  "suite": "External controller priority(?: and frontend isolation)? UI"/);
+ need(marker>=0,'UI_ORIGINAL_REPORT_MISSING');
+ const row=JSON.parse(stdout.slice(marker).trim());
+ if(row.suite==='External controller priority and frontend isolation UI')
+  need(row.subset==='all'&&row.passed===26&&new Set(row.cases).size===26,'UI_FULL_SUITE_REQUIRED');
  need(exitCode===0&&Number.isSafeInteger(row.passed)&&row.passed>0&&Array.isArray(row.cases)&&row.passed===row.cases.length&&row.cases.every(name=>typeof name==='string'&&name.length>0),'UI_ORIGINAL_REPORT_INVALID');
  need(row.fixtureSchemaVersion===2&&row.legacyLayoutCompatibility==='INCOMPATIBLE_UI_STRUCTURE_RETAINED_FAILURE','UI_CURRENT_FIXTURE_SCHEMA_REQUIRED');need(typeof row.focusHookIntegrated==='boolean','UI_FOCUS_OBSERVATION_MISSING');return{...row,status:'PASS'};
 }
@@ -16,12 +21,13 @@ export async function runPriorityUi(evidenceDir,{repoRoot=REPO,discover=false}={
  const sources=sorted([...common(),...reviewedSources(repoRoot),ENTRY,'package.json','tools/ymcc_sim/global/host-process.ps1','tools/ymcc_sim/global/runner.mjs']);
  const snapshots=sources.map(relative=>{const file=sourcePath(repoRoot,relative),copy=path.join(root,'input-sources',relative);fs.mkdirSync(path.dirname(copy),{recursive:true});fs.copyFileSync(file,copy);return{path:relative,sha256:hash(file),copy};});
  const toolFiles=sorted([...baseTools(repoRoot),...reviewedTools(repoRoot)]).map(file=>({path:file,sha256:hash(file)}));
- const pwsh=process.env.YMCC_SIM_PWSH||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe';const steps=[];
+ const pwsh=priorityShell();const steps=[];
  async function execute(label,sourceRoot){const dir=path.join(root,label);fs.mkdirSync(dir);const trace=path.join(dir,'trace'),config=path.join(dir,'config.json'),argumentsPath=path.join(dir,'arguments.json');
-  write(config,{sourceRoot,trace,entry:ENTRY,node:process.execPath,observer:path.join(repoRoot,MODULE,'observe.cjs')});write(argumentsPath,[config]);const env={...process.env,ESBUILD_BINARY_PATH:baseTools(repoRoot)[2],NO_COLOR:'1'};delete env.NODE_OPTIONS;delete env.NODE_PATH;
+  write(config,{sourceRoot,trace,entry:ENTRY,node:process.execPath,observer:path.join(repoRoot,MODULE,'observe.cjs')});write(argumentsPath,[config]);const env={...process.env,TEMP:dir,TMP:dir,TMPDIR:dir,PSModuleAnalysisCachePath:'NUL',YMCC_UI_BROWSER_MODULE_DIR:browserModules(),ESBUILD_BINARY_PATH:baseTools(repoRoot)[2],NO_COLOR:'1'};delete env.NODE_OPTIONS;delete env.NODE_PATH;
   const p=await runProcess(pwsh,['-NoProfile','-NonInteractive','-File',path.join(repoRoot,'tools/ymcc_sim/global/host-process.ps1'),'-ScriptPath',path.join(repoRoot,MODULE,'Run-Original.ps1'),'-ArgumentsPath',argumentsPath],{cwd:sourceRoot,env,timeoutMs:60000});
   fs.writeFileSync(path.join(dir,'stdout.log'),p.stdout??'');fs.writeFileSync(path.join(dir,'stderr.log'),p.stderr??'');steps.push({label,pid:p.pid,exitCode:p.exitCode,signal:p.signal,timedOut:p.timedOut,launchError:p.launchError,outputTruncated:p.outputTruncated,ownedJob:true});
   need(!p.signal&&!p.timedOut&&!p.launchError&&!p.outputTruncated,'UI_PROCESS_INCOMPLETE');const original=verifyUi(p.stdout??'',p.stderr??'',p.exitCode,{negative:label.startsWith('fault')});
+  if(!label.startsWith('fault'))need(original.suite==='External controller priority and frontend isolation UI','UI_CURRENT_SUITE_REQUIRED');
   const observation=read(path.join(trace,'observed-inputs.json')),build=read(path.join(trace,'build.json'));need(build.outputFiles===1&&fs.existsSync(path.join(trace,'output-0.js')),'ACTUAL_COMPILER_OUTPUT_MISSING');
   const relativeSources=sorted(observation.sources.map(row=>path.relative(sourceRoot,row.path).replaceAll('\\','/')));
   need(observation.sources.every(row=>hash(row.path)===row.sha256)&&observation.tools.every(row=>hash(row.path)===row.sha256),'UI_OBSERVED_INPUT_CHANGED');
@@ -34,17 +40,23 @@ export async function runPriorityUi(evidenceDir,{repoRoot=REPO,discover=false}={
   const faults=[];
   for (const definition of [
     {label:'fault-receipt',file:'src/bridge/virtualOutputStatus.ts',before:"if (runtime.builtinHidden !== true || runtime.virtualSuspended !== true || runtime.state !== 'active') {",after:"if (runtime.builtinHidden !== true || runtime.state !== 'active') {",count:1},
-    {label:'fault-stale-read',file:'src/bridge/settingsRepository.ts',before:'if (cache && cache !== cacheAtReadStart) return cache;',after:'',count:2},
+    {label:'fault-stale-read',file:'src/bridge/settingsRepository.ts',before:'if (cache && cache !== cacheAtReadStart) return cache;',after:'',count:3},
   ]) {
     const mirror=path.join(root,definition.label+'-source');
     for(const relative of sorted([...reviewedSources(repoRoot),ENTRY,'package.json'])){const to=path.join(mirror,relative);fs.mkdirSync(path.dirname(to),{recursive:true});fs.copyFileSync(path.join(root,'input-sources',relative),to);}
     const dependency=path.join(mirror,'node_modules');fs.symlinkSync(path.join(repoRoot,'node_modules'),dependency,process.platform==='win32'?'junction':'dir');
+    const link=fs.lstatSync(dependency,{bigint:true});
+    try{
     const file=path.join(mirror,definition.file),before=fs.readFileSync(file,'utf8');need(before.split(definition.before).length===definition.count+1,'UI_ACTUAL_FAULT_ANCHOR_CHANGED');
     const changed=before.replaceAll(definition.before,definition.after);fs.writeFileSync(file,changed);
     const executed=await execute(definition.label,mirror);need(hash(path.join(mirror,ENTRY))===hash(path.join(root,'input-sources',ENTRY)),'UI_CURRENT_ASSERTIONS_CHANGED');
     faults.push({...executed.original,compiled:executed.build,fault:definition.label});
     write(path.join(root,definition.label+'-proof.json'),{file:definition.file,beforeSha256:sha(before),afterSha256:sha(changed),before:definition.before,after:definition.after,assertionsUnchanged:true,sourceDerivedFault:true,historicalBefore:false});
-    need(fs.lstatSync(dependency).isSymbolicLink(),'DEPENDENCY_LINK_WAS_REPLACED');fs.unlinkSync(dependency);
+    }finally{
+     const current=fs.lstatSync(dependency,{bigint:true});
+     need(current.isSymbolicLink()&&current.ino===link.ino&&current.dev===link.dev&&current.birthtimeNs===link.birthtimeNs,'DEPENDENCY_LINK_WAS_REPLACED');
+     fs.unlinkSync(dependency);
+    }
   }
   need(snapshots.every(row=>hash(sourcePath(repoRoot,row.path))===row.sha256&&hash(row.copy)===row.sha256),'UI_SOURCE_CHANGED_DURING_RUN');need(toolFiles.every(row=>hash(row.path)===row.sha256),'UI_TOOLCHAIN_CHANGED_DURING_RUN');
   write(path.join(root,'process-ledger.json'),{steps});

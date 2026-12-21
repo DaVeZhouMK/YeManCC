@@ -54,6 +54,39 @@ static void parity(const Input& v){++cases;
 #ifdef YMCC_RESULT_SHAPE_ONLY
  // One actual builder execution. Shape-only has no independent reference implementation.
  auto current=candidate(v);shapeContract(current);
+#ifdef YMCC_TEST_INTERMEDIATE_RECEIPT
+ Input intermediate=v;
+ intermediate.telemetryDetailDue=false;
+#ifdef YMCC_TEST_RECEIPT_FIELDS
+ InputHostReceiptFields storage;
+ auto actual=candidateWithFields(intermediate,&storage);
+#else
+ auto actual=candidate(intermediate);
+#endif
+ if(v.accepted&&!v.firstFrame&&!v.semanticNeutral&&!v.frameSubmission.rejected&&!v.frameSubmission.sourceNeutralized){
+  for(auto field:{"leftStick","rightStick","gyroDps","motionContribution","layoutContribution","motionManager","layoutManager"})
+   check(current.erase(field)==1,"full telemetry detail present");
+ }
+ check(exact(current,actual)&&dump(current)==dump(actual),"retained receipt fields or full transition");
+#ifdef YMCC_TEST_RECEIPT_FIELDS
+ const bool reusable=v.accepted&&!v.firstFrame&&!v.semanticNeutral&&!v.frameSubmission.rejected&&!v.frameSubmission.sourceNeutralized;
+ auto saved=actual;
+ storage.recycle(actual);
+ check(reusable?actual.is_null():exact(saved,actual),"return only ordinary intermediate objects");
+ if(reusable){
+  Input changed=intermediate;
+  changed.sampleSequence^=0xffffffffffffffffULL;
+  changed.receipt=v.receipt.is_null()?json{{"runId","replacement"}}:json(nullptr);
+  changed.persona="changed";changed.useMotion=!v.useMotion;changed.hostActive=!v.hostActive;
+  auto fresh=candidate(changed);
+  InputHostReceiptFields next;
+  auto reused=candidateWithFields(changed,&next);
+  check(exact(fresh,reused)&&dump(fresh)==dump(reused),"new receipt matches fresh object");
+  next.recycle(reused);
+  check(reused.is_null()&&exact(current,saved),"independent retained receipt");
+ }
+#endif
+#endif
 #else
  auto a=baseline(v);const auto pc=personaCalls,qc=proofCalls,fc=g_commonFrameEvidenceFailures;auto b=candidate(v);
  shapeContract(b);

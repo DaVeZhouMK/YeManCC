@@ -49,11 +49,19 @@ def run_input_capture_writer_identity_case(args):
     clear = extract(main,'ipc_on("logs.clearInputCapture", [](const json& args) -> json {')
     domain = ('static std::wstring domainLogPath(', 'static int domainLogStreamIndex(',
               'static bool domainLogExportSourceBoundary(',
-              'static void decorateDomainLogWriter(', 'static void appendDomainLog(const char* domain, const char* event, const json& detail) {')
+              'static void decorateDomainLogWriter(', 'template<class Detail>\nstatic void appendDomainLogRecord(',
+              'static void appendDomainLog(const char* domain, const char* event, const json& detail) {')
     imu_start = main.index('                json imuEvidence=')
     imu_end = main.index('inputCaptureQueueSample(std::move(imuEvidence));', imu_start)
     status_start = main.index('                {"sourceFamily", deckMotionRoute ?')
     status_end = main.index('                {"reportIntervalMs", sensorMeta.gyroIntervalMs}', status_start)
+    # Compile the Deck branch and the shared export body, excluding only Legion activation.
+    sensor = extract(main,'static json inputCaptureControllerSensorStatus() {')
+    deck = extract(sensor,'if (ymcc::neptune_source::chassis()) {')
+    exporter = extract(main,'static std::wstring exportControllerMotionEvidence(const json& exportOperation) noexcept {')
+    legion = extract(exporter,'if (!ymcc::neptune_source::chassis()) {')
+    (run/'neptune-snapshot.h').write_text('static json inputCaptureControllerSensorStatus(){\n'+deck+
+        '\nreturn {};}\n'+exporter.replace(legion,'',1),encoding='utf-8')
     (run/'neptune-domain.h').write_text('\n'.join(extract(main, s) for s in domain), encoding='utf-8')
     (run/'neptune-capture.inc').write_text(main[imu_start:main.index(';',imu_end)+1], encoding='utf-8')
     (run/'neptune-status.inc').write_text(main[status_start:status_end], encoding='utf-8')
@@ -91,13 +99,25 @@ def run_input_capture_writer_identity_case(args):
             bundle.writestr('YeManCC-export-manifest.txt', f"processId={owner['writerPid']}\nexportOperation={json.dumps(operation)}\n")
             bundle.write(folder/'capture-boundary.log','input-capture.jsonl')
             bundle.write(folder/'status-boundary.log','gyro-motion-samples.log')
+            bundle.write(folder/'controller-motion-evidence.json','controller-motion-evidence.json')
         audit = audit_zip(folder/'motion.zip', {'baseEvents': []})
+        snapshot = audit['commonEvidence']['neptuneMotionSnapshotV1']
+        motion_checks[case+'-snapshot'] = (snapshot['state']=='reported' and
+            snapshot['operationBindingV1']=='reported-operation-matched' and
+            snapshot['reportsWithMotion']==count and snapshot['sampleCurrent'] and
+            snapshot['captureEpoch']==22 and snapshot['lastNonzeroRelationV1']=='same-revision')
         links = audit['commonEvidence']['neptuneReportLinksV1']
         detail = [json.loads(line) for line in (folder/'input-capture.jsonl').read_bytes().splitlines()]
         notices = [r['dropped'] for r in detail if r['kind']=='sample-queue-drop']
         sequences = [r['neptuneRevSeqV1'] for r in detail if r['kind']=='controller-family-imu']
         if case == 'pending':
             observed = links['captureQueueSnapshotV1']
+            evidence = next(f['gyroNeptuneEvidenceV1'] for f in audit['files'] if f['file']=='gyro-motion-samples.log')
+            labels = evidence['byWriter']['export-writer']['selectionByConditionV1']
+            motion_checks['selection'] = (labels['unknown']=={'current':2} and
+                labels['enabled-host-alive']==dict.fromkeys(('frame-unavailable','frame-ineligible',
+                'context-unstable','revision-unavailable','provider-mismatch','motion-unobserved',
+                'submission-check-rejected'),1))
             motion_checks[case] = (observed['state']=='observed' and observed['queuedRows']==1
                 and observed['activeDrainBatches']==0 and links['statusKeys']==2 and links['matchedKeys']==1
                 and links['captureKeys']==4 and not notices and len(detail)==5
@@ -112,6 +132,18 @@ def run_input_capture_writer_identity_case(args):
                 {'input-capture.jsonl':dict(validRows=1,invalidRows=0,reportedEvictions=1)})
             and notices==([] if case=='normal' else [1]))
         (folder/'links.json').write_text(json.dumps(links,indent=2),encoding='utf-8')
+    # Keep both writer tuples intact, replacing only the snapshot with a different process's file.
+    cross = run/'cross-writer.zip'
+    with zipfile.ZipFile(run/'normal/motion.zip') as original, zipfile.ZipFile(cross,'x') as bundle:
+        for name in original.namelist():
+            if name == 'controller-motion-evidence.json':
+                bundle.write(run/'pending'/name,name)
+            else:
+                bundle.writestr(name,original.read(name))
+    mixed_archive = audit_zip(cross, {'baseEvents': []})['commonEvidence']
+    motion_checks['cross-writer'] = (
+        mixed_archive['neptuneMotionSnapshotV1']['operationBindingV1']=='operation-mismatch'
+        and mixed_archive['neptuneReportLinksV1']['matchedKeys']==2)
     activity = json.loads((run / 'input-capture.jsonl.queue-evidence.json').read_bytes())
     rotation = json.loads((run / 'input-capture.jsonl.rotation.json').read_bytes())
     maintenance = json.loads((run / 'input-capture.jsonl.maintenance.json').read_bytes())
@@ -162,10 +194,14 @@ def run_input_capture_writer_identity_case(args):
     evidence, = [member['mouseDefaultChordSampleEvidence'] for member in audited['files']
                  if 'mouseDefaultChordSampleEvidence' in member]
     checks = dict(currentSourceUnchanged=source.read_bytes() == raw,
+                  neptuneSnapshotThroughZip=all(motion_checks[k+'-snapshot'] for k in
+                                                ('normal','overflow','mixed','pending')),
+                  neptuneForeignSnapshotRejected=motion_checks['cross-writer'],
                   neptuneBothWritersThroughZip=motion_checks['normal'],
                   neptuneOverflowThroughZip=motion_checks['overflow'],
                   neptuneMixedQueueThroughZip=motion_checks['mixed'],
                   neptunePendingAtExport=motion_checks['pending'],
+                  neptuneSelectionThroughZip=motion_checks['selection'],
                   windowSurvivedRotation=window['replaced'] and retained['state']=='receipt-only' and
                     retained['previousComparison']=='missing' and retained['reported']==window['moved']['restartWindowV1']
                     and 'restartWindowV1' not in window['cleared'],
@@ -1491,7 +1527,8 @@ def fan_lifecycle_envelope_fixture(source: str) -> str:
     parts = {'FIELDS': source[start:end],
         'HANDLER': 'static const auto fanLogWrite = ' + handler[len(registration):] + ';',
         'CLASSIFIER': extract(source, 'static bool fanLifecycleEvidenceAlwaysLogged(const std::string& event) {'),
-        'PROJECTOR': extract(source, 'static json projectFanLifecycleEvidence(const json& details) {'),
+        'PROJECTOR': extract(source, 'static json projectFanLifecycleEvidence(const json& details) {') + '\n' +
+                     extract(source, 'static json projectFanHeartbeatFailureWindow(const json& details) {'),
         'WRITER': extract(source, 'static void appendFanLifecycleLog(const char* event, json detail) {')}
     for name, code in parts.items():
         marker = '// ACTUAL_' + name
@@ -1517,7 +1554,7 @@ def run_fan_lifecycle_envelope_case(args):
     compiler = shutil.which('cl.exe')
     assert compiler, 'Reviewed compiler must be supplied in PATH'
     arguments = [compiler, '/nologo', '/std:c++20', '/utf-8', '/EHsc', '/MT', '/O2', '/W4', '/WX',
-        '/showIncludes', str(cpp), '/I' + str(ROOT / 'native'), '/I' + str(ROOT / 'deps/json'),
+        '/showIncludes', str(cpp), '/I' + str(ROOT / 'native'), '/I' + str(ROOT / 'deps/json'), '/I' + str(ROOT / 'tools'),
         '/Fo' + str(run / 'fixture.obj'), '/Fe' + str(exe), '/link', '/verbose:lib']
     tick = time.monotonic()
     built = subprocess.run(arguments, cwd=run, capture_output=True, timeout=90)
@@ -1858,6 +1895,20 @@ def run_native_sink_failure_case(args):
         else:code=code[:code.index('int wmain(')]+(ROOT/'tools/fixtures/log_frequency_classifier_text.inc').read_text(encoding='utf-8-sig').replace('\r\n','\n')
     if args.native_sink_case=='common-frame-recovery':
         selected=(ROOT/'tools/fixtures/log_frequency_common_frame_recovery.inc').read_text(encoding='utf-8-sig').replace('\r\n','\n')
+        # Use the production dependencies of the current Native classifier and log writer.
+        frame_headers = ['hidhide_snapshot_target_log.h', 'model_adaptation_summary.h',
+                         'gamepad_driver_setup.h', 'screen_touchpad_log_scope.h',
+                         'oem_key_catalog_log.h', 'controller_hid_source_lane.h']
+        # Only the enum is referenced. Avoid pulling in installer and worker code.
+        setup = (ROOT/'native/gamepad_driver_setup.h').read_text(encoding='utf-8-sig')
+        states = extract(setup, 'enum State {')
+        dependencies = 'namespace ymcc { struct GamepadDriverSetup { ' + states + '; }; }\n'
+        dependencies += '\n'.join(f'#include "{header}"' for header in frame_headers if header != 'gamepad_driver_setup.h')
+        code = code.replace('#include "log_snapshot_state.h"', '#include "log_snapshot_state.h"\n#include "log_ai_index.h"', 1)
+        dependencies += '\nusing HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogState;\n'
+        for signature in ('static bool nativeLateHideOffIsStreaming(', 'static bool nativeCalibrationWaitIsStreaming('):
+            dependencies += extract(source, signature) + '\n'
+        code = code.replace(functions, dependencies + functions, 1)
         producer=extract(source,'static void inputCaptureCommonFrameEvidence(const json& hostFrame,bool semanticNeutral) noexcept {')
         if selected.count('@@PRODUCER@@')!=1:raise ValueError('common frame source fixture token changed')
         code=code[:code.index('int wmain(')]+selected.replace('@@PRODUCER@@',producer,1)
@@ -2175,7 +2226,9 @@ using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogStat
     if args.native_sink_case=='startup-finite' and getattr(args,'startup_finite_phase',None)=='calibration-restore':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_calibration_restore.inc',ROOT/'native/hc_model_motion_catalog.h',ROOT/'native/reviewed_gyro_calibration.h',ROOT/'native/windows_motion_submission.h'])
     elif args.native_sink_case=='startup-finite' and getattr(args,'startup_finite_phase',None)=='lifecycle-outcomes':sourcePaths.append(ROOT/'tools/fixtures/log_frequency_lifecycle_outcomes.inc')
     elif args.native_sink_case=='startup-finite':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_feedback_stop.inc',ROOT/'native/xinput_identity_refresh_policy.h'] if getattr(args,'startup_finite_phase',None)=='feedback-stop' else [ROOT/'tools/fixtures/log_frequency_startup_finite.inc',ROOT/'native/steam_overlay_startup.h'])
-    if args.native_sink_case=='common-frame-recovery':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_common_frame_recovery.inc',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h',ROOT/'native/common_frame_log_scope.h'])
+    if args.native_sink_case=='common-frame-recovery':
+        sourcePaths.extend(ROOT/'native'/name for name in frame_headers)
+        sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_common_frame_recovery.inc',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h',ROOT/'native/common_frame_log_scope.h'])
     if args.native_sink_case=='quarantine-source':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_quarantine_source_recovery.inc',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h'])
     if args.native_sink_case=='retained-session':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_retained_session_recovery.inc',ROOT/'tools/input_pipe_retirement_memory_selftest.cpp',ROOT/'tools/fixtures/input_host_clear_retirement/suite.cpp.in',ROOT/'native/input_host_shared_power.h',ROOT/'native/sleep_power_observation.h',ROOT/'native/sleep_power_revocation.h',ROOT/'native/sleep_power_state.h',ROOT/'native/input_host_pipe_transport.h',ROOT/'native/input_host_process_retirement.h',ROOT/'native/log_ai_index.h',ROOT/'native/log_export_evidence.h'])
     if args.native_sink_case=='ui-output-recovery':sourcePaths.extend([ROOT/'tools/fixtures/log_frequency_connection_truth_recovery.inc'] if getattr(args,'ui_output_recovery_phase',None)=='connection-truth' else [ROOT/'native/virtual_controller_ui_output_runtime.h',ROOT/'tools/fixtures/log_frequency_ui_output_recovery.inc'])
@@ -2315,6 +2368,7 @@ using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogStat
         cpp=run/(variant+'.cpp');exe=run/(variant+'.exe');put(cpp,text)
         command=[recipe['compiler'],'/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2','/W4','/WX','/wd4505','/showIncludes',
             '/I'+str(ROOT/'native'),'/I'+str(ROOT/'deps/json'),'/I'+str(ROOT/'tools'),str(cpp),'/Fo'+str(run/(variant+'.obj')),'/Fe'+str(exe),'/link','/VERBOSE:LIB','kernel32.lib','advapi32.lib','user32.lib']
+        if args.native_sink_case=='common-frame-recovery':command.insert(1,'/bigobj')
         if args.native_sink_case=='sensor-retirement':command+=['runtimeobject.lib','oleaut32.lib']
         save(run/(variant+'.command.json'),command);built=subprocess.run(command,cwd=run,env=env,capture_output=True,timeout=90)
         put(run/(variant+'.compile.stdout.raw'),built.stdout);put(run/(variant+'.compile.stderr.raw'),built.stderr);save(run/(variant+'.COMPILE.json'),dict(exitCode=built.returncode))

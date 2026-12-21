@@ -21,6 +21,19 @@ void append(std::vector<Row>&a,const std::vector<Row>&b){a.insert(a.end(),b.begi
 int main(int argc,char**argv){assert(argc>=2);json results=json::array(),frames=json::array();auto pass=[&](const char*n){results.push_back(n);};
  using ymcc::monitorgpu::StickySelection;
  const Group amd{1,101,17,"iGPU [#1]: AMD Radeon"},nvidia{2,202,42,"dGPU [#0]: NVIDIA GeForce RTX 5080"},egpu{3,303,75,"dGPU [#2]: External NVIDIA GeForce RTX 5090"};
+ {
+  StickySelection priority;
+  auto integrated=parse({amd},fields(1,80,3200,99,91,512,512,1.2));
+  auto dualRows=fields(1,80,3200,99,91,512,512,1.2);append(dualRows,fields(2,0,300,0,30,200,16184,.6));
+  auto dual=parse({amd,nvidia},dualRows);
+  assert(priority.select(integrated.gpuReadings,true)->sensorIndex==1);
+  assert(dual.gpuReadings.best()->sensorIndex==2);
+  assert(priority.select(dual.gpuReadings,true)->sensorIndex==2&&priority.peak()==0);
+  assert(!priority.select(integrated.gpuReadings,false));
+  assert(priority.select(integrated.gpuReadings,true)->sensorIndex==1&&priority.peak()==0);
+  assert(priority.select(dual.gpuReadings,true)->sensorIndex==2);
+  pass("idle discrete wins over busy integrated, fresh integrated fallback and discrete return");
+ }
  StickySelection latch;
  auto select=[&](NativeMonitorHw hw,bool fresh=true){hw.useGpu(latch.select(hw.gpuReadings,fresh));hw.gpuPinned=latch.pinned();return hw;};
  std::vector<Row>rows=fields(1,25,3000,99,89,256,256,.9);append(rows,fields(2,180,1500,50,61,6000,10384,.8));
@@ -33,8 +46,8 @@ int main(int argc,char**argv){assert(argc>=2);json results=json::array(),frames=
  auto stale=parse({amd},fields(1,500,3200,100,91,512,512,1.2));hw=select(stale,false);assert(!hw.gpuSelectedPresent&&latch.peak()==240);pass("stale readable high power cannot promote the process latch");
  auto unstableBytes=buffer({amd},fields(1,900,3200,100,91,512,512,1.2));barrierView=unstableBytes.data();NativeMonitorHw rejected;bool unstable=false;assert(!monitorParseHWiNFOView(unstableBytes.data(),unstableBytes.size(),rejected,unstable)&&unstable);barrierView=nullptr;assert(latch.peak()==240);pass("within-read header mutation is rejected before any latch commit");
  Group other{3,404,76,"dGPU [#7]: DIFFERENT eGPU"};hw=select(parse({other},fields(3,200,1700,50,40,9000,15000,.7)));assert(!hw.gpuSelectedPresent);pass("sensor index/slot reused by another device cannot inherit selected identity");
- StickySelection restarted;hw=parse({amd,nvidia},rows=fields(1,80,3200,100,91,512,512,1.2));append(rows,fields(2,5,300,0,30,200,16184,.6));hw=parse({amd,nvidia},rows);hw.useGpu(restarted.select(hw.gpuReadings,true));assert(hw.gpuPowerW==80&&std::string(hw.gpuName.data())==amd.name);pass("new YMCC process selector resets high-water policy; no persisted setting/file");
- StickySelection tie;rows=fields(1,50,3200,100,91,512,512,1.2);append(rows,fields(2,50,300,0,30,200,16184,.6));hw=parse({amd,nvidia},rows);hw.useGpu(tie.select(hw.gpuReadings,true));assert(std::string(hw.gpuName.data())==nvidia.name);hw=parse({amd},fields(1,50,3200,100,91,512,512,1.2));hw.useGpu(tie.select(hw.gpuReadings,true));assert(!hw.gpuSelectedPresent);pass("equal power keeps chosen identity; initial tie uses explicit dGPU group preference");
+ StickySelection restarted;hw=parse({amd,nvidia},rows=fields(1,80,3200,100,91,512,512,1.2));append(rows,fields(2,5,300,0,30,200,16184,.6));hw=parse({amd,nvidia},rows);hw.useGpu(restarted.select(hw.gpuReadings,true));assert(hw.gpuPowerW==5&&hw.gpuClockMhz==300&&hw.gpuLoad==0&&hw.gpuMemory.used==200&&std::string(hw.gpuName.data())==nvidia.name&&restarted.peak()==5);pass("new YMCC process selects the idle discrete card with coherent fields before a busy iGPU");
+ StickySelection tie;rows=fields(1,50,3200,100,91,512,512,1.2);append(rows,fields(2,50,300,0,30,200,16184,.6));hw=parse({amd,nvidia},rows);hw.useGpu(tie.select(hw.gpuReadings,true));assert(std::string(hw.gpuName.data())==nvidia.name);hw=parse({amd},fields(1,50,3200,100,91,512,512,1.2));hw.useGpu(tie.select(hw.gpuReadings,true));assert(hw.gpuSelectedPresent&&std::string(hw.gpuName.data())==amd.name&&hw.gpuClockMhz==3200&&hw.gpuLoad==100&&hw.gpuMemory.used==512);pass("equal power prefers discrete, then uses fresh integrated values when alone");
  rows={{2,"GPU Power Limit","W",1800},{2,"GPU Power","%",99},{2,"GPU Power","W",std::numeric_limits<double>::quiet_NaN()},{2,"GPU Power","W",-1},{2,"GPU Core Clock","MHz",900},{2,"GPU ASIC Power","W",80},{2,"GPU Chip Power","W",300},{2,"GPU Memory Clock","MHz",8000},{2,"GPU Memory Junction Temperature","C",105},{2,"GPU Temperature","C",60},{2,"GPU Power","W",90},{2,"GPU Core Load","%",101},{2,"GPU D3D Usage","%",25},{2,"GPU Core Voltage","mV",850}};
  hw=parse({nvidia},rows);assert(hw.gpuPowerW==90&&hw.gpuClockMhz==900&&hw.gpuTempC==60&&hw.gpuLoad==25&&hw.gpuVoltageV==.85);pass("current only; rated/limit/percent/NaN/negative excluded, board before ASIC/chip, temperature is core not memory");
  hw=parse({amd,nvidia},{{1,"GPU Memory Allocated","MB",1000},{1,"GPU Memory Available","MB",1000},{2,"GPU Memory Allocated","MB",6000},{2,"GPU Memory Available","MB",10384}});assert(hw.gpuMemory.total==16384&&std::string(hw.gpuName.data())==nvidia.name);pass("no valid power yet: coherent explicit dGPU fallback, not cross-card capacity fusion");

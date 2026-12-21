@@ -3,12 +3,13 @@ import { normalizeBackgroundPosition, type BackgroundPosition } from './backgrou
 import { getUiSetting, setUiWallpaperPosition, setUiWallpaperTuning, refreshUiWallpaperTuning } from './uiSettings';
 import type { SharedPowerWriteScope } from './powerLifecycleState';
 
-export const DEFAULT_BACKGROUND_VIDEO_PATH = 'C:\\SOFT\\YeMan\\Demo\\MP4\\SteamDeck.mp4';
 
 export type BackgroundKind = 'image' | 'video';
 
 export interface MediaPlayback {start:number;end:number;fit:'cover'|'contain';startMode?:'random'|'from-start';}
 export interface BackgroundState {
+  factory?: boolean;
+  alternate?: BackgroundState;
   selector?: string;
   mediaKey?:string;
   mediaReadEpoch?:number;
@@ -51,8 +52,8 @@ export interface DynamicBackgroundTarget {
 }
 
 export const BACKGROUND_OPACITY_MIN = 0.2;
-export const BACKGROUND_OPACITY_MAX = 0.8;
-export const BACKGROUND_OPACITY_DEFAULT = 0.64;
+export const BACKGROUND_OPACITY_MAX = 1;
+export const BACKGROUND_OPACITY_DEFAULT = 1;
 export const BACKGROUND_BLUR_MIN = 0;
 export const BACKGROUND_BLUR_MAX = 24;
 export const BACKGROUND_BLUR_DEFAULT = 0;
@@ -73,7 +74,8 @@ export const backgroundReadSelection = (power: BackgroundSelectionPower) => invo
 export const backgroundInstall = (source: string, expectedSelector: string, power: BackgroundSelectionPower) =>
   invoke<BackgroundState>('background.install', { source, expectedSelector, ...power }, { timeoutMs: 30000 });
 
-export const backgroundClear = (expectedSelector: string, power: BackgroundSelectionPower) =>
+export const backgroundClear = (expectedSelector: string, power: BackgroundSelectionPower, clearKind?: BackgroundKind) =>
+  clearKind ? invoke<BackgroundState>('background.clear', { expectedSelector, clearKind, ...power }) :
   invoke<BackgroundState>('background.clear', { expectedSelector, ...power });
 
 export const dynamicBackgroundGet = () => invoke<DynamicBackgroundState>('dynamicBackground.get');

@@ -8,6 +8,17 @@ import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const req=createRequire(path.join(root,'package.json'));
+// Compact channels expose the value through their tooltip and accessible label.
+async function channelValue(channel){
+  const {name,title,label}=await channel.evaluate(button=>({
+    name:button.querySelector('.channel-name')?.textContent,title:button.title,label:button.getAttribute('aria-label'),
+  }));
+  const split=title.indexOf(' · ');
+  assert(name && split>0,'channel name and status are required');
+  const value=title.slice(0,split);
+  assert.equal(label,name+'：'+value+'，'+title.slice(split+3));
+  return value;
+}
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
 const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const channelPowerOnly=process.argv.includes('--channel-power-only');
@@ -44,7 +55,7 @@ const mocks={
   '@/bridge/settingsRepository':`import {evaluateInputCasWrite} from ${JSON.stringify(path.join(root,'src/bridge/settingsRepository.ts'))};export {mergeSettings,VirtualStartProtectionActive} from ${JSON.stringify(path.join(root,'src/bridge/settingsRepository.ts'))};const clone=v=>JSON.parse(JSON.stringify(v));export function onInputSettingsChanged(cb){const listeners=window.__fixture.settingsListeners;listeners.add(cb);return ()=>listeners.delete(cb)};export async function loadSettings(){return clone(window.__fixture.settings)};export async function compareAndSwapInputSettings(revision,patch){const f=window.__fixture;const detached=clone(patch);f.writes.push(detached);const r=evaluateInputCasWrite(f.settings.input,revision,detached,true);if(r.ok){f.settings.input=clone(r.value);queueMicrotask(()=>{for(const cb of f.settingsListeners)cb()})}return r}`,
   // Profile deletion/performance restoration is outside this display fixture.
   // Keep this IO boundary inert; accidental actions are recorded and fail.
-  '@/bridge/performanceSchedule':`export async function loadGameCustomConfig(){return {entries:{},rtss:{}}};export async function removeGameCustomProfile(){window.__fixture.apiCalls.push('profile.remove');throw Error('profile removal outside display fixture')};export async function restorePerformanceScheduleIfConfigured(){window.__fixture.apiCalls.push('performance.restore');throw Error('performance restore outside display fixture')}`,
+  '@/bridge/performanceSchedule':`export function allowsGameCustomAutoMemory(){window.__fixture.apiCalls.push('profile.autoMemory');throw Error('profile auto memory outside display fixture')};export async function loadGameCustomConfig(){return {entries:{},rtss:{}}};export async function removeGameCustomProfile(){window.__fixture.apiCalls.push('profile.remove');throw Error('profile removal outside display fixture')};export async function restorePerformanceScheduleIfConfigured(){window.__fixture.apiCalls.push('performance.restore');throw Error('performance restore outside display fixture')}`,
   '@/bridge/gameInputOverride':`export function getGameInputOverrideState(){return {locked:false,identity:''}};export function subscribeGameInputOverrideState(cb){cb(getGameInputOverrideState());return ()=>{}}`,
   '@/bridge/api':`export const fs={},settingsStore={},shell={open:async()=>{window.__fixture.apiCalls.push('shell.open')}},windowApi={controllerEditorWidth:async()=>{window.__fixture.apiCalls.push('window.controllerEditorWidth');return {ok:true}}}`,
   '@/bridge/gameproc':`export async function closeJoyxoffIfRunning(){};export async function getGameInputRedistState(){return {mouseInterfaceAvailable:true}}`,
@@ -217,6 +228,10 @@ httpPort=server.address().port;
     cases.push('Xbox (including temporarily inactive output) and generic disabled previews keep Xbox artwork without writing settings');
   }else if(channelPowerOnly){
     const back=page.locator('[data-feature="back"]');
+    const waitBackValue=async value=>{
+      await page.waitForFunction(expected=>document.querySelector('[data-feature="back"]')?.title.startsWith(expected+' · '),value);
+      assert.equal(await channelValue(back),value);
+    };
     const readCount=()=>page.evaluate(()=>window.__fixture.channelReads.length);
     const waitRead=n=>page.waitForFunction(n=>window.__fixture.channelReads.length===n,n,{timeout:2000});
     const publish=(phase,serial)=>page.evaluate(({phase,serial})=>{
@@ -244,11 +259,11 @@ httpPort=server.address().port;
     const shortcutCount=()=>page.evaluate(()=>window.__fixture.shortcutReads.length);
     await page.waitForFunction(()=>window.__fixture.shortcutReads.length>0);
     const oldShortcutCount=await shortcutCount();
-    await page.waitForFunction(()=>document.querySelector('[data-feature="back"] strong')?.textContent==='已收到 1/1');
+    await waitBackValue('已收到 1/1');
     await back.click();await waitRead(2);
     await publish('suspended',8);await press();
     assert(await page.evaluate(()=>window.__fixture.shortcutReads.every(read=>read.signal?.aborted)), 'suspend must release old shortcut status waits');
-    assert.equal(await back.locator('strong').textContent(),'待确认','old OEM observations must be retired on public suspend');
+    assert.equal(await channelValue(back),'待确认','old OEM observations must be retired on public suspend');
     assert(await page.evaluate(()=>window.__fixture.channelReads[1].signal?.aborted),'old OEM IPC wait must release before its reply');
     await publish('ready',8);await waitRead(3);
     assert.equal(await shortcutCount(),oldShortcutCount+1,'Ready replaces the shortcut observation without waiting for the old reply');
@@ -264,14 +279,14 @@ httpPort=server.address().port;
     assert.match(await page.locator('.controller-page-title').textContent(),/手柄控制/,'old status cannot roll back the displayed current mode');
     assert(await page.evaluate(()=>window.__fixture.channelReads[2].signal?.aborted),'coalesced Ready must retire the preceding read');
     await answer(3,'current');await answer(1,'old',false);await answer(2,'prior-wake',false);
-    await page.waitForFunction(()=>document.querySelector('[data-feature="back"] strong')?.textContent==='待按键确认');
+    await waitBackValue('待按键确认');
     await press(initialScope);
-    assert.equal(await back.locator('strong').textContent(),'待按键确认','old OEM input scope cannot confirm the current button');
+    assert.equal(await channelValue(back),'待按键确认','old OEM input scope cannot confirm the current button');
     await press(undefined,-1);
-    assert.equal(await back.locator('strong').textContent(),'待按键确认','old publication in the current scope cannot confirm OEM input');
+    assert.equal(await channelValue(back),'待按键确认','old publication in the current scope cannot confirm OEM input');
     await press(undefined,1);
-    assert.equal(await back.locator('strong').textContent(),'待按键确认','future publication cannot confirm OEM input before admission');
-    await press(undefined,0);await page.waitForFunction(()=>document.querySelector('[data-feature="back"] strong')?.textContent==='已收到 1/1');
+    assert.equal(await channelValue(back),'待按键确认','future publication cannot confirm OEM input before admission');
+    await press(undefined,0);await waitBackValue('已收到 1/1');
     cases.push('OEM samples require the matching Ready publication within the current scope');
     cases.push('Visible OEM state retires held reads and observations on suspend and coalesced Ready, then accepts the current sample');
     await page.evaluate(async()=>{const f=window.__fixture;window.__emit('power.lifecycleChanged',f.power);await window.__tick()});
@@ -310,7 +325,7 @@ httpPort=server.address().port;
       reads.at(-2).resolve({active:true,persona:'elite',virtualEnabled:true,gyroEnabled:false});await window.__tick();
     });
     assert.match(await page.locator('.controller-page-title').textContent(),/手柄控制/);
-    await page.waitForFunction(()=>document.querySelector('[data-feature="back"] strong')?.textContent==='待按键确认');
+    await waitBackValue('待按键确认');
     cases.push('Same-scope reentrant Ready replaces OEM and shortcut reads and ignores late replies');
     await page.evaluate(()=>{for(const cb of window.__fixture.settingsListeners)cb();window.__emit('input.shortcutRuntime',{});});await waitRead(8);
     await page.evaluate(async()=>{
@@ -525,6 +540,12 @@ httpPort=server.address().port;
       assert(await simulation.isDisabled());
       assert.match(await gyroButton.innerText(),/虚拟手柄不可用/);
       assert.match(await status.getAttribute('title'),/通信异常/);
+      // Same label and tone, different reason: both tooltips must still update.
+      await report(persona,{state:'suspected-failed',reason:'physical-return-unconfirmed'});
+      await text('虚拟手柄-失败','warning');
+      assert.match(await status.getAttribute('title'),/尚未确认本机手柄/);
+      assert.equal(await simulation.getAttribute('title'),await status.getAttribute('title'));
+      assert(await simulation.isDisabled());
       await report(persona,{state:'recovering'});
       await text('虚拟手柄-正在恢复','pending');
       const ready=await report(persona);
@@ -735,12 +756,23 @@ httpPort=server.address().port;
     await holdB();await page.clock.runFor(1000);
     await page.evaluate(()=>{
       const f=window.__fixture;
+      f.power={...f.power,inputReady:!f.power.inputReady};
+      window.__emit('power.lifecycleChanged',f.power);
+    });
+    await page.clock.runFor(2100);
+    assert.equal(await exits(),1,'input readiness alone must not cancel a fresh B hold');
+    await startTest();
+    await holdB();await page.clock.runFor(1000);
+    await page.evaluate(()=>{
+      const f=window.__fixture;
       f.power={...f.power,publicationRevision:f.power.publicationRevision+1};
       window.__emit('power.lifecycleChanged',f.power);
     });
     await page.clock.runFor(2100);
-    assert.equal(await exits(),1,'a metadata-only publication must not cancel a fresh B hold');
-    cases.push('Notification scope retires a held B without treating metadata as a new input period');
+    assert.equal(await exits(),0,'a new publication cancels the preceding B hold even within the same Ready scope');
+    await holdB();await page.clock.runFor(3100);
+    assert.equal(await exits(),1,'a fresh B hold on the new publication still exits test mode');
+    cases.push('A new notification or publication retires B holds while input readiness alone preserves them');
     await startTest();await holdB();await page.clock.runFor(1000);
     await page.evaluate(()=>{
       const f=window.__fixture;
@@ -801,7 +833,7 @@ httpPort=server.address().port;
   const output=page.locator('.controller-output-status');
   const status=output.locator('strong');
   const channel=id=>channels.and(page.locator('[data-feature="'+id+'"]'));
-  const values=async()=>[await status.textContent(),await channel('gyro').locator('strong').textContent(),await channel('back').locator('strong').textContent()];
+  const values=async()=>[await status.textContent(),await channelValue(channel('gyro')),await channelValue(channel('back'))];
   assert.equal(await output.locator('span').textContent(),'虚拟输出');
   assert.deepEqual(await channels.locator('.channel-name').allTextContents(),['背部按键','专用按键','陀螺仪']);
   assert.equal(await status.textContent(),'待确认');cases.push('saved intent alone never claims runtime success');

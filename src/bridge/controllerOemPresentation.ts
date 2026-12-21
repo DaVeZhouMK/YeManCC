@@ -1,17 +1,94 @@
-import { formatControllerShortcutInput, type ControllerShortcutInput, type OemKeysSnapshot } from './controllerShortcutRules';
+import { formatControllerShortcutInput, type ControllerShortcutInput, type OemKeysSnapshot, type OemSpecialKey } from './controllerShortcutRules';
 
 /** Steam Deck output names/slots; physical key IDs remain the recording contract. */
 const STEAM_DECK_REAR_NAMES = ['L4', 'R4', 'L5', 'R5'] as const;
 
-export function controllerOemDisplayCatalog(persona: string | undefined, catalog: OemKeysSnapshot): OemKeysSnapshot {
-  if (persona !== 'steamdeck' || !catalog.supported) return catalog;
+const ROG_FRONT = new Map([
+  ['cc', { label: '控制中心按键', icon: 'command-center' }],
+  ['lib', { label: '媒体库按键', icon: 'library' }],
+  ['rog-xbox-guide', { label: 'Xbox 按键', icon: 'xbox' }],
+] as const);
+const GPD_FRONT = new Map([
+  ['gamepad', { label: '手柄键鼠切换', icon: 'gamepad-mouse' }],
+  ['keyboard', { label: '屏幕键盘', icon: 'keyboard' }],
+  ['home', { label: '返回桌面', icon: 'home' }],
+  ['gpd-menu', { label: 'Menu', icon: 'menu' }],
+] as const);
+export type OemFrontIcon = 'command-center' | 'library' | 'xbox' | 'gamepad-mouse' | 'keyboard' | 'home' | 'menu' | 'turbo';
+type FrontKey = { label: string; icon?: OemFrontIcon };
+const HOME: FrontKey = { label: 'Home', icon: 'home' };
+const KEYBOARD: FrontKey = { label: '键盘', icon: 'keyboard' };
+const TURBO: FrontKey = { label: 'Turbo', icon: 'turbo' };
+const THREE_KEYS = new Map<string, FrontKey>([['home', HOME], ['keyboard', KEYBOARD], ['turbo', TURBO]]);
+const AYA_CEC = new Map<string, FrontKey>([
+  ['ckbig', { label: '大键' }], ['cksmall', { label: '小键' }],
+  ['cktl', { label: '左顶键' }], ['cktr', { label: '右顶键' }],
+]);
+const CLASSIC_ALLY = new Map<string, FrontKey>([['cc', { label: '控制中心' }], ['lib', { label: '媒体库' }]]);
+// Presentation order only. Never add a key missing from the native catalog.
+const MODEL_FRONTS = new Map<string, ReadonlyMap<string, FrontKey>>([
+  ['HandheldCompanion.Devices.OneXPlayerApex', new Map<string, FrontKey>([
+    ['orange', { label: '橙键' }], ['keyboard', KEYBOARD], ['turbo', TURBO],
+  ])],
+  ['HandheldCompanion.Devices.OneXPlayer3', new Map<string, FrontKey>([
+    ['home', HOME], ['gkey', { label: 'G-Key' }], ['keyboard', KEYBOARD], ['turbo', TURBO],
+  ])],
+  ['HandheldCompanion.Devices.OneXPlayerX2MiniPro', THREE_KEYS],
+  ['HandheldCompanion.Devices.AOKZOEA1X', THREE_KEYS],
+  ['HandheldCompanion.Devices.AYANEOAIRPro', AYA_CEC],
+  ['HandheldCompanion.Devices.AYANEO2S', AYA_CEC],
+]);
+
+interface OemDisplayCatalog extends OemKeysSnapshot {
+  keys: (OemSpecialKey & { icon?: OemFrontIcon })[];
+}
+
+function xboxAlly(catalog: OemKeysSnapshot): boolean {
+  return catalog.supported && (catalog.familyId === 'asus-rog-ally' || catalog.familyId === 'asus-rog-ally-x') &&
+    catalog.keys.some(key => key.keyId === 'rog-xbox-guide' && key.backIndex === null);
+}
+
+function classicAlly(catalog: OemKeysSnapshot): boolean {
+  return ((catalog.familyId === 'asus-rog-ally' && catalog.deviceClass === 'HandheldCompanion.Devices.ROGAlly') ||
+    (catalog.familyId === 'asus-rog-ally-x' && catalog.deviceClass === 'HandheldCompanion.Devices.ROGAllyX')) &&
+    ['cc', 'lib'].every(id => catalog.keys.some(k => k.backIndex === null && k.keyId === id));
+}
+
+export function controllerOemDisplayName(code: string, displayed: OemKeysSnapshot): string {
+  // Preserve the identity of old AC bindings. The action can be reassigned in Armoury Crate.
+  if (code === 'ac' && (xboxAlly(displayed) || classicAlly(displayed))) return 'Armoury Crate SE（旧动作）';
+  return displayed.keys.find(key => key.keyId === code)?.label || code;
+}
+
+export function controllerOemDisplayCatalog(persona: string | undefined, catalog: OemKeysSnapshot): OemDisplayCatalog {
+  if (!catalog.supported) return catalog;
+  const xbox = xboxAlly(catalog);
+  const rog = xbox || classicAlly(catalog);
+  const model = MODEL_FRONTS.get(catalog.deviceClass ?? '');
+  const front: ReadonlyMap<string, FrontKey> | undefined =
+    xbox ? ROG_FRONT : rog ? CLASSIC_ALLY : catalog.familyId === 'gpd' ? GPD_FRONT : model;
+  if (persona !== 'steamdeck' && !front) return catalog;
   const next2 = catalog.deviceClass === 'HandheldCompanion.Devices.AYANEONEXT2';
   const legionFour = catalog.keys.some(key => key.keyId === 'legionm3' && key.backIndex != null);
+  // AC remains a legacy action in the raw recording and validation catalog.
+  const keys = catalog.keys.filter(key => !(rog && key.backIndex === null && key.keyId === 'ac'));
+  if (model) {
+    const order = [...model.keys()];
+    const rank = (key: OemSpecialKey) => {
+      const index = key.backIndex === null ? order.indexOf(key.keyId) : -1;
+      return index < 0 ? order.length : index;
+    };
+    keys.sort((a, b) => rank(a) - rank(b));
+  }
   return {
     ...catalog,
-    keys: catalog.keys.map(key => {
+    keys: keys.map(key => {
+      if (key.backIndex === null) {
+        const face = front?.get(key.keyId);
+        return face ? { ...key, ...face } : key;
+      }
       // Some models reuse m1 for a front auxiliary key. Only rear keys participate.
-      if (key.backIndex == null || !Number.isInteger(key.backIndex) || key.backIndex < 1 || key.backIndex > 4) return key;
+      if (persona !== 'steamdeck' || !Number.isInteger(key.backIndex) || key.backIndex < 1 || key.backIndex > 4) return key;
       // Deck reports put the primary pair on L5/R5. Use stable IDs for the
       // second pair so formatting an already displayed catalog is idempotent.
       const secondary = (next2 && (key.keyId === 'l4' || key.keyId === 'r4')) ||
@@ -56,12 +133,12 @@ export function formatControllerShortcutDisplayInputs(
 ): string {
   const displayed = controllerOemDisplayCatalog(persona, catalog);
   return inputs.map(input => input.source === 'oem'
-    ? displayed.keys.find(key => key.keyId === input.code)?.label || input.code
+    ? controllerOemDisplayName(input.code, displayed)
     : controllerShortcutInputLabel(input, catalog)).join(' + ');
 }
 
 /** Hardware preview only. Gesture IDs remain in the full recording/action catalog. */
-export function controllerOemPhysicalKeys(catalog: OemKeysSnapshot) {
+export function controllerOemPhysicalKeys(catalog: OemDisplayCatalog) {
   return catalog.keys.filter(key => !key.physicalKeyIds?.length ||
     (key.physicalKeyIds.length === 1 && key.physicalKeyIds[0] === key.keyId));
 }

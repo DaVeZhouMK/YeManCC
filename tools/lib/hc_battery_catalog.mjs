@@ -142,7 +142,8 @@ const reviewedRouteSemantics=new Map([
  ['ayaneo-ceii-bypass',[software,40,probe]],
  ['oxp-x1-amd-ec',[percent,40,ec(1,3)]],
  ['oxp-x1-intel-ec',[percent,40,ec(0,67)]],
- ['oxp-x2-mini-pro-direct-ec',[percent,50,{kind:'oxp-x2-mini-pro-field-firmware',bios:'0.22',ecMajor:0,ecMinor:12}]],
+ ['oxp-x2-mini-pro-direct-ec',[percent,50,{kind:'oxp-x2-mini-pro-field-firmware',bios:'0.22',ecMajor:0,ecMinor:12,
+   probeFirmware:[{bios:'0.20',ecMajor:3,ecMinor:15},{bios:'0.25',ecMajor:0,ecMinor:13}]}]],
  ['oxp3-wmi-ec',[percent,40,overlayProbe]],
  ['valve-deck-firmware',[percent,40,{kind:'exact-board-firmware',pairs:[{...pair(6,0xb030),boardProduct:'Jupiter',biosVersions:['F7A0119','F7A0120']},pair(10,0xb030),...[0x1010,0x1050,0x1090,0x1100].map(fw=>pair(5,fw))]}]],
  ['gpd-win-mini-2025',[percent,60,{kind:'exact-reviewed-firmware',bios:'2.10',ecMajor:2,ecMinor:7}]],
@@ -196,7 +197,12 @@ export function buildReviewedBatteryRoutes({repo,policy=readBatteryPolicy({repo}
  // Order here is stable serialization only; multiple matches never select a route.
  const x2=validateX2MiniProChargeOverlay({repo});
  assert.ok(!rules.some(r=>r.route===x2.route||r.identity.deviceClass===x2.identity.deviceClass));
- rules.push(x2);
+ // The OEM profile supplies the register. These field tuples identify
+ // machines eligible for a guarded probe, not proven firmware writes.
+ rules.push({...x2,firmwareGate:{...x2.firmwareGate,probeFirmware:[
+   {bios:'0.20',ecMajor:3,ecMinor:15}, // 2026-12-17 PID 8628
+   {bios:'0.25',ecMajor:0,ecMinor:13}, // 2026-12-14 PID 6820
+ ]}});
  const oxp3=validateOxp3ChargeOverlay({repo});
  assert.ok(!rules.some(r=>r.route===oxp3.route),'OXP3 overlay route must not duplicate research routes');
  rules.push(oxp3);

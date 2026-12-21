@@ -1,3 +1,4 @@
+import {withFrameOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {controllerInputFixtureInputs,snapshotControllerInputFixture} from './lib/hc_controller_input_fixture.mjs';
@@ -14,7 +15,7 @@ for(let i=2;i<process.argv.length;i++){
  else if(arg==='--main'){assert(!sharedMain&&process.argv[i+1]&&!process.argv[i+1].startsWith('--'));sharedMain=path.resolve(process.argv[++i]);}
  else if(arg==='--header-root'){assert(!sharedHeaders&&process.argv[i+1]&&!process.argv[i+1].startsWith('--'));sharedHeaders=path.resolve(process.argv[++i]);}
  else if(arg==='--expected-main-sha256'){assert(!expectedMainSha256&&/^[a-f0-9]{64}$/.test(process.argv[i+1]??''));expectedMainSha256=process.argv[++i];}
- else if(arg==='--out'){assert(process.argv[i+1]);out=path.resolve(process.argv[++i]);outSupplied=true;}
+ else if(arg==='--out'){assert(!outSupplied&&process.argv[i+1]&&!process.argv[i+1].startsWith('--'),'INVALID_POWER_OUTPUT');out=path.resolve(process.argv[++i]);outSupplied=true;}
  else if(arg==='--case'){assert(process.argv[i+1]&&!process.argv[i+1].startsWith('--')&&!selectedCase);selectedCase=process.argv[++i];}
  else throw Error('UNKNOWN_POWER_GATE_ARGUMENT: '+arg);
 }
@@ -38,7 +39,10 @@ if(resumeOnly){
  await runInputResumeFixture({repo,out,selectedCase,mainFile:sharedMain??path.join(repo,'native/main.cpp'),headerRoot:sharedHeaders??path.join(repo,'native'),expectedMainSha256,prepareOnly});
  process.exit(process.exitCode??0);
 }
-await withCalibrationRun(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..'),!out,async scratch=>{
+const allocate=run=>out
+ ? withFrameOutput(path.resolve(out),dir=>run(path.resolve(dir)),'power')
+ : withCalibrationRun(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..'),true,run);
+await allocate(async scratch=>{
 out??=scratch;
 const run=path.join(out,new Date().toISOString().replace(/[:.]/g,'-')),inc=path.join(run,'source');fs.mkdirSync(inc,{recursive:true});
 const files=[...controllerInputFixtureInputs,'native/main.cpp','native/controller_hid_source_lane.h','native/neptune_input_protocol.h','native/neptune_gamepad.h','native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/legion_motion_source.h','native/windows_motion_submission.h','native/virtual_output_status.h','native/msi_virtual_report_diagnostic.h','native/input_host_shared_power.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','deps/json/json.hpp','tools/fixtures/input_power_gate_r122/power.cpp'];

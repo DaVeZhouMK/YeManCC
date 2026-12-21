@@ -5,7 +5,10 @@ from pathlib import Path
 import sys,struct,hashlib,json
 ROOT=Path(__file__).resolve().parent.parent
 BASE=ROOT/"../../../Build/Tasks/YMCC-Steam-HUD-Probe"
-OUT=(BASE/"hwinfo-pd-budget-20261016").resolve()
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from hwinfo_emulation_fixture import emulation_output, save_receipt
+receipt_dir=emulation_output()
 sys.path.insert(0,str((BASE/"hwinfo-unused-clock-20261016/python-libs").resolve()))
 import pefile
 from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE
@@ -67,5 +70,5 @@ cases=[]
 for route,instance in [("native-port",0),("secondary-port",0),("direct-bus",0),("unsupported-port",0),("direct-bus",1),("direct-bus",31)]:
  before=run(1,route,instance);after=run(0,route,instance);cases.append({"name":route+"-"+str(instance),"before":before,"after":after})
 r={"ok":True,"checks":len(cases),"cases":cases,"imageSha256":hashlib.sha256(IMAGE.read_bytes()).hexdigest(),"blockHashes":{n:hashlib.sha256(BLOB[a-IB:b-IB]).hexdigest() for n,a,b in [("initialize",0x140367480,0x140367774),("poll",0x140367774,0x14036789e)]},"nativeHwinfoRan":False,"hardwareCalls":False,"registryWrites":False,"cpuPercentageMeasured":False,"pollInvocationScope":"Initialization source gate and original per-instance poll; not the entire upstream scheduler"}
-(OUT/"PD-EMULATION-RESULT.json").write_text(json.dumps(r,indent=2)+"\n",encoding="utf-8")
+save_receipt(receipt_dir,'PD-EMULATION-RESULT.json',r)
 print(json.dumps({"ok":True,"checks":len(cases),"nativeBeforeCalls":cases[0]["before"]["externalQueryCount"],"nativeAfterCalls":cases[0]["after"]["externalQueryCount"]},indent=2))

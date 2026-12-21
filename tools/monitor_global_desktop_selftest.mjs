@@ -1,7 +1,12 @@
 // Global desktop scope regression; inert IPC only, never proof of visible native pixels.
-import fs from 'node:fs';import path from 'node:path';import {build} from 'esbuild';import {pathToFileURL} from 'node:url';import assert from 'node:assert/strict';
-const out=path.resolve(process.env.YMCC_MONITOR_GLOBAL_TEST_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/global-desktop-20261011/tests');fs.mkdirSync(out,{recursive:true});
-const b=await build({stdin:{resolveDir:process.cwd(),loader:'ts',contents:`export * from './src/bridge/desktopHudOwner';export * from './src/bridge/monitorHudCarrierRouter';export * from './src/bridge/monitorOutputCoordinator';export * from './src/bridge/monitorHudModel';export * from './src/bridge/rtssOsdIntent';`},bundle:true,platform:'node',format:'esm',write:false});const file=path.join(out,'production-global-under-test.mjs');fs.writeFileSync(file,b.outputFiles[0].text);const m=await import(pathToFileURL(file));
+import fs from 'node:fs';import path from 'node:path';import {build} from 'esbuild';import assert from 'node:assert/strict';
+import {withMonitorModelOutput,importMonitorBundle,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
+const currentOnly=process.argv[2]==='--current-only';
+assert.equal(process.argv.length,currentOnly?3:2);
+await withMonitorModelOutput(process.env.YMCC_MONITOR_GLOBAL_TEST_OUT,'global-desktop',async out=>{
+
+const b=await build({stdin:{resolveDir:process.cwd(),loader:'ts',contents:`export * from './src/bridge/desktopHudOwner';export * from './src/bridge/monitorHudCarrierRouter';export * from './src/bridge/monitorOutputCoordinator';export * from './src/bridge/monitorHudModel';export * from './src/bridge/rtssOsdIntent';`},bundle:true,platform:'node',format:'esm',write:false});const m=await importMonitorBundle(b,'global-desktop');
+
 let passed=0;const check=(name,fn)=>{fn();passed++;console.log('PASS '+name)};const prefs=m.normalizeMonitorOutput({output:'ymcc',enabled:true});
 let listener,users=0,gameReads=0,nativeCalls=[],nonce='global-desktop-session-0001',timers=new Map(),id=0;
 let createRevisionPower=52;
@@ -65,6 +70,27 @@ for (const ymccConfirmed of [true,false]) {
  await new Promise(resolve=>setImmediate(resolve));
  check('OSD acknowledgement failure neither starts RTSS nor vetoes desktop visibility',()=>{assert(result.ok);assert.equal(result.applied,'ymcc');assert(shown);assert.equal(starts,0);assert.deepEqual(diagnostics,['OSD hide unconfirmed'])});
 }
+if(currentOnly){
+ for(const closeConfirmed of [true,false]){
+ const calls=[];
+ const coordinator=m.createMonitorOutputCoordinator({
+  async capabilities(){return {steam:false,ymcc:true,ymccGlobal:true}},
+  async ensureRtss(){calls.push('unexpected backend')},
+  async setSteam(){calls.push('unexpected Steam')},
+  async setRtss(show){calls.push(['rtss',show]);return {confirmed:true}},
+  async setYmcc(show,value){calls.push(['ymcc',show,value.ymcc.layout]);return {confirmed:show||closeConfirmed}}
+ });
+ const migrated=await coordinator.apply({...prefs,output:'rtss'});
+ check('old RTSS preference selects classic desktop after close ACK='+closeConfirmed,()=>{
+  if(!closeConfirmed){
+   assert.equal(migrated.ok,false);assert.equal(migrated.phase,'hide-ymcc');
+   assert.deepEqual(calls,[['ymcc',false,'rtssClassic']]);return;
+  }
+  assert.equal(migrated.applied,'ymcc');assert(migrated.ok);
+  assert.deepEqual(calls,[['ymcc',false,'rtssClassic'],['ymcc',true,'rtssClassic']]);
+ });
+ }
+}else{
 {
  const calls=[];
  const coordinator=m.createMonitorOutputCoordinator({async capabilities(){return {steam:false,ymcc:false}},async ensureRtss(){calls.push('start')},async setSteam(){throw Error('RTSS must not mutate Steam')},async setRtss(show){calls.push(show?'show':'hide');return {confirmed:true}},async setYmcc(){throw Error('Unexpected YMCC HUD')}});
@@ -106,6 +132,7 @@ for (const ymccConfirmed of [true,false]) {
  check('standalone enable also retires old unconfirmed debt, with no retry against the newer OSD',()=>{
   assert(osd);assert.equal(calls.length,attempts);
  });
+}
 }
 {
  for(const boundary of ['ready','hold','new-osd','old-hide-confirmed']){
@@ -159,4 +186,5 @@ for (const ymccConfirmed of [true,false]) {
  check('YMCC HUD rejects RTSS FPS and frame history but preserves hardware FPS',()=>{assert.equal(rtss.values.fps,undefined);assert.equal(rtss.values.frametime,null);assert.deepEqual(rtss.frameTimes,[]);assert.equal(hw.values.fps,120);assert.equal(hw.values.frametime,null);assert.deepEqual(hw.frameTimes,[])});
 }
 const text=fs.readFileSync('src/bridge/monitorHudHost.ts','utf8');check('production host uses global scope and passively reads protected game policy without detection or Steam selection',()=>{assert(text.includes("scope:'global',target:()=>null"));assert(text.includes("},desktop,'desktop-global')"));assert(text.includes('policyGame:getPolicyGame'));assert(!text.includes('detectPolicyGame'));assert(!text.includes('subscribeGameStatus'));assert(!text.includes('game.detect'));assert(!text.includes('deckySidebar.get'));assert(!text.includes('subscribePolicyGameStatus'))});
-console.log('global desktop regression: '+passed+' cases passed; actualNativeWindow=false');fs.writeFileSync(path.join(out,'summary.json'),JSON.stringify({passed,actualNativeWindow:false,physicalMousePassVerified:false,scope:'actual owner/router/coordinator; inert native IPC'},null,2));
+console.log('global desktop regression: '+passed+' cases passed; actualNativeWindow=false');if(out)fs.writeFileSync(path.join(out,'summary.json'),monitorReportJson({currentOnly,passed,actualNativeWindow:false,physicalMousePassVerified:false,scope:'actual owner/router/coordinator; inert native IPC'}),{flag:'wx'});
+});

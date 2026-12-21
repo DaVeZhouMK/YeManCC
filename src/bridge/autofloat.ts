@@ -1,6 +1,6 @@
 import { getPolicyGame } from './gamePolicyTarget';
 import { SAVING_RULES, automaticCpuControls, stepContinuousFloat, beginInvalidTdpRecovery, finishInvalidTdpRecovery, type InvalidTdpRecovery, type ContinuousSideControls, type ContinuousFloatState, type ControlSide } from './performanceControls';
-import { displayedFramerateForControl } from './monitorControlFramerate';
+import { displayedFramerateForControl, type DisplayedFramerate } from './monitorControlFramerate';
 import { monitorProofFresh, monitorCpuFresh } from './monitorSnapshotSignals';
 import { observePerformanceReceipt } from './tdpStaticDiagnostics';
 // autofloat.ts — 自动浮动优化桥层（CPU主频调度 + TDP节能联动）
@@ -8,7 +8,7 @@ import { observePerformanceReceipt } from './tdpStaticDiagnostics';
 // 架构（196 后）：数据经统一入口 src/bridge/monitorData.ts（新 native 走内存快照 monitor.snapshot；
 // 旧 native 自动回退原四文件通路）。数据语义与历史一致：
 //   · 有真实游戏时：native 每秒产出 { ts, fps, fps1, gpu, packagePower, game, pid }（fps-status 语义）；
-//     后台仅用 HWiNFO Displayed；Presented/RTSS 的展示回退不进入控制。
+//     后台优先使用游戏 Displayed。LS 占用帧率组时可使用同一游戏独立帧时间，HUD 数据不进入控制。
 //   · 未检测到游戏时：按既有降频 cadence 扫描，只出心跳（fps-monitor.hb 语义），不产出状态数据。
 // 前端每秒取数（readStatus，经统一入口）：先看真实游戏数据（<5s 且含 game），再看心跳
 // （<15s 区分"守护存活但空闲"与"守护已死"），由常驻单例执行连续控制循环，
@@ -235,8 +235,10 @@ async function applyTdpLimit(next: number, reassert = false, recoveryCurrent?: (
 
 export interface FloatStatus {
   ts: number;
-  fps: number; // HWiNFO Framerate Displayed (avg) —— 后台调度系数
-  fps1: number; // HWiNFO Framerate Displayed (1% low)；缺失为 -1
+  source?: DisplayedFramerate['source'];
+  losslessActive?: boolean;
+  fps: number; // 游戏自身帧率
+  fps1: number; // 同源 1% low，缺失为 -1
   gpu: number | null; // HWiNFO GPU 3D 负载最大值%（多 GPU 取最大，比 Win32_Perf 准）
   packagePower: number; // HWiNFO CPU Package Power，单位 W；0=未读取到
   game: string | null;
@@ -277,8 +279,8 @@ export async function stopMonitor(): Promise<void> {
   monitorLaunched = false; // 显式停止 → 允许后续按需重拉
 }
 
-// Read the independent Displayed receipt from the single YMCC top snapshot.
-// Missing/expired Displayed means control waits; Presented/RTSS HUD values do
+// Read the independent game receipt from the single YMCC top snapshot.
+// Missing/expired game data means control waits; compositor/HUD values do
 // not substitute. The original heartbeat still distinguishes idle from dead.
 export async function readStatus(): Promise<FloatStatus | null> {
   return statusFromSnapshot(await readMonitorSnapshot());
@@ -288,9 +290,10 @@ function statusFromSnapshot(view: MonitorSnapshotView | null): FloatStatus | nul
   if (!view) return null;
   const now = Date.now(), displayed = displayedFramerateForControl(view, now), top = view.top;
   // Presentation fallback never substitutes a control sample, even if it has
-  // the same generic fps label. The original Displayed producer proof owns age.
+  // the same generic fps label. The original game producer proof owns age.
   if (displayed && top) {
-    return { ts: displayed.observedAt, observedAt: displayed.observedAt,
+    return { ts: displayed.observedAt, observedAt: displayed.observedAt, source: displayed.source,
+      losslessActive: displayed.losslessActive===true || displayed.source==='rtss-game-frames',
       fps1ObservedAt: displayed.fps1 === null ? undefined : displayed.observedAt,
       processCreated: displayed.processCreated, fps: displayed.fps, fps1: displayed.fps1 ?? -1,
       gpu: top.gpuSelectionPresent === true && typeof top.gpuUsagePct === 'number' && Number.isFinite(top.gpuUsagePct) && top.gpuUsagePct >= 0 && top.gpuUsagePct <= 100 ? top.gpuUsagePct : null,
@@ -534,6 +537,7 @@ interface InterruptedFloatProbe {
 interface ContinuousFloatOwner {
   interruptedProbe?: InterruptedFloatProbe;
   controlSampleKey?: string;
+  controlSource?: FloatStatus['source'];
   invalidDataRecovery?: InvalidTdpRecovery;
   tdpHealth?: FloatTdpHealth;
   safeTdp: number; pendingTdpMax?: number; tdpSafetyReason?: string;
@@ -664,7 +668,7 @@ async function restoreInterruptedFloatProbe(owner: ContinuousFloatOwner, power: 
   return true;
 }
 
-async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<typeof stepContinuousFloat>[2], power: FloatWritePower): Promise<void> {
+async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<typeof stepContinuousFloat>[2], power: FloatWritePower, source?: FloatStatus['source']): Promise<void> {
   const run = floatRunId;
   const isCurrent = () => power.current() && run === floatRunId && continuousOwner === owner && !owner.revoked;
   const current = async () => isCurrent() && await owner.current() && isCurrent();
@@ -673,14 +677,19 @@ async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<ty
     if (await restoreInterruptedFloatProbe(owner, power, run, sample.now, current)) return;
     if (!isCurrent()) return;
   }
-  const scopeChanged = owner.controlSampleKey !== undefined && owner.controlSampleKey !== power.key;
+  // Never compare a pending probe's 1% low with another measurement method.
+  const sourceChanged = source !== undefined && owner.controlSource !== undefined && source !== owner.controlSource;
+  const scopeChanged = sourceChanged || (owner.controlSampleKey !== undefined && owner.controlSampleKey !== power.key);
   const retireTrial = scopeChanged && !!owner.state.trial;
   if (scopeChanged) {
     // Preserve the FPS dedup watermark and any acknowledged rollback target.
     owner.state = { ...owner.state, stable: 0, gpuObservedAt: undefined, gpuBusy: false, attempts: 0 };
     owner.invalidDataRecovery = undefined;
   }
-  if (!retireTrial) owner.controlSampleKey = power.key;
+  if (!retireTrial) {
+    owner.controlSampleKey = power.key;
+    if (source) owner.controlSource = source;
+  }
   if (owner.tdpSafetyReason) {
     if (tdpLimit > 0 && tdpLimit < getTdpTarget(owner.safeTdp, owner.bank.auto.saving)) {
       const accepted = await applyTdpLimit(owner.safeTdp, true, undefined, power).catch(() => 0);
@@ -760,6 +769,7 @@ async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<ty
     if (!await current()) return;
     owner.state = next;
     owner.controlSampleKey = power.key;
+    if (source) owner.controlSource = source;
   } finally {
     // The old receipt cannot publish state. A submitted write may still need restoring.
     if (probe && (probe.tdp || probe.cpu) && owner.state !== next && !power.current() &&
@@ -1018,7 +1028,7 @@ async function tickOnce(published: MonitorSnapshotView | null | undefined, power
       return;
     }
     if (!readCurrent()) return;
-    // A live heartbeat without Displayed is a missing sample. Keep the existing
+    // A live heartbeat without game rates is a missing sample. Keep the existing
     // trial deadline running; tickContinuous still checks the current owner.
     if (!st || st.idle) {
       await tickContinuous(continuousOwner, {now: Date.now(), fps: null, low: null, target: curTarget, minimum: getTdpHardwareMinimum(), cpuBusy: null}, power).catch(() => {});
@@ -1037,10 +1047,10 @@ async function tickOnce(published: MonitorSnapshotView | null | undefined, power
     // Only the confirmed selected adapter; legacy multi-GPU maxima cannot establish ownership.
     const gpu = hardwareFresh && top!.gpuSelectionPresent === true && top!.gpuName &&
       typeof top!.gpuUsagePct === 'number' && Number.isFinite(top!.gpuUsagePct) && top!.gpuUsagePct >= 0 && top!.gpuUsagePct <= 100 ? top!.gpuUsagePct : null;
-    await tickContinuous(continuousOwner, { now, fps: st.fps, low: st.fps1 > 0 ? st.fps1 : null, target: curTarget,
+    await tickContinuous(continuousOwner, { now, fps: st.fps, losslessActive: st.losslessActive, low: st.fps1 > 0 ? st.fps1 : null, target: curTarget,
       minimum: getTdpHardwareMinimum(), cpuBusy, gpuBusy: gpu, observedAt: st.observedAt ?? st.ts,
       lowObservedAt: st.fps1ObservedAt ?? st.ts, gpuObservedAt: gpu === null ? undefined : top!.ts,
-      cpuClockMHz: hardwareFresh && top!.cpuClockValid !== false && top!.freqMhz > 0 ? top!.freqMhz : null }, power).catch(() => {});
+      cpuClockMHz: hardwareFresh && top!.cpuClockValid !== false && top!.freqMhz > 0 ? top!.freqMhz : null }, power, st.source).catch(() => {});
   } finally {
     tickRunning = false;
   }

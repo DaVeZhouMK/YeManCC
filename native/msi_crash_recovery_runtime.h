@@ -432,7 +432,24 @@ static bool msiCrashRecoveryBeforeHideImpl(const HidHidePhysicalIdentity& physic
     for(const auto& path:targets)if(!hidHideContainsPath(before.hidden,path))additions.push_back(path);
     if(!msiRecovery::mergeOwnedPaths(next,additions))return false;next.transactionId=transaction;
     if(!virtualJournal)next.nativeLegacyImported=true;
-    if(!msiCrashStoreLocked(next,"before-owned-hide"))return false;
+    // A Claw topology notification can refresh the same live virtual hide
+    // many times. Reuse only a byte-exact, still present write-ahead record.
+    // A missing target needs a new commit even if it is already in our debt.
+    bool alreadyDurable=false;
+    if(virtualJournal && additions.empty() && !targets.empty() && next.hiddenPaths==targets &&
+       next.modeReturnPending && !transaction.empty() && g_hidHideVisibilityJournal.active &&
+       g_hidHideVisibilityJournal.transactionId==transaction && g_msiCrashRecord.transactionId==transaction &&
+       next.ownerPid==g_msiCrashRecord.ownerPid && next.ownerCreationTime==g_msiCrashRecord.ownerCreationTime &&
+       next.locationPaths==g_msiCrashRecord.locationPaths) {
+        try {
+            std::string expected,stored;
+            alreadyDurable=msiRecovery::encode(next,expected) &&
+                msiCrashReadOwnedRecord(msiCrashRecoveryPath(),stored)==ERROR_SUCCESS && stored==expected;
+        } catch (...) {
+            msiCrashNote("blocked","hide-record-readback-exception");return false;
+        }
+    }
+    if(!alreadyDurable && !msiCrashStoreLocked(next,"before-owned-hide"))return false;
     if(!hardwareWriteAllowed() || currentPowerGeneration()!=capturedPower || inputHostEpochToken()!=capturedEpoch || inputHostExitFenceRaised()) {
         msiCrashNote("blocked","context-changed-after-durable-hide-claim");return false;
     }
@@ -514,6 +531,30 @@ static bool msiCrashResolveDinputIdentity(const HidHideMsiMainSourceRecord& sour
     }
     msiCrashDecision("identity-present-enumeration-limit");return false;
 }
+// Host lifecycle lock protects both the reconstructed journal and its ownership snapshot.
+static bool msiCrashExactStartupJournalLocked() {
+    const auto& journal=g_hidHideVisibilityJournal;
+    return journal.active && !g_msiCrashStartupTransactionId.empty() &&
+        journal.transactionId==g_msiCrashStartupTransactionId &&
+        !g_msiCrashStartupHiddenPaths.empty() && journal.hiddenByUs==g_msiCrashStartupHiddenPaths &&
+        !journal.applicationAdded && journal.ownedApplications.empty() &&
+        !journal.ownedApplicationResponsibilityUnknown && !journal.cloakChanged && !journal.before.valid;
+}
+
+// An OFF queued at boot can overlap mode return before any Host was created.
+// Keep the journal blocking Start until the existing MSI observer retires it.
+static bool msiCrashStartupOwnsUnboundOffLocked() {
+    return msiClawKnownBoardAuthority() && g_msiCrashInheritedPending.load(std::memory_order_acquire) &&
+        g_msiCrashStartupAttempted && msiCrashExactStartupJournalLocked() &&
+        !g_realStickTest.virtualTargetEnabled && inputHostConfiguredPersona()=="disabled" &&
+        !g_inputHostReleaseQuarantined && !g_inputHostProcess && !g_inputHostPrimaryThread &&
+        !g_inputHostServerPipe && !g_inputHostHello && !g_inputHostPrepared && !g_inputHostActive &&
+        !g_inputHostPrepareMayHaveReachedHost && !g_inputHostEpoch && g_inputHostRunId.empty() &&
+        g_inputHostHostInstanceId.empty() && !g_msiSteamDeckReleaseDebt.required() &&
+        !g_psEndpointOwnership.retirementRequired() && inputHostTargetReturnHistorySettledLocked() &&
+        !inputHostTargetReturnCurrentProofPendingLocked() && inputHostPipeRetirementProvenLocked();
+}
+
 // OFF startup has no pre-target XInput lock, so common endpoint absence can
 // remain unproven even after exact owned configuration and mode debt return.
 // Close only our reconstructed configuration journal; endpoint/source admission
@@ -535,14 +576,7 @@ static bool msiCrashRetireStartupJournal(const msiRecovery::Record& record) {
     if(!g_hidHideVisibilityJournal.active) {
         g_msiCrashStartupTransactionId.clear();g_msiCrashStartupHiddenPaths.clear();return true;
     }
-    const auto exactStartupJournal=[] {
-        const auto& journal=g_hidHideVisibilityJournal;
-        return journal.active && journal.transactionId==g_msiCrashStartupTransactionId &&
-            !g_msiCrashStartupHiddenPaths.empty() && journal.hiddenByUs==g_msiCrashStartupHiddenPaths &&
-            !journal.applicationAdded && journal.ownedApplications.empty() &&
-            !journal.ownedApplicationResponsibilityUnknown && !journal.cloakChanged && !journal.before.valid;
-    };
-    if(!exactStartupJournal()) {msiCrashDecision("startup-transaction-retirement-foreign-responsibility");return false;}
+    if(!msiCrashExactStartupJournalLocked()) {msiCrashDecision("startup-transaction-retirement-foreign-responsibility");return false;}
     const auto power=currentPowerGeneration(),epoch=inputHostEpochToken();
     const auto mode=g_msiFeedbackModeGeneration.load();const auto topology=g_xinputTopologyEpoch.load();
     HidHideVisibilitySnapshot after;
@@ -556,7 +590,7 @@ static bool msiCrashRetireStartupJournal(const msiRecovery::Record& record) {
     }
     // A blocking CLI read is not authority to finish a new lifecycle generation.
     if(!contextEligible() || currentPowerGeneration()!=power || inputHostEpochToken()!=epoch ||
-       g_msiFeedbackModeGeneration.load()!=mode || g_xinputTopologyEpoch.load()!=topology || !exactStartupJournal()) {
+       g_msiFeedbackModeGeneration.load()!=mode || g_xinputTopologyEpoch.load()!=topology || !msiCrashExactStartupJournalLocked()) {
         msiCrashDecision("startup-transaction-retirement-context-changed");return false;
     }
     std::lock_guard<std::mutex> lock(g_msiCrashMx);

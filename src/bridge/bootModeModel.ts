@@ -1,18 +1,21 @@
 /** Boot scenes are complete global presets. Game-specific records are never stored here. */
+import { validBrightness } from './brightnessRestore';
+import { admitGamepadStatusPosition } from './monitorHudDrag';
 import { retireBootControllerSnapshots } from './bootModeSharedShortcuts';
 import { screenTouchpadDefaults, normalizeScreenTouchpadSummon } from './screenTouchpadDefaults';
 import { readInputApplicationProof, readInputApplicationRequest, sameInputApplication, type InputApplicationProof } from './inputApplicationReceipt';
 import { equalSettingsDocuments } from './settingsBaseline';
-import { readMonitorHudVisibility } from './monitorHudModel';
+import { CPU_ALERT_TEMPERATURES, HUD_POSITIONS, readMonitorHudVisibility } from './monitorHudModel';
 import { CONTROL_POWER_SCHEMES, normalizeContinuousBank } from './performanceControls';
 import { frameRateSetting, type FrameRateSide } from './frameRateModel';
 import { bootPowerSchemeIntent, legacyBootTierControls, selectedLegacyBootTier } from './bootModePerformance';
+const BOOT_EDITOR_VERSION = 3;
 const XBOX_DEFAULTS_VERSION = 1;
 const AUDIO_DEFAULTS_VERSION = 1;
 const CONTROLLER_DEFAULTS_VERSION = 2;
 export const BOOT_MODE_IDS = ['global', 'xbox', 'steam', 'xbox-steam'] as const;
 export type BootModeId = typeof BOOT_MODE_IDS[number];
-export const BOOT_MODE_MODULES = ['performance', 'charge', 'input', 'gyro', 'touch', 'audioOptimization', 'frameGeneration', 'softwareLaunch', 'steamAppearance', 'steamWallpaper', 'steamDecky', 'monitor', 'display', 'background'] as const;
+export const BOOT_MODE_MODULES = ['performance', 'charge', 'input', 'gyro', 'touch', 'audioOptimization', 'frameGeneration', 'softwareLaunch', 'steamAppearance', 'steamWallpaper', 'steamDecky', 'monitor', 'display', 'background', 'output', 'wireless'] as const;
 export type BootModeModule = typeof BOOT_MODE_MODULES[number];
 export type BootValue = null | boolean | number | string | BootValue[] | {
     [key: string]: BootValue;
@@ -29,6 +32,7 @@ export interface BootModeScene {
 }
 export interface BootModeDocument {
     schema: 1;
+    editorVersion?: number;
     xboxDefaultsVersion?: number;
     controllerDefaultsVersion?: number;
     audioDefaultsVersion?: number;
@@ -115,7 +119,8 @@ export function normalizeBootPreparation(raw: unknown, revision: number): BootMo
                     (enabled ? file.canonical !== true || Number(file.bytes) === 0 || file.encoding !== 'utf-8' : file.bytes !== 0 || file.canonical !== false)) return;
             }
             if (id === 'audioStartup' && (observed.enabled !== false || observed.verification !== 'startup-shortcut-readback')) return;
-            if (id === 'frameStartup' && (observed.enabled !== false || observed.verification !== 'startup-file-readback')) return;
+            if (id === 'frameStartup' && !(observed.verification === 'common-startup-readback' && typeof observed.enabled === 'boolean') &&
+                (observed.enabled !== false || observed.verification !== 'startup-file-readback')) return;
         }
         steps[id] = { state: row.state as BootPreparationStepReceipt['state'],
             ...(typeof row.detail === 'string' ? { detail: row.detail.slice(0, 1000) } : {}),
@@ -199,12 +204,14 @@ export function bootStartupStatus(result: BootStartupResult | undefined): string
     return '本次 ' + mode + ' 预设' + (result.status === 'partial' ? '部分完成' : '已处理') + suffix;
 }
 export const BOOT_MODE_CATEGORIES = [
-    { id: 'performance', label: '性能与充电', icon: 'gauge', modules: ['performance', 'charge'] },
-    { id: 'optimization', label: '优化软件', icon: 'rocket', modules: ['audioOptimization', 'frameGeneration', 'softwareLaunch'] },
-    { id: 'input', label: '手柄与陀螺仪', icon: 'gamepad', modules: ['input', 'gyro'] },
-    { id: 'touch', label: '触摸板与屏幕按键', icon: 'fullscreen', modules: ['touch'] },
-    { id: 'steam', label: 'Steam 大屏', icon: 'steam', modules: ['steamAppearance', 'steamWallpaper', 'steamDecky'] },
-    { id: 'display', label: '监控与画面', icon: 'monitor', modules: ['monitor', 'display', 'background'] },
+    { id: 'performance', label: '性能调度', icon: 'gauge', modules: ['performance'] },
+    { id: 'input', label: '手柄控制', icon: 'gamepad', modules: ['input'] },
+    { id: 'gyro', label: '陀螺仪', icon: 'rotate', modules: ['gyro'] },
+    { id: 'touch', label: '触控鼠标', icon: 'mouse-solid', modules: ['touch'] },
+    { id: 'steam', label: 'Steam大屏', icon: 'steam', modules: ['steamAppearance', 'steamWallpaper', 'steamDecky'] },
+    { id: 'monitor', label: '监控', icon: 'rtss', modules: ['monitor'] },
+    { id: 'display', label: '显示与外观', icon: 'monitor', modules: ['display', 'background'] },
+    { id: 'sound', label: '声音与连接', icon: 'volume', modules: ['output', 'wireless'] },
 ] as const;
 export type BootModeCategory = typeof BOOT_MODE_CATEGORIES[number]['id'];
 export const BOOT_MODE_LABELS: Record<BootModeId, string> = { global: '全局', xbox: 'Xbox 全屏模式', steam: 'Windows + Steam 大屏', 'xbox-steam': 'Xbox 全屏模式 + Steam 大屏' };
@@ -288,12 +295,14 @@ const monitorPanel: BootShape = { position: numeric, scale: numeric };
 const moduleShapes: Record<BootModeModule, BootShape> = {
     performance: { powerSchemes: { ac: choice('yeman', 'besteff', 'bal', 'bestperf'), dc: choice('yeman', 'besteff', 'bal', 'bestperf') }, controls, schedule: { configured: flag, enabled: flag, controls }, frames: { ac: { fps: numeric, lastFps: numeric, ceiling: numeric }, dc: { fps: numeric, lastFps: numeric, ceiling: numeric } } },
     charge: { enabled: flag, limit: numeric },
+    output: { volume: v => v === null || typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 100 },
+    wireless: { wifi: flag, bluetooth: flag },
     input: { desktopMousePreset: v => v === null || typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 3,
         persona: v => typeof v === 'string' && ['disabled', 'elite', 'steamdeck', 'dualsense-edge'].includes(v), mouse: choice('off', 'auto', 'ymcc', 'microsoft', 'joyxoff', 'steamdeck'),
         outputTarget: { persona: choice('disabled', 'elite', 'steamdeck', 'dualsense-edge'), buttonMappingEnabled: flag, gyroEnabled: flag } },
     gyro: { motion }, touch: { profiles: { '*': touchProfile } },
-    audioOptimization: { enabled: flag }, frameGeneration: { enabled: flag },
-    softwareLaunch: { paths: strings, timing: choice('scene', 'steam', 'manual'), delay: numeric },
+    audioOptimization: { enabled: flag, removed: flag }, frameGeneration: { enabled: flag, removed: flag },
+    softwareLaunch: { paths: strings, listed: strings, hidden: strings, timing: choice('scene', 'steam', 'manual'), delay: numeric },
     steamAppearance: { states: { '*': flag } }, steamWallpaper: { enabled: flag, download: flag, cpuThreshold: numeric }, steamDecky: { enabled: flag },
     monitor: { preferences: { enabled: flag, ymccEnabled: flag, rtssEnabled: flag, ymccTemplate: choice('A', 'B'), ymcc: monitorPanel, templates: { '*': monitorPanel } } },
     display: { brightness: numeric, resolution: string, hz: v => string(v) || numeric(v) }, background: { ui: { theme: string, backgroundOpacity: numeric, backgroundBlur: numeric, dynamicBackgroundEnabled: flag } },
@@ -310,12 +319,17 @@ function assertBootShape(value: unknown, shape: BootShape, path: string): void {
     }
     throw new Error('开机模式数据格式异常：' + path + '。原配置已保留，请修复该字段或恢复备份后重新读取。');
 }
-function assertBootSnapshot(value: unknown, path: string): void {
+function assertBootSnapshot(value: unknown, path: string, legacy = false): void {
     if (!object(value)) throw new Error('开机模式数据格式异常：' + path + '。原配置已保留。');
-    for (const module of BOOT_MODE_MODULES)
+    for (const module of BOOT_MODE_MODULES) {
+        // Before v3 these fields lived in individual scenes. The common owner
+        // discards them below, so their obsolete shapes cannot veto migration.
+        if (legacy && (path === 'global' ? module === 'frameGeneration' : isCommonBootModule(module))) continue;
         if (Object.prototype.hasOwnProperty.call(value, module)) assertBootShape(value[module], moduleShapes[module], path + '.' + module);
+    }
 }
 function assertStoredBootDocument(raw: Record<string, unknown>): void {
+    const legacy = raw.editorVersion === undefined || Number(raw.editorVersion) < 3;
     if (raw.unresolvedGlobal !== undefined) {
         const retained = Array.isArray(raw.unresolvedGlobal) ? raw.unresolvedGlobal.filter(value => !isRetiredBootModeModule(value)) : null;
         if (!retained || retained.some(value => !BOOT_MODE_MODULES.includes(value as BootModeModule)) ||
@@ -330,7 +344,7 @@ function assertStoredBootDocument(raw: Record<string, unknown>): void {
         if (!preparation || preparation.mode !== raw.boot || preparation.enabled !== (raw.bootEnabled !== false))
             throw new Error('开机准备回执无效，原配置已保留');
     }
-    for (const key of ['global', 'activeSnapshot']) if (raw[key] !== undefined) assertBootSnapshot(raw[key], key);
+    for (const key of ['global', 'activeSnapshot']) if (raw[key] !== undefined) assertBootSnapshot(raw[key], key, legacy && key === 'global');
     if (raw.scenes !== undefined) {
         assertBootShape(raw.scenes, {}, 'scenes');
         for (const id of ['xbox', 'steam', 'xbox-steam']) {
@@ -338,7 +352,7 @@ function assertStoredBootDocument(raw: Record<string, unknown>): void {
             if (scene === undefined) continue;
             assertBootShape(scene, {}, 'scenes.' + id);
             for (const key of ['overrides', 'rememberedOverrides']) if ((scene as Record<string, unknown>)[key] !== undefined)
-                assertBootSnapshot((scene as Record<string, unknown>)[key], 'scenes.' + id + '.' + key);
+                assertBootSnapshot((scene as Record<string, unknown>)[key], 'scenes.' + id + '.' + key, legacy);
         }
     }
     if (raw.presets !== undefined) {
@@ -351,7 +365,7 @@ function assertStoredBootDocument(raw: Record<string, unknown>): void {
                 if (['__proto__', 'prototype', 'constructor'].includes(name)) continue;
                 assertBootShape(entry, {}, 'presets.' + id + '.' + name);
                 for (const key of ['overrides', 'rememberedOverrides']) if ((entry as Record<string, unknown>)[key] !== undefined)
-                    assertBootSnapshot((entry as Record<string, unknown>)[key], 'presets.' + id + '.' + name + '.' + key);
+                    assertBootSnapshot((entry as Record<string, unknown>)[key], 'presets.' + id + '.' + name + '.' + key, legacy);
             }
         }
     }
@@ -372,6 +386,11 @@ function steamRecommendedScene(): BootModeScene {
 export function createBootModeDocument(baseline: BootModeSnapshot): BootModeDocument {
     assertBootSnapshot(baseline, 'baseline');
     const global = cloneBootValue(baseline), activeSnapshot = cloneBootValue(baseline);
+    // Missing optional startup actions always mean "keep current". Never adopt a live device value.
+    global.output ??= { volume: null };
+    global.wireless ??= { wifi: null, bluetooth: null };
+    activeSnapshot.output ??= { volume: null };
+    activeSnapshot.wireless ??= { wifi: null, bluetooth: null };
     global.display = { ...global.display, resolution: 'native' };
     // A legacy document can itself be supplied as the normalization baseline.
     // Retire shared-only modules there too, before merging saved mode fields.
@@ -388,8 +407,29 @@ export function createBootModeDocument(baseline: BootModeSnapshot): BootModeDocu
     // is not the default for a newly independent scene.
     delete global.input.desktopMousePreset;
     global.audioOptimization = { ...global.audioOptimization, enabled: false };
+    global.frameGeneration = { enabled: false };
     const xbox: BootModeScene = { name: '推荐预设', overrides: {} }, steam = steamRecommendedScene(), combined = steamRecommendedScene();
-    return { schema: 1, xboxDefaultsVersion: XBOX_DEFAULTS_VERSION, controllerDefaultsVersion: CONTROLLER_DEFAULTS_VERSION, audioDefaultsVersion: AUDIO_DEFAULTS_VERSION, revision: 0, current: 'global', boot: 'global', bootEnabled: false, global, activeSnapshot, scenes: { xbox, steam, 'xbox-steam': combined }, presets: {} };
+    return { schema: 1, editorVersion: BOOT_EDITOR_VERSION, xboxDefaultsVersion: XBOX_DEFAULTS_VERSION, controllerDefaultsVersion: CONTROLLER_DEFAULTS_VERSION, audioDefaultsVersion: AUDIO_DEFAULTS_VERSION, revision: 0, current: 'global', boot: 'global', bootEnabled: false, global, activeSnapshot, scenes: { xbox, steam, 'xbox-steam': combined }, presets: {} };
+}
+// Older lists omitted the delay. A damaged explicit value is not permission
+// to launch immediately or to start earlier than the stored delay.
+export function bootLaunchDelay(value: unknown): number | null {
+    if (value === undefined) return 0;
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 30 ? value : null;
+}
+
+// Only a new document gets the factory timing. A stored list without a
+// timing must not borrow "scene" from the live preview and auto-start apps.
+function hasStoredLaunchTiming(global: Record<string, unknown>): boolean {
+    const launch = global.softwareLaunch;
+    return object(launch) && (launch.timing === 'scene' || launch.timing === 'steam' || launch.timing === 'manual');
+}
+// A confirmed save must have the same capture requirement as reopening it.
+export function hasStoredBootOverview(value: unknown): boolean {
+    if (!object(value) || value.schema !== 1 || !object(value.global)) return false;
+    if (Array.isArray(value.unresolvedGlobal) && value.unresolvedGlobal.some(module => !isRetiredBootModeModule(module))) return false;
+    const global = value.global;
+    return hasStoredLaunchTiming(global) && BOOT_MODE_MODULES.every(module => object(global[module]));
 }
 export function isRetiredBootModeModule(value: unknown): boolean {
     return value === 'fan' || value === 'sleep';
@@ -400,14 +440,15 @@ export class BootSettingsVersionError extends Error {}
 export function readBootModeDocumentHeader(raw: unknown): Record<string, unknown> | undefined {
     if (raw == null) return undefined;
     if (!object(raw)) throw Error('开机模式配置格式无效，原配置已保留');
-    if (raw.schema === 1) return raw;
+    if (raw.schema === 1 && (raw.editorVersion === undefined ||
+        Number.isSafeInteger(raw.editorVersion) && Number(raw.editorVersion) >= 1 && Number(raw.editorVersion) <= BOOT_EDITOR_VERSION)) return raw;
     if (Object.keys(raw).length !== 0)
         throw new BootSettingsVersionError('开机模式配置版本不受支持，原配置已保留，请使用兼容版本。');
     return undefined;
 }
 
 const bootDocumentFields: Record<keyof BootModeDocument, true> = {
-    schema: true, xboxDefaultsVersion: true, controllerDefaultsVersion: true, audioDefaultsVersion: true,
+    schema: true, editorVersion: true, xboxDefaultsVersion: true, controllerDefaultsVersion: true, audioDefaultsVersion: true,
     revision: true, current: true, boot: true, bootEnabled: true, bootNotice: true, preparation: true,
     unresolvedGlobal: true, global: true, activeSnapshot: true, scenes: true, presets: true,
 };
@@ -422,6 +463,57 @@ export function retainBootModeDocumentMetadata(document: BootModeDocument, store
     }
 }
 
+/** v2 keeps the native schema/boot receipts intact. Only reconcile conflicting
+ * editable intent, including the inactive copy restored by "单独设置". */
+export function normalizeBootInputChoice(input: BootConfig): void {
+    if (input.persona === 'steamdeck' && input.mouse && input.mouse !== 'off') input.mouse = 'steamdeck';
+    else if (input.persona && input.persona !== 'steamdeck' && input.mouse === 'steamdeck') input.mouse = 'off';
+    if (input.mouse === 'microsoft') input.mouse = 'ymcc';
+    if (input.mouse === 'ymcc' || input.mouse === 'joyxoff') {
+        input.mouseBackend = input.mouse;
+        input.mousePolicy = 'on';
+    } else if (input.mouse === 'auto' || input.mouse === 'off') input.mousePolicy = input.mouse;
+}
+// Windows shortcut names can retain the executable extension (e.g. Steam.exe.lnk).
+export const isBootFrontendPath = (path: string) => /^(?:steam|steamwebhelper)(?:\.exe)?(?:\.lnk)?$/i.test(path.trim().split(/[\\/]/).pop() || '');
+export const COMMON_BOOT_MODULES = ['softwareLaunch', 'audioOptimization', 'frameGeneration'] as const;
+export function isCommonBootModule(module: BootModeModule) {
+    return COMMON_BOOT_MODULES.some(key => key === module);
+}
+// Preferences for these executables already have a dedicated owner. A quick
+// library entry must never become a second way to grant automatic launch.
+export const isBuiltinBootApp = (path: string) =>
+    /^(?:FxSound|LosslessScaling|Game Cheats Manager)(?:\.exe)?(?:\.lnk)?$/i.test(path.trim().split(/[\\/]/).pop() || '');
+function reconcileBootChoices(document: BootModeDocument) {
+    const visit = (layer?: Partial<BootModeSnapshot>) => {
+        if (!layer) return;
+        if (layer.input) normalizeBootInputChoice(layer.input);
+        if (layer !== document.global) {
+            for (const key of COMMON_BOOT_MODULES) delete layer[key];
+            return;
+        }
+        // Preserve listing preferences only. The Y menu owns the actual switch.
+        const apps = layer.softwareLaunch;
+        if (apps && layer.frameGeneration?.removed === true)
+            apps.hidden = [...new Set([...(Array.isArray(apps.hidden) ? apps.hidden : []), 'steamscale'])];
+        layer.frameGeneration = { enabled: false };
+        if (layer.audioOptimization?.removed === true) layer.audioOptimization.enabled = false;
+        if (Array.isArray(apps?.listed)) apps.listed = apps.listed.filter(path => typeof path === 'string' && !isBootFrontendPath(path) && !isBuiltinBootApp(path));
+        if (Array.isArray(apps?.paths)) {
+            apps.paths = apps.paths.filter(path => typeof path === 'string' && !isBootFrontendPath(path) && !isBuiltinBootApp(path));
+        }
+    };
+    visit(document.global); // Only global intent survives the v3 migration.
+    for (const scene of Object.values(document.scenes)) {
+        visit(scene.overrides);
+        visit(scene.rememberedOverrides);
+    }
+    for (const bank of Object.values(document.presets)) for (const preset of Object.values(bank)) {
+        visit(preset.overrides);
+        visit(preset.rememberedOverrides);
+    }
+}
+
 export function normalizeBootModeDocument(saved: unknown, baseline: BootModeSnapshot): BootModeDocument {
     const raw = readBootModeDocumentHeader(saved);
     if (raw) assertStoredBootDocument(raw);
@@ -429,7 +521,9 @@ export function normalizeBootModeDocument(saved: unknown, baseline: BootModeSnap
     if (!raw) return out;
     retainBootModeDocumentMetadata(out, raw);
     const storedGlobal = object(raw.global) ? raw.global : {};
-    const unresolved = BOOT_MODE_MODULES.filter(module => !Object.prototype.hasOwnProperty.call(storedGlobal, module) ||
+    const unresolved = BOOT_MODE_MODULES.filter(module => (module !== 'output' && module !== 'wireless' &&
+        !Object.prototype.hasOwnProperty.call(storedGlobal, module)) ||
+        (module === 'softwareLaunch' && !hasStoredLaunchTiming(storedGlobal)) ||
         (raw.unresolvedGlobal as BootModeModule[] | undefined)?.includes(module));
     if (unresolved.length) out.unresolvedGlobal = unresolved;
     // A missing legacy global module cannot inherit an applied scene or an
@@ -512,16 +606,19 @@ export function normalizeBootModeDocument(saved: unknown, baseline: BootModeSnap
     // legacy receipt fields fall back to the observed baseline, so saving or
     // reopening an editor cannot reclassify a pending default as already run.
     out.activeSnapshot = cloneBootValue(baseline);
+    out.activeSnapshot.output ??= { volume: null };
+    out.activeSnapshot.wireless ??= { wifi: null, bluetooth: null };
     Reflect.deleteProperty(out.activeSnapshot, 'fan');
     Reflect.deleteProperty(out.activeSnapshot, 'sleep');
     for (const [module, value] of Object.entries(active))
-        out.activeSnapshot[module as BootModeModule] = mergeBootModule(module as BootModeModule, baseline[module as BootModeModule], value);
+        out.activeSnapshot[module as BootModeModule] = mergeBootModule(module as BootModeModule, out.activeSnapshot[module as BootModeModule], value);
     // Native retires the same-boot preset by removing it, without bumping
     // the editable mode revision. Neither a stale draft nor a live capture
     // can supply evidence for a missing preset in the durable snapshot.
     if (active.input?.desktopMousePreset === undefined) delete out.activeSnapshot.input.desktopMousePreset;
     delete out.global.input.desktopMousePreset;
     retireBootControllerSnapshots(out);
+    reconcileBootChoices(out);
     out.global.touch=normalizeTouchModule(out.global.touch,!unresolved.includes('touch'));
     return out;
 }
@@ -540,9 +637,67 @@ export function mergeBootConfig(baseline: BootConfig, override: BootConfig): Boo
 export function startupBootMode(document: BootModeDocument): BootModeId {
     return document.bootEnabled ? document.boot : 'global';
 }
+// Selecting a fixed position intentionally omits both drag coordinates.
+// A scale-only patch, however, must keep the inherited placement.
+function reconcileHudPlacement(merged: unknown, patch: unknown, prior: unknown) {
+    if (!object(merged) || !object(patch)) return;
+    const fixed = HUD_POSITIONS.some(item => item.value === patch.position);
+    if (typeof patch.dragX === 'number' && typeof patch.dragY === 'number') return;
+    if (!fixed && patch.dragX === undefined && patch.dragY === undefined) return;
+    // A damaged single coordinate cannot be paired with a different placement.
+    delete merged.dragX;
+    delete merged.dragY;
+    if (!fixed && object(prior) && typeof prior.dragX === 'number' && typeof prior.dragY === 'number') {
+        merged.dragX = prior.dragX;
+        merged.dragY = prior.dragY;
+    }
+}
+
 // Resolve legacy aliases within each layer first. Otherwise an inherited
 // top-level control masks a scene's explicit schedule.controls at startup.
 function mergeBootModule(module: BootModeModule, base: BootConfig, override: BootConfig): BootConfig {
+    if (module === 'monitor' && object(base.preferences) && object(override.preferences)) {
+        // Merge shared settings and banks first. The flat mirror belongs to
+        // one bank only and must never overlay a different selection.
+        const { ymcc: previous, ...shared } = base.preferences;
+        const { ymcc: flat, ...changes } = override.preferences;
+        const merged = mergeBootConfig({ ...base, preferences: shared }, { ...override, preferences: changes });
+        const prefs = merged.preferences as BootConfig;
+        // A controller placement is one observation, never a patch of the
+        // global x, y or revision. Keep a damaged scene out of the live view.
+        if (changes.gamepadStatusPosition !== undefined && !admitGamepadStatusPosition(changes.gamepadStatusPosition)) {
+            if (admitGamepadStatusPosition(shared.gamepadStatusPosition))
+                prefs.gamepadStatusPosition = cloneBootValue(shared.gamepadStatusPosition);
+            else delete prefs.gamepadStatusPosition;
+        }
+        const banks = object(prefs.ymccTemplates) ? prefs.ymccTemplates : {};
+        const patches = object(changes.ymccTemplates) ? changes.ymccTemplates : {};
+        const original = object(shared.ymccTemplates) ? shared.ymccTemplates : {};
+        for (const id of ['A','B']) reconcileHudPlacement(banks[id], patches[id], original[id]);
+
+        const from = shared.ymccTemplate === 'A' ? 'A' : 'B';
+        const to = prefs.ymccTemplate === 'A' ? 'A' : 'B';
+        let selected = banks[to];
+        if (from !== to && object(previous) && !object(banks[from])) {
+            // Preserve a legacy flat-only appearance when switching back.
+            const old = cloneBootValue(previous) as BootConfig;
+            delete old.visibility;
+            prefs.ymccTemplates = { ...banks, [from]: old };
+        } else if (from === to && object(previous)) {
+            // Apply a partial scene bank over the global mirror before the
+            // scene's own flat fields. A scale-only edit preserves placement.
+            selected = previous;
+            if (object(patches[to])) {
+                selected = mergeBootConfig(previous as BootConfig, patches[to] as BootConfig);
+                reconcileHudPlacement(selected, patches[to], previous);
+            }
+        }
+        if (object(flat)) {
+            prefs.ymcc = mergeBootConfig(object(selected) ? selected as BootConfig : {}, flat as BootConfig);
+            reconcileHudPlacement(prefs.ymcc, flat, selected);
+        } else if (object(selected)) prefs.ymcc = cloneBootValue(selected) as BootConfig;
+        return merged;
+    }
     if (module !== 'performance') return mergeBootConfig(base, override);
     const layer = (value: BootConfig): BootConfig => {
         const schedule = value.schedule;
@@ -571,6 +726,21 @@ function projectBootScheduleTiers(value: BootConfig): BootConfig {
     const tiers = legacyBootTierControls(value);
     return tiers ? mergeBootModule('performance', { controls: normalizeBootConfig(tiers) }, value) : value;
 }
+// Native display frequencies are whole Hz. Keep a malformed target distinct
+// from "native": it must not authorize a resolution change at another rate.
+export function bootRefreshRate(value: unknown): number | null | undefined {
+    if (value == null || value === 'native') return null;
+    const hz = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+    return typeof hz === 'number' && Number.isSafeInteger(hz) && hz > 1 ? hz : undefined;
+}
+
+// A saved monitor appearance may contain an old copy of these global controls.
+export const sharedMonitorAlerts = ['popupEnabled','cpuThrottleAlert','cpuTemperatureAlert','cpuTemperatureLimit'] as const;
+
+export function validBootMonitorAlert(key: typeof sharedMonitorAlerts[number], value: unknown): boolean {
+    return key === 'cpuTemperatureLimit' ? CPU_ALERT_TEMPERATURES.some(limit => limit === value) : typeof value === 'boolean';
+}
+
 export function resolveBootMode(document: BootModeDocument, id: BootModeId): BootModeSnapshot {
     if (!isBootModeId(id)) throw new Error('开机模式标识无效');
     const snapshot = cloneBootValue(document.global);
@@ -579,12 +749,24 @@ export function resolveBootMode(document: BootModeDocument, id: BootModeId): Boo
     Reflect.deleteProperty(snapshot, 'sleep');
     if (id !== 'global')
         for (const module of BOOT_MODE_MODULES) {
+            if (isCommonBootModule(module)) continue;
             const value = document.scenes[id].overrides[module];
             if (value)
                 snapshot[module] = mergeBootModule(module, snapshot[module], module === 'performance' ? projectBootScheduleTiers(schedulingLayer(value)) : value);
         }
+    // A corrupt numeric scene target is not an instruction to round to 0%.
+    // Keep null as the explicit "do not change" choice and preserve the scene's mode.
+    if (id !== 'global' && typeof snapshot.display?.brightness === 'number' &&
+        !validBrightness(snapshot.display.brightness) && validBrightness(document.global.display?.brightness))
+        snapshot.display.brightness = document.global.display.brightness;
+    if (snapshot.input) normalizeBootInputChoice(snapshot.input);
     const prefs = snapshot.monitor?.preferences;
     if (object(prefs)) {
+        const globalHud = document.global.monitor?.preferences;
+        for (const key of sharedMonitorAlerts) {
+            if (object(globalHud) && Object.prototype.hasOwnProperty.call(globalHud, key) && validBootMonitorAlert(key, globalHud[key])) prefs[key] = globalHud[key];
+            else delete prefs[key];
+        }
         // A scene owns its appearance, not when the HUD is shown. A partial
         // legacy global must leave timing absent for the reference merge.
         const visibility = readMonitorHudVisibility(document.global.monitor?.preferences);
@@ -646,12 +828,27 @@ export function missingBootFrameSides(document: BootModeDocument, id: BootModeId
     });
 }
 /** Current values are references for an explicit edit, never recovered intent. */
+/** A mode can select a motion preset, but the calibration belongs to the current physical device. */
+export function useCurrentGyroDevice(motion: Record<string, any>, device: Record<string, any>): void {
+    for (const key of ['provider', 'calibrationId', 'calibration', 'controllerSensorIndex', 'closure', 'revision']) {
+        if (device[key] === undefined) delete motion[key];
+        else motion[key] = cloneBootValue(device[key]);
+    }
+}
 export function previewBootMode(document: BootModeDocument, id: BootModeId, reference: BootModeSnapshot): BootModeSnapshot {
     const snapshot = resolveBootMode(document, id);
     for (const module of document.unresolvedGlobal ?? [])
         snapshot[module] = mergeBootModule(module, globalModuleReference(module, reference[module] ?? {}), snapshot[module]);
+    if (object(snapshot.gyro?.motion) && object(reference.gyro?.motion))
+        useCurrentGyroDevice(snapshot.gyro.motion, reference.gyro.motion);
     // An appearance-only legacy preset must not reset the shared HUD timing.
     const hud = snapshot.monitor?.preferences;
+    // For a partial legacy document the current global notification settings
+    // are the only fallback. Do not copy the active scene's appearance.
+    const liveHud = reference.monitor?.preferences;
+    if (object(hud) && object(liveHud)) for (const key of sharedMonitorAlerts) {
+        if (!validBootMonitorAlert(key, hud[key]) && validBootMonitorAlert(key, liveHud[key])) hud[key] = liveHud[key];
+    }
     if (object(hud) && readMonitorHudVisibility(document.global.monitor?.preferences) === undefined) {
         const timing = readMonitorHudVisibility(reference.monitor?.preferences);
         if (timing !== undefined) {
@@ -702,7 +899,7 @@ export function adoptBootGlobalModule(document: BootModeDocument, module: BootMo
     else delete document.unresolvedGlobal;
 }
 export function setBootModeModuleScope(document: BootModeDocument, id: BootModeId, module: BootModeModule, own: boolean, reference?: BootModeSnapshot): void {
-    if (id === 'global' || !BOOT_MODE_MODULES.includes(module))
+    if (id === 'global' || isCommonBootModule(module) || !BOOT_MODE_MODULES.includes(module))
         return;
     if (own) {
         if (!document.scenes[id].overrides[module])
@@ -719,6 +916,7 @@ export function setBootModeModuleScope(document: BootModeDocument, id: BootModeI
 export function mutableBootModeModule(document: BootModeDocument, id: BootModeId, module: BootModeModule): BootConfig {
     if (id === 'global')
         return document.global[module];
+    if (isCommonBootModule(module)) return document.global[module];
     const own = document.scenes[id].overrides[module];
     if (!own) throw new Error('此项跟随全局，请在全局页面修改，或选择模式单独设置');
     return own;
@@ -728,8 +926,9 @@ export interface BootDeviceSupport {
     state: BootSupportState;
     reason: string;
     choices?: number[];
+    enabled?: boolean;
 }
-export type BootDeviceCapabilities = Partial<Record<'hybridCores' | 'performance' | 'charge' | 'gyro', BootDeviceSupport>>;
+export type BootDeviceCapabilities = Partial<Record<'smt' | 'hybridCores' | 'performance' | 'charge' | 'gyro', BootDeviceSupport>>;
 export interface BootApplyStep {
     id: string;
     apply(): Promise<void>;

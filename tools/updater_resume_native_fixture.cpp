@@ -463,9 +463,34 @@ static int updaterConfigStorm(const std::string& selected = {}) {
     const auto policyFile=[&](){return readText(updatePredownloadPolicyPath());};
     for(const auto& raw:std::vector<std::string>{"", "{broken", "[]", "null", std::string(65537,'x')})test("invalid policy uses new defaults with diagnostic "+std::to_string(rows.size()),[&]{reset("storm-policy-"+std::to_string(rows.size()),{});putPolicy(raw);const auto policy=updatePredownloadPolicyRead();check(policy.is_object()&&policy.at("enabled")==true&&policy.contains("configReadError")&&policyFile()==raw,"bad policy authorized automatic work or changed original");});
     const json valid={{"schemaVersion",1},{"enabled",false},{"failureCount",2},{"nextCheckAt",42},{"lastNotifiedBoot","fixture-boot-A"}};
-    for(const auto& field:std::vector<std::pair<std::string,std::vector<json>>>{{"schemaVersion",{1.0,true,2,"1",nullptr}},{"enabled",{1,"true",nullptr}},{"failureCount",{-1,1.5,true,18446744073709551615ULL}},{"nextCheckAt",{-1,2.5,"10",18446744073709551615ULL}},{"lastNotifiedBoot",{false,json::array(),std::string(256,'x')}}})for(const auto& wrong:field.second)test("policy bad "+field.first+"="+wrong.dump(),[&]{reset("storm-policy-"+std::to_string(rows.size()),{});auto document=valid;document[field.first]=wrong;const auto raw=document.dump();putPolicy(raw);const auto policy=updatePredownloadPolicyRead();check(policy.at("enabled")==true&&policy.value("failureCount",0)==0&&policy.contains("configReadError")&&policyFile()==raw,"invalid policy partially consumed or mutated original");});
+    for(const auto& field:std::vector<std::pair<std::string,std::vector<json>>>{{"schemaVersion",{1.0,true,2,"1",nullptr}},{"enabled",{1,"true",nullptr}},{"failureCount",{-1,1.5,true,18446744073709551615ULL}},{"nextCheckAt",{-1,2.5,"10",18446744073709551615ULL}},{"lastNotifiedBoot",{false,json::array(),std::string(256,'x')}}})for(const auto& wrong:field.second)test("policy bad "+field.first+"="+wrong.dump(),[&]{reset("storm-policy-"+std::to_string(rows.size()),{});auto document=valid;document[field.first]=wrong;const auto raw=document.dump();putPolicy(raw);const auto policy=updatePredownloadPolicyRead();check(policy.at("enabled")==(field.first=="enabled")&&policy.value("failureCount",0)==0&&policy.contains("configReadError")&&policyFile()==raw,"invalid policy lost explicit opt-out, retained a stale schedule or mutated original");});
+    test("obsolete target must not undo explicit background off",[&]{
+        reset("storm-old-off",{});
+        auto saved=valid;
+        saved["targetVersion"]="0.0.37";
+        saved["nextCheckAt"]=INT64_MAX;
+        putPolicy(saved.dump());
+        const auto read=updatePredownloadPolicyRead();
+        check(read.at("enabled")==false && !read.contains("targetVersion") &&
+              read.at("nextCheckAt")==0 && read.contains("configReadError") &&
+              policyFile()==saved.dump(),"stale target reopened background or retained a stale veto");
+    });
     test("duplicate policy cannot supply persisted authority",[&]{reset("storm-policy-duplicate",{});const auto raw="{\"schemaVersion\":1,\"enabled\":false,\"enabled\":true}";putPolicy(raw);const auto policy=updatePredownloadPolicyRead();check(policy.contains("configReadError")&&policy.at("failureCount")==0&&policyFile()==raw,"duplicate enabled value authorized background");});
     test("policy unknown field survives save",[&]{reset("storm-policy-unknown",{});auto document=valid;document["opaque"]={{"note","preserve"}};putPolicy(document.dump());auto policy=updatePredownloadPolicyRead();policy["enabled"]=true;updatePredownloadPolicyWrite(policy);const auto actual=json::parse(policyFile());check(actual.contains("opaque")&&actual["opaque"]==document["opaque"],"saving policy erased unknown properties");});
+    test("full legacy annotations cannot block a new target",[&]{
+        reset("storm-policy-capacity",{});
+        json old={{"schemaVersion",1},{"enabled",false},{"opaque",""}};
+        old["opaque"]=std::string(65530-old.dump().size(),'x');
+        putPolicy(old.dump());
+        auto next=updatePredownloadPolicyRead();
+        check(next.contains("opaque") && next.at("enabled")==false,"large valid policy not admitted");
+        next["targetVersion"]="9.9.9";next["targetSha256"]=std::string(64,'a');
+        check(updatePredownloadPolicyWrite(next),"large legacy policy blocked target write");
+        const auto saved=updatePredownloadPolicyRead();
+        check(saved.at("enabled")==false && saved.at("targetVersion")=="9.9.9" &&
+              saved.at("targetSha256")==next.at("targetSha256") && policyFile().size()<=65536,
+              "compact policy lost opt-out or target");
+    });
     test("obsolete future pause cannot permanently veto native download",[&]{
         reset("storm-future-pause",{});auto saved=valid;saved["nextCheckAt"]=INT64_MAX;saved["cacheQuietUntil"]=INT64_MAX;putPolicy(saved.dump());
         const auto recovered=updatePredownloadPolicyRead();check(recovered.at("enabled")==false&&recovered.at("nextCheckAt")==0&&recovered.at("cacheQuietUntil")==0&&recovered.contains("configReadError"),"far future pause retained native veto or bypassed explicit OFF");
@@ -779,6 +804,23 @@ static int updaterConfigStorm(const std::string& selected = {}) {
     const auto target=std::to_string(APP_VER_MAJOR)+"."+std::to_string(APP_VER_MINOR)+"."+std::to_string(APP_VER_PATCH+1);
     const json args={{"url",ymcc::update_download::packageUrl(target)},{"version",target},{"sha256",hash},{"operationId","config-op"}};
     const json meta={{"url",args["url"]},{"version",target},{"sha256",hash},{"etag","\"A\""},{"totalBytes",payload.size()}};
+    test("manual download survives old disabled policy and stale cache",[&]{
+        reset("storm-manual-legacy",{full(payload)});
+        auto old=valid;
+        old["enabled"]=false;
+        old["failureCount"]=32;
+        old["nextCheckAt"]=INT64_MAX;
+        old["cacheQuietUntil"]=static_cast<int64_t>(time(nullptr))*1000+300000;
+        old["targetVersion"]="0.0.37";
+        old["targetSha256"]=std::string(64,'b');
+        putPolicy(old.dump());
+        writeText(dataRoot/"update/package.zip.part","stale");
+        writeText(dataRoot/"update/package.zip.part.json","{broken");
+        fixtureDownloadUpdate(args);
+        check(requestCount==1 && requestHeaders.at(0).find(L"Range:")==std::wstring::npos &&
+              sha256File((dataRoot/"update/package.zip").wstring())==hash &&
+              policyFile()==old.dump(),"manual download blocked, stale bytes reused or background consent changed");
+    });
     for(const auto& kind:std::vector<std::string>{"future","locked","directory"})test("resume "+kind+" uses bounded new-data-first recovery",[&]{
         reset("storm-resume-"+kind,{kind=="locked"?partial(4,payload):full(payload)});const auto part=dataRoot/"update/package.zip.part",side=dataRoot/"update/package.zip.part.json";
         writeText(part,payload.substr(0,4));HANDLE held=INVALID_HANDLE_VALUE;auto document=meta;document["schemaVersion"]=99;
@@ -1137,6 +1179,16 @@ static int updaterManifestLoopback(){
 #ifndef YMCC_MANIFEST_LOOPBACK
 static void updaterRouteCases() {
     using namespace ymcc::update_download;
+    check(raceDelay(1,40000)==15000 && raceDelay(2,40000)==15000 &&
+          raceDelay(3,40000)==60000 && raceDelay(4,40000)==180000 &&
+          raceDelay(1,81920)==60000,"severe links accelerate only the initial sweep");
+    SlowWindow window{1000,0};
+    check(!window.sample(15999,100000) && window.sample(16000,600000)==40000,
+          "sustained slow stream triggers retest only after fifteen seconds");
+    check(!window.sample(31000,600000+slowBps*15),"healthy stream stays on its route");
+    check(!winsRace(40000,6000,30000,1800) && winsRace(40000,3000,30000,1500) &&
+          !winsRace(40000,3000,30000,2800) &&
+          !winsRace(40000,3000,200000,1500),"require meaningful gain over both previous and live rate");
     std::promise<void> cdnStarted;
     auto started=cdnStarted.get_future();
     const auto winner=selectRoute([&](Route node,const auto& stop) {
@@ -1180,6 +1232,55 @@ static void updaterRouteCases() {
         0,{},false,{},2ULL<<30,[]{return false;},&probe);};
     check(probeOnce().ok && cursor==probeBytes && readText(noWrite)=="probe sentinel" && picked({L"cdn.gh-proxy.org"}) &&
         requestHeaders[0].find(L"Range: bytes=0-131071")!=std::wstring::npos,"probe consumes exactly one requested range without touching files");
+    check(challenger(Route::v6,0)==Route::cdn && challenger(Route::cdn,1)==Route::cdn &&
+          challenger(Route::cdn,2)==Route::backup,"alternate, reconnect, backup");
+    for (const auto current : {Route::cdn,Route::v6,Route::backup,Route::github}) {
+        for (const auto node : {Route::cdn,Route::v6,Route::backup})
+            check(challenger(current,3)==node || challenger(current,4)==node || challenger(current,5)==node,
+                  "every slow source can reach all three nodes within three more trials");
+    }
+    const std::string whole = "head" + std::string(raceBytes,'X') + "end";
+    auto piece = full(whole.substr(4,raceBytes));
+    piece.status = 206;
+    piece.headers[WINHTTP_QUERY_CONTENT_RANGE]="bytes 4-262147/262151";
+    for (int variant=0;variant<6;variant++) {
+        auto input=piece;
+        if (variant==1) input.headers[WINHTTP_QUERY_ETAG]="";
+        if (variant==2) input.headers[WINHTTP_QUERY_ETAG]="\"B\"";
+        if (variant==3) input.headers[WINHTTP_QUERY_CONTENT_RANGE]="bytes 5-262148/262151";
+        if (variant==4) input.headers[WINHTTP_QUERY_CONTENT_RANGE]="bytes 4-262147/262152";
+        if (variant==5) input.status=200;
+        reset("adaptive-range-"+std::to_string(variant),{input});
+        std::string memory;
+        RouteRequest range{Route::backup,true,false,0,whole.size(),&memory};
+        auto result=downloadFileAttempt(routeUrl(range.route,official),{}, {},GetTickCount64()+raceMs,
+            4,"\"A\"",true,{},2ULL<<30,[]{return false;},&range);
+        check(result.ok==(variant==0) && memory==(variant?std::string{}:piece.body) &&
+              requestHeaders[0].find(L"Range: bytes=4-262147")!=std::wstring::npos &&
+              picked({L"gh-proxy.org"}),"exact memory range rejects invalid identity, status and offset");
+    }
+    reset("adaptive-handoff",{partial(4,whole),partial(4+raceBytes,whole)});
+    const auto output=dataRoot/"update/race.part";
+    writeText(output,"head");
+    RangeRace race;
+    race.offset=4;
+    race.rate=40000;
+    std::promise<std::string> ready;
+    race.worker=ready.get_future();
+    ready.set_value(piece.body);
+    RouteRequest active{Route::cdn};
+    active.challenge=[&](uint64_t,uint64_t received,uint64_t,const std::string&){
+        return race.poll(1000,received);
+    };
+    scenarios[0].chunkLimit=8192;
+    const auto first=downloadFileAttempt(cdn,output.wstring(),{},0,4,"\"A\"",true,{},2ULL<<30,[]{return false;},&active);
+    check(!first.ok && first.win32Error==ERROR_RETRY && first.receivedBytes==4+raceBytes &&
+          readText(output)==whole.substr(0,4+raceBytes),"only append non-overlapping winning range");
+    RouteRequest switched{Route::backup,false,false,0,whole.size()};
+    switched.strictResume=true;
+    auto resumed=downloadFileAttempt(routeUrl(switched.route,official),output.wstring(),{},0,first.receivedBytes,
+        "\"A\"",true,{},2ULL<<30,[]{return false;},&switched);
+    check(resumed.ok && readText(output)==whole,"matching replacement resumes exact contiguous prefix");
     auto lateProbe=sample;lateProbe.readTickMs=probeMs+1;
     reset("route-probe-late-final-byte",{lateProbe});writeText(noWrite,"probe sentinel");
     check(!probeOnce().ok && readText(noWrite)=="probe sentinel" && fixtureClosedHandles==3,
@@ -1264,6 +1365,29 @@ static void updaterRouteCases() {
     check(downloadFileAttempt(cdn,sustainedPath.wstring(),{},0,0,{},false,{},2ULL<<30,[]{return false;},&mirror).ok &&
           readText(sustainedPath)==sustained&&picked({L"cdn.gh-proxy.org"}),
           "slow mirror renews only from real progress and may finish with a small tail");
+    // A late disconnect must not cost a complete package download.
+    const auto large=std::string(3*1024*1024,'P')+"final";
+    writeText(fixtureRoot/"peak-target.bin",large);
+    const auto largeHash=sha256File((fixtureRoot/"peak-target.bin").wstring());
+    auto largeArgs=args;
+    largeArgs["sha256"]=largeHash;
+    const size_t saved=1024*1024, cutoff=saved+65536;
+    auto dropped=partial(saved,large);
+    dropped.failAfter=cutoff-saved;
+    for (bool stale:{false,true}) {
+        auto replacement=partial(cutoff,large,stale?"\"B\"":"\"A\"");
+        reset(stale?"peak-refused":"peak-recovered",{dropped,replacement,partial(cutoff,large)});
+        rememberOfficialUpdateOffer(json{{"version",version},{"sha256",largeHash},{"packageBytes",large.size()}});
+        writeText(dataRoot/"update/package.zip.part",large.substr(0,saved));
+        writeText(dataRoot/"update/package.zip.part.json",json{{"url",cdn},{"version",version},{"sha256",largeHash},
+            {"etag","\"A\""},{"totalBytes",large.size()}}.dump());
+        fixtureDownloadUpdate(largeArgs);
+        check(requestCount==(stale?3:2) && requestHosts[1]==L"v6.gh-proxy.org" &&
+              requestHeaders[1].find(L"Range: bytes=1114112-")!=std::wstring::npos &&
+              requestHeaders[1].find(L"If-Range: \"A\"")!=std::wstring::npos &&
+              (!stale || (requestHosts[2]==L"cdn.gh-proxy.org" && requestHeaders[2].find(L"Range: bytes=1114112-")!=std::wstring::npos)) &&
+              readText(dataRoot/"update/package.zip")==large,"late disconnect preserves exact prefix on failover or rejected ETag");
+    }
     auto interrupted=partial(4,payload);interrupted.failAfter=3;
     prepareMirror("route-connection-lost",{interrupted,full(payload)});
     fixtureDownloadUpdate(args);

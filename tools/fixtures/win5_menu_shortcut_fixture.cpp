@@ -13,6 +13,47 @@ static void require(bool ok, const char* name) {
 
 int main() {
     const Session base{{11, 22, 33, 44, 55, 0}, 6, 7, true};
+    for (unsigned slot=0; slot<4; ++slot) {
+        const auto other=(slot+1)%4;
+        require(rogGuideReadEligible("xinput",false,0,false,slot,slot),"native single pad");
+        require(rogGuideReadEligible("xinput-any-connected",false,0,false,slot,slot),"native selected pad");
+        require(rogGuideReadEligible("xinput-hid",true,13,false,slot,slot),"same-pad HID keeps XInput Guide");
+        require(!rogGuideReadEligible("xinput-hid",true,0,false,slot,slot),"HID requires live receipt");
+        require(!rogGuideReadEligible("xinput-hid",false,13,false,slot,slot),"no unselected HID receipt");
+        require(!rogGuideReadEligible("xinput-hid",true,13,false,slot,other),"HID must match native pad");
+        require(rogGuideReadEligible("rog-medium-xinput",false,0,true,slot,slot),"helper uses verified native slot");
+        require(!rogGuideReadEligible("rog-medium-xinput",false,0,true,slot,other),"reject changed native slot");
+        require(!rogGuideReadEligible("rog-medium-xinput",false,0,false,slot,slot),"no unverified helper");
+        require(!rogGuideReadEligible("xinput-hid",true,13,true,slot,slot),"conflicting sources rejected");
+        require(!rogGuideReadEligible("neptune-hid",false,0,false,slot,slot),"no cross-device HID");
+    }
+    require(!rogGuideReadEligible("xinput",false,0,false,4,4),"invalid native slot");
+    const auto verified = base.source;
+    require(ownsRogGuide(Route::XboxAlly,true,verified,verified), "same embedded source owns physical Guide");
+    require(!ownsRogGuide(Route::XboxAlly,false,verified,verified), "unbound physical Guide stays available");
+    require(!ownsRogGuide(Route::XboxAlly,true,{},{}), "no proof cannot claim a controller");
+    for (auto other : {Route::None,Route::OneX2,Route::Gpd})
+        require(!ownsRogGuide(other,true,verified,verified), "no cross-board virtual suppression");
+    for (unsigned i=0;i<8;++i) {
+        auto next=verified;
+        switch(i){
+        case 0: ++next.power; break;
+        case 1: ++next.topology; break;
+        case 2: ++next.identity; break;
+        case 3: ++next.intent; break;
+        case 4: ++next.episode; break;
+        case 5: ++next.slot; break;
+        case 6: ++next.suspendSerial; break;
+        case 7: ++next.notificationSequence; break;
+        }
+        require(!ownsRogGuide(Route::XboxAlly,true,verified,next), "old proof cannot consume new read");
+    }
+    for (auto mask : {0u,0x0400u,0x9030u,0xffffu}) for (bool special : {false,true}) {
+        const auto pad=static_cast<std::uint16_t>(mask);
+        require(physicalButtons(pad,special,false,true)==(mask & ~0x0400u), "consume ordinal and inline copies only");
+        require(physicalButtons(pad,special,false,false)==(mask | (special?0x0400u:0u)), "unbound passthrough");
+        require(physicalButtons(pad,special,true,false)==mask, "neutral never synthesizes Guide");
+    }
     ShortPress press;
     auto sample = [&](Reading state, std::uint64_t at) { return press.observe(base, state, at); };
     require(qualifies(true, true, true, true, false, false, 0), "current internal source");

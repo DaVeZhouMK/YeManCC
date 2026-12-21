@@ -3,18 +3,22 @@
 #include <array>
 #include <cstdint>
 #include <string_view>
+#include <optional>
 
 namespace ymcc::monitorlossless {
 using Output = std::array<std::uint64_t,3>; // HWND, PID, process creation FILETIME
 
+namespace detail {
+// A display repair proves live window ownership only. Frame attribution also
+// requires a producer poll newer than the render process.
 template<class PowerCurrent>
-inline Output findOutput(DWORD gamePid, std::uint64_t gameBirth, std::uint64_t poll,
+inline Output verifyOutput(DWORD gamePid, std::uint64_t gameBirth, std::optional<std::uint64_t> poll,
                          PowerCurrent powerCurrent, const char** evidence=nullptr) noexcept {
     const auto reject=[evidence](const char* reason) -> Output {
         if(evidence)*evidence=reason;
         return {};
     };
-    if (!gamePid || !gameBirth || !poll) return reject("missing-identity-or-poll");
+    if (!gamePid || !gameBirth || (poll && !*poll)) return reject("missing-identity-or-poll");
     if (!powerCurrent()) return reject("power-scope-retired");
     const auto game=GetForegroundWindow();DWORD pid=0;
     if(!game||!GetWindowThreadProcessId(game,&pid)||pid!=gamePid||IsIconic(game))return reject("game-not-foreground");
@@ -54,7 +58,7 @@ inline Output findOutput(DWORD gamePid, std::uint64_t gameBirth, std::uint64_t p
         constexpr std::wstring_view executable=L"LosslessScaling.exe";
         if(image.size()!=executable.size()||CompareStringOrdinal(image.data(),int(image.size()),executable.data(),int(executable.size()),TRUE)!=CSTR_EQUAL)
             return "render-image-mismatch";
-        if(birth()<=epoch||poll<=(birth()-epoch)/10000000ULL)return "poll-not-newer-than-render-process";
+        if(birth()<=epoch||(poll && *poll<=(birth()-epoch)/10000000ULL))return "poll-not-newer-than-render-process";
         // Certify the two windows after the process query, not from geometry
         // sampled before a minimize, move, or foreground/owner change.
         DWORD finalGamePid=0,finalOutputPid=0;
@@ -77,5 +81,30 @@ inline Output findOutput(DWORD gamePid, std::uint64_t gameBirth, std::uint64_t p
     if(!powerCurrent())return reject("power-scope-retired");
     if(evidence)*evidence="confirmed";
     return {reinterpret_cast<std::uintptr_t>(output),pid,birth()};
+}
+} // namespace detail
+
+template<class PowerCurrent>
+inline Output findOutput(DWORD gamePid, std::uint64_t gameBirth, std::uint64_t poll,
+                         PowerCurrent powerCurrent, const char** evidence=nullptr) noexcept {
+    return detail::verifyOutput(gamePid,gameBirth,poll,powerCurrent,evidence);
+}
+
+// No process opens on a clear display. Reprove the unique renderer and its
+// position after the process queries, even when the HUD has no FPS field.
+template<class Current,class Covers>
+inline HWND coveringOutput(HWND foreground,DWORD gamePid,std::uint64_t gameBirth,
+                           Current current,Covers covers) noexcept {
+    if(!foreground||!gamePid||!gameBirth||!current())return nullptr;
+    DWORD pid=0;
+    if(!GetWindowThreadProcessId(foreground,&pid)||pid!=gamePid)return nullptr;
+    HWND candidate=nullptr;
+    while((candidate=FindWindowExW(nullptr,candidate,L"LosslessScaling",nullptr))!=nullptr){
+        if(IsWindowVisible(candidate)&&!IsIconic(candidate))break;
+    }
+    if(!candidate||!covers(candidate)||GetForegroundWindow()!=foreground)return nullptr;
+    const auto verified=detail::verifyOutput(gamePid,gameBirth,std::nullopt,current);
+    if(verified[0]!=reinterpret_cast<std::uintptr_t>(candidate)||!covers(candidate))return nullptr;
+    return GetForegroundWindow()==foreground&&current()?candidate:nullptr;
 }
 }

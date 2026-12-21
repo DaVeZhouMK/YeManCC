@@ -627,6 +627,8 @@ def _member(a, b, b_sha, name, writer, recover_first_rotation):
     result.update(earlierBytes=len(x), laterBytes=len(y), earlierSha256=hashlib.sha256(x).hexdigest(),
                   laterSha256=hashlib.sha256(y).hexdigest())
     if x == y:
+        if x.endswith(b'\n'):
+            result.update(_sample_prefix_overlap(x, name, name, writer))
         return dict(result, state='identical', deltaBytes=0, deltaLines=0)
     if not x or not y.startswith(x):
         if name == 'input-host-cost.log':
@@ -640,6 +642,7 @@ def _member(a, b, b_sha, name, writer, recover_first_rotation):
         return dict(result, state='not-an-established-prefix')
     if not x.endswith(b'\n') or not y.endswith(b'\n'):
         return dict(result, state='not-lf-bounded')
+    result.update(_sample_prefix_overlap(x, name, name, writer))
     return dict(result, state='exact-lf-prefix-delta', **_segment(y, len(x), x.count(b'\n'), b_sha, name, name, writer))
 
 
@@ -736,6 +739,33 @@ def _later_active_segment(raw, name, writer, digest, overlaps):
     return active
 
 
+def _sample_prefix_overlap(prefix, name, later_member, writer):
+    """Only an already established, LF-bounded byte prefix qualifies."""
+    if name not in ('gyro-motion-samples.log','virtual-gamepad-samples.log'):
+        return {}
+    if prefix.count(b'\n') > 65536:
+        return dict(samplePrefixOverlapV1=dict(laterMember=later_member,sharedBytes=len(prefix),
+                                               state='row-budget-exceeded'))
+    counts = Counter()
+    for raw in io.BytesIO(prefix):
+        try:
+            row = _log_json_object(raw,'utf-8-sig')
+        except (ValueError, RecursionError):
+            row = None
+        envelope = domain_writer_envelope_record(row)
+        if not envelope['reportedWriterTupleComplete']:
+            counts['unresolved'] += 1
+        elif (envelope['writerPid'],envelope['writerProcessCreation100ns']) == writer:
+            counts['exportWriter'] += 1
+        else:
+            counts['otherWriter'] += 1
+    return dict(samplePrefixOverlapV1=dict(
+        laterMember=later_member, sharedBytes=len(prefix), sharedRows=sum(counts.values()),
+        exportWriterRows=counts['exportWriter'], otherWriterRows=counts['otherWriter'],
+        unresolvedRows=counts['unresolved'],
+        scope='Exact earlier active prefix only. Other overlap and intervening writes unknown.'))
+
+
 def _first_rotation(a, b, b_sha, name, writer, x, y, result):
     rotated = name + '.1'
     prior, current = ([i for i in z.infolist() if i.filename == rotated] for z in (a, b))
@@ -767,6 +797,7 @@ def _first_rotation(a, b, b_sha, name, writer, x, y, result):
     active = (_later_active_segment(y, name, writer, b_sha, same_retained_content) if y is not None
               else unavailable['laterActive'])
     return dict(result, state='exact-prefix-in-first-rotation',
+                **_sample_prefix_overlap(x, name, rotated, writer),
                 rotationScope='Exact prior-active prefix in later .1; later active is reported separately, '
                               'not claimed new or contiguous. No combined delta or complete history claim.',
                 rotatedSuffix=dict(member=rotated, memberBytes=len(z), memberSha256=hashlib.sha256(z).hexdigest(),

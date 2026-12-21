@@ -81,7 +81,8 @@ export function prepareInputResumeSource(main,template){
 }
 export async function runInputResumeFixture({repo,out,selectedCase,mainFile=path.join(repo,'native/main.cpp'),headerRoot=path.join(repo,'native'),expectedMainSha256,prepareOnly=false}){
  const startedEpochMs=Date.now();
- const started=performance.now();assert(!fs.existsSync(out),'INPUT_RESUME_FRESH_OUTPUT_REQUIRED');fs.mkdirSync(out,{recursive:true});
+ const started=performance.now();assert(!fs.existsSync(out),'INPUT_RESUME_FRESH_OUTPUT_REQUIRED');const {withFrameOutput}=await import('../hwinfo_fixture_output.mjs');
+ return withFrameOutput(out,async ()=>{
  const save=(name,data)=>fs.writeFileSync(path.join(out,name),typeof data==='string'||Buffer.isBuffer(data)?data:JSON.stringify(data,null,2)+'\n',{flag:'wx'});
  assert(path.isAbsolute(mainFile)&&path.isAbsolute(headerRoot),'INPUT_RESUME_ABSOLUTE_SOURCE_REQUIRED');
  const headers=inputResumeHeaders;
@@ -142,4 +143,5 @@ export async function runInputResumeFixture({repo,out,selectedCase,mainFile=path
  save('RESULT.json',result);console.log(JSON.stringify({status:result.status,cases:behavior?.cases.length,assertions:behavior?.assertions,failures:behavior?.failures}));
  if(run.status!==0||sourceDrift.length)process.exitCode=run.status||1;
  return result;
+ },'power');
 }

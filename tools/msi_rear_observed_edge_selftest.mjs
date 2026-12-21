@@ -48,7 +48,7 @@ using BYTE = unsigned char;
 using ULONGLONG = uint64_t;
 using WPARAM = uint64_t;
 using LPARAM = int64_t;
-enum class YmccFamily { MsiClaw, Ayanero, Aokzoe, Gpd, OneXPlayer, Rog };
+enum class YmccFamily { MsiClaw, Ayanero, Aokzoe, Gpd, OneXPlayer, Rog, AsusRogAlly, AsusRogAllyX };
 struct Machine { YmccFamily family=YmccFamily::MsiClaw; std::string deviceClass="HandheldCompanion.Devices.ClawA2VM"; } g_machineIdentity;
 ${block(/^enum class OemProducerId[^\n]+/m)}
 ${block(/^static constexpr uint64_t kOemBitM1[^\n]+/m)}
@@ -85,7 +85,7 @@ unsigned actionEvaluations=0,recordingCalls=0;
 unsigned homeDispatches=0;
 SharedPowerV1 evaluatedPower;
 int g_curW=0,g_curPad=0;
-static json gamepadOemPressedKeys(uint64_t mask){json j=json::array();if(mask&kOemBitM1)j.push_back("m1");if(mask&kOemBitM2)j.push_back("m2");if(mask&extra)j.push_back("claw");return j;}
+static json gamepadOemPressedKeys(uint64_t mask){json j=json::array();if(mask&kOemBitM1)j.push_back("m1");if(mask&kOemBitM2)j.push_back("m2");if(mask&extra)j.push_back("claw");if(mask==1)j.push_back("cc");if(mask==2)j.push_back("lib");return j;}
 static void appendNativeLifecycleLog(const char*,const json&){}
 static void ipc_emit(const char* name,const json& value){if(throwOnEmit)throw std::runtime_error("presentation unavailable");events.push_back({{"name",name},{"value",value}});}
 static bool oemProducerCurrent(OemProducerId,uint64_t generation){return generation==3;}
@@ -205,6 +205,21 @@ int main(){
  ++activePower.suspendSerial;++activePower.observedNotificationSequence;
  sendClick(150);check(homeDispatches==priorClicks,"first Home click after wake cannot pair through sleep");
  sendClick(200);check(homeDispatches==priorClicks+1&&samePowerRevocation(evaluatedPower,activePower),"two fresh Home clicks can dispatch in the new scope");
+ g_machineIdentity={YmccFamily::AsusRogAllyX,"HandheldCompanion.Devices.XboxROGAllyX"};
+ events=json::array();g_nativeKeyboardShortcuts.clear();g_shortcutRecordingActive=false;
+ OemProducerEdgeReceipt front;front.source=OemProducerId::RogClick;front.generation=3;front.ruleEpoch=g_oemShortcutEdgeEpoch;
+ front.terminalClick=true;front.observationPower=activePower;
+ const auto submitFront=[&](unsigned char code,uint64_t mask){front.clickCode=code;front.mask=mask;queue.push_back(front);nativeOemProducerDrain();};
+ submitFront(166,1);g_shortcutRecordingActive=true;const auto priorRecords=recordingCalls;submitFront(147,2);
+ check(recordingCalls==priorRecords+1&&events.size()==2&&events[0]["value"]["observedKeys"][0]=="cc"&&
+       events[1]["value"]["observedKeys"][0]=="lib"&&events[1]["value"]["recording"]==true,"ROG physical clicks observed even without binding or while recording");
+ g_shortcutRecordingActive=false;submitFront(56,extra);submitFront(236,1);submitFront(166,3);
+ front.generation=2;submitFront(166,1);front.generation=3;front.observationPower=oldPower;submitFront(147,2);
+ nativeOneXOemObserve(1,"rog-hid-click");nativeOneXOemObserve(1,"keyboard-chord",&activePower);
+ check(events.size()==2,"reject stale, legacy, unrelated, malformed ROG clicks");
+ nativeOneXOemObserve(0,"rog-embedded-guide",&activePower);
+ check(events.size()==3&&events[2]["value"]["observedKeys"][0]=="rog-xbox-guide"&&
+       events[2]["value"]["inputReceiptPowerPublicationRevision"]==activePower.publicationRevision,"Guide edge scoped");
  std::cout<<"MSI_REAR_OBSERVED_EDGE_OK checks="<<checks<<" hardware_io=none\n";
 }
 `;

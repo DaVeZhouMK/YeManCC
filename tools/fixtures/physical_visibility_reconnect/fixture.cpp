@@ -90,6 +90,28 @@ ymcc::msi::NativeForegroundXusbInventory msiNativeForegroundXusbInventory(const 
 std::string hidHideInverseApplicationListState(const std::string&raw){return raw=="off"?"off":raw=="on"?"on":"unknown";}
 bool hidHideCaptureVisibilitySnapshot(HidHideVisibilitySnapshot&out){++fullReads;if(fullReadFails)return false;out.valid=fullValid;out.cloaking=fullCloak;out.hidden=fakeHidden;out.inverseRaw=fullInverse?"off":"";return true;}
 /*ACTUAL_CONSTANTS*/
+#ifdef YMCC_ROG_RECONNECT_MI05
+static void nativeForegroundAppendVirtualTargets(const HidHidePhysicalIdentity&,
+    const HidHideVisibilitySnapshot&,size_t,const char*,std::vector<std::string>&,bool* = nullptr);
+#endif
+// Only non-Neptune chassis are modeled by this source-enumeration fixture.
+namespace ymcc::neptune_source {
+struct Selection { unsigned long long revision=0; };
+inline bool chassis(){return false;}
+inline Selection selection(){throw std::logic_error("unexpected Neptune selection");}
+inline const HidHidePhysicalIdentity* selectExact(const Selection&,const std::vector<HidHidePhysicalIdentity>&){
+    throw std::logic_error("unexpected Neptune device");
+}
+}
+inline auto currentPowerGeneration(){return g_powerGeneration.load();}
+inline bool domainLogEnabled(const char*){return true;}
+namespace ymcc::logging {
+struct NativeLogFailureEvidence{
+    enum Kind {preparationException};
+    void record(Kind,const char*){std::terminate();}
+};
+inline NativeLogFailureEvidence nativeLogFailureEvidence(){return {};}
+}
 /*ACTUAL_FAMILY_PLANNER*/
 /*ACTUAL_OWNED_PROGRESS*/
 /*ACTUAL_FUNCTIONS*/
@@ -455,6 +477,26 @@ int main(int argc,char**argv){try{
  reset();nodes={{a},{b}};ok=hidHideGetPhysicalIdentities(out,&selectionFailure);check("F-complete-two-sources-unselected-deferred",!ok&&out.empty()&&failureIs("physical-identity-unselected"));
  reset();setFails=true;ok=hidHideGetPhysicalIdentities(out,&selectionFailure);check("F-class-set-failure-unresolved",!ok&&out.empty()&&destroyCalls==0&&failureIs("physical-discovery-incomplete"));
  reset();ok=hidHideGetPhysicalIdentities(out,&selectionFailure);check("F-complete-empty-unresolved",!ok&&out.empty()&&destroyCalls==1&&failureIs("no-eligible-source-in-complete-discovery"));
+#ifdef YMCC_ROG_RECONNECT_MI05
+ // RC73XA single game interface. Reconnect must not silently hide the USB root.
+ {
+  reset();
+  auto rog=identity("TEST","PAD",0x0b05,0x1b4c);
+  rog.deviceInstanceId=R"(HID\VID_0B05&PID_1B4C&MI_05&IG_00\TEST_PAD)";
+  rog.sourcePath=R"(\\?\hid#vid_0b05&pid_1b4c&mi_05&ig_00#test_pad#{4d1e55b2-f16f-11cf-88cb-001111000030})";
+  rog.physicalIdentity=rog.deviceInstanceId+"|"+rog.baseContainerDeviceInstanceId+"|VID_2821|PID_6988";
+  auto mi=prepare(rog);
+  mi.rogFseMi05Only=true;
+  mi.hiddenByUs={U2W(rog.deviceInstanceId)};
+  g_hidHideVisibilityJournal=mi;
+  snap={};snap.hidden={foreign};fakeHidden=snap.hidden;
+  ok=hidHideReapplyReconnectedSource(mi,snap,&issued);
+  check("rog-mi05-reconnect-restores-one-controller-target",ok&&issued&&hideCalls==1&&hidHideContainsPath(fakeHidden,rog.deviceInstanceId));
+  check("rog-mi05-reconnect-root-remains-public",!hidHideContainsPath(fakeHidden,rog.baseContainerDeviceInstanceId));
+  check("rog-mi05-reconnect-no-extra-ownership",g_hidHideVisibilityJournal.hiddenByUs==mi.hiddenByUs);
+  observe("rog-mi05-reconnect",ok,issued);
+ }
+#endif
  // D: successful reapply must retain actual owned game siblings, not acquire third party entries.
  reset();j=prepare(a);snap={};snap.hidden={foreign};fakeHidden=snap.hidden;ok=hidHideReapplyReconnectedSource(j,snap,&issued);check("D-reapply-success-and-budget-receipt",ok&&issued&&hideCalls==2&&readbackCalls==1);check("D-success-retains-ROG-game-sibling",hidHideContainsPath(g_hidHideVisibilityJournal.hiddenByUs,W2U(extra)));check("D-success-retains-XUSB-return-duty",hidHideContainsPath(g_hidHideVisibilityJournal.hiddenByUs,W2U(xusb)));check("D-unrelated-third-party-not-acquired",!hidHideContainsPath(g_hidHideVisibilityJournal.hiddenByUs,W2U(foreign)));observe("D-success-before-sibling-readback-unknown",ok,issued);
  // Synthetic generic-accounting probe only: 2F24:0135 is auxiliary in real GPD evidence; forced game caps here are not a claimed GPD game topology.

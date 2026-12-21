@@ -77,6 +77,17 @@ int main(int argc, char** argv) {
         auto racing = ymcc::startupGyroPresetParams("racing", nullptr); expect(racing["outputStick"] == "left" && racing["outputAxis"] == "x" && racing["motionInput"] == "joystick-steering");
         auto steam = ymcc::startupGyroPresetParams("steam", nullptr); expect(steam["motionInput"] == "local-space");
         for (auto key : {"fps", "racing", "steam", "custom"}) {
+            auto device = saved;
+            auto& motion = device["gyroMotion"];
+            motion["provider"] = "controller";
+            motion["controllerSensorIndex"] = 1;
+            motion["presets"][key] = {{"provider","stale"}, {"calibrationId","old"},
+                {"controllerSensorIndex",0}, {"calibration",{{"offset",9}}}, {"gyroWeight",1.8}};
+            const auto applied = ymcc::initializeInputStartup(device,
+                {{"virtualGamepadPersona","elite"},{"gyroPreset",key}}, "device-change").at("gyroMotion");
+            expect(applied.at("provider")=="controller" && applied.at("calibrationId")=="keep-calibration");
+            expect(applied.at("controllerSensorIndex")==1 && !applied.contains("calibration"));
+            expect(applied.at("gyroWeight")==1.8 && applied.at("presets")==motion.at("presets"));
             auto params = ymcc::startupGyroPresetParams(key, nullptr);
             expect(params["innerDeadzone"] == 1 && params["antiDeadzone"] == 20 && params["autoCalibrate"] == true);
             if (std::string(key) == "fps") expect(params["motionMode"] == "off" && params["motionTrigger"] == "LT");
@@ -121,11 +132,20 @@ int main(int argc, char** argv) {
                     {"gyro", {{"motion", {{"enabled", true}, {"preset", "fps"}}}}}}}}}}},
             {"gameProfiles", {{"fixture-game", {{"dedicated", true}}}}}};
     };
+    const auto expectRuntimeOff = [](const json& next, const json& prior) {
+        auto target = prior.at("input").at("outputTarget");
+        if (target.at("persona") != "disabled") target["descriptorHash"] = nullptr;
+        target.update(json{{"persona", "disabled"}, {"buttonMappingEnabled", false}, {"gyroEnabled", false}});
+        auto motion = prior.at("input").at("gyroMotion");
+        motion["enabled"] = false;
+        motion.erase("gyroMode");
+        expect(next.at("input").at("outputTarget") == target);
+        expect(next.at("input").at("gyroMotion") == motion);
+    };
     check("same Windows boot retires dead owners without consuming next-boot input or tuning", [&] {
         const auto doc = bootDocument();
         const auto next = ymcc::initializeBootModeInputStartup(doc, "new-process", "windows-boot-1");
-        expect(next["input"]["outputTarget"] == doc["input"]["outputTarget"]);
-        expect(next["input"]["gyroMotion"] == doc["input"]["gyroMotion"]);
+        expectRuntimeOff(next, doc);
         expect(next["input"]["buttonMapping"] == doc["input"]["buttonMapping"]);
         expect(next["input"]["gameOverride"].is_null());
         expect(next["input"]["startupAppliedSession"] == "new-process");
@@ -145,11 +165,10 @@ int main(int argc, char** argv) {
         expect(restart["input"]["gyroMotion"]["gyroMultiplier"] == 7.25);
         expect(restart["gameProfiles"] == doc["gameProfiles"]);
     });
-    check("first upgraded launch anchors the observed boot and retains current input", [&] {
+    check("first upgraded launch anchors the observed boot and keeps runtime output disabled", [&] {
         auto doc = bootDocument(); doc["input"].erase("startupAppliedBoot");
         const auto next = ymcc::initializeBootModeInputStartup(doc, "upgraded-process", "windows-boot-1");
-        expect(next["input"]["outputTarget"] == doc["input"]["outputTarget"]);
-        expect(next["input"]["gyroMotion"] == doc["input"]["gyroMotion"]);
+        expectRuntimeOff(next, doc);
         expect(next["extensions"]["bootModesAppliedBoot"] == "windows-boot-1");
         const auto reboot = ymcc::initializeBootModeInputStartup(next, "reboot-process", "windows-boot-2");
         expect(reboot["input"]["outputTarget"]["persona"] == "steamdeck");
@@ -159,7 +178,7 @@ int main(int argc, char** argv) {
         doc["extensions"]["bootModes"]["boot"] = "xbox-steam";
         doc["extensions"]["bootModesAppliedBoot"] = "windows-boot-1";
         const auto sameBoot = ymcc::initializeBootModeInputStartup(doc, "same-boot-process", "windows-boot-1");
-        expect(sameBoot["input"]["outputTarget"] == doc["input"]["outputTarget"]);
+        expectRuntimeOff(sameBoot, doc);
         const auto reboot = ymcc::initializeBootModeInputStartup(doc, "first-reboot-process", "windows-boot-2");
         expect(reboot["input"]["outputTarget"]["persona"] == "steamdeck");
         expect(reboot["input"]["startupAppliedBoot"] == "windows-boot-2");
@@ -169,8 +188,7 @@ int main(int argc, char** argv) {
     check("unknown boot identity cannot consume a selected scene or fabricate a boot claim", [&] {
         const auto doc = bootDocument();
         const auto next = ymcc::initializeBootModeInputStartup(doc, "unknown-boot-process", "");
-        expect(next["input"]["outputTarget"] == doc["input"]["outputTarget"]);
-        expect(next["input"]["gyroMotion"] == doc["input"]["gyroMotion"]);
+        expectRuntimeOff(next, doc);
         expect(next["input"]["gameOverride"].is_null());
         expect(next["input"]["startupAppliedBoot"] == "windows-boot-1");
         expect(!next["extensions"].contains("bootModesAppliedBoot"));
@@ -179,8 +197,7 @@ int main(int argc, char** argv) {
         auto doc = bootDocument();
         doc["extensions"]["bootModesAppliedBoot"] = "windows-boot-2";
         const auto next = ymcc::initializeBootModeInputStartup(doc, "selection-process", "windows-boot-2");
-        expect(next["input"]["outputTarget"] == doc["input"]["outputTarget"]);
-        expect(next["input"]["gyroMotion"] == doc["input"]["gyroMotion"]);
+        expectRuntimeOff(next, doc);
     });
     check("applications without a boot-mode document start with physical input", [&] {
         auto doc = bootDocument();doc["extensions"].erase("bootModes");
@@ -201,14 +218,14 @@ int main(int argc, char** argv) {
         const auto changed = ymcc::initializeBootModeInputStartup(unknown, "later-process", "windows-boot-2");
         expect(changed["input"]["startupObservedBoot"] == "windows-boot-2");
     });
-    check("v1 to kernel volatile identity anchors live state once without hot-applying an old draft", [&] {
+    check("v1 to kernel volatile identity anchors boot identity once without hot-applying an old draft", [&] {
         auto doc = bootDocument();doc["extensions"]["bootModesAppliedBoot"]="windows-loader-v1|repeated|1";
         const auto anchor=ymcc::initializeBootModeInputStartup(doc,"upgrade-process","windows-volatile-v2|session-1");
-        expect(anchor["input"]["outputTarget"]==doc["input"]["outputTarget"]);
+        expectRuntimeOff(anchor, doc);
         expect(anchor["extensions"]["bootModesAppliedBoot"]=="windows-volatile-v2|session-1");
         expect(anchor["extensions"]["bootModesIdentityMigration"]["policy"]=="preserve-current-until-next-boot");
         const auto reopened=ymcc::initializeBootModeInputStartup(anchor,"same-boot-process","windows-volatile-v2|session-1");
-        expect(reopened["input"]["outputTarget"]==doc["input"]["outputTarget"]);
+        expectRuntimeOff(reopened, doc);
         const auto reboot=ymcc::initializeBootModeInputStartup(anchor,"next-boot-process","windows-volatile-v2|session-2");
         expect(reboot["input"]["outputTarget"]["persona"]=="steamdeck");
     });
@@ -216,7 +233,7 @@ int main(int argc, char** argv) {
         auto doc=bootDocument();doc["input"]["startupAppliedBoot"]="windows-loader-v1|{1E8F80C1-C49D-11F1-8755-801316155698}|1";
         doc["extensions"]["bootModesAppliedBoot"]=doc["input"]["startupAppliedBoot"];
         const auto old=ymcc::initializeBootModeInputStartup(doc,"actual-next-boot",doc["input"]["startupAppliedBoot"]);
-        expect(old["input"]["outputTarget"]["persona"]==doc["input"]["outputTarget"]["persona"]);
+        expectRuntimeOff(old, doc);
         doc["input"]["startupAppliedBoot"]="windows-volatile-v2|before";
         doc["extensions"]["bootModesAppliedBoot"]="windows-volatile-v2|before";
         const auto next=ymcc::initializeBootModeInputStartup(doc,"actual-next-boot","windows-volatile-v2|after");
@@ -247,9 +264,9 @@ int main(int argc, char** argv) {
             doc["startupDesired"]["virtualGamepadPersona"] = std::string(mode) == "steam" || std::string(mode) == "xbox-steam" ? "steamdeck" : "elite";
             json sameFacts, nextFacts, repeatedFacts;
             const auto same = ymcc::initializeBootModeInputStartup(doc, "same-boot-other-process", "windows-boot-1", &sameFacts);
-            expect(same["input"]["outputTarget"] == doc["input"]["outputTarget"]);
+            expectRuntimeOff(same, doc);
             expect(sameFacts["selectedMode"] == mode && sameFacts["source"] == "four-mode-startup");
-            expect(sameFacts["action"] == "preserve-current-input" && sameFacts["selectionBootMatchesObserved"] == true);
+            expect(sameFacts["action"] == "reset-runtime-output" && sameFacts["selectionBootMatchesObserved"] == true);
             const auto next = ymcc::initializeBootModeInputStartup(doc, "next-boot-process", "windows-boot-2", &nextFacts);
             expect(next == ymcc::initializeBootModeInputStartup(doc, "next-boot-process", "windows-boot-2"));
             expect(nextFacts["action"] == "apply-startup-preferences" && nextFacts["revision"] == 4);
@@ -259,11 +276,11 @@ int main(int argc, char** argv) {
             expect(repeated == next && repeatedFacts["action"] == "preserve-same-process");
         });
     }
-    check("missing Windows boot identity is reported as preserve for a selected scene", [&] {
+    check("missing Windows boot identity is reported as runtime OFF for a selected scene", [&] {
         auto doc = bootDocument(); json facts;
         const auto next = ymcc::initializeBootModeInputStartup(doc, "unknown-boot-process", "", &facts);
         expect(next == ymcc::initializeBootModeInputStartup(doc, "unknown-boot-process", ""));
-        expect(facts["configured"] == true && facts["action"] == "preserve-current-input");
+        expect(facts["configured"] == true && facts["action"] == "reset-runtime-output");
         expect(facts["selectionBootMatchesObserved"] == false && facts["inputBootMatchesObserved"] == false);
     });
     // 2026-11-11 supersedes only bootEnabled=false => forced disabled/off.
@@ -366,13 +383,13 @@ int main(int argc, char** argv) {
                 draft["bootEnabled"] = !enabled;
                 draft["revision"] = 13;
                 draft["scenes"] = json::object();
+                expect(ymcc::initializeBootModeInputStartup(manual, "matrix-first-process", "windows-boot-2")["input"] == manual["input"]);
                 json reopenFacts;
                 const auto reopened = ymcc::initializeBootModeInputStartup(manual, "matrix-reopen-process", "windows-boot-2", &reopenFacts);
-                expect(reopenFacts["action"] == "preserve-current-input" && reopenFacts["inputBootMatchesObserved"] == true);
+                expect(reopenFacts["action"] == "reset-runtime-output" && reopenFacts["inputBootMatchesObserved"] == true);
                 expect(reopenFacts["selectedMode"] == draft["boot"]);
                 expect(reopenFacts["effectiveMode"] == (enabled ? json("global") : draft["boot"]));
-                expect(reopened["input"]["outputTarget"] == manual["input"]["outputTarget"]);
-                expect(reopened["input"]["gyroMotion"] == manual["input"]["gyroMotion"]);
+                expectRuntimeOff(reopened, manual);
                 expect(reopened["input"]["buttonMapping"] == manual["input"]["buttonMapping"]);
                 expect(reopened["input"]["startupAppliedSession"] == "matrix-reopen-process" && reopened["input"]["revision"] == 17);
                 expect(reopened["extensions"] == manual["extensions"] && reopened["gameProfiles"] == manual["gameProfiles"]);
@@ -508,7 +525,7 @@ int main(int argc, char** argv) {
         const auto reopened = ymcc::initializeBootModeInputStartup(next, "after-materialization", "windows-boot-2", &facts);
         expect(reopened["input"]["outputTarget"] == next["input"]["outputTarget"] && reopened["input"]["gyroMotion"] == next["input"]["gyroMotion"]);
         expect(facts["configured"] == true && facts["selectedMode"] == "steam" && facts["effectiveMode"] == "global");
-        expect(facts["action"] == "preserve-current-input" && facts["selectionBootMatchesObserved"] == true);
+        expect(facts["action"] == "reset-runtime-output" && facts["selectionBootMatchesObserved"] == true);
         const auto rebooted = ymcc::initializeBootModeInputStartup(reopened, "materialized-next-boot", "windows-boot-3");
         expectAppliedPreferences(rebooted, "steamdeck", "fps");
         expect(rebooted["extensions"] == next["extensions"]);

@@ -1,0 +1,45 @@
+[
+  {
+    "archive": "20261213-133605",
+    "sha": "f29fefcf801a70943edeb40dda7d5720e769ce65b5172ffb6132e2df23ba82b3",
+    "nativeBuild": "398287b2",
+    "power": 10909,
+    "expected": "CARD_RECOVERED"
+  },
+  {
+    "archive": "20261214-141921",
+    "sha": "e9790fc1bc47d80611062354b0c57abf0df9b14ae4442a90db5d0447846c6dfc",
+    "nativeBuild": "5a4007ec",
+    "power": 9190,
+    "expected": "CARD_RECOVERED"
+  },
+  {
+    "archive": "20261215-091612",
+    "sha": "9674d8beb88c369b29b62f06969388bd85869635157131040333c603bbfee050",
+    "nativeBuild": "484de613",
+    "power": 22435971,
+    "expected": "CARD_RECOVERED"
+  },
+  {
+    "archive": "20261220-150428",
+    "sha": "fbbd66e3a898ff7e959d46a5e89448cae5071c4d651822d5c8bbaa0d9b0cdb1d",
+    "nativeBuild": "769b6c73",
+    "power": 12523239,
+    "expected": "CARD_RECOVERY_FAILED"
+  },
+  {
+    "archive": "20261220-161035",
+    "sha": "188c0615dfb22e0ccfa9a241d8bc2a7a55519ec8a002b7bfdf0b0eb0c8003abd",
+    "nativeBuild": "1a414117",
+    "power": 185689,
+    "expected": "CARD_RECOVERY_FAILED"
+  },
+  {
+    "archive": "20261220-183737",
+    "sha": "4f7cf928f2504a5391c23c0b9583bc3652313637bec9f7136f793ff3bc892efa",
+    "nativeBuild": "64d1280a",
+    "power": 8634596,
+    "expected": "CARD_RECOVERY_FAILED",
+    "priorPower": 8634595
+  }
+]

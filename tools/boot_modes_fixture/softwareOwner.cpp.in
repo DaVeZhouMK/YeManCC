@@ -15,6 +15,7 @@
 #include <string>
 #include "json.hpp"
 #include "settings_baseline.h"
+#include "steam_linked_config.h"
 #include "sleep_power_revocation.h"
 using json=nlohmann::json;
 namespace fspath=std::filesystem;
@@ -23,9 +24,15 @@ static std::mutex settingsMx;
 static std::string stage,change;
 static bool changed=false,readFailure=false,running=false;
 static unsigned effects=0,effectsAtChange=0,settingsReads=0,observations=0,serviceCalls=0;
-static const std::wstring YM_SETTINGS_FILE=L"owned-memory/settings.json",POWER_CONTROL_DIR=L"owned-memory";
+static const std::wstring YM_SETTINGS_FILE=L"owned-memory/settings.json",POWER_CONTROL_DIR=fspath::absolute(L"owned-memory").wstring();
 struct SettingsFileGuard {std::lock_guard<std::mutex> lock{settingsMx};};
-static std::string ymSettingsReadRaw(const std::wstring&){++settingsReads;if(readFailure)throw std::runtime_error("owned read failure");return document.dump();}
+static int libraryReads=0;
+static std::string ymSettingsReadRaw(const std::wstring&){
+ ++settingsReads;
+ if(stage.starts_with("library-")&&++libraryReads==3&&stage=="library-final")document["quickApps"]["apps"].clear();
+ if(readFailure)throw std::runtime_error("owned read failure");
+ return document.dump();
+}
 static void mutate(){if(changed)return;changed=true;effectsAtChange=effects;
  if(change=="revision")document["input"]["revision"]=8;
  if(change=="hash")document["input"]["diagnostics"]["inputLoggingEnabled"]=true;
@@ -91,7 +98,10 @@ static bool restoreStoppedOutput(ControlResult&,const std::function<bool()>& all
 // The ordinary-program/FxSound group has no Steam creation capability.
 static json bootSelectedSteamLaunch(const json&,const std::wstring&,const std::function<bool()>&,const PowerPolicyWriteScope&){throw std::runtime_error("Steam creation is outside this ordinary software fixture");}
 enum class DesktopMouseLaunchIntent{GameExecutable,Unspecified};
-static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring&,const std::function<INT_PTR()>& launch,DesktopMouseLaunchIntent){return launch();}
+static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring&,const std::function<INT_PTR()>& launch,DesktopMouseLaunchIntent){
+ if(stage=="library-late")document["quickApps"]["apps"][0]["id"]="replacement";
+ return launch();
+}
 static bool isDirectSteamShellTarget(const std::string& path){return path.starts_with("steam:")||fspath::path(path).filename()=="steam.exe";}
 static INT_PTR dispatchGenericSteamShell(HWND,LPCWSTR,LPCWSTR,LPCWSTR,LPCWSTR,int,const std::function<bool()>&){throw std::runtime_error("Steam is outside this ordinary software fixture");}
 // ORIGINAL_OWNER_GUARD
@@ -109,7 +119,7 @@ static void registerHandlers(){
 static json scoped(json args){args["powerScope"]=json::array({live.generation,live.suspendSerial,live.observedNotificationSequence});args["powerPublicationRevision"]=live.publicationRevision;return args;}
 static void need(bool value,const std::string& why){if(!value)throw std::runtime_error(why);}
 int main(int argc,char** argv){
- if(argc!=3)return 2;json rows=json::array(),queue=json::array();std::string error;const std::string selection=argv[2];
+ if(argc!=3)return 2;json rows=json::array(),queue=json::array(),library=json::array();std::string error;const std::string selection=argv[2];
  try{
   json baseline;std::ifstream(argv[1])>>baseline;registerHandlers();
   for(const auto* mode:{"global","xbox","steam","xbox-steam"})
@@ -131,6 +141,30 @@ int main(int argc,char** argv){
      else {need(effects==effectsAtChange,"expired native startup action reached an effect");need(!failure.empty()||(stage.starts_with("shell")?reply==false:!reply.value("ok",true)),"expired native action reported success");}
     }
   if(selection=="current"){
+   for(const std::string action:{"library-original","library-deleted","library-replaced","library-late","library-renamed","library-legacy","library-new-id","library-other-path","library-final","library-malformed","library-conflict"}){
+    stage=action;effects=0;readFailure=false;libraryReads=0;
+    document["quickApps"]["apps"]=json::array({{{"path","owned.exe"},{"id","original"},{"name","Owned"}}});
+    auto& apps=document["quickApps"]["apps"];
+    json grant={{"id","original"}};
+    if(action=="library-legacy"){apps[0].erase("id");grant=json::object();}
+    if(action=="library-new-id")grant=json::object();
+    auto args=scoped({{"program","owned.exe"},{"args",json::array()},{"bootContext",expected},{"quickAppGrant",grant}});
+    if(action=="library-malformed")args["quickAppGrant"]["extra"]=true;
+    if(action=="library-conflict")args["commonStartup"]={{"id","other"},{"token","other"}};
+    const auto queued=bindScopedShellExecute(args,true);
+    if(action=="library-deleted")apps.clear();
+    if(action=="library-replaced")apps[0]["id"]="new";
+    if(action=="library-renamed")apps[0]["name"]="Renamed";
+    if(action=="library-other-path")apps[0]["path"]="other.exe";
+    bool accepted=false;std::string failure;
+    try{accepted=queued(args)==true;}catch(const std::runtime_error& e){failure=e.what();}
+    const bool allow=action=="library-original"||action=="library-legacy"||action=="library-renamed";
+    library.push_back({{"action",action},{"allowed",allow},{"reads",libraryReads},{"effects",effects},{"accepted",accepted},{"error",failure}});
+    need(accepted==allow&&effects==(allow?1:0),action+": library dispatch mismatch");
+    if(action=="library-malformed"||action=="library-conflict")need(libraryReads==0&&failure.empty(),"invalid grant reached settings");
+    else if(!allow)need(failure==(action=="library-final"?"COMMON_STARTUP_SELECTION_CHANGED":"BOOT_STARTUP_REQUEST_EXPIRED"),action+": unexpected rejection");
+    if(action=="library-final"||allow)need(libraryReads==3,"missing final check or extra settings read");
+   }
    for(const auto* action:{"shell.execute","fxsound.setEnabled"}){
     stage="ordinary";change="none";readFailure=false;running=false;effects=0;const auto reads=settingsReads;
     const auto reply=handlers.at(action)(std::string(action)=="shell.execute"?json{{"program","owned.exe"},{"args",json::array()}}:scoped({{"enabled",true}}));
@@ -148,5 +182,5 @@ int main(int argc,char** argv){
    }
   }
  }catch(const std::exception& e){error=e.what();}
- std::cout<<json{{"status",error.empty()?"PASS":"FAIL"},{"rows",rows},{"queue",queue},{"error",error},{"selection",selection},{"realProcessOrDeviceActions",0}}.dump();return error.empty()?0:1;
+ std::cout<<json{{"status",error.empty()?"PASS":"FAIL"},{"rows",rows},{"queue",queue},{"library",library},{"error",error},{"selection",selection},{"realProcessOrDeviceActions",0}}.dump();return error.empty()?0:1;
 }

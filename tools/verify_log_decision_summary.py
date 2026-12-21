@@ -157,6 +157,40 @@ def verify_report_lane_counts(report):
     if not rows_match(lane.get('inputs'), inputs):
         mismatches.append('laneAuditDecisionSummary.inputs')
     else:
+        for index, entry in enumerate(lane['inputs']):
+            common = archives[index].get('commonEvidence')
+            sleep = common.get('sleepFactWritersV1') if isinstance(common,dict) else None
+            if ('sleepFactWritersV1' in entry) != (sleep is not None) or not same(entry.get('sleepFactWritersV1'),sleep):
+                mismatches.append(f'laneAuditDecisionSummary.inputs[{index}].sleepFactWritersV1')
+        build_declared = 'runningNativeBuildProjectionVersion' in report
+        if build_declared and not same(report['runningNativeBuildProjectionVersion'],1):
+            mismatches.append('runningNativeBuildProjectionVersion')
+        for index, entry in enumerate(lane['inputs']):
+            if not build_declared and 'runningNativeBuildV1' not in entry:
+                continue
+            common = archives[index].get('commonEvidence')
+            build = common.get('runningNativeBuildV1') if isinstance(common,dict) else None
+            if not isinstance(build,dict) or not same(entry.get('runningNativeBuildV1'),build):
+                mismatches.append(f'laneAuditDecisionSummary.inputs[{index}].runningNativeBuildV1')
+        from log_lane_audit import neptune_decision_summary
+        motion_declared = 'neptuneMotionProjectionVersion' in report
+        motion_version = report.get('neptuneMotionProjectionVersion',3)
+        if type(motion_version) is not int or motion_version not in (1,2,3):
+            mismatches.append('neptuneMotionProjectionVersion')
+        for index, entry in enumerate(lane['inputs']):
+            if not motion_declared and 'neptuneMotionV1' not in entry:
+                continue
+            field = f'laneAuditDecisionSummary.inputs[{index}].neptuneMotionV1'
+            try:
+                projected = entry.get('neptuneMotionV1')
+                exclusions = (motion_version == 3 if motion_declared else
+                              isinstance(projected, dict) and 'excludedStatusRowsByWriterV1' in projected)
+                motion = neptune_decision_summary(archives[index], include_read_failures=motion_version != 1,
+                                                  include_writer_exclusions=exclusions)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return dict(state='invalid-report-structure',field=field,scope=scope)
+            if ('neptuneMotionV1' in entry) != (motion is not None) or not same(entry.get('neptuneMotionV1'),motion):
+                mismatches.append(field)
         from log_lane_audit import periodic_sample_summary
         declared = 'periodicSampleProjectionVersion' in report
         version = report.get('periodicSampleProjectionVersion')
@@ -946,9 +980,26 @@ def _verify_warning_parse_boundary(archive, member, boundary, warning):
         actual_by_line = {row['line']: row for row in actual_bytes['observations']}
         if set(lines) != actual_by_line.keys():
             return 'warning-byte-retention-mismatch'
+        syntax_declared = 'syntaxShapeProbeBytes' in reported_bytes
+        if syntax_declared and (type(reported_bytes['syntaxShapeProbeBytes']) is not int or
+                                reported_bytes['syntaxShapeProbeBytes'] != actual_bytes['syntaxShapeProbeBytes']):
+            return 'warning-syntax-shape-mismatch'
+        probe_declared = 'leadingNulProbeBytes' in reported_bytes
+        if probe_declared and (type(reported_bytes['leadingNulProbeBytes']) is not int or
+                               reported_bytes['leadingNulProbeBytes'] != actual_bytes['leadingNulProbeBytes']):
+            return 'warning-leading-nul-mismatch'
         excerpt_fields = ('prefix', 'suffix', 'retainedExcerptBytes', 'excerptComplete', 'unterminatedEndOfFile')
         for row in reported_bytes['observations']:
             source = actual_by_line[row['line']]
+            if syntax_declared or 'syntaxShapeV1' in row:
+                if ('syntaxShapeV1' in source) != ('syntaxShapeV1' in row) or source.get('syntaxShapeV1') != row.get('syntaxShapeV1'):
+                    return 'warning-syntax-shape-mismatch'
+            if probe_declared and 'leadingNulV1' in source and 'leadingNulV1' not in row:
+                return 'warning-leading-nul-mismatch'
+            # Older reports did not count leading NULs. Check every explicit claim.
+            if 'leadingNulV1' in row and ('leadingNulV1' not in source or
+                    json.dumps(row['leadingNulV1'], sort_keys=True) != json.dumps(source['leadingNulV1'], sort_keys=True)):
+                return 'warning-leading-nul-mismatch'
             if json.dumps([row.get(key) for key in excerpt_fields], sort_keys=True) != json.dumps(
                     [source[key] for key in excerpt_fields], sort_keys=True):
                 return 'warning-byte-excerpt-mismatch'

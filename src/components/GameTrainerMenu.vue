@@ -33,7 +33,7 @@ let trainerReady = false, autoPreferenceEpoch = 0, stopAutoPreference: (() => vo
 const opening = ref(false);
 const ceScanAvailable = ref(false);
 let ceProbeEpoch = -1;
-const launchLabel = computed(() => props.busy ? '取消等待启动' : props.hasGame ? `启动 ${props.gameName} 游戏修改器` : '未识别到游戏');
+const launchLabel = computed(() => props.busy ? '取消等待启动' : props.hasGame ? '启动修改器' : '未识别到游戏');
 let closed = false;
 let anchor: HTMLElement | null = null;
 
@@ -51,11 +51,12 @@ function position(): void {
   const ownerCss = owner ? getComputedStyle(owner) : null;
   const anchorCss = anchor ? getComputedStyle(anchor) : null;
   const appearance = {
+    '--y-zoom': String(Number.parseFloat(ownerCss?.zoom || '1') || scale),
     'font-size': `${14 * scale}px`,
     'border-radius': `${pixels(ownerCss?.borderTopLeftRadius || '12px') * scale}px`,
     '--trainer-action-radius': `${pixels(anchorCss?.borderTopLeftRadius || '9px') * scale}px`,
   };
-  const width = Math.min(340 * scale, window.innerWidth - 16);
+  const width = Math.min(anchor?.getBoundingClientRect().width || 340 * scale, window.innerWidth - 16);
   // Apply visual metrics and width before measuring wrapping and the complete list.
   for (const [key, value] of Object.entries(appearance)) menu.style.setProperty(key, value);
   menu.style.width = width + 'px';
@@ -67,6 +68,10 @@ function position(): void {
   const placement = getGamepadPopupPlacement(rect, width, desiredHeight, 8 * scale);
   const safe = getGamepadViewportSafeArea(), height = Math.max(1, Math.min(desiredHeight, safe.bottom - safe.top));
   const left = rect ? Math.max(safe.left, Math.min(rect.left, safe.right - Number.parseFloat(placement.style.width))) + 'px' : placement.style.left;
+  if(rect && rect.top-safe.top>=desiredHeight+12){
+    style.value={...appearance,position:'fixed',left,width:width+'px',bottom:(innerHeight-rect.top+7)+'px',maxHeight:(rect.top-safe.top-12)+'px'};
+    return;
+  }
   if (Number.parseFloat(placement.style.maxHeight) + 1 < height) {
     // Long lists may overlap their opener and use the full safe viewport. Keep
     // left alignment with the opener, then move upward only as far as needed.
@@ -273,16 +278,16 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <div v-show="!scanTarget" class="trainer-menu-shade" @click.self="dismiss">
-      <section ref="panel" class="trainer-menu" :style="style" data-gp-modal data-gp-scope="trainer-menu" data-gp-game-quick-dialog data-trainer-menu role="dialog" aria-modal="true" aria-label="游戏修改器菜单">
+      <section ref="panel" class="trainer-menu y-menu-options" :style="style" data-gp-modal data-gp-scope="trainer-menu" data-gp-game-quick-dialog data-trainer-menu role="dialog" aria-modal="true" aria-label="游戏修改器菜单">
         <div class="trainer-menu-heading"><AppIcon name="gamepad" /><strong>游戏修改器</strong></div>
         <div ref="items" class="trainer-menu-items">
         <button type="button" class="trainer-menu-action" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue :disabled="!hasGame" @click="launch">
           <AppIcon :name="busy ? 'close' : 'play'" /><span><strong>{{ launchLabel }}</strong><small>{{ hint }}</small><small v-if="error || message" class="trainer-menu-result" :class="{ 'trainer-menu-error': error }" role="status" aria-live="polite">{{ error || message }}</small></span>
         </button>
-        <button type="button" class="trainer-menu-action" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue :disabled="opening" @click="openTool($event, 'manager')"><AppIcon name="folder" /><span><strong>打开修改器管理器</strong><small>Game Cheats Manager</small></span></button>
+        <button type="button" class="trainer-menu-action" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue :disabled="opening" @click="openTool($event, 'manager')"><AppIcon name="folder" /><span><strong>打开 管理器</strong><small>Game Cheats Manager</small></span></button>
         <button v-if="ceScanAvailable" type="button" class="trainer-menu-action" data-gp-row="2" data-gp-col="0" data-trainer-value-scan data-key-feedback-own-cue :disabled="(!game && !getGameValueSessionTarget()) || opening" @click="openScanner"><AppIcon name="search" /><span><strong>简单改数值</strong><small>填数字 · 变化一次 · 一起修改</small></span></button>
-        <button type="button" class="trainer-menu-action" data-gp-row="3" data-gp-col="0" data-trainer-ce data-key-feedback-own-cue :disabled="opening" @click="openTool($event, 'ce')"><AppIcon name="bolt" /><span><strong>启动 Cheat Engine</strong><small>与修改器管理器共用 CE 配置</small></span></button>
-        <button type="button" class="trainer-menu-action" data-gp-row="4" data-gp-col="0" :disabled="saving || !autoPreferenceReady" :aria-pressed="autoEnabled" data-key-feedback-own-cue @click="toggleAuto"><AppIcon name="rotate" /><span><strong>{{ autoEnabled ? '关闭自动下载修改器' : '开启自动下载修改器' }}</strong><small>{{ autoEnabled ? '识别游戏后，在额度内后台下载' : '自动下载已关闭' }}</small></span></button>
+        <button type="button" class="trainer-menu-action" data-gp-row="3" data-gp-col="0" data-trainer-ce data-key-feedback-own-cue :disabled="opening" @click="openTool($event, 'ce')"><AppIcon name="bolt" /><span><strong>启动CE</strong><small>与修改器管理器共用 CE 配置</small></span></button>
+        <button type="button" class="trainer-menu-action" data-gp-row="4" data-gp-col="0" :disabled="saving || !autoPreferenceReady" :aria-pressed="autoEnabled" data-key-feedback-own-cue @click="toggleAuto"><AppIcon name="rotate" /><span><strong>{{ autoEnabled ? '关闭自动下载' : '开启自动下载' }}</strong><small>{{ autoEnabled ? '识别游戏后，在额度内后台下载' : '自动下载已关闭' }}</small></span></button>
         </div>
         <button type="button" class="trainer-menu-cancel" data-gp-row="5" data-gp-col="0" data-key-feedback-own-cue @click="dismiss"><span class="controller-key trainer-key-b" data-controller-key="B">B</span>关闭页面</button>
       </section>
@@ -300,6 +305,11 @@ onBeforeUnmount(() => {
 .trainer-menu :deep(svg) { width: 1.214286em; height: 1.214286em; flex: 0 0 auto; color: var(--accent); }
 .trainer-menu button { font: inherit; color: inherit; cursor: pointer; border: .071429em solid var(--console-line, var(--border)); border-radius: var(--trainer-action-radius, .642857em); background: var(--console-surface-alt, var(--bg-input)); min-height: 4.214286em; flex: 0 0 auto; }
 .trainer-menu button:focus-visible, .trainer-menu button.gp-focus, .trainer-menu button:hover { outline: .142857em solid var(--accent); outline-offset: -.142857em; }
+.trainer-menu .trainer-menu-action:enabled:is(.focused,.gp-focus,:focus-visible,:hover) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-input));
+  color: var(--accent);
+}
 .trainer-menu button:disabled { opacity: .5; cursor: default; }
 .trainer-menu-action { display: flex; align-items: center; gap: .571429em; padding: .714286em; text-align: left; }
 .trainer-menu-action span { display: grid; gap: .214286em; min-width: 0; overflow-wrap: anywhere; }
@@ -309,4 +319,9 @@ onBeforeUnmount(() => {
 .trainer-menu-action .trainer-menu-error { color: var(--danger); }
 .trainer-menu .trainer-menu-cancel { display: flex; align-items: center; justify-content: center; gap: .307692em; min-height: 2.615385em; padding: .538462em .692308em; font-size: .928571em; line-height: 1.35; }
 .trainer-key-b { color: var(--danger); font-weight: 800; }
+.trainer-menu{padding:6px;gap:4px;border:1px solid #344457;border-radius:11px;background:var(--bg-solid)}
+.trainer-menu .trainer-menu-heading,.trainer-menu .trainer-menu-action small:not(.trainer-menu-result){display:none}
+.trainer-menu .trainer-menu-items{gap:4px}
+.trainer-menu .trainer-menu-action,.trainer-menu .trainer-menu-cancel{min-height:36px;padding:6px 10px;border-radius:7px;font-size:13px}
+.trainer-menu .trainer-menu-action strong{font-size:13px}
 </style>

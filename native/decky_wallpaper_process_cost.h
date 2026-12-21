@@ -96,9 +96,13 @@ public:
             return ownSessionKnown;
         };
         Json rows=Json::array();count=(std::min)(count,targets.size());
+        rows.get_ref<Json::array_t&>().reserve(count);
         bool compactAttribution=false;
         for(std::size_t n=0;n<count;++n){const auto& target=targets[n];
-            Json row={{"role",target.role},{"pid",target.pid},{"cpuRateAvailable",false}};
+            Json row=Json::object();
+            row.emplace("role",target.role);
+            row.emplace("pid",target.pid);
+            row.emplace("cpuRateAvailable",false);
             const auto append=[&](bool verified=false){
                 if(verified&&!includeScope&&target.role&&target.attribution&&
                     idle::matchingDeckyRoleAttribution(target.role,target.attribution)){
@@ -146,15 +150,22 @@ public:
             if(!GetProcessTimes(slot->process,&created,&exited,&kernel,&user)){row["cpuStatus"]="cpu-read-failed";row["win32Error"]=GetLastError();slot->window.reset();append();continue;}
             if(target.birth&&ticks(created)!=target.birth){row["cpuStatus"]="process-birth-mismatch";close(*slot);append();continue;}
             nativeCost::Counters c;c.tick=now;c.processId=target.pid;c.creation100ns=ticks(created);c.cpuKnown=true;c.kernel100ns=ticks(kernel);c.user100ns=ticks(user);c.memoryError=ERROR_NOT_SUPPORTED;
-            const auto observation=slot->window.observe(c);const auto counters=nativeCost::toJson(observation,false);
-            for(const auto& [key,value]:counters.items())if(key!="memorySource"&&key!="memoryAvailable"&&key!="memoryError")row[key]=value;
+            const auto observation=slot->window.observe(c);
+            nativeCost::writeProcessCounters(row,observation);
             row["identityVerified"]=true;row["logicalProcessors"]=logicalProcessors;
-            if(observation.rateKnown){const auto rate=counters.at("cpuMsPerSec").get<double>();row["oneLogicalCpuPercent"]=rate/10.0;if(logicalProcessors)row["machineCpuPercent"]=rate/(10.0*logicalProcessors);}
+            if(observation.rateKnown){const auto rate=row.at("cpuMsPerSec").get<double>();row["oneLogicalCpuPercent"]=rate/10.0;if(logicalProcessors)row["machineCpuPercent"]=rate/(10.0*logicalProcessors);}
             append(true);
         }
         for(auto& s:slots_)if(!s.used)close(s);
-        Json result={{"schemaVersion",1},{"sampleTick",now},{"powerGeneration",generation},{"intervalPolicyMs",SampleCadence::intervalMs},{"logicalProcessors",logicalProcessors},
-            {"processes",std::move(rows)}};
+        // Transfer the completed array directly instead of copying its process
+        // objects through a JSON initializer list on every diagnostic window.
+        Json result=Json::object();
+        result.emplace("schemaVersion",1);
+        result.emplace("sampleTick",now);
+        result.emplace("powerGeneration",generation);
+        result.emplace("intervalPolicyMs",SampleCadence::intervalMs);
+        result.emplace("logicalProcessors",logicalProcessors);
+        result.emplace("processes",std::move(rows));
         if(includeScope)result["cpuScope"]=ymcc::idle::SteamDeckyCpuScope;
         if(compactAttribution)result[idle::DeckyRoleAttributionSchemaField]=idle::DeckyRoleAttributionSchema;
         return result;

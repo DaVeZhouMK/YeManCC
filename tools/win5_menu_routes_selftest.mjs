@@ -25,9 +25,16 @@ function span(text,from,until){
 const main=load('native/main.cpp');
 for(const name of ['native/win5_menu_shortcut_policy.h','native/gpd_menu_fse.h','deps/json/json.hpp'])
   write(path.basename(name),load(name));
+const guideSource=load('native/win5_menu_shortcut_source.h');
+write('sample.inc',span(guideSource,'struct RogGuidePending {','static Win5MenuSample g_win5MenuSample;'));
 write('consume.inc',span(main,'static void win5MenuShortcutConsume() {','\n}')+'\n}\n');
 write('publish.inc',span(main,'enum class Win5GuideProbe :','\n};')+'\n};\n'+
-  span(load('native/win5_menu_shortcut_source.h'),'static void win5MenuPublishSample(','\n}')+'\n}\n');
+  span(guideSource,'static bool rogGuidePendingDown(','static void win5MenuPublishSample(')+
+  span(guideSource,'static void win5MenuPublishSample(','\n}')+'\n}\n');
+write('ownership.inc',span(main,'    bool rogGuideOwned = false;\n    if (live &&',
+  '    {\n        std::lock_guard<std::mutex> lock(g_inputCaptureGamepadSnapshotMx);')+
+  span(main,'    if (!publishUi && g_win5MenuSample.pending.neutral && g_xinputSpecialButton) {',
+  '    oemVirtualPublishController(shortcutControllerSample);'));
 write('registry.inc',span(main,'static std::optional<DWORD> readGameBarFlag','    ipc_on("registry.read"')+
   load('tools/fixtures/win5_menu_registry_port.inc')+
   span(main,'    ipc_on_queued_power("registry.gameBarController.write"','    ipc_on_queued_power("gpuSchedule.setOverride"')+'}\n');

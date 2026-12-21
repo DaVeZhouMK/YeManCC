@@ -68,8 +68,10 @@ inline bool load(State& state,const std::wstring& exe,const std::string& version
         return true;
     }
     if(stage)*stage="history-merge";
-    state.history=running::reconcile(state.primary.kind==updateconfig::Kind::missing?Json::object():state.primary.value,
-        state.secondary.kind==updateconfig::Kind::missing?Json::object():state.secondary.value,state.build,state.normalized);
+    // Pass references to the two checked histories; reconcile owns its working copy.
+    const Json emptyHistory=Json::object();
+    state.history=running::reconcile(state.primary.kind==updateconfig::Kind::missing?emptyHistory:state.primary.value,
+        state.secondary.kind==updateconfig::Kind::missing?emptyHistory:state.secondary.value,state.build,state.normalized);
     if(state.history.is_null())return false;
     if(stage)*stage="build-observe";
     state.history=running::observe(std::move(state.history),state.build,state.normalized);

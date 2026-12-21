@@ -54,6 +54,13 @@ static LRESULT CALLBACK probeBridgeProc(HWND window, UINT message, WPARAM w, LPA
     return CallWindowProcW(originalBridgeProc, window, message, w, l);
 }
 int wmain(int argc,wchar_t** argv) {
+    if(GetFileAttributesW(L"mock-limiter-only")!=INVALID_FILE_ATTRIBUTES){
+        wchar_t name[80]{};swprintf_s(name,L"Local\\YMCC.RtssProbe.%lu",GetCurrentProcessId());
+        HANDLE done=CreateEventW(nullptr,TRUE,FALSE,name);
+        if(!done)return 30;
+        const auto result=WaitForSingleObject(done,10000);CloseHandle(done);
+        return result==WAIT_OBJECT_0?0:31;
+    }
     // OverlayEditor normally reads its settings at startup. Prime the actual
     // profile API cache before the client normalizes the owned config file.
     wchar_t initialLayout[128]{};

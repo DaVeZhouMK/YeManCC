@@ -33,6 +33,22 @@ int main(){using json=nlohmann::json;int n=0,bad=0;auto check=[&](const char*nam
  check("invalid saved mapping data cannot masquerade as an admitted setting",!r.contains("gamepadStatusEnabled")&&!r.contains("gamepadStatusPosition")&&!r.contains("gamepadStatusScale")&&!r.contains("gamepadStatusAppearance")&&!r["ymcc"].contains("dragLocked"));
  stored["gamepadStatusPosition"]["x"]=0.5;stored["gamepadStatusPosition"]["revision"]=9007199254740992ULL;
  check("unsafe drag revision is not exported",!prefs(mapping).contains("gamepadStatusPosition"));
+ auto hud=saved;auto& intent=hud["rtss"]["monitorOutput"];
+ r=prefs(hud);
+ check("absent timing and CPU switches are not synthesized",!r.contains("ymccVisibility")&&!r["ymcc"].contains("visibility")&&!r.contains("ymccTemplate")&&!r.contains("popupEnabled")&&!r.contains("cpuTemperatureLimit"));
+ intent["ymccVisibility"]="game-running";intent["ymccTemplate"]="A";intent["ymcc"]["visibility"]="always";
+ intent["ymccTemplates"]={{"B",{{"visibility","game-focused"},{"private","omit"}}}};
+ r=prefs(hud);
+ check("shared timing and conflicting mirror remain distinguishable",r["ymccVisibility"]=="game-running"&&r["ymccTemplate"]=="A"&&r["ymcc"]["visibility"]=="always"&&!r.contains("ymccTemplates"));
+ intent["popupEnabled"]=false;intent["cpuThrottleAlert"]=true;intent["cpuTemperatureAlert"]=false;intent["cpuTemperatureLimit"]=85;
+ r=prefs(hud);
+ check("muted saved alert switches do not imply runtime state",r["popupEnabled"]==false&&r["cpuThrottleAlert"]==true&&r["cpuTemperatureAlert"]==false&&r["cpuTemperatureLimit"]==85&&!r.contains("visible"));
+ bool limits=true;for(int limit:{80,85,90,95,100}){intent["cpuTemperatureLimit"]=limit;limits=limits&&prefs(hud)["cpuTemperatureLimit"]==limit;}
+ check("all five supported CPU alert limits retained",limits);
+ intent["ymccVisibility"]=std::string(4096,'a');intent["ymccTemplate"]="C";intent["ymcc"]["visibility"]=false;
+ intent["popupEnabled"]=1;intent["cpuThrottleAlert"]="true";intent["cpuTemperatureAlert"]=nullptr;intent["cpuTemperatureLimit"]=86;
+ r=prefs(hud);
+ check("invalid timing template and alert values are omitted",!r.contains("ymccVisibility")&&!r.contains("ymccTemplate")&&!r["ymcc"].contains("visibility")&&!r.contains("popupEnabled")&&!r.contains("cpuThrottleAlert")&&!r.contains("cpuTemperatureAlert")&&!r.contains("cpuTemperatureLimit"));
  const auto temperature=[&](const json& top){return make({{"top",top.dump()}},saved)["snapshot"]["cpuTemperatureEvidenceV1"];};
  r=temperature({{"cpuTempValid",false},{"tempC",0},{"hwDown",false}});check("invalid zero and missing timestamp stay distinct",r==json({{"topState","parsed"},{"validity","reported-invalid"},{"valueState","in-display-range"},{"topHwDown",false},{"topTimestampState","missing"}}));
  r=temperature({{"cpuTempValid",true},{"tempC",151},{"hwDown",true}});check("flag range and hardware down remain independent",r["validity"]=="reported-valid"&&r["valueState"]=="out-of-display-range"&&r["topHwDown"]==true&&!r.contains("tempC"));
@@ -43,6 +59,15 @@ int main(){using json=nlohmann::json;int n=0,bad=0;auto check=[&](const char*nam
  check("missing top is not a parsed sample",make(json::object(),saved)["snapshot"]["cpuTemperatureEvidenceV1"]["topState"]=="not-present");
  check("malformed top is rejected",make({{"top","{bad"}},saved)["snapshot"]["cpuTemperatureEvidenceV1"]["topState"]=="not-a-json-object");
  check("oversized top is skipped",make({{"top",std::string(65537,' ')}},saved)["snapshot"]["cpuTemperatureEvidenceV1"]["topState"]=="byte-limit");
+ json gap={{"available",true},{"fpsActive",true},{"fpsGap",{{"presented","foreign-target"},{"displayed","matched-zero"}}}};
+ const auto missing=make(gap,saved)["snapshot"]["frameEvidenceV1"];
+ check("no packet preserves only the two HW attribution tags",missing["packet"]=="not-present"&&missing["presented"]=="foreign-target"&&missing["displayed"]=="matched-zero");
+ gap["fpsGap"]["presented"]="PRIVATE_EXE";
+ check("unknown gap tags cannot expose captions",make(gap,saved).dump().find("PRIVATE_EXE")==std::string::npos);
+ gap["fpsActive"]=false;
+ check("no gap tags after FPS stop",!make(gap,saved)["snapshot"]["frameEvidenceV1"].contains("displayed"));
+ gap["fpsActive"]=true;gap["available"]=false;
+ check("no gap tags from unavailable snapshots",!make(gap,saved)["snapshot"]["frameEvidenceV1"].contains("displayed"));
  const auto frames=[&](const std::string& raw){return make({{"fps",raw}},saved)["snapshot"]["frameEvidenceV1"];};
  json packet={{"fps",180},{"fpsSource","hwinfo-lossless-displayed"},{"fpsObservedAt",9000},{"fpsValidUntil",14000},
     {"fps1",0},{"fps1Source","hwinfo-presented-1percent-low"},{"fps1ObservedAt",5000},{"fps1ValidUntil",10000},{"game","PRIVATE_GAME"}};
@@ -85,11 +110,11 @@ function runFixture(evidence) {
     const start = main.indexOf('        // Export the sole publisher');
     const end = main.indexOf('        // Static export-time summaries', start);
     const integration = main.slice(start, end);
-    const wiring = start >= 0 && end > start && integration.includes('monitorSnapshotServeFn()') &&
+    const wiring = start >= 0 && end > start && integration.includes('monitorSnapshotServeFn(false, /*exportFpsGap=*/true)') &&
       integration.includes('monitorSnapshotSaved)addFile(') &&
       !/(?:monitorReadHWiNFO|nativeBatteryStatus|Pdh|monitor\.start|CreateThread|SetTimer)/.test(integration);
     const result = {
-      ok: native?.status === 0 && cases.length === 32 && cases.every(test => test.ok) && wiring,
+      ok: native?.status === 0 && cases.length === 41 && cases.every(test => test.ok) && wiring,
       cases, exportWiringUsesOnlyExistingCache: wiring, buildExitCode: build.status,
       exitCode: native?.status ?? null,
       scope: 'Native snapshot builder simulation and export wiring inspection.',

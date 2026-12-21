@@ -48,7 +48,10 @@ inline nlohmann::json startupGyroPresetParams(const std::string& preset, const n
         ? params.at("motionTrigger").get<std::string>() : "";
     const auto start = trigger.find_first_not_of(" \t\r\n");
     trigger = start == std::string::npos ? "" : trigger.substr(start, trigger.find_last_not_of(" \t\r\n") - start + 1);
-    params.erase("gyroMode");
+    // Preset tuning cannot replace the physical sensor or its calibration on first boot.
+    for (const auto* key : {"gyroMode", "provider", "calibrationId", "calibration", "controllerSensorIndex",
+                            "closure", "revision", "schemaVersion", "unit", "presets", "virtualPadLink"})
+        params.erase(key);
     params["motionMode"] = mode == "suppress" ? "on" : mode;
     params["motionTrigger"] = mode == "on" ? json(nullptr) : json(trigger.empty() ? "LT" : trigger);
     if (preset == "steam") {
@@ -208,6 +211,8 @@ inline void validateBootModeInputStartup(const nlohmann::json& modes) {
                     const auto value = service.value(flag, json(nullptr));
                     if (!value.is_boolean() || (on && value != true)) reject();
                 }
+            } else if (name == "frameStartup" && observed.value("verification", json(nullptr)) == "common-startup-readback") {
+                if (!observed.value("enabled", json(nullptr)).is_boolean()) reject();
             } else if (observed.value("enabled", json(nullptr)) != false ||
                 observed.value("verification", json(nullptr)) != (name == "audioStartup" ? "startup-shortcut-readback" : "startup-file-readback")) reject();
         }
@@ -316,7 +321,7 @@ inline nlohmann::json initializeBootModeInputStartup(nlohmann::json document,
     const auto selectionBoot = extensions.value("bootModesAppliedBoot", json(nullptr));
     const bool haveSelectionBoot = selectionBoot.is_string() && !selectionBoot.get_ref<const std::string&>().empty();
     // A v1 loader tuple cannot prove which boot an old draft belongs to. Anchor
-    // once on upgrade, preserving live input. Explicit selection in this build
+    // once on upgrade, keeping output off. Explicit selection in this build
     // records v2; the very next reboot must consume that configured preset.
     // Native v1 could persist input startup before the renderer claimed the scene.
     // A known selection takes precedence over that earlier input observation.
@@ -332,7 +337,10 @@ inline nlohmann::json initializeBootModeInputStartup(nlohmann::json document,
     const bool migration = configured && !haveSelectionBoot && (!previousBoot.is_string() || previousBoot.get<std::string>().empty()) && previousSession.is_string() &&
         !previousSession.get<std::string>().empty();
     const bool claimed = !boot.empty() && extensions.value("bootModesAppliedBoot", json(nullptr)) == boot;
-    const bool preserve = configured && (boot.empty() || migration || previousBoot == boot || claimed);
+    // Only an unconsumed Windows boot may select a saved controller. A new
+    // process must not inherit the previous process's live output, even when
+    // the renderer did not finish claiming the scene before it exited.
+    const bool resetRuntime = configured && (boot.empty() || migration || previousBoot == boot || claimed);
     if (decision) {
         try {
             const auto selected = configured ? modes.value("boot", json(nullptr)) : json(nullptr);
@@ -349,11 +357,15 @@ inline nlohmann::json initializeBootModeInputStartup(nlohmann::json document,
                 {"selectionBootMatchesObserved", claimed}, {"inputBootMatchesObserved", !boot.empty() && previousBoot == boot},
                 {"identityUpgrade", identityUpgrade}, {"legacyAnchor", migration},
                 {"action", previousSession == session ? "preserve-same-process" :
-                    preserve ? "preserve-current-input" : "apply-startup-preferences"},
+                    resetRuntime ? "reset-runtime-output" : "apply-startup-preferences"},
                 {"scope", "settings-decision-only;not-host-start-or-game-consumption-proof"}};
         } catch (...) { /* Optional evidence must never change startup behavior. */ }
     }
-    auto next = initializeInputStartup(input, preferences, session, !preserve);
+    auto next = initializeInputStartup(input, resetRuntime ? json::object() : preferences, session);
+    if (previousSession != session) {
+        if (resetRuntime) next["startupRuntimeOff"] = true;
+        else next.erase("startupRuntimeOff");
+    }
     if (!boot.empty()) next["startupAppliedBoot"] = boot;
     // Unknown observations must not make a previous boot's result look current.
     next["startupObservedBoot"] = boot.empty() ? json(nullptr) : json(boot);

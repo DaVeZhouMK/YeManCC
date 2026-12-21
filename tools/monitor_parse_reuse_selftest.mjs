@@ -1,10 +1,10 @@
 // Actual parser + actual wrapper with fake mapping APIs. Original archived rows
 // and synthetic updates; operation counts only, no live OS mappings or CPU test.
-import fs from'node:fs';import path from'node:path';import assert from'node:assert/strict';import crypto from'node:crypto';import{spawnSync}from'node:child_process';
-const root=process.cwd().replaceAll('\\','/'),task=path.resolve(process.env.YMCC_PARSE_REUSE_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-source-reuse-20261016').replaceAll('\\','/'),out=task+'/native';fs.mkdirSync(out,{recursive:true});fs.mkdirSync(task+'/parser',{recursive:true});
-const original='../../../Build/Tasks/YMCC-Steam-HUD-Probe/amd-d3d-used-source-20261016/LOCAL-ORIGINAL-ROWS.json';fs.copyFileSync(original,task+'/ORIGINAL-ROWS.json');
-const generate=spawnSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs'],{encoding:'utf8',env:{...process.env,YMCC_MONITOR_MEMORY_OUT:task+'/parser'}});assert.equal(generate.status,0,generate.stderr);
-const generated=fs.readFileSync(task+'/parser/memory-publication.cpp','utf8'),cut=(s,a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i);return s.slice(i,j)};
+import fs from'node:fs';import path from'node:path';import assert from'node:assert/strict';import crypto from'node:crypto';
+import {publicationParts,runPublicationParser} from './fixtures/monitor_native_publication.mjs';
+import {resolveHwinfoBaseline,readPinnedMonitorJson,withFreshFixtureOutput,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
+import {pathToFileURL} from 'node:url';
+const rows=readPinnedMonitorJson('tools/fixtures/monitor_label_rows_20261016.json',6875,'7fff6c426af3db0a29185afb32bfade7c1b7484839d4ce20b818b51bdb3a9ba4');
 const controls=String.raw`
 static unsigned mutationPoint=0,mutationOffset=0;static BYTE* mutationView=nullptr;static bool mutationDone=false;
 static std::size_t primaryRows=0;
@@ -64,7 +64,15 @@ int main(int argc,char**argv){assert(argc==3);const bool modern=MODERN;const std
  std::vector<Row>gpu={{"GPU Power","W",40,2},{"GPU Memory Allocated","MB",1024,2},{"GPU Memory Available","MB",3072,2}};auto gpuData=buffer(gpu);NativeMonitorHw card;assert(parse(gpuData,card,&reuse));const auto nameAt=size_t(48+2*268+8);memset(gpuData.data()+nameAt,0,128);const char*newName="dGPU [#0]: AMD Radeon new-owner";memcpy(gpuData.data()+nameAt,newName,strlen(newName));NativeMonitorHw newCard;primaryRows=0;check("changed GPU identity invalidates otherwise identical readings",parse(gpuData,newCard,&reuse)&&std::string(newCard.gpuName.data())==newName&&primaryRows==gpu.size());cases["renamed-GPU"]=capture(newCard);
  put(gpuData,size_t(48+2*268),uint32_t{123});put(gpuData,size_t(48+2*268+4),uint32_t{456});NativeMonitorHw ids;primaryRows=0;check("sensor ID and instance changes force full parsing",parse(gpuData,ids,&reuse)&&ids.gpuReadings.best()->key.id==123&&ids.gpuReadings.best()->key.instance==456&&primaryRows==gpu.size());
  for(uint32_t period:{2000u,3000u}){data=buffer(simple,period);put(data,12,1700000001ULL);NativeMonitorHw stamp;primaryRows=0;check("producer time and period changes never reuse an earlier observation",parse(data,stamp,&reuse)&&stamp.producerPollTime==1700000001ULL&&stamp.producerPeriodMs==period&&primaryRows==simple.size());cases["period-"+std::to_string(period)]=capture(stamp);}
- for(uint32_t period:{0u,1000u,1499u,60001u}){data=buffer(simple,period);NativeMonitorHw a,b;primaryRows=0;assert(parse(data,a,&reuse)&&parse(data,b,&reuse));check("fast unknown or invalid period bypasses cache without suppressing parsing",primaryRows==2*simple.size()&&!reuse.hasPacket()&&reuse.retainedBytes()==0);cases["unsupported-period-"+std::to_string(period)]=capture(b);}
+ for(uint32_t period:{0u,1000u,1499u,60001u}){data=buffer(simple,period);NativeMonitorHw a,b;primaryRows=0;assert(parse(data,a,&reuse)&&parse(data,b,&reuse));
+#if CURRENT_CONTRACT
+ check("unsupported period stages bytes but never reuses a packet",primaryRows==2*simple.size()&&!reuse.hasPacket()&&reuse.retainedBytes()==simple.size()*316+32*268);
+ reuse.reset();
+ check("reset releases staged rows and sensors",reuse.retainedBytes()==0&&!reuse.hasPacket());
+#else
+ check("fast unknown or invalid period bypasses cache without suppressing parsing",primaryRows==2*simple.size()&&!reuse.hasPacket()&&reuse.retainedBytes()==0);
+#endif
+ cases["unsupported-period-"+std::to_string(period)]=capture(b);}
  data=buffer(simple,1500);NativeMonitorHw threshold;assert(parse(data,threshold,&reuse));primaryRows=0;NativeMonitorHw atThreshold;assert(parse(data,atThreshold,&reuse));check("documented minimum producer period is included",primaryRows==(modern?0u:simple.size()));
  data=buffer(gpu);NativeMonitorHw detailedOff;assert(parse(data,detailedOff,&reuse,false));NativeMonitorHw detailedOn;primaryRows=0;assert(parse(data,detailedOn,&reuse,true));check("detail demand edge cannot reuse the wrong evidence contract",primaryRows==gpu.size()&&detailedOn.gpuReadings.hasMemoryEvidence());NativeMonitorHw offAgain;primaryRows=0;assert(parse(data,offAgain,&reuse,false));check("detail disable also invalidates the evidence contract",primaryRows==gpu.size()&&!offAgain.gpuReadings.hasMemoryEvidence());
  data=buffer(simple);NativeMonitorHw beforeGeneration;assert(parse(data,beforeGeneration,&reuse));reuse.begin(2);NativeMonitorHw afterGeneration;primaryRows=0;check("generation change discards previous source values",parse(data,afterGeneration,&reuse)&&primaryRows==simple.size());reuse.bindSource(1);NativeMonitorHw newSource;primaryRows=0;check("mapping alias change discards previous source values",parse(data,newSource,&reuse)&&primaryRows==simple.size());reuse.reset();check("idle reset releases retained source bytes and packet",!reuse.hasPacket()&&reuse.retainedBytes()==0);
@@ -77,7 +85,18 @@ int main(int argc,char**argv){assert(argc==3);const bool modern=MODERN;const std
  data=buffer(simple);NativeMonitorHw baseSensor;assert(parse(data,baseSensor,&reuse));put(data,size_t(48+5*268),uint32_t{111});NativeMonitorHw changedOtherSensor;primaryRows=0;check("even an unused sensor identity-table change invalidates exact-byte reuse",parse(data,changedOtherSensor,&reuse)&&primaryRows==simple.size());
  auto mutableGpu=buffer(gpu);NativeMonitorHw gpuWarm;assert(parse(mutableGpu,gpuWarm,&reuse));mutationPoint=3;mutationOffset=48+2*268+8;mutationView=mutableGpu.data();mutationDone=false;NativeMonitorHw identityFault;bool identityUnstable=false;check("GPU identity mutation at hit boundary rejects and clears reuse",!parse(mutableGpu,identityFault,&reuse,false,&identityUnstable)&&identityUnstable&&!reuse.hasPacket());mutationView=nullptr;mutationPoint=0;
  std::vector<Row>mixedRows={{"GPU Power","W",15,1},{"GPU D3D Memory Dedicated","MB",14,1},{"GPU D3D Memory Dynamic","MB",34,1},{"GPU Power","W",180,2},{"GPU Memory Allocated","MB",5734,2},{"GPU Memory Available","MB",10650,2}};auto mixedData=buffer(mixedRows);Reuse gpuOwner;NativeMonitorHw mix1,mix2;assert(parse(mixedData,mix1,&gpuOwner));ymcc::monitorgpu::StickySelection latch;mix1.useGpu(latch.select(mix1.gpuReadings,true));assert(parse(mixedData,mix2,&gpuOwner));mix2.useGpu(latch.select(mix2.gpuReadings,true));check("real power-based GPU latch still runs after cached raw parsing",std::string(mix1.gpuName.data()).find("NVIDIA")!=std::string::npos&&capture(mix1)==capture(mix2));cases["mixed-GPU-cached"]=capture(mix2);
- auto unplugRows=mixedRows;unplugRows.resize(3);auto unplugData=buffer(unplugRows);NativeMonitorHw unplug;assert(parse(unplugData,unplug,&gpuOwner));unplug.useGpu(latch.select(unplug.gpuReadings,true));check("cached parse values cannot replace an unplugged pinned GPU with AMD",!unplug.gpuSelectedPresent&&top(unplug)["gpuMemoryUsedMb"].is_null());cases["unplugged-after-cache"]=capture(unplug);
+ auto unplugRows=mixedRows;unplugRows.resize(3);auto unplugData=buffer(unplugRows);NativeMonitorHw unplug;assert(parse(unplugData,unplug,&gpuOwner));unplug.useGpu(latch.select(unplug.gpuReadings,true));
+#if CURRENT_CONTRACT
+ check("a fresh integrated sample supplies only its own figures",unplug.gpuSelectedPresent&&std::string(unplug.gpuName.data()).find("AMD")!=std::string::npos&&top(unplug)["gpuMemoryUsedMb"]==14);
+ check("a stale integrated sample cannot replace the discrete selection",!latch.select(unplug.gpuReadings,false)&&latch.pinned()&&latch.peak()==180);
+ NativeMonitorHw returnedGpu;
+ assert(parse(mixedData,returnedGpu,&gpuOwner));
+ returnedGpu.useGpu(latch.select(returnedGpu.gpuReadings,true));
+ check("discrete GPU returns with original measurements",capture(returnedGpu)==capture(mix1));
+#else
+ check("cached parse values cannot replace an unplugged pinned GPU with AMD",!unplug.gpuSelectedPresent&&top(unplug)["gpuMemoryUsedMb"].is_null());
+#endif
+ cases["unplugged-after-cache"]=capture(unplug);
  data=buffer(simple);NativeMonitorHw beforeStampMutation;assert(parse(data,beforeStampMutation,&reuse));
  // Every failure invalidates, including an otherwise warmed cache hit.
  mutationPoint=3;mutationOffset=8;mutationView=data.data();mutationDone=false;NativeMonitorHw unstableHw;bool unstable=false;check("stamp mutation at hit boundary rejects and clears source reuse",!parse(data,unstableHw,&reuse,false,&unstable)&&unstable&&!reuse.hasPacket()&&reuse.retainedBytes()==0);mutationView=nullptr;mutationPoint=0;NativeMonitorHw afterFault;assert(parse(data,afterFault,&reuse));
@@ -105,8 +124,100 @@ int main(int argc,char**argv){assert(argc==3);const bool modern=MODERN;const std
 `;
 // Fixture owners are heap-backed so dozens of simultaneous test cases do not
 // exhaust the default stack; production has one owner in its collector.
-const compiledHarness=harness.replace(/Reuse (\w+);/g,(_,name)=>'auto '+name+'Storage=std::make_unique<Reuse>();auto& '+name+'=*'+name+'Storage;');
-const results={};for(const side of['before','after']){const source=fs.readFileSync(side==='before'?task+'/before/native/main.cpp':'native/main.cpp','utf8');let parser=cut(source,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO(');const loop='for (uint32_t i = 0; i < before.readingCount; ++i) {';assert(parser.includes(loop));parser=parser.replace(loop,loop+'++primaryRows;');const reader=cut(source,'static bool monitorReadHWiNFO(','// Remains the sole CPU sampling entry');let header=generated.slice(0,generated.indexOf('struct NativeMonitorHw {'));header=header.replace('static void monitorTestBarrierPause(int){}',controls);const prefix=header+cut(source,'struct NativeMonitorHw {','\n};')+'\n};\n'+parser+'\n'+mocks+'\n'+reader+'\n'+cut(source,'static std::string nativeMonitorTopPayloadText(','\nstatic void nativeMonitorLoop()');const file=out+'/'+side;fs.writeFileSync(file+'.cpp',prefix+'\n#define MODERN '+(side==='after'?1:0)+'\n'+compiledHarness);
-fs.writeFileSync(file+'.cmd',`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 "${file}.cpp" /Fo"${file}.obj" /Fe"${file}.exe"\r\nif errorlevel 1 exit /b 1\r\n"${file}.exe" "${file}.json" "${task}/ORIGINAL-ROWS.json"\r\nexit /b %errorlevel%\r\n`.replaceAll('\\r\\n','\r\n').replaceAll('\\\\','\\'));
-const p=spawnSync('cmd.exe',['/d','/c',file+'.cmd'],{encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:4e6});fs.writeFileSync(file+'.log',(p.stdout||'')+(p.stderr||''));console.log(side,((p.stdout||'')+(p.stderr||'')).slice(-3500));assert.equal(p.status,0);results[side]=JSON.parse(fs.readFileSync(file+'.json'));}
-assert.deepEqual(results.after.cases,results.before.cases,'source reuse cannot change complete native packets');const summary={ok:true,checks:Object.fromEntries(Object.entries(results).map(([k,v])=>[k,v.checks.length])),equalCompleteCases:Object.keys(results.after.cases).length,work:Object.fromEntries(Object.entries(results).map(([k,v])=>[k,v.work])),sourceSha256:Object.fromEntries(['native/main.cpp','native/monitor_parse_reuse.h','native/monitor_freshness.h'].map(f=>[f,crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex')])),hardwareSampled:false,scope:'Production parser + production wrapper with fake mapping APIs; archived original values and synthetic updates, deterministic work counts only'};fs.writeFileSync(task+'/NATIVE-RESULT.json',JSON.stringify(summary,null,2));console.log(JSON.stringify(summary,null,2));
+// Keep the four timed loop locals on the stack. Long-lived scenario
+// snapshots must not all occupy the same MSVC main() stack frame.
+const heapHarness=harness.replace(/NativeMonitorHw (\w+(?:,\w+)*);/g,(decl,names)=>{
+ if(names==='h'||names==='allocationFailure')return decl;
+ return names.split(',').map(name=>'auto '+name+'OwnerPtr=std::make_unique<NativeMonitorHw>();auto& '+name+'=*'+name+'OwnerPtr;').join('');
+});
+assert.equal(heapHarness.split('NativeMonitorHw h;').length,5);
+const compiledHarness=heapHarness.replace(/Reuse (\w+);/g,(_,name)=>'auto '+name+'Storage=std::make_unique<Reuse>();auto& '+name+'=*'+name+'Storage;');
+
+import {checkParseReuse} from './monitor_parse_reuse_consumer_selftest.mjs';
+export async function runReuseFixture({extra='',copy=false}={}){
+ const current=process.argv[2]==='--current-only';
+ const beforeOnly=copy&&process.argv[2]==='--before-only';
+ assert.equal(process.argv.length,current||beforeOnly?3:2);
+ const history=copy?(process.env.YMCC_PARSE_COPY_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/source-copy-reuse-20261016')
+  :(process.env.YMCC_PARSE_REUSE_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-source-reuse-20261016');
+ const previous=current?null:resolveHwinfoBaseline(path.join(history,'before/native/main.cpp'),
+  copy?'35c95ba2719bec5473ff65a86f66ae32922d37e5b486cf87933285824918c0e6':'066810045f17ea7aa852479a711e2b797e1eb64f42fb755a050a8dd6dd71d55a');
+const inputs=['native/main.cpp','native/monitor_parse_reuse.h','native/monitor_freshness.h',
+ 'native/monitor_gpu_selection.h','native/monitor_memory_network.h','tools/monitor_parse_reuse_selftest.mjs',
+ 'tools/monitor_parse_reuse_consumer_selftest.mjs','tools/fixtures/monitor_label_rows_20261016.json',
+ 'tools/fixtures/monitor_native_publication.mjs','tools/monitor_memory_publication_selftest.mjs'];
+if(copy)inputs.push('tools/monitor_parse_copy_reuse_selftest.mjs');
+const snapshot=()=>Object.fromEntries(inputs.map(f=>[f,crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex')]));
+async function run(out){
+ const sourceSha256=snapshot();
+ const results={};
+ for(const side of current?['after']:beforeOnly?['before']:['before','after']){
+  const modern=side==='after';
+  runPublicationParser({variable:null,optimizedCopy:copy,combinedBudget:!copy,name:'parse-reuse-'+side,receipt:'reuse.json',baseline:modern?undefined:previous,
+   buildSource({generated,main,prior}){
+    const source=modern?main:fs.readFileSync(prior,'utf8');
+    const {structure,parser,publisher}=publicationParts(source);
+    const reader=publicationParts(source,{includeReader:true}).parser.slice(parser.length);
+    assert(reader.startsWith('static bool monitorReadHWiNFO('));
+    const loop='for (uint32_t i = 0; i < before.readingCount; ++i) {';
+    assert.equal(parser.split(loop).length,2);
+    const header=generated.slice(0,generated.indexOf('struct NativeMonitorHw {')).replace('static void monitorTestBarrierPause(int){}',controls);
+    const data=JSON.stringify(rows);
+    assert(!data.includes(')ROWS"'));
+    let program=compiledHarness, instrumented=parser.replace(loop,loop+'++primaryRows;');
+    if(copy){
+     const marker=' json result={{"ok",failures==0}';
+     assert.equal(program.split(marker).length,2);
+     program=program.replace(marker,()=>extra.replace(/Reuse (\w+);/g,(_,n)=>'auto '+n+'Storage=std::make_unique<Reuse>();auto& '+n+'=*'+n+'Storage;')+marker)
+       .replace('{"hardwareReads",false}', '{"copyWork",copyWork},{"hardwareReads",false}');
+     const scratch='memcpy(parseScratch.data(), view + before.readingOffset, copyBytes);';
+     assert.equal(instrumented.split(scratch).length,2);
+     instrumented=instrumented.replace(scratch,scratch+'rowCopyBytes+=copyBytes;++rowCopyCalls;');
+     if(current){
+      const stage='rows = reuse->stagedRows();';
+      assert.equal(instrumented.split(stage).length,2);
+      instrumented=instrumented.replace(stage,'{'+stage+'++stageCalls;stageBytes+=copyBytes+reuseSensorBytes;}');
+     }
+    }
+    const body=program.replace('assert(argc==3)','assert(argc==2)').replace('std::ifstream(argv[2])>>original;',()=>'original=json::parse(R"ROWS('+data+')ROWS");');
+    assert(!body.includes('argv[2]'));
+    return ['#define CURRENT_CONTRACT '+Number(current),header,structure,
+     copy?'static std::uint64_t rowCopyBytes=0,rowCopyCalls=0,stageCalls=0,stageBytes=0;':'',
+     instrumented,mocks,'#define OWNED_BUFFER '+Number(source.includes('rows = reuse->stagedRows();')),
+     '#define FAST_COPY '+Number(modern),
+     'static double sgNowEpoch(){return 1700000000.0;}',reader,publisher,'#define MODERN '+Number(modern||copy),body].join('\n');
+   },
+   verify(result){
+    assert(result.ok&&result.checks.length&&result.checks.every(item=>item.ok));
+    if(current)assert.equal(result.checks.length,copy?79:54);
+    if(copy)assert.equal(result.copyWork.length,10);
+    assert.equal(result.hardwareReads,false);
+    assert.equal(result.newTimers,false);
+    results[side]=result;
+    return {side,checks:result.checks.length,work:result.work};
+   }
+  });
+ }
+ assert.deepEqual(snapshot(),sourceSha256);
+ if(beforeOnly){
+  if(out)fs.writeFileSync(path.join(out,'BEFORE-RESULT.json'),monitorReportJson(results.before),{flag:'wx'});
+  return;
+ }
+ if(copy&&!current)assert.deepEqual(results.after.work,results.before.work);
+ if(!current)assert.deepEqual(results.after.cases,results.before.cases,'source reuse cannot change complete native packets');
+ const consumer=await checkParseReuse(results.after,results.before,null);
+ assert.deepEqual(snapshot(),sourceSha256);
+ const summary={
+  ok:true,current,consumerChecks:consumer.checks,
+  checks:Object.fromEntries(Object.entries(results).map(([k,v])=>[k,v.checks.length])),
+  equalCompleteCases:current?null:Object.keys(results.after.cases).length,
+  sourceSha256,hardwareSampled:false,
+  scope:'Production parser and wrapper with simulated mapping APIs and virtual clock. Work counts only.'
+ };
+ if(out)fs.writeFileSync(path.join(out,'NATIVE-RESULT.json'),monitorReportJson({summary,results,consumer}),{flag:'wx'});
+ console.log(JSON.stringify({...summary,copyWork:results.after.copyWork}));
+}
+const requested=copy?process.env.YMCC_PARSE_COPY_OUT:process.env.YMCC_PARSE_REUSE_OUT;
+if(requested)await withFreshFixtureOutput(requested,run,{boundedOutput:true});else await run(null);
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)await runReuseFixture();

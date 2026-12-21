@@ -131,7 +131,7 @@ inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& o
                            const std::function<bool(std::string&)>& current,Json* mismatch=nullptr) {
     if(mismatch)*mismatch=nullptr;
     if(!callerNames){error="override-caller-name-evidence-required";return false;}
-    std::string section;std::set<std::string> sections;
+    std::string section,key;std::set<std::string> sections;
     std::map<std::string,Json> parsed;
     std::string_view input(text);
     unsigned rows=0;
@@ -151,7 +151,10 @@ inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& o
         // Keep the previous lexicographic order in the published JSON array.
         constexpr const char* flagNames[]={"AWAYMODE","DISPLAY","SYSTEM"};
         auto remaining=line;
-        std::string key,match;
+        // Reuse the candidate buffer. The registry set owns the match
+        // until this row is validated, even if a later split shortens key.
+        key.clear();
+        const std::string* match=nullptr;
         bool ascii=true;
         unsigned flags=0,matchedFlags=0,matches=0;
         for(unsigned split=0;split<3;++split) {
@@ -181,8 +184,9 @@ inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& o
             }
             if(!ascii)key=section+"\n"+keyName(std::string(remaining));
             else key.resize(section.size()+1+remaining.size());
-            if(!callerNames->count(key))continue;
-            ++matches;match=key;matchedFlags=flags;
+            const auto found=callerNames->find(key);
+            if(found==callerNames->end())continue;
+            ++matches;match=&*found;matchedFlags=flags;
         }
         // Only publish classification and counts, never caller text or paths.
         const auto reject=[&](const char* reason) {
@@ -192,13 +196,14 @@ inline bool parseOverrides(const std::string& text,std::map<std::string,Json>& o
             error="override-name-evidence-ambiguous-or-mismatched";return false;
         };
         if(matches!=1)return reject(matches?"multiple-prefixes":!flags?"no-recognized-flag":"no-registry-match");
-        const auto insertion=parsed.lower_bound(match);
-        if(insertion!=parsed.end()&&insertion->first==match)return reject("duplicate-caller");
+        const auto insertion=parsed.lower_bound(*match);
+        if(insertion!=parsed.end()&&insertion->first==*match)return reject("duplicate-caller");
         Json parsedFlags=Json::array();
+        parsedFlags.get_ref<Json::array_t&>().reserve(3);
         for(unsigned i=0;i<3;++i) {
             if(matchedFlags&(1u<<i))parsedFlags.push_back(flagNames[i]);
         }
-        parsed.emplace_hint(insertion,std::move(match),std::move(parsedFlags));
+        parsed.emplace_hint(insertion,*match,std::move(parsedFlags));
     }
     if(!current(error))return false;
     if(sections!=std::set<std::string>{"PROCESS","SERVICE","DRIVER"}){error="override-snapshot-incomplete-or-localized";return false;}
@@ -618,7 +623,10 @@ struct Native {
         // The full override list grows during a scan. Let the child finish a
         // typical listing without waiting for the next pipe drain interval.
         const auto run=runCapture(cmd,timeout,[this]{return isCanceled()||GetTickCount64()>=deadline;},
-                                  nullptr,nullptr,nullptr,nullptr,snapshotQuery?64u*1024u:0u);
+                                  nullptr,nullptr,nullptr,nullptr,snapshotQuery?64u*1024u:0u,
+                                  // Only the exact read-only listing on ROG uses the pipe without a console.
+                                  // Explicit caller/override validation still gates each decision.
+                                  snapshotQuery && ymccIsRogFamily());
         if(!time(e))return false;
         // REQUIRED low-frequency failure evidence. Keep in the ordinary journal/error
         // path; never gate it on verbose logging or remove it as a cost optimization.
@@ -1077,26 +1085,30 @@ struct Native {
     SwScanJournal* scanJournal=nullptr;
     static constexpr std::size_t reuseLimit=4*1024*1024;
     bool smallJournal=false;
-    bool load(Json& value,std::string& e) {
+    bool readJournalBytes(std::string& bytes,std::string& e) {
         smallJournal=false;
         if(!time(e))return false;
         if(path.empty()){e="ProgramData-unavailable";return false;}
         const auto attr=GetFileAttributesW(directory.c_str());
-        if(attr==INVALID_FILE_ATTRIBUTES&&(GetLastError()==ERROR_FILE_NOT_FOUND||GetLastError()==ERROR_PATH_NOT_FOUND)){value=nullptr;return true;}
+        if(attr==INVALID_FILE_ATTRIBUTES&&(GetLastError()==ERROR_FILE_NOT_FOUND||GetLastError()==ERROR_PATH_NOT_FOUND)){bytes.clear();return true;}
         if(!secureDirectory(false,e))return false;
         HANDLE file=CreateFileW(path.c_str(),GENERIC_READ|READ_CONTROL,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
-        if(file==INVALID_HANDLE_VALUE){if(GetLastError()==ERROR_FILE_NOT_FOUND){value=nullptr;return true;}e=winError("journal-open");return false;}
+        if(file==INVALID_HANDLE_VALUE){if(GetLastError()==ERROR_FILE_NOT_FOUND){bytes.clear();return true;}e=winError("journal-open");return false;}
         if(!fileSecurity(file,e)){CloseHandle(file);return false;}
         BY_HANDLE_FILE_INFORMATION info{};LARGE_INTEGER size{};
         if(!GetFileInformationByHandle(file,&info)||(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||info.nNumberOfLinks!=1||!GetFileSizeEx(file,&size)||size.QuadPart<=0||size.QuadPart>32*1024*1024){CloseHandle(file);e="journal-file-invalid-or-too-large";return false;}
         if(!time(e)){CloseHandle(file);return false;}
-        std::string bytes(static_cast<std::size_t>(size.QuadPart),'\0');DWORD got=0;
+        bytes.assign(static_cast<std::size_t>(size.QuadPart),'\0');DWORD got=0;
         const BOOL read=ReadFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&got,nullptr);CloseHandle(file);
         if(!read||got!=bytes.size()){e="journal-short-read";return false;}
         // A retired automatic read cannot reuse or decode the journal for a successor.
         if(!time(e))return false;
         // Even a hit requires the current file, security checks and a complete read.
         smallJournal=bytes.size()<=reuseLimit;
+        return true;
+    }
+    bool decodeJournal(std::string& bytes,Json& value,std::string& e) {
+        if(bytes.empty()){value=nullptr;return true;}
         if(scanJournal) {
             auto prior=std::move(*scanJournal);
             if(prior.document.is_object()&&prior.bytes==bytes) {
@@ -1111,26 +1123,56 @@ struct Native {
         if(statusBytes&&value.is_object()&&smallJournal)*statusBytes=std::move(bytes);
         return true;
     }
+    bool load(Json& value,std::string& e) {
+        std::string bytes;
+        return readJournalBytes(bytes,e)&&decodeJournal(bytes,value,e);
+    }
     struct ProgressEncoding {
         std::string entries,history;
         std::size_t count=0,lastOffset=0;
-        std::string dump(const Json& value,bool tailChanged=false) {
+        // Row boundaries come from the same compact serializer, never from
+        // parsing commas or braces in escaped strings. Bound extra storage.
+        std::vector<std::size_t> offsets;
+        static constexpr std::size_t maxIndexedRows=16384;
+        std::string dump(const Json& value,bool tailChanged=false,std::size_t changed=std::string::npos) {
             // Same compact object order and escaping as Json::dump(), including
-            // unknown fields. Only a committed prefix can survive a tail edit.
+            // unknown fields. Reuse bytes only from the last successful commit.
             const auto& rows=value.at("entries");
-            if(tailChanged&&!entries.empty()&&rows.size()==count+1){
+            if(changed<count && count==rows.size() && offsets.size()==count){
+                const auto start=offsets[changed];
+                const auto end=changed+1==count?entries.size()-1:offsets[changed+1]-1;
+                const auto replacement=rows.at(changed).dump();
+                entries.replace(start,end-start,replacement);
+                for(auto i=changed+1;i<count;++i)offsets[i]=offsets[i]-(end-start)+replacement.size();
+                lastOffset=offsets.back();
+            }else if(tailChanged&&!entries.empty()&&rows.size()==count+1){
                 entries.pop_back();
                 if(count)entries.push_back(',');
                 lastOffset=entries.size();
+                if(offsets.size()==count && count<maxIndexedRows)offsets.push_back(lastOffset);
+                else offsets.clear();
                 entries+=rows.back().dump();
                 entries.push_back(']');
             }else if(tailChanged&&lastOffset&&count==rows.size()&&count){
                 entries.resize(lastOffset);
                 entries+=rows.back().dump();
                 entries.push_back(']');
-            }else if(entries.empty()||tailChanged||rows.size()!=count){
-                entries=rows.dump();
+            }else if(entries.empty()||tailChanged||changed!=std::string::npos||rows.size()!=count){
+                offsets.clear();
                 lastOffset=0;
+                if(rows.is_array()&&!rows.empty()&&rows.size()<=maxIndexedRows){
+                    offsets.reserve(rows.size());
+                    entries="[";
+                    nlohmann::detail::serializer<Json> rowWriter(
+                        nlohmann::detail::output_adapter<char,Json::string_t>(entries),' ',Json::error_handler_t::strict);
+                    for(const auto& row:rows){
+                        if(!offsets.empty())entries.push_back(',');
+                        offsets.push_back(entries.size());
+                        rowWriter.dump(row,false,false,0);
+                    }
+                    entries.push_back(']');
+                    lastOffset=offsets.back();
+                }else entries=rows.dump();
             }
             count=rows.size();
             if(history.empty())history=value.at("history").dump();
@@ -1153,16 +1195,18 @@ struct Native {
             return bytes;
         }
     } progressEncoding;
-    bool persist(const Json& value,std::string& e,bool progressOnly=false,bool tailChanged=false) {
+    bool persist(const Json& value,std::string& e,bool progressOnly=false,bool tailChanged=false,
+                 std::size_t changed=std::string::npos) {
         const WorkSample sample{journalWork};
         // A normal write, failure or exception drops the previous encoding.
         auto cached=std::exchange(progressEncoding,{});
-        if(!progressOnly&&!tailChanged)cached={};
+        const bool incremental=progressOnly||tailChanged||changed!=std::string::npos;
+        if(!incremental)cached={};
         if(!time(e)||!secureDirectory(true,e))return false;
         // REQUIRED per-item write-ahead evidence. Atomic replace + disk flush is
         // intentionally independent of all high-frequency logging preferences.
-        const bool keep=(progressOnly||tailChanged)&&smallJournal&&value.value("scanInProgress",false);
-        const auto bytes=(keep||!cached.entries.empty())?cached.dump(value,tailChanged):value.dump();
+        const bool keep=incremental&&smallJournal&&value.value("scanInProgress",false);
+        const auto bytes=(keep||!cached.entries.empty())?cached.dump(value,tailChanged,changed):value.dump();
         if(bytes.size()>32*1024*1024){e="journal-size-budget";return false;}
         if(!time(e))return false;
         const auto temp=path+L".tmp-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
@@ -1204,6 +1248,7 @@ struct Native {
         Ports p;
         p.load=[this](Json& v,std::string& e){return load(v,e);};p.persist=[this](const Json& v,std::string& e){return persist(v,e);};
         p.persistScanProgress=[this](const Json& v,std::string& e){return persist(v,e,true);};
+        p.persistScanRow=[this](const Json& v,std::string& e,std::size_t i){return persist(v,e,false,false,i);};
         p.persistScanTail=[this](const Json& v,std::string& e){return persist(v,e,false,true);};
         p.collect=[this](Json& a,Json& b,Json& c,std::string& e){return collect(a,b,c,e);};
         p.read=[this](const Json& a,Json& b,std::string& e){return read(a,b,e);};p.write=[this](const Json& a,const Json& b,std::string& e){return write(a,b,e);};
@@ -1362,6 +1407,54 @@ static json swStatusSummary(const json& input) {
     }
     out["lastError"]=std::move(error);return out;
 }
+// Read-only UI projection. The file is authenticated and read on every request.
+// Neither the scan/restore policy nor the operation receipt owns this memo.
+class StaticWakeStatusMemo {
+    struct Published { std::string bytes; json summary; };
+    std::atomic<std::shared_ptr<const Published>> last_{};
+public:
+    template<class Reader>
+    json read(Reader& native) {
+        using ymcc::staticwake::Policy;
+        auto ports=native.ports();
+        std::string bytes,error;
+        bool ok=false;
+        std::exception_ptr failure;
+        try { ok=native.readJournalBytes(bytes,error); }
+        catch (...) { failure=std::current_exception(); }
+        const bool eligible=ok&&!bytes.empty()&&bytes.size()<=1024*1024;
+        if(eligible) {
+            const auto held=last_.load(std::memory_order_acquire);
+            const bool hit=held&&held->bytes==bytes;
+            if(hit)ok=native.time(error);
+            if(ok&&hit) {
+                auto status=held->summary;
+                status["diagnosticSourceReady"]=ports.sourceReady&&ports.sourceReady();
+                return status;
+            }
+        }
+        bool parsedObject=false;
+        ports.load=[&](json& value,std::string& e) {
+            if(failure)std::rethrow_exception(failure);
+            if(!ok){e=std::move(error);return false;}
+            const bool decoded=native.decodeJournal(bytes,value,e);
+            parsedObject=decoded&&value.is_object();
+            return decoded;
+        };
+        json document;
+        auto status=swStatusSummary(Policy::loadStatus(std::move(ports),eligible?&document:nullptr));
+        if(eligible&&parsedObject&&document.is_object()) {
+            try {
+                auto next=std::make_shared<Published>();
+                next->summary=status;
+                next->summary.erase("diagnosticSourceReady");
+                next->bytes=std::move(bytes);
+                last_.store(std::move(next),std::memory_order_release);
+            }catch(...){} // The already computed result remains usable.
+        }
+        return status;
+    }
+};
 static ymcc::staticwake::OperationReceipts g_swOperationReceipts;
 static json swGetStatus(const std::string& requestId = {},SwScanJournal* prior=nullptr,std::function<bool()> canceled={}) {
     ymcc::staticwake::native::Native native;

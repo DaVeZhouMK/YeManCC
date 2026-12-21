@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 export async function steamMappingReturnFeedback(page, input, expected, reachByDirection) {
   const integration = page.locator('[data-settings-section="integration"]');
   const opener = page.getByRole('button', { name: '设置映射', exact: true });
-  const neighbor = page.locator('[data-steam-setting="menu-game-id-repair"]').getByRole('switch');
+  const neighbor = page.getByRole('switch', { name: 'Steam 插件商店', exact: true });
   const editor = page.locator('[data-gp-modal="controller-shortcut-editor"]');
   const exit = editor.getByRole('button', { name: '关闭页面', exact: true });
   const readied = () => editor.locator('[data-rule-id="feedback-rule"]').waitFor();

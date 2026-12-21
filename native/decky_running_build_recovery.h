@@ -73,7 +73,9 @@ inline Json observe(Json h,const Build& b,const std::string& exe){try{
         {"retired",incoming<highest},{"steamTicket",""},{"page",nullptr},{"bpm",nullptr}};
     if(incoming<highest)builds[b.id]["retired"]=true;
     if(incoming>highest)h["maximumVersion"]=b.version;
-    h["current"]=b.id;return valid(h)?h:Json(nullptr);
+    h["current"]=b.id;
+    if(!valid(h))return nullptr;
+    return h;
 }catch(...){return nullptr;}}
 inline Json reserve(Json h,const Build& b,const std::string& exe,bool reopen,const std::string& steam,const Json& prior,const Json& next){try{
     if(!valid(h)||!build(b)||h.at("exePath")!=exe||h.at("current")!=b.id||!detail::ticket(steam)||!detail::ledgers(prior,next,reopen,steam))return nullptr;
@@ -112,6 +114,8 @@ inline Json reconcile(const Json& a,const Json& b,const Build& current,const std
         if(highest.empty()||v>maximum){maximum=v;highest=it.value().at("version").get<std::string>();}
         if(it.key()!=h.at("current").get_ref<const std::string&>())it.value()["retired"]=true;
     }
-    h["maximumVersion"]=highest;return valid(h)?h:Json(nullptr);
+    h["maximumVersion"]=highest;
+    if(!valid(h))return nullptr;
+    return h;
 }catch(...){return nullptr;}}
 } // namespace ymcc::deckyupgrade::running

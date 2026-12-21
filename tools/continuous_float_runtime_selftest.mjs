@@ -96,8 +96,9 @@ const controlChannel=controlFeedModule.createMonitorControlFeed({
  decode:admitNativePacket,now:()=>now,monotonicNow:()=>now,nonce:()=>String(++controlNonceCounter),
 });
 const monitorControlListeners=new Set();let monitorReads=0,monitorDemandOwners=0;
-const monitorSample=()=>monitorRead?monitorRead():({topActive:true,fpsActive:true,collectedAt:now,heartbeatAt:now,hwinfoOkAt:now,hwDown:false,top:{tdpW:packagePower,cpuPowerValid:powerValid,hwDown:monitorDown,displayedFramerate:{source:'hwinfo-displayed',fps,fps1:low,pid:packetPid,processCreated:fixtureBirth,game:'fixture.exe',observedAt:frameAt??now,validUntil:(frameAt??now)+5000,pollPeriodMs:1000},cpuUsageValid:cpuValid,cpuUsageTs:now,ts:hardwareAt??now,cpuUsage:cpuBusy,freqMhz:5000,cpuClockValid:true,gpuSelectionPresent:gpu!==null,gpuName:'Selected iGPU',gpuUsagePct:gpu},
+const ordinaryMonitorSample=()=>({topActive:true,fpsActive:true,collectedAt:now,heartbeatAt:now,hwinfoOkAt:now,hwDown:false,top:{tdpW:packagePower,cpuPowerValid:powerValid,hwDown:monitorDown,displayedFramerate:{source:'hwinfo-displayed',fps,fps1:low,pid:packetPid,processCreated:fixtureBirth,game:'fixture.exe',observedAt:frameAt??now,validUntil:(frameAt??now)+5000,pollPeriodMs:1000},cpuUsageValid:cpuValid,cpuUsageTs:now,ts:hardwareAt??now,cpuUsage:cpuBusy,freqMhz:5000,cpuClockValid:true,gpuSelectionPresent:gpu!==null,gpuName:'Selected iGPU',gpuUsagePct:gpu},
  fps:{ts:frameAt??now,fps,fps1:low,gpu:95,game:'fixture.exe',pid:packetPid,processCreated:fixtureBirth,fpsSource:'hwinfo-presented',fpsObservedAt:frameAt??now,fpsValidUntil:now+5000,fpsPollPeriodMs:1000,fps1Source:'hwinfo-presented-1percent-low',fps1ObservedAt:frameAt??now,fps1ValidUntil:now+5000,fps1PollPeriodMs:1000,hardwareObservedAt:hardwareAt??now,hardwareValidUntil:now+5000,hardwarePollPeriodMs:1000}});
+const monitorSample=()=>monitorRead?monitorRead():ordinaryMonitorSample();
 async function publishMonitor(ms=1000,drain=true){now+=ms;const view=structuredClone(monitorSample());if(view?.top)view.top.ts=now;for(const listener of [...controlPackets])listener({nonce:controlNonce,observedAt:view?.fps?.hardwareObservedAt??view?.top?.ts,snapshot:structuredClone(view)});if(drain)await runtime.__test.drain();}
 const floatCpuReceipts=[];
 const runtime=evaluate(runtimeSource,{
@@ -124,6 +125,84 @@ async function start(bias=50,watts=35,saving='aggressive',initial=true,saved=120
 // Importing this module only supplies this fixture; direct execution runs tests.
 export const floatFixture={runtime,step,advance:ms=>{assert(Number.isFinite(ms)&&ms>=0);now+=ms;},reset:async()=>{await runtime.disableFloat();resetState();monitorRead=null;},bind:ports=>{Object.assign(yeman,ports.yeman??{});Object.assign(repository,ports.repository??{});if(ports.game)gameSource.read=ports.game;if(ports.monitor)monitorRead=ports.monitor;},writes:()=>({tdp:structuredClone(tdpWrites),cpu:structuredClone(parameterWrites)}),now:()=>now};
 if(process.argv[1]&&path.resolve(fileURLToPath(import.meta.url))===path.resolve(process.argv[1])){
+// Start below the ceiling: an unwanted low-FPS recovery would write 30 W.
+for(const [ls,rate,expected] of [[true,40,24],[true,59,24],[false,40,30],[true,80,20]])await check('后台原生推送: game max LS='+ls+' fps='+rate,async()=>{
+ await start(40,30,'aggressive');
+ runtime.__test.force({watts:24,stable:0,trial:null,recoverUntil:0});
+ monitorRead=()=>{
+  const view=ordinaryMonitorSample();
+  Object.assign(view.top.displayedFramerate,{source:'hwinfo-game-max',fps:rate,fps1:rate-2,losslessActive:ls});
+  Object.assign(view.fps,{fps:200,fps1:190,fpsSource:'hwinfo-lossless-presented'});
+  return view;
+ };
+ try{
+  await publishMonitor();await publishMonitor();
+  assert.equal(runtime.__test.state().watts,expected);
+  if(expected===24){assert.equal(tdpWrites.length,0);assert.equal(parameterWrites.length,0)}
+ }finally{monitorRead=null}
+});
+// LS owns the HUD only. Drive the real push path with an independent game receipt.
+for(const original of [60,61,115,40,null])await check('后台原生推送: LS原帧 '+original+' / HUD 200',async()=>{
+ await start(40,30,'aggressive');
+ let count=60;
+ monitorRead=()=>{
+  const view=ordinaryMonitorSample();
+  view.fps.fps=200;view.fps.fps1=190;view.fps.fpsSource='hwinfo-lossless-presented';
+  view.top.displayedFramerate=original===null?null:{...view.top.displayedFramerate,source:'rtss-game-frames',
+   fps:original,fps1:original-2,frameCount:count,validUntil:now+2500};
+  return view;
+ };
+ try{
+  for(let n=0;n<9;n++)await publishMonitor();
+  if(original>=60){
+   assert.deepEqual(tdpWrites.map(w=>w.requested),[26,22,18]);
+   assert.deepEqual(parameterWrites.map(w=>w.acFreq),[3200,3000,2800]);
+   count=0;
+   for(let n=0;n<8;n++)await publishMonitor();
+   assert.equal(tdpWrites.at(-1).requested,30);
+   assert.equal(parameterWrites.length,3);
+  }else{
+   assert(tdpWrites.every(w=>w.requested===30));assert.equal(parameterWrites.length,0);
+  }
+ }finally{monitorRead=null}
+});
+await check('后台原生推送: LS原帧过期或超前绝不借用插帧数据',async()=>{
+ await start(40,30,'aggressive');
+ let age=2500;
+ monitorRead=()=>{
+  const view=ordinaryMonitorSample();
+  view.fps.fps=200;view.fps.fpsSource='hwinfo-lossless-presented';
+  view.top.displayedFramerate={...view.top.displayedFramerate,source:'rtss-game-frames',fps:61,fps1:58,
+    frameCount:61,observedAt:now-age,validUntil:now-age+2500};
+  return view;
+ };
+ try{
+  for(const offset of [2500,-1]){age=offset;for(let n=0;n<4;n++)await publishMonitor()}
+  assert(tdpWrites.every(w=>w.requested===30));assert.equal(parameterWrites.length,0);
+ }finally{monitorRead=null}
+});
+await check('后台原生推送: LS原帧切换时撤回在途联合试降，重新稳定后才试降',async()=>{
+ await start(40,30,'aggressive');
+ await publishMonitor();await publishMonitor();
+ assert.equal(runtime.__test.state().trial.axis,'both');
+ monitorRead=()=>{
+  const view=ordinaryMonitorSample();
+  view.top.displayedFramerate={...view.top.displayedFramerate,source:'rtss-game-frames',
+    fps:61,fps1:59,frameCount:61,validUntil:now+2500};
+  return view;
+ };
+ try{
+  await publishMonitor();
+  assert.equal(runtime.__test.state().trial,null);
+  assert.deepEqual(tdpWrites.map(w=>w.requested),[26,30]);
+  assert.deepEqual(parameterWrites.map(w=>w.acFreq),[3200,3300]);
+  for(let n=0;n<7;n++)await publishMonitor();
+  assert.ok(tdpWrites.at(-1).requested<30 && parameterWrites.at(-1).acFreq<3300);
+  monitorRead=null;await publishMonitor();
+  assert.equal(runtime.__test.state().watts,30);
+  assert.equal(runtime.__test.state().frequencyMHz,3300);
+ }finally{monitorRead=null}
+});
 await check('后台原生推送: 隐藏timer不执行仍把持续44W纠正到界面30W且不另读取',async()=>{
  await start(50,30,'medium');fps=40;packagePower=44;monitorReads=0;
  for(let n=0;n<10;n++){hardwareAt=n%3===0?now+1000:hardwareAt;await publishMonitor();}

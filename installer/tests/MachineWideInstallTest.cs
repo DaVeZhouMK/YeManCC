@@ -323,6 +323,16 @@ internal static class MachineWideInstallTest {
   b.CoreBusy=false;b.FinalCoreBusy=false;
   Check(engine.RecoverInterrupted()==1&&SafeFiles.Hash(Image(b))==oldImage&&Engine.InstalledVersion(b.Root)==oldVersion&&File.ReadAllText(template)=="pre-upgrade managed template fixture","original program and managed template return after interrupted recovery");
   Check(usersIntact(),"rollback preserves all user bytes and does not populate the absent primary");
+  b.RestartBeforeRollback=false;
+  b.EarlyStartDenied=true;
+  var retry=Run(b,false);
+  Check(retry.Phase=="completed"&&retry.EarlyStart=="FAILED"&&HasWarning(retry,"EarlyStart Service"),
+   "retry after interrupted upgrade completes with an independent EarlyStart warning");
+  Check(SafeFiles.Hash(Image(b)).Equals(newImageHash,StringComparison.OrdinalIgnoreCase)&&
+   Engine.InstalledVersion(b.Root)==BuildInfo.ProgramVersion&&usersIntact(),
+   "retry publishes the candidate without replacing user preferences or seeding a missing primary");
+  Check(new Engine(b,s=>{}).RecoverInterrupted()==0&&usersIntact(),
+   "reopening the completed retry cannot replay the old rollback");
  }
  static void TestSettingsPreservationWithoutManifestBackup(string dir) {
   foreach(bool omit in new[]{false,true}) {
@@ -410,12 +420,12 @@ internal static class MachineWideInstallTest {
    File.ReadAllText(bridge)=="previous interrupted upgrade","busy RTSS defers only its component; core retains the new bridge source");
   b.RtssStillRunning=false;
   r=Run(b,false);
-  Check(!HasWarning(r,"RTSS 未更新")&&SafeFiles.Hash(bridge)==SafeFiles.Hash(source)&&
+  Check(!HasWarning(r,"RTSS 未更新")&&File.ReadAllText(bridge)=="previous interrupted upgrade"&&
    File.ReadAllText(native)=="current machine anchor"&&File.ReadAllText(profile)=="Limit=89"&&File.ReadAllText(layout)=="edited layout",
-   "offline retry repairs the old bridge from the exact release and preserves settings and templates");
+   "offline retry leaves the old bridge, settings and templates alone");
   b.RtssBundle=false;
   r=Run(b,false);
-  Check(File.ReadAllText(bridge)=="new bridge from program.zip"&&File.ReadAllText(native)=="current machine anchor",
+  Check(File.ReadAllText(bridge)=="previous interrupted upgrade"&&File.ReadAllText(native)=="current machine anchor",
    "historical package without a release bridge never reinstalls one from the bundled dependency tree");
   string work=b.Work(),backup=Path.Combine(work,"backup"),staged=Path.Combine(work,"old-rtss");
   Write(staged,"uncommitted bridge");new FileTransaction(backup,work).Put(staged,bridge);
@@ -424,7 +434,7 @@ internal static class MachineWideInstallTest {
   bool deferred=false;try{new Engine(b,s=>{}).RecoverInterrupted();}catch(IOException){deferred=true;}
   Check(deferred&&File.ReadAllText(bridge)=="uncommitted bridge","recovery will not roll back the RTSS component while the host is running");
   b.RtssStillRunning=false;
-  Check(new Engine(b,s=>{}).RecoverInterrupted()==1&&File.ReadAllText(bridge)=="new bridge from program.zip","recovery restores the RTSS component after confirmed exit");
+  Check(new Engine(b,s=>{}).RecoverInterrupted()==1&&File.ReadAllText(bridge)=="previous interrupted upgrade","recovery restores the RTSS component after confirmed exit");
   string heldRoot=Path.Combine(dir,"held-rtss"), foreignRoot=Path.Combine(dir,"foreign-rtss");
   Directory.CreateDirectory(heldRoot);Directory.CreateDirectory(foreignRoot);
   string fixture=typeof(MachineWideInstallTest).Assembly.Location;

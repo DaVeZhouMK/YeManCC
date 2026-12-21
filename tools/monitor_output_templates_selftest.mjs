@@ -75,8 +75,29 @@ check('Exactly two public display outputs; each metric has unique stable ID', ()
 check('Legacy Steam choices migrate to the public desktop output, shared HUD appearance is preserved', () => {
   const old=m.normalizeMonitorOutput({output:'steam',enabled:false,ymcc:{crosshair:'dot',scale:1.4}}),next=m.selectableMonitorOutput(old);
   assert.equal(next.output,'ymcc');assert.equal(next.ymccCarrier,'desktop');assert.equal(next.enabled,false);assert.deepEqual(next.ymcc,old.ymcc);assert.equal(m.monitorOutputChoice(next),'desktop');
-  const desktop=m.selectableMonitorOutput({output:'ymcc',ymccCarrier:'desktop'});assert.equal(m.monitorOutputChoice(desktop),'desktop');assert.equal(m.monitorOutputChoice(m.selectableMonitorOutput({output:'rtss'})),'rtss');
+  const desktop=m.selectableMonitorOutput({output:'ymcc',ymccCarrier:'desktop'});assert.equal(m.monitorOutputChoice(desktop),'desktop');const classic=m.selectableMonitorOutput({output:'rtss'});
+  assert.equal(m.monitorOutputChoice(classic),'desktop');
+  assert.equal(classic.ymcc.layout,'rtssClassic');
+  assert.notEqual(m.monitorHudChoiceContext(desktop),m.monitorHudChoiceContext(classic));
+  assert.equal(m.monitorHudChoiceContext(classic),m.monitorHudChoiceContext(m.selectableMonitorOutput(classic)));
 });
+for(const bank of ['A','B'])for(const visibility of ['game-running','game-focused','always']){
+ check('Classic timing remains shared through switch, reset and reload '+bank+' '+visibility,()=>{
+  let prefs=m.normalizeMonitorOutput({output:'rtss',ymccTemplate:bank,ymccVisibility:visibility,ymcc:{visibility:'always'}});
+  assert.equal(prefs.ymcc.layout,'rtssClassic');
+  const scope=m.monitorHudChoiceContext(prefs);
+  for(const target of [bank==='A'?'B':'A',bank]){
+   prefs=m.switchMonitorHudTemplate(JSON.parse(JSON.stringify(prefs)),target);
+   assert.equal(prefs.ymccVisibility,visibility);
+   assert.equal(prefs.ymcc.visibility,visibility);
+  }
+  assert.equal(prefs.ymcc.layout,'rtssClassic');
+  assert.notEqual(m.monitorHudChoiceContext(prefs),scope);
+  const reset=m.normalizeMonitorOutput(JSON.parse(JSON.stringify(m.resetMonitorHudTemplate(prefs))));
+  assert.equal(reset.ymccVisibility,visibility);
+  assert.equal(reset.ymcc.visibility,visibility);
+ });
+}
 check('Detailed defaults omit clock; migration is one-time and preserves later choices',()=>{
  assert.equal(m.hudDataPresetFields('detailed').clock,false);
  const oldFields=Object.fromEntries(m.HUD_METRICS.map(metric=>[metric.id,true]));
@@ -175,26 +196,28 @@ for (const [id, count] of [['W',84],['L',122],['JJ',46]]) check(id+' uses only s
   if(id==='W')pair('FPS Low','1%','HWLP','HWLD');
 });
 function harness(options = {}) {
-  const calls = [], loadedLayouts = []; let active = new Set(options.active ?? ['rtss']); let backend = true; let layout = options.layout ?? 'YeManOBS-W-1.ovl';
+  const calls = [], loadedLayouts = [], shown = []; let active = new Set(options.active ?? ['rtss']); let backend = true; let layout = options.layout ?? 'YeManOBS-W-1.ovl';
   const deps = {
     ownsYmcc(){return options.ymccOwned===true||options.ownsYmcc===true;},
     async capabilities() { calls.push('capabilities'); if(options.failCapabilities)throw Error('capability query unavailable');return { steam: options.steam !== false, steamAbsent: options.steamAbsent === true, ymcc: options.ymcc !== false, ymccOwned: options.ymccOwned === true, ymccGlobal: options.ymccGlobal === true }; },
     async ensureRtss() { calls.push('ensure-rtss'); if(options.failEnsure)throw Error('backend unavailable'); backend = true; },
     async setSteam(pos) { calls.push('steam:' + pos); if (options.fail === 'steam:' + pos) return { confirmed: false, reason: 'queued' }; pos ? active.add('steam') : active.delete('steam'); if(pos)assert(active.size<=1); return { confirmed: true }; },
     async setRtss(show, prefs) { calls.push('rtss:' + show); if (options.fail === 'rtss:' + show) return { confirmed: false }; layout = show ? ({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[prefs.rtssTemplate] : 'Empty.ovl'; loadedLayouts.push(layout); show ? active.add('rtss') : active.delete('rtss'); if(show)assert(active.size<=1); return { confirmed: true }; },
-    async setYmcc(show, prefs) { calls.push('ymcc:' + show); if (!show && options.closeGate && !(await options.closeGate).confirmed) return {confirmed:false}; if (options.fail === 'ymcc:' + show) return { confirmed: false }; if (show) assert.equal(prefs.ymcc.layout, defaults.ymcc.layout); show ? active.add('ymcc') : active.delete('ymcc'); return { confirmed: true }; },
+    async setYmcc(show, prefs) { calls.push('ymcc:' + show); if (!show && options.closeGate && !(await options.closeGate).confirmed) return {confirmed:false}; if (options.fail === 'ymcc:' + show) return { confirmed: false }; if (show) shown.push(structuredClone(prefs)); show ? active.add('ymcc') : active.delete('ymcc'); return { confirmed: true }; },
   };
-  return { router: m.createMonitorOutputCoordinator(deps), calls, active: () => [...active], backend: () => backend, layout: () => layout, loadedLayouts };
+  return { router: m.createMonitorOutputCoordinator(deps), shown, calls, active: () => [...active], backend: () => backend, layout: () => layout, loadedLayouts };
 }
 for (const [output, calls] of [
   ['steam', ['capabilities','steam:0','rtss:false','ymcc:false','steam:1']],
   ['ymcc', ['capabilities','ymcc:false','ymcc:true','rtss:false']],
-  ['rtss', ['capabilities','ensure-rtss','ymcc:false','rtss:true']],
+  ['rtss', ['capabilities','ymcc:false','ymcc:true','rtss:false']],
 ]) {
   const h = harness();
-  if(output==='ymcc')h.router.rememberRtssOutput();
+  if(output!=='steam')h.router.rememberRtssOutput();
   const result = await h.router.apply({ ...defaults, output });
-  check('Confirmed output and retained RTSS backend: ' + output, () => { assert(result.ok); assert.equal(result.applied, output); assert.deepEqual(h.active(), [output]); assert(h.backend()); assert.deepEqual(h.calls,calls); });
+  check('Confirmed output and retained RTSS backend: ' + output, () => { const target=output==='rtss'?'ymcc':output;
+    assert(result.ok); assert.equal(result.applied, target); assert.deepEqual(h.active(), [target]);
+    if(target==='ymcc')assert.equal(h.shown[0].ymcc.layout,output==='rtss'?'rtssClassic':defaults.ymcc.layout); assert(h.backend()); assert.deepEqual(h.calls,calls); });
 }
 {
   const h = harness({active:['rtss','ymcc']}); const result = await h.router.apply({ ...defaults, output:'ymcc', enabled: false });
@@ -209,21 +232,23 @@ for (const [fail, output, ymccCarrier] of [['steam:0','ymcc','steam-preferred'],
   check('Unintegrated product HUD rejects BEFORE any write or backend start', () => { assert(!result.ok); assert.equal(result.phase, 'preflight'); assert.deepEqual(h.calls, ['capabilities']); assert.deepEqual(h.active(), ['rtss']); });
 }
 {
-  const h = harness({ steam: false }); const result = await h.router.apply({ ...defaults, output: 'rtss' });
-  check('Unknown Steam state is outside the RTSS switch', () => { assert(result.ok); assert.deepEqual(h.calls, ['capabilities','ensure-rtss','ymcc:false','rtss:true']); });
+  const h = harness({ steam: false,active:[] }); const result = await h.router.apply({ ...defaults, output: 'rtss' });
+  check('Unknown Steam state is outside the RTSS switch', () => { assert(result.ok); assert.deepEqual(h.calls, ['capabilities','ymcc:false','ymcc:true']);assert.equal(h.shown[0].ymcc.layout,'rtssClassic'); });
 }
 {
   const h = harness({active:[]}); const first = structuredClone(defaults); const a = h.router.apply(first); first.output = 'steam'; const b = h.router.apply({ ...defaults, output: 'rtss' });
   await a; await b;
-  check('Serial requests snapshot intent and converge to last output without overlap', () => { assert.deepEqual(h.active(), ['rtss']); assert(h.calls.includes('ymcc:true')); });
+  check('Serial requests snapshot intent and converge to last output without overlap', () => { assert.deepEqual(h.active(), ['ymcc']); assert.deepEqual(h.shown.map(p=>p.ymcc.layout),[defaults.ymcc.layout,'rtssClassic']); });
 }
 for (const template of ['W', 'L', 'J']) {
   const h = harness({active:['ymcc'],layout:'Empty.ovl'});
   const result = await h.router.apply({...defaults,output:'rtss',rtssTemplate:template});
-  check('RTSS target loads directly without blank intermediate: '+template,()=>{
-    assert(result.ok);assert.deepEqual(h.loadedLayouts,[({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[template]]);
-    assert(!h.calls.includes('rtss:false'));assert.deepEqual(h.active(),['rtss']);
-    assert(h.calls.indexOf('ymcc:false')<h.calls.indexOf('rtss:true'));
+  check('Legacy template moves to the classic HUD without changing the standalone OSD: '+template,()=>{
+    assert(result.ok);assert.deepEqual(h.loadedLayouts,[]);
+    assert.deepEqual(h.calls,['capabilities','ymcc:false','ymcc:true']);
+    assert.deepEqual(h.active(),['ymcc']);
+    assert.equal(h.shown[0].rtssTemplate,template);
+    assert.equal(h.shown[0].ymcc.layout,'rtssClassic');
   });
 }
 {
@@ -241,16 +266,16 @@ for (const template of ['W', 'L', 'J']) {
   });
 }
 {
-  const h=harness({fail:'rtss:true'}),result=await h.router.apply({...defaults,output:'rtss',rtssTemplate:'L'});
-  check('RTSS target load failure is unconfirmed and never pre-clears to Empty',()=>{
-    assert(!result.ok);assert.equal(result.phase,'show-rtss');assert.equal(result.applied,'unknown');assert.equal(h.layout(),'YeManOBS-W-1.ovl');assert.deepEqual(h.loadedLayouts,[]);
+  const h=harness({fail:'ymcc:true'}),result=await h.router.apply({...defaults,output:'rtss',rtssTemplate:'L'});
+  check('Classic HUD load failure is unconfirmed and never pre-clears to Empty',()=>{
+    assert(!result.ok);assert.equal(result.phase,'show-ymcc');assert.equal(result.applied,'unknown');assert.equal(h.layout(),'YeManOBS-W-1.ovl');assert.deepEqual(h.loadedLayouts,[]);
   });
 }
 {
   const h=harness({fail:'ymcc:false'});await h.router.apply({...defaults,output:'rtss'});
   const recovered=harness();const result=await recovered.router.apply({...defaults,output:'rtss'});
-  check('default RTSS selection resolves to horizontal and completes one native target load',()=>{
-    assert.equal(m.normalizeMonitorOutput({output:'rtss'}).rtssTemplate,'W');assert(result.ok);assert.equal(recovered.layout(),'YeManOBS-W-1.ovl');assert.deepEqual(recovered.loadedLayouts,['YeManOBS-W-1.ovl']);
+  check('default RTSS selection preserves standalone layout and shows one classic HUD',()=>{
+    assert.equal(m.normalizeMonitorOutput({output:'rtss'}).rtssTemplate,'W');assert(result.ok);assert.equal(recovered.layout(),'YeManOBS-W-1.ovl');assert.deepEqual(recovered.loadedLayouts,[]);assert.deepEqual(recovered.shown.map(p=>p.ymcc.layout),['rtssClassic']);
   });
 }
 
@@ -265,15 +290,18 @@ for(const scenario of [
  {name:'unavailable-but-owned-carrier',active:['ymcc'],ymcc:false,ymccOwned:true,failEnsure:true},
  {name:'native-hide-unconfirmed-still-closes-others',active:['ymcc','rtss','steam'],fail:'ymcc:false'},
 ]){
- const h=harness(scenario);const result=await h.router.apply({...defaults,enabled:false,output:scenario.output??'rtss'});
+ const h=harness(scenario);
+ // Steam is still a distinct carrier. A legacy RTSS request is now owned by the desktop HUD.
+ const external=scenario.output==='steam';
+ const result=await h.router.apply({...defaults,enabled:false,output:scenario.output??'rtss'});
  const knownNativeClosed=scenario.fail==='ymcc:false'?h.active().includes('ymcc'):!h.active().includes('ymcc');
- const otherClosesContinue=h.calls.includes('rtss:false')&&(scenario.output==='steam'?h.calls.includes('steam:0'):!h.calls.includes('steam:0'));
- const failure=scenario.fail;
+ const otherClosesContinue=external?h.calls.includes('rtss:false')&&h.calls.includes('steam:0'):h.calls.length===1&&h.calls[0]==='ymcc:false';
+ const failure=external?scenario.fail:scenario.fail==='ymcc:false';
  offBoundaries.push({name:scenario.name,ok:knownNativeClosed&&otherClosesContinue&&!h.calls.includes('ensure-rtss')&&!h.calls.some(c=>c==='rtss:true'||c==='ymcc:true'||c==='steam:1')&&(failure?!result.ok&&result.applied==='unknown':result.ok&&result.applied==='off'),calls:h.calls,active:h.active(),result});
 }
 {
- const h=harness({active:['ymcc'],failEnsure:true});const first=await h.router.apply({...defaults,output:'rtss'});const closed=await h.router.apply({...defaults,enabled:false,output:'rtss'});
- offBoundaries.push({name:'failed-switch-followed-by-OFF-releases-owned-carrier',ok:!first.ok&&closed.ok&&closed.applied==='off'&&!h.active().includes('ymcc')&&h.calls.filter(c=>c==='ensure-rtss').length===1,calls:h.calls,active:h.active(),first,closed});
+ const h=harness({active:['ymcc'],fail:'ymcc:true'});const first=await h.router.apply({...defaults,output:'rtss'});const closed=await h.router.apply({...defaults,enabled:false,output:'rtss'});
+ offBoundaries.push({name:'failed-switch-followed-by-OFF-releases-owned-carrier',ok:!first.ok&&closed.ok&&closed.applied==='off'&&!h.active().includes('ymcc')&&!h.calls.includes('ensure-rtss')&&h.calls.filter(c=>c==='ymcc:false').length===2,calls:h.calls,active:h.active(),first,closed});
 }
 
 for(const scenario of [
@@ -282,7 +310,7 @@ for(const scenario of [
  {name:'no-registered-owner-no-early-close',active:['rtss'],ownsYmcc:false,ymcc:false,failCapabilities:true},
  {name:'global-OFF-requires-only-owned-close-ack',active:['ymcc'],ownsYmcc:true,ymccGlobal:true},
 ]){
- const h=harness(scenario);const result=await h.router.apply({...defaults,enabled:false,output:scenario.ymccGlobal?'ymcc':'rtss'});
+ const h=harness(scenario);const result=await h.router.apply({...defaults,enabled:false,output:scenario.ymccGlobal?'ymcc':'steam'});
  const closeCalls=h.calls.filter(c=>c==='ymcc:false').length;
  const ok=scenario.failCapabilities?
   !result.ok&&result.applied==='unknown'&&!h.calls.includes('ensure-rtss')&&closeCalls===(scenario.ownsYmcc?1:0)&&h.calls.includes('rtss:false')&&(scenario.ownsYmcc?h.calls[0]==='ymcc:false'&&(scenario.fail?h.active().includes('ymcc'):!h.active().includes('ymcc')):!h.calls.includes('steam:0')):

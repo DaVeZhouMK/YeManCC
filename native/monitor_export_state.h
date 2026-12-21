@@ -46,8 +46,21 @@ inline json cpuTemperatureEvidence(const json& cache,long long nowMs) {
 }
 inline json frameEvidence(const json& cache,long long nowMs) {
     const auto it=cache.find("fps");
-    if(it==cache.end()||!it->is_string()||it->get_ref<const std::string&>().empty())
-        return {{"packet","not-present"}};
+    if(it==cache.end()||!it->is_string()||it->get_ref<const std::string&>().empty()){
+        json missing={{"packet","not-present"}};
+        const auto gap=cache.find("fpsGap");
+        if(gap!=cache.end()&&gap->is_object()&&cache.contains("available")&&cache["available"]==true&&
+           cache.contains("fpsActive")&&cache["fpsActive"]==true){
+            for(const auto* key:{"presented","displayed"}){
+                const auto tag=gap->find(key);
+                if(tag==gap->end()||!tag->is_string())continue;
+                for(const auto* status:{"no-game","producer-unavailable","no-accepted-row","foreign-target",
+                                        "target-unconfirmed","matched-zero","below-display-minimum","matched-positive"})
+                    if(*tag==status){missing[key]=status;break;}
+            }
+        }
+        return missing;
+    }
     const auto& text=it->get_ref<const std::string&>();
     if(text.size()>64*1024)return {{"packet","byte-limit"}};
     const auto packet=json::parse(text,nullptr,false);
@@ -79,6 +92,20 @@ inline json snapshot(const json& cache,const json& machine,const json& settings,
     if(hasPrefs){const auto& raw=settings["rtss"]["monitorOutput"];
         prefs=selectedScalars(raw,{"version","enabled","output","ymccCarrier","rtssScale","rtssTemplate","steamPosition"});
         // Preserve saved intent without inferring live admission or filling in defaults.
+        // Keep both timing keys so a stale mirror is visible in diagnostics.
+        const auto validTiming=[](const json& v){
+            return v.is_string()&&(v=="always"||v=="game-running"||v=="game-focused");
+        };
+        const auto timing=raw.find("ymccVisibility"),preset=raw.find("ymccTemplate");
+        if(timing!=raw.end()&&validTiming(*timing))prefs["ymccVisibility"]=*timing;
+        if(preset!=raw.end()&&preset->is_string()&&(*preset=="A"||*preset=="B"))prefs["ymccTemplate"]=*preset;
+        for(const char* key:{"popupEnabled","cpuThrottleAlert","cpuTemperatureAlert"}){
+            const auto value=raw.find(key);
+            if(value!=raw.end()&&value->is_boolean())prefs[key]=*value;
+        }
+        const auto limit=raw.find("cpuTemperatureLimit");
+        if(limit!=raw.end()&&limit->is_number()&&(*limit==80||*limit==85||*limit==90||*limit==95||*limit==100))
+            prefs["cpuTemperatureLimit"]=*limit;
         const auto enabled=raw.find("gamepadStatusEnabled"),appearance=raw.find("gamepadStatusAppearance"),scale=raw.find("gamepadStatusScale");
         if(enabled!=raw.end()&&enabled->is_boolean())prefs["gamepadStatusEnabled"]=*enabled;
         if(appearance!=raw.end()&&appearance->is_string()){
@@ -101,6 +128,8 @@ inline json snapshot(const json& cache,const json& machine,const json& settings,
         }
         if(raw.contains("ymcc")&&raw["ymcc"].is_object()){const auto& y=raw["ymcc"];
             auto style=selectedScalars(y,{"position","scale","saturation","opacity","layout","radius","gap","hideUnavailable","fpsEmphasis","crosshair","dataPreset","fieldGroup","underlay","underlayPreset","underlayOpacity"});
+            const auto mirror=y.find("visibility");
+            if(mirror!=y.end()&&validTiming(*mirror))style["visibility"]=*mirror;
             const auto lock=y.find("dragLocked");if(lock!=y.end()&&lock->is_boolean())style["dragLocked"]=*lock;
             if(y.contains("fields")&&y["fields"].is_object()){json fields=json::object();std::size_t count=0,scanned=0;
                 for(auto it=y["fields"].begin();it!=y["fields"].end()&&count<64&&scanned<128;++it,++scanned){const auto& key=it.key();if(key.empty()||key.size()>48)continue;bool ascii=true;

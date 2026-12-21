@@ -128,7 +128,7 @@ export function deckyConnectionSummary(state: DeckySidebarState | null): {label:
   if(state.phase==='frontend-attached')return {label:'正在接续服务',detail:'侧栏已接通，插件服务尚未就绪',tone:'pending'};
   if(state.phase==='loader-started'&&state.mirrorConnected){
     if(state.powerReady===false)return {label:'等待唤醒完成',detail:'已连接 YMCC，控制暂不可用',tone:'pending'};
-    return {label:'已连接 YMCC',detail:'侧栏通信正常 · 可手动修复连接',tone:'connected'};
+    return {label:'通信已连接',detail:'侧栏和壁纸由 Steam 页面加载 · 可手动修复',tone:'connected'};
   }
   if(state.phase==='loader-started')return {label:'服务已启动',detail:'等待面板连接，可手动修复',tone:'pending'};
   if(state.phase==='failed'||state.phase==='unavailable')return {label:'连接暂不可用',detail:deckySidebarDescription(state),tone:'warning'};
@@ -194,7 +194,7 @@ export function deckySidebarDescription(state: DeckySidebarState | null): string
     'ownership-failed': '加载器进程隔离未完成，已停止本次启动',
     'environment-failed': '加载器启动环境准备失败',
     'loader-exited': '加载器已退出，正在有限重试恢复',
-    'loader-crash-loop': '加载器连续短时退出，已停止自动重启；请检查 Decky 日志与最近安装的插件，处理后关闭并重新开启控制台重试',
+    'loader-crash-loop': '加载器连续短时退出，已停止自动重启；请检查 Decky 日志与最近安装的插件，处理后按三点重试（每 30 秒最多一次）',
     'steam-state-unknown': 'Steam 状态未知，未启动加载器',
     'mirror-bootstrap-context-unavailable': 'Steam 界面暂未就绪',
     'live-debug-unavailable': 'Steam 本地连接尚不可用；首次准备后请正常重启 Steam，不会强关游戏',
@@ -246,9 +246,13 @@ export function deckySidebarEnvironmentDescription(environment: DeckySidebarEnvi
 export function deckySidebarSetupFailure(error:unknown,environment?:DeckySidebarEnvironment|null):string {
   const raw=error instanceof Error?error.message:String(error);
   if(raw==='DECKY_ENABLE_POWER_EXPIRED')return '电源状态已变化，未确认 Decky 开启。请在恢复后查看开关状态。';
-  const reason=environment && !environment.ready?environment.reason:raw;
+  const primary=/^(?:resource|steam-debug|plugin|loader|preparation|environment)-[a-z0-9-]{1,64}$/.test(raw);
+  const reason=primary?raw:environment && !environment.ready?environment.reason:raw;
   const message=deckySidebarDescription({enabled:true,steamKnown:false,steamRunning:false,pid:0,revision:0,phase:'unavailable',reason});
   const parts=['YMCC 控制台设置失败：'+message];
+  if(primary&&environment&&!environment.ready&&environment.reason&&environment.reason!==reason){
+    parts.push('复查结果：'+deckySidebarDescription({enabled:true,steamKnown:false,steamRunning:false,pid:0,revision:0,phase:'unavailable',reason:environment.reason}));
+  }
   if(environment?.missingPath)parts.push('缺失路径：'+environment.missingPath);
   else if(environment?.resourceDirectory && ['resource-missing','plugin-missing','resource-hash-mismatch','resource-package-mismatch','resource-package-invalid','resource-receipt-conflict','resource-receipt-migration-failed','resource-upgrade-required','resource-unsafe-path'].includes(reason))parts.push('检查目录：'+environment.resourceDirectory);
   if(environment?.directorySource==='environment-override')parts.push('当前使用 YEMAN_POWER_CONTROL_DIR 测试目录；请先确认现有配置，不要直接切换数据目录');

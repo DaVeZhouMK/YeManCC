@@ -51,7 +51,7 @@ try {
     });
     const service = page.locator('[data-boot-startup-group="services"]');
     const control = name => service.getByRole('switch', { name, exact: true });
-    const boot = control('YeManCC野蛮系统控制中心');
+    const boot = page.getByRole('switch',{name:'YMCC 开机启动',exact:true});
     const desktop = control('全局桌面模式');
     const overlay = control('游戏中启用 Steam 界面');
     const gameBar = control('允许手柄打开 Game Bar');
@@ -60,6 +60,7 @@ try {
     const energy = control('能源之星');
     const memory = control('清理一次内存');
     const network = control('网络加速');
+
     const gpu = control('硬件加速GPU计划');
     const afterRender = () => page.evaluate(() => window.__bootAfterRender());
     const focus = target => target.evaluate(el => window.__bootGamepad.focus(el));
@@ -101,17 +102,54 @@ try {
       assert.equal(await checked(desktop), 'true');
       assert.deepEqual(await writes(), []);
     });
-    await verify('real directional entry and one acknowledged A, touch', async () => {
+    await verify('common programs reachable from YMCC startup',async()=>{
       await focus(boot);
+      for(const step of ['start','audioOptimization','frameGeneration','steamcheat']){
+        await input('nav-down');
+        const selected=await page.evaluate(()=>document.activeElement?.closest('[data-app-module]')?.dataset.appModule||
+          (document.activeElement?.closest('.launch .start')?'start':document.activeElement?.outerHTML.slice(0,180)));
+        assert.equal(selected,step);
+      }
+      assert.deepEqual(await writes(),[]);
+    });
+    await verify('custom app toggle, launch and delete lanes stay separate',async()=>{
+      await page.evaluate(()=>{
+        window.__bootMemory.setCommonApps({ok:true,fixed:{steamscale:{enabled:true,token:'one'},steamcheat:{enabled:false,token:'two'}},
+          custom:[{id:'test',name:'自选测试程序',exe:'C:/fixture/selected.exe',enabled:true,token:'three'}]});
+        window.dispatchEvent(new CustomEvent('ipc:steam.links.config.editCompleted',{detail:{requestId:'fixture-external'}}));
+      });
+      const row=page.locator('[data-app-module=custom]');
+      await row.waitFor();
+      const select=async(direction,locator)=>{
+        await input(direction);
+        assert(await locator.evaluate(el=>el===document.activeElement),direction+' '+await page.evaluate(()=>document.activeElement.outerHTML.slice(0,180)));
+      };
+      const fixed=page.locator('[data-app-module=steamcheat]');
+      const on=row.getByRole('button',{name:'启动',exact:true});
+      const off=row.getByRole('button',{name:'不启动',exact:true});
+      await focus(fixed.getByRole('button',{name:'启动',exact:true}));
+      await select('nav-down',on);
+      await select('nav-left',off);
+      await select('nav-left',row.locator('.play'));
+      await select('nav-right',off);
+      await select('nav-right',on);
+      await select('nav-right',row.locator('.remove'));
+      await select('nav-up',fixed.locator('.remove'));
+      await select('nav-down',row.locator('.remove'));
+      assert(!(await journal()).some(c=>['fixture.picker','fixture.launch','fixture.linkedEdit','ipc.steam.links.config.edit'].includes(c.op)));
+    });
+    await verify('real directional entry and one acknowledged A, touch', async () => {
+      await focus(desktop);
       async function move(direction, next) {
         const before = (await sounds()).length;
         await input(direction);
-        assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), await next.getAttribute('aria-label'));
+        assert(await next.evaluate(el=>el===document.activeElement),
+          'expected '+await next.evaluate(el=>el.outerHTML.slice(0,145))+' got '+await page.evaluate(()=>document.activeElement?.outerHTML.slice(0,145)));
         expectCue((await sounds()).slice(before), 'BasicNav');
       }
-      for (const next of [desktop, overlay, gameBar, fan, rtss, energy, memory, network, gpu]) await move('nav-down', next);
-      for (const next of [network, memory, energy, rtss, fan, gameBar, overlay, desktop, boot]) await move('nav-up', next);
-      for (const next of [desktop, overlay, gameBar, fan]) await move('nav-down', next);
+      for (const next of [overlay, gameBar, fan, rtss, energy, memory, network, gpu]) await move('nav-down', next);
+      for (const next of [network, memory, energy, rtss, fan, gameBar, overlay, desktop]) await move('nav-up', next);
+      for (const next of [overlay, gameBar, fan]) await move('nav-down', next);
       assert.deepEqual(await writes(), [], 'moving focus must not change any preference');
       const before = (await sounds()).length;
       await input('confirm');
@@ -161,12 +199,14 @@ try {
       const readsBefore = await configReads();
       await configure({ taskResult: mode });
       await boot.tap();
-      await page.waitForFunction(() => document.querySelector('[aria-label="YeManCC野蛮系统控制中心"]:enabled'));
+      await page.waitForFunction(() => document.querySelector('[aria-label="YMCC 开机启动"]:enabled'));
       await afterRender();
       assert.deepEqual((await writes()).map(x => x.op), mode === 'ack' ? ['common.write.bootMirror', 'common.write.settings'] : ['common.write.bootMirror']);
       expectCue(await sounds(), mode === 'ack' ? 'ToggleOn' : null);
       assert.equal(await checked(boot), String(mode === 'ack'), 'switch displays task state, not saved-only intent');
-      assert.equal(await configReads(), readsBefore, 'no feedback-only config read');
+      assert.equal(await configReads(), readsBefore+(mode==='ack'?0:1),
+        'only a failed scheduler update performs one reconciliation read');
+      assert.equal(await page.locator('.boot-retry-btn').count(),mode==='ack'?0:1);
       if (mode !== 'ack') {
         await configure({ taskResult: 'ack' });
         await focus(boot);

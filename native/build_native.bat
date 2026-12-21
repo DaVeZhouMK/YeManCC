@@ -86,8 +86,10 @@ set "SCREEN_NATIVE_INPUT_DEFINE=/DYMCC_SCREEN_NATIVE_INPUT_CANDIDATE=1"
 if "%YEMAN_SCREEN_NATIVE_INPUT_CANDIDATE%"=="0" set "SCREEN_NATIVE_INPUT_DEFINE="
 if defined YEMAN_SCREEN_NATIVE_INPUT_CANDIDATE if not "%YEMAN_SCREEN_NATIVE_INPUT_CANDIDATE%"=="0" if not "%YEMAN_SCREEN_NATIVE_INPUT_CANDIDATE%"=="1" goto :fail
 
-REM compile resources (icon + version)
-rc /nologo /c65001 /fo "%OUTDIR%\app.res" app.rc
+REM The local maintenance entry point shares the installer's interactive removal policy.
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0compile_local_maintenance.ps1" -OutputDirectory "%OUTDIR%"
+if not "%errorlevel%"=="0" goto :fail
+rc /nologo /c65001 /d YMCC_LOCAL_MAINTENANCE /i "%OUTDIR%" /fo "%OUTDIR%\app.res" app.rc
 if errorlevel 1 goto :fail
 
 REM Reject signed NTSTATUS compiler crashes as well as ordinary positive errors.

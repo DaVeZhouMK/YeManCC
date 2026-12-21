@@ -3,7 +3,9 @@ The only real helper invocation is NO ARGUMENTS (usage rc=2) or a broken
 PyInstaller runtime which cannot enter Python. No TDP/driver command is issued.
 """
 from __future__ import annotations
-import argparse,datetime,hashlib,json,os,pathlib,shutil,subprocess,zipfile
+import argparse,hashlib,json,os,pathlib,shutil,subprocess,zipfile
+import sys
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 from log_frequency_selftest import ROOT,extract
 from steam_log_export_selftest import PRELUDE as ARCHIVE_PRELUDE
 PRELUDE=r"""
@@ -27,6 +29,7 @@ PRELUDE=r"""
 #include "tdp_static_observation.h"
 #include "sleep_fact_log_record.h"
 #include "steam_log_export.h"
+#include "sleep_export_diagnostics.h"
 #include "log_export_evidence.h"
 #include "log_ai_index.h"
 #include <functional>
@@ -312,7 +315,6 @@ def daemon_body(text, startup=False):
  return extract(text,'ipc_on_queued_power("tdpDaemon.'+('start' if startup else 'request')+'", [](const json& a,').split(' -> json ',1)[1]
 
 def daemon_admission_only(output_dir,startup=False):
- output_dir.mkdir(parents=True,exist_ok=False)
  source=ROOT/'native/main.cpp'
  raw=source.read_bytes();text=raw.decode('utf-8-sig')
  handler=daemon_body(text,startup)
@@ -334,13 +336,8 @@ static json daemonHandler(json a){
 }
 '''+RESUME_ADMISSION_TESTS
  cpp=output_dir/'harness.cpp';cpp.write_text(code,encoding='utf-8');exe=output_dir/'harness.exe'
- vcvars=pathlib.Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
- build=output_dir/'build.cmd';build.write_text(f'@echo off\ncall "{vcvars}" >nul && cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 "{cpp}" /I"{ROOT/"deps/json"}" /I"{ROOT/"native"}" /Fo"{output_dir/"harness.obj"}" /Fe"{exe}"\n',encoding='utf-8')
- offline_cl=os.environ.get('YMCC_OFFLINE_CL')
- command=[offline_cl,'/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2',str(cpp),f'/I{ROOT/"deps/json"}',f'/I{ROOT/"native"}',f'/Fo{output_dir/"harness.obj"}',f'/Fe{exe}'] if offline_cl else ['cmd.exe','/d','/c',str(build)]
- compiled=subprocess.run(command,cwd=output_dir,capture_output=True,timeout=60)
- (output_dir/'compile.log').write_bytes(compiled.stdout+compiled.stderr)
- if compiled.returncode:print((compiled.stdout+compiled.stderr).decode(errors='replace'));return compiled.returncode
+ status=compile_harness(output_dir,cpp,exe)
+ if status:return status
  tested=subprocess.run([str(exe)],cwd=output_dir,capture_output=True,timeout=30)
  (output_dir/'run.log').write_bytes(tested.stdout+tested.stderr)
  if not tested.stdout:print(tested.stderr.decode(errors='replace'));return tested.returncode or 1
@@ -418,12 +415,23 @@ int wmain(int argc,wchar_t** argv){
  check("no-hardware-write-or-driver-lease-entered",hardwareLeaseCalls==0);
  // Final application stop never permits a CLI budget fallback. These calls
  // reject before the fixture's hardware lease, process or driver boundary.
+ json cliBudget={{"program",W2U(kTdpDaemonExe)},{"args",{"set","15","--vendor","amd"}}};
+ bool unscoped=false;
+ try{shellHandler(cliBudget);}catch(const std::exception& e){unscoped=std::string(e.what()).find("TDP CLI requires current original power publication")!=std::string::npos;}
+ check("unscoped-cli-budget-blocked-before-lease",unscoped&&hardwareLeaseCalls==0);
+ cliBudget["expectedPowerGeneration"]=g_powerGeneration.load();
+ cliBudget["expectedPowerSuspendSerial"]=sharedSuspendSerial;
+ cliBudget["expectedPowerNotificationSequence"]=sharedNotificationSequence;
+ cliBudget["expectedPowerPublicationRevision"]=sharedPublicationRevision;
+ bool publicRetired=false;
+ try{shellHandler(cliBudget);}catch(const std::exception& e){publicRetired=std::string(e.what())=="shell.run public power admission retired before dispatch";}
+ check("public-shell-rejects-injected-power-before-lease",publicRetired&&hardwareLeaseCalls==0);
  g_exitRequested=true;bool cliExit=false;
- try{shellHandler({{"program",W2U(kTdpDaemonExe)},{"args",{"set","15","--vendor","amd"}}});}
+ try{shellHandler(cliBudget,true);}
  catch(const std::exception& e){cliExit=std::string(e.what()).find("TDP CLI budget request retired")!=std::string::npos;}
  check("actual-cli-budget-after-exit-rejects-before-hardware-lease",cliExit&&hardwareLeaseCalls==0);g_exitRequested=false;
  g_tdpDaemonStopSent=true;bool cliRetired=false;
- try{shellHandler({{"program",W2U(kTdpDaemonExe)},{"args",{"set","15","--vendor","amd"}}});}
+ try{shellHandler(cliBudget,true);}
  catch(const std::exception& e){cliRetired=std::string(e.what()).find("TDP CLI budget request retired")!=std::string::npos;}
  check("actual-cli-budget-after-final-stop-rejects-before-hardware-lease",cliRetired&&hardwareLeaseCalls==0);g_tdpDaemonStopSent=false;
 
@@ -571,7 +579,12 @@ int wmain(int argc,wchar_t** argv){
  allowMockHardwareLease=false;daemonInput["tdpObservation"]["operationId"]="native-float-lease-block";beforePipe=pipeCalls;bool leaseBlock=false;try{daemonHandler(daemonInput);}catch(...){leaseBlock=true;}
  check("actual-native-power-lease-still-blocks-before-daemon",leaseBlock&&pipeCalls==beforePipe);allowMockHardwareLease=true;
  mockPipeResult={{"ok",true},{"rc",0}};daemonInput=daemonArgs;daemonInput["tdpObservation"]["operationId"]="native-float-stale";pipeStale=true;g_domainLogEnabled[1]=true;daemonHandler(daemonInput);pipeStale=false;g_domainLogEnabled[1]=false;g_tdpObservationStreams[1].flush();
- std::ifstream detailAfter(fspath::path(yemancc_data_dir())/L"tdp-detail.log");bool staleDaemon=false;for(std::string line;std::getline(detailAfter,line);){auto row=json::parse(line);if(row.value("operationId","")=="native-float-stale"&&row.value("event","")=="tdp.helper-result")staleDaemon=row["stale"]==true&&row["ignored"]==true;}
+ // Stale results are excluded from successfulFloatingDetail and retained in the base log.
+ bool staleDaemon=false;
+ for(const auto& row:readRows()){
+  if(row.value("operationId","")=="native-float-stale"&&row.value("event","")=="tdp.helper-result")
+   staleDaemon=row.at("stale")==true&&row.at("ignored")==true;
+ }
  check("detail-enabled-daemon-result-still-fences-stale-power-generation",staleDaemon);
  auto observeBefore=readRows().size();auto malformed=observeHandler({{"events",json::array({{{"event","tdp.request"},{"detail",{{"source","ui"}}}},{{"event","NOT_ALLOWED"}}})}});
  check("malformed-observation-batch-is-atomic-no-partial-row",malformed["ok"]==false&&readRows().size()==observeBefore);
@@ -589,8 +602,7 @@ int wmain(int argc,wchar_t** argv){
  std::cout<<report.dump(2)<<std::endl;return report["failures"].get<int>()?1:0;
 }
 """
-def disposition_lane_only(output):
- run=output/('disposition-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'));run.mkdir(parents=True)
+def disposition_lane_only(run,output):
  native=(ROOT/'native/main.cpp').read_text(encoding='utf-8-sig')
  observer=extract(native,'ipc_on("tdp.observe",[](const json& a)->json {')
  writer=extract(native,'static void appendTdpObservation(const char* event, json detail, bool raw = false) noexcept {')
@@ -827,12 +839,8 @@ int wmain(int argc,wchar_t** argv) {
 }
 '''
  cpp=run/'harness.cpp';cpp.write_text(code,encoding='utf-8');exe=run/'harness.exe'
- vcvars=pathlib.Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
- command=f'call "{vcvars}" >nul && cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 "{cpp}" /I"{ROOT/"deps/json"}" /I"{ROOT/"native"}" /Fo"{run/"harness.obj"}" /Fe"{exe}"'
- batch=run/'build.cmd';batch.write_text('@echo off\n'+command+'\n',encoding='utf-8')
- compiled=subprocess.run(['cmd.exe','/d','/c',str(batch)],cwd=run,capture_output=True,text=True,errors='replace')
- (run/'compile.log').write_text(compiled.stdout+compiled.stderr,encoding='utf-8')
- if compiled.returncode:print(compiled.stdout+compiled.stderr);return compiled.returncode
+ status=compile_harness(run,cpp,exe)
+ if status:return status
  tested=subprocess.run([str(exe),str(run/'fixtures')],cwd=run,capture_output=True,text=True,encoding='utf-8')
  (run/'result.json').write_text(tested.stdout,encoding='utf-8');(run/'stderr.txt').write_text(tested.stderr,encoding='utf-8')
  print(tested.stdout or tested.stderr)
@@ -855,18 +863,126 @@ int wmain(int argc,wchar_t** argv) {
      views.get('tdp-detail.log.2',{}).get('counts')=={'routine-detail':2} and
      not readback['violations'])
  (run/'zip-readback.json').write_text(json.dumps(dict(passed=matches,summaryCounts=summary_counts,audit=readback),indent=2),encoding='utf-8')
- print(json.dumps(dict(runDirectory=str(run),zipReadbackPassed=matches,summaryCounts=summary_counts)))
+ print(json.dumps(dict(runDirectory=str(output),zipReadbackPassed=matches,summaryCounts=summary_counts)))
  return 0 if matches else 1
 
 
+def compile_harness(run,cpp,exe):
+ node=ROOT.parents[2]/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+ setup="import {monitorWorkspaceMsvc} from './tools/fixtures/monitor_workspace_msvc.mjs'; console.log(JSON.stringify(monitorWorkspaceMsvc(process.argv[1])))"
+ tool=json.loads(subprocess.check_output([node,'--input-type=module','-e',setup,str(run)],cwd=ROOT))
+ command=[tool['vc'],'/nologo','/std:c++20','/utf-8','/EHsc','/bigobj','/MT','/O2',str(cpp),
+          '/I'+str(ROOT/'deps/json'),'/I'+str(ROOT/'native'),'/Fo'+str(run/'harness.obj'),
+          '/Fe'+str(exe),'/link','advapi32.lib','user32.lib','ole32.lib']
+ compiled=subprocess.run(command,cwd=run,env=tool['env'],timeout=180,capture_output=True,text=True,errors='replace')
+ (run/'compile.log').write_text((compiled.stdout+compiled.stderr)[-65536:],encoding='utf-8')
+ if compiled.returncode:print((compiled.stdout+compiled.stderr)[-4096:])
+ return compiled.returncode
+
+
 def main():
- parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--helper-root',type=pathlib.Path);parser.add_argument('--output-dir',type=pathlib.Path,required=True);selection=parser.add_mutually_exclusive_group();selection.add_argument('--resume-admission-only',action='store_true');selection.add_argument('--start-admission-only',action='store_true');selection.add_argument('--disposition-lane-only',action='store_true');args=parser.parse_args()
- if args.disposition_lane_only:return disposition_lane_only(args.output_dir.resolve())
- if args.resume_admission_only or args.start_admission_only:return daemon_admission_only(args.output_dir.resolve(),startup=args.start_admission_only)
- if args.helper_root is None:parser.error('--helper-root is required for the complete fixture')
- run=args.output_dir/('run-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'));run.mkdir(parents=True);fixture=run/'fixtures';fixture.mkdir()
- shutil.copytree(args.helper_root,fixture/'complete')
- shutil.copytree(args.helper_root,fixture/'missing-base',ignore=shutil.ignore_patterns('base_library.zip'))
+ parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--helper-root',type=pathlib.Path);parser.add_argument('--output-dir',help='fresh report directory, omitted for temporary output');selection=parser.add_mutually_exclusive_group();selection.add_argument('--resume-admission-only',action='store_true');selection.add_argument('--start-admission-only',action='store_true');selection.add_argument('--disposition-lane-only',action='store_true');args=parser.parse_args()
+ admission=args.resume_admission_only or args.start_admission_only
+ complete=not (admission or args.disposition_lane_only)
+ if complete and args.helper_root is None:parser.error('--helper-root is required for the complete fixture')
+ import runpy
+ scope=runpy.run_path(str(ROOT/'tools/fixtures/sleep_residency/output_scope.py'))
+ workspace=ROOT.parents[2]
+ if args.output_dir is None:
+  if complete:
+   source=scope['checked_output'](parser,workspace,args.helper_root)
+   parent=scope['scratch_parent'](parser,workspace)
+   if parent==source or source in parent.parents:parser.error('helper contains managed scratch')
+   helper_inventory(source)
+  scope['private_output'](workspace,pathlib.Path(__file__),sys.argv[1:])
+  return scope['run_ephemeral'](parser,workspace,args,pathlib.Path(__file__),'tdp-parent-')
+ out=scope['simulator_output'](parser,workspace,args.output_dir)
+ if complete:
+  source=scope['checked_output'](parser,workspace,args.helper_root)
+  if source==out or source in out.parents or out in source.parents:
+   parser.error('helper and output must be separate')
+  files=helper_inventory(source)
+ if shutil.disk_usage(workspace).free<22*1024**3:
+  parser.error('insufficient scratch space')
+ if not scope['standalone_output'](parser,workspace,out,pathlib.Path(__file__)):
+  scope['reserve_output'](parser,workspace,out,parents=True)
+ with scope['_FixtureTemporaryDirectory'](parser,workspace,out,'tdp-') as temp:
+  run=pathlib.Path(temp)
+  scope['bind_output_environment'](run)
+  try:
+   if admission:return daemon_admission_only(run,startup=args.start_admission_only)
+   if args.disposition_lane_only:return disposition_lane_only(run,out)
+   fixture=run/'fixtures'
+   fixture.mkdir()
+   stage_helpers(source,fixture,files,lambda path:scope['checked_output'](parser,workspace,path,allow_leaf=True))
+   return complete_fixture(out,run,fixture)
+  finally:
+   if not complete:
+    names=('RESULT.json',) if admission else ('result.json','zip-readback.json','failure-summary-fixture.zip')
+    for name in names:
+     result=run/name
+     if result.exists():
+      if result.stat().st_size>1024**2:raise ValueError('oversized fixture receipt')
+      result.rename(out/name)
+   for name in ('compile.log','stderr.txt','run.log'):
+    log=run/name
+    if log.is_file():
+     with log.open('rb') as stream:
+      stream.seek(max(0,log.stat().st_size-65536))
+      with (out/name).open('xb') as receipt:receipt.write(stream.read(65536))
+
+
+def helper_inventory(source):
+ import stat
+ files=[]
+ size=0
+ def visit(folder):
+  nonlocal size
+  for path in folder.iterdir():
+   info=path.lstat()
+   if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+    raise ValueError('linked helper entry')
+   directory=stat.S_ISDIR(info.st_mode)
+   if not directory and not stat.S_ISREG(info.st_mode):
+    raise ValueError('unsupported helper entry')
+   size+=info.st_size
+   if size>512*1024**2 or len(files)>=1900:
+    raise ValueError('helper exceeds dual-copy budget')
+   files.append((path.relative_to(source),info,directory))
+   if directory:visit(path)
+ visit(source)
+ if not (source/'YeManTdpCtl.exe').is_file() or not any(
+     rel.name=='base_library.zip' and not directory for rel,_,directory in files):
+  raise ValueError('missing helper or base library')
+ return files
+
+
+def stage_helpers(source,fixture,files,validate):
+ complete=fixture/'complete'
+ broken=fixture/'missing-base'
+ complete.mkdir()
+ broken.mkdir()
+ for rel,info,directory in files:
+  path=validate(source/rel)
+  if directory:
+   (complete/rel).mkdir()
+   (broken/rel).mkdir()
+   continue
+  with path.open('rb') as src,(complete/rel).open('xb') as dst:
+   if not os.path.samestat(info,os.fstat(src.fileno())):
+    raise ValueError('helper replaced')
+   left=info.st_size
+   while left:
+    block=src.read(min(left,1024**2))
+    if not block:raise ValueError('helper shrank')
+    dst.write(block)
+    left-=len(block)
+   if src.read(1):raise ValueError('helper grew')
+  if rel.name!='base_library.zip':
+   shutil.copyfile(complete/rel,broken/rel)
+
+
+def complete_fixture(out,run,fixture):
  for name,entries in [('zip-good.zip',['encodings/__init__.pyc','encodings/aliases.pyc','encodings/utf_8.pyc']),('zip-bad.zip',['encodings/aliases.pyc'])]:
   with zipfile.ZipFile(fixture/name,'w') as z:
    for entry in entries:z.writestr(entry,b'fixture-no-execution')
@@ -874,22 +990,95 @@ def main():
  signatures=['static std::string W2U(const wchar_t* w, int len = -1) {','static std::string W2U(const std::wstring& w) {','static std::wstring U2W(const std::string& s) {','static std::string oemToUtf8(const std::string& bytes) {','static std::string ascii_lower(std::string s) {','static std::wstring quote_windows_arg(const std::wstring& arg) {','static std::string sha256FileCancellable(const std::wstring& path, const std::function<bool()>& cancelled) {','static std::string sha256File(const std::wstring& path) {','static void rotateOneLogFile(const std::wstring& path, unsigned long long maxBytes) {','static std::string tdpObservationRunId() {','static void appendTdpObservation(const char* event, json detail, bool raw = false) noexcept {','static void observeTdpRuntimeIdentity(bool failure=false) noexcept {','static json tdpParentContext(const json& args,const char* route) {','static json tdpCapturedObservation(const std::string& output) noexcept {','static std::string exportReadTail(const std::wstring& path, unsigned long long maxBytes) {','static json tdpExportCoverage(const std::wstring& directory) noexcept {']
  storage=[]
  if 'static bool publishTdpRuntimeIdentitySnapshot(' in text:
-  storage=[extract(text,s) for s in ['bool sgWriteFileAtomicFlags(', 'static bool sgWriteFileAtomic(', 'static bool startupParseJson(', 'static bool startupReadJsonFile(', 'static bool tdpRuntimeIdentityDocumentValid(', 'static bool publishTdpRuntimeIdentitySnapshot(']]
- funcs=storage+[extract(text,s) for s in signatures];daemon=daemon_body(text);observe=extract(text,'ipc_on("tdp.observe",[](const json& a)->json {');handler=extract(text,'ipc_on("shell.run", [](const json& a) -> json {');body=handler[handler.index('{'):];archive=text[text.index('static constexpr unsigned int LOG_ARCHIVE_MAX_ATTEMPTS'):text.index('// 进程内实时检测 SMT',text.index('static constexpr unsigned int LOG_ARCHIVE_MAX_ATTEMPTS'))]; archive=archive.replace('#include "sleep_export_diagnostics_native.inc"','// Unrelated sleep IPC is outside this archive consumer.'); archive_prelude=ARCHIVE_PRELUDE[ARCHIVE_PRELUDE.index('struct RunOut'):ARCHIVE_PRELUDE.index('static json checks=')]; code=PRELUDE+'\n'+archive_prelude+'\n'+'\n'.join(funcs)+'\n'+archive+'\nstatic json shellHandler(const json& a) '+body+'\n'+DAEMON_POWER_FIXTURE+daemon_power_source(text)+DAEMON_MEMORY_PIPE+'\n'+extract(text,'static void requireTdpRequestAdmission(')+'\nstatic json actualDaemonHandler(const json& a,const PowerPolicyWriteScope* admittedPower) '+daemon+'''\nstatic json daemonHandler(json a){const auto permit=bindTdpDaemonPower(false,a);return actualDaemonHandler(a,permit.get());}\n'''+'\nstatic json observeHandler(const json& a) '+observe[observe.index('{'):]+'\n'+TESTS
- cpp=run/'harness.cpp';cpp.write_text(code,encoding='utf-8');exe=run/'harness.exe';vcvars=pathlib.Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
- command=f'call "{vcvars}" >nul && cl /nologo /std:c++20 /utf-8 /EHsc /MT /O2 "{cpp}" /I"{ROOT/"deps/json"}" /I"{ROOT/"native"}" /Fo"{run/"harness.obj"}" /Fe"{exe}" /link advapi32.lib user32.lib'
- batch=run/'build.cmd';batch.write_text('@echo off\n'+command+'\n',encoding='utf-8');compiled=subprocess.run(['cmd.exe','/d','/c',str(batch)],cwd=run,capture_output=True,text=True,errors='replace');(run/'compile.log').write_text(compiled.stdout+compiled.stderr,encoding='utf-8')
- if compiled.returncode:print(compiled.stdout+compiled.stderr);return compiled.returncode
+  flags=text.index('bool sgWriteFileAtomicFlags(')
+  opening=text.index('bool replaceExisting = true) {',flags)
+  storage=[text[flags:opening]+extract(text[opening:],'bool replaceExisting = true) {')]
+  storage+=[extract(text,s) for s in ['static bool sgWriteFileAtomic(', 'static bool startupParseJson(', 'static bool startupReadJsonFile(', 'static bool tdpRuntimeIdentityDocumentValid(', 'static bool publishTdpRuntimeIdentitySnapshot(']]
+ storage.extend(['static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];',extract(text,'static int domainLogStreamIndex(')])
+ funcs=storage+[extract(text,s) for s in signatures];daemon=daemon_body(text);observe=extract(text,'ipc_on("tdp.observe",[](const json& a)->json {');start=text.index('const auto runShell = [](')
+ stop=text.index('g_scopedShellRun=runShell;',start)
+ public=extract(text,'ipc_on("shell.run", [runShell](const json& a){')
+ body='{\n'+text[start:stop]+'\nif(testInternalBudget)return runShell(a,false);\nreturn '+public.split(', ',1)[1]+'(a);\n}'
+ archive_prelude_prefix=DAEMON_POWER_FIXTURE+daemon_power_source(text)+'''
+#include "shell_cleanup_completion.h"
+#include "opti_shell_route.h"
+#include "opti_helper_launch.h"
+#include "shell_job_finish.h"
+#include "process_handle_inheritance.h"
+#include "settings_baseline.h"
+#include "sleep_power_dispatch.h"
+static std::atomic<uint64_t> g_sharedPowerSuspendSerial{0};
+static ymcc::sleeppower::Dispatch g_sleepPowerDispatch{[](void*)noexcept{daemonRevocations.revoke();},nullptr};
+static ymcc::shellcleanup::Completions settledShellCleanups;
+static ymcc::shellcleanup::Receipt parseShellCleanupReceipt(const json&){throw std::logic_error("unexpected cleanup receipt request");}
+static bool observeShellCleanupTarget(const ymcc::shellcleanup::Receipt&){return false;}
+static bool gamepadSerialTryPostEvent(const std::string&,const json&,unsigned long long,unsigned long long){return false;}
+static const std::wstring YM_SETTINGS_FILE;
+static std::string ymSettingsReadRaw(const std::wstring&){throw std::logic_error("no settings");}
+static json ymSettingsSectionReadCachedUnlocked(const char*,const char*,const std::initializer_list<const char*>*,bool*){throw std::logic_error("no settings");}
+static bool ymSettingsBootWriteMatches(const json&,const json*,const json&,bool,bool){return false;}
+static std::function<bool()> mouseModeBootOwnerCheck(const json& a){
+ if(a.contains("bootContext"))throw std::logic_error("no boot owner");
+ return {};
+}
+static DWORD fixtureNoScheme(HKEY,GUID**){return ERROR_NOT_SUPPORTED;}
+#define PowerGetActiveScheme fixtureNoScheme
+struct SettingsFileGuard {SettingsFileGuard(){throw std::runtime_error("fixture has no settings owner");}};
+using ShellPowerRegistration=ymcc::sleeppower::RevocationMirrors::Registration;
+'''
+ lower=extract((ROOT/'native/steam_launch_path.h').read_text(encoding='utf-8-sig'),'inline std::wstring lower(')
+ archive_prelude_prefix+='namespace ymcc::steamlaunch { '+lower+' }'
+ archive=text[text.index('static constexpr unsigned int LOG_ARCHIVE_MAX_ATTEMPTS'):text.index('// 进程内实时检测 SMT',text.index('static constexpr unsigned int LOG_ARCHIVE_MAX_ATTEMPTS'))]; archive=archive.replace('#include "sleep_export_diagnostics_native.inc"','// Unrelated sleep IPC is outside this archive consumer.'); archive_prelude=ARCHIVE_PRELUDE[ARCHIVE_PRELUDE.index('struct RunOut'):ARCHIVE_PRELUDE.index('static json checks=')]; code=PRELUDE+'\n'+archive_prelude+'\n'+'\n'.join(funcs)+'\n'+archive+'\n'+archive_prelude_prefix+'\nstatic json shellHandler(const json& a,bool testInternalBudget=false) '+body+'\n'+DAEMON_MEMORY_PIPE+'\n'+extract(text,'static void requireTdpRequestAdmission(')+'\nstatic json actualDaemonHandler(const json& a,const PowerPolicyWriteScope* admittedPower) '+daemon+'''\nstatic json daemonHandler(json a){const auto permit=bindTdpDaemonPower(false,a);return actualDaemonHandler(a,permit.get());}\n'''+'\nstatic json observeHandler(const json& a) '+observe[observe.index('{'):]+'\n'+TESTS
+ cpp=run/'harness.cpp';cpp.write_text(code,encoding='utf-8');exe=run/'harness.exe'
+ status=compile_harness(run,cpp,exe)
+ if status:return status
  (fixture/'fake').mkdir();shutil.copy2(exe,fixture/'fake'/'YeManTdpCtl.exe')
  import os
- env=dict(os.environ);temp=fixture/'isolated-temp';temp.mkdir();env.update(TEMP=str(temp),TMP=str(temp))
+ env=dict(os.environ);temp=fixture/'isolated-temp';temp.mkdir();env.update(TEMP=str(temp),TMP=str(temp),TMPDIR=str(temp))
  tested=subprocess.run([str(exe),str(fixture)],cwd=run,env=env,capture_output=True,encoding='utf-8',errors='replace');(run/'result.json').write_text(tested.stdout,encoding='utf-8');(run/'stderr.txt').write_text(tested.stderr,encoding='utf-8')
  if not tested.stdout:print(tested.stderr);return tested.returncode or 1
- report=json.loads(tested.stdout);report['runDirectory']=str(run);report['sourceSha256']=hashlib.sha256(text.encode()).hexdigest();report['helperSha256']=hashlib.sha256((args.helper_root/'YeManTdpCtl.exe').read_bytes()).hexdigest();report['scope']='REAL_NATIVE_PARENT_HANDLER_AND_WRITER_REAL_PYINSTALLER_BOOTSTRAP_FIXTURES_NO_HARDWARE'
- with zipfile.ZipFile(fixture/'tdp-export.zip') as packed:
-  names=set(packed.namelist()); expected={'tdp.log','tdp.log.prev','tdp-runtime-identity.json','tdp-export-coverage.json','manifest.txt'}
+ return save_complete_report(out,fixture,tested,text)
+
+
+def save_complete_report(out,fixture,tested,text):
+ import runpy
+ scope=runpy.run_path(str(ROOT/'tools/fixtures/sleep_residency/output_scope.py'))
+ workspace=ROOT.parents[2]
+ class Boundary:
+  @staticmethod
+  def error(message):raise ValueError(message)
+ target=out/'report.json'
+ identity=out.lstat()
+ def validate():
+  scope['checked_output'](Boundary,workspace,target,new_file=True)
+  if not os.path.samestat(identity,out.lstat()):raise ValueError('report directory changed')
+ validate()
+ report=json.loads(tested.stdout)
+ checks=report['checks']
+ if (not isinstance(checks,list) or not checks or any(type(c.get('pass')) is not bool for c in checks)
+     or type(report['failures']) is not int or report['failures']!=sum(not c['pass'] for c in checks)):
+  raise ValueError('inconsistent native checks')
+ report.update(runDirectory=str(out),sourceSha256=hashlib.sha256(text.encode()).hexdigest(),
+               scope='REAL_NATIVE_PARENT_HANDLER_AND_WRITER_REAL_PYINSTALLER_BOOTSTRAP_FIXTURES_NO_HARDWARE',
+               exitCode=tested.returncode)
+ with (fixture/'complete/YeManTdpCtl.exe').open('rb') as exe:
+  report['helperSha256']=hashlib.file_digest(exe,'sha256').hexdigest()
+ sample=fixture/'tdp-export.zip'
+ if sample.stat().st_size>8*1024**2:raise ValueError('oversize export sample')
+ with zipfile.ZipFile(sample) as packed:
+  names=set(packed.namelist())
+  expected={'tdp.log','tdp.log.prev','tdp-runtime-identity.json','tdp-export-coverage.json','manifest.txt'}
+  if len(names)!=len(packed.infolist()) or sum(item.file_size for item in packed.infolist())>32*1024**2:
+   raise ValueError('unexpected export layout')
   valid=expected.issubset(names) and b'fixture-previous' in packed.read('tdp.log.prev') and json.loads(packed.read('tdp-export-coverage.json'))['schemaVersion']==1
-  report['checks'].append({'name':'actual-export-zip-content-identity-previous-coverage','pass':valid});report['failures']+=not valid
- report['exportSample']=str(fixture/'tdp-export.zip')
- (args.output_dir/'report.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8');print(json.dumps(report,indent=2));return tested.returncode
+  checks.append({'name':'actual-export-zip-content-identity-previous-coverage','pass':valid})
+  report['failures']+=not valid
+ report['exportSample']=str(out/sample.name)
+ contents=json.dumps(report,indent=2)+'\n'
+ if len(contents)>1024**2:raise ValueError('oversize report')
+ validate()
+ sample.rename(out/sample.name)
+ scope['publish_new_text'](target,contents,validate)
+ print(contents,end='')
+ return tested.returncode or int(bool(report['failures']))
 if __name__=='__main__':raise SystemExit(main())

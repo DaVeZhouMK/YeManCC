@@ -10,7 +10,11 @@ internal sealed record Identity(string Manufacturer, string BoardProduct, string
 }
 internal sealed record MatchRule(string[] Manufacturers, string Field, string[] Values, string DeviceClass, string? ProcessorPattern, string ManufacturerMatch = "normalized-exact", string ValueMatch = "normalized-exact");
 internal sealed record FirmwarePair(int BoardId,int Firmware);
-internal sealed record FirmwareGate(string Kind,int MajorMin,int MinorMin,string? Bios,int EcMajor,int EcMinor,FirmwarePair[]? Pairs);
+internal sealed record FirmwareTuple(string Bios,int EcMajor,int EcMinor);
+internal sealed record FirmwareGate(string Kind,int MajorMin,int MinorMin,string? Bios,int EcMajor,int EcMinor,FirmwarePair[]? Pairs)
+{
+    public FirmwareTuple[]? ProbeFirmware {get;init;}
+}
 internal sealed record Route(string RouteId,string Family,string Kind,MatchRule Identity,FirmwareGate FirmwareGate,int Min)
 {
     public int[]? DiscreteChoices {get;init;}
@@ -44,6 +48,50 @@ internal static class Policy
             route.Identity.Values.Any(v=>Norm(v)==Norm(id.SystemProduct))&&
             string.Equals(id.Bios.Trim(),g.Bios,StringComparison.Ordinal)&&id.EcMajor==g.EcMajor&&id.EcMinor==g.EcMinor;
         return g.Kind is "provider-probe-required" or "exact-board-firmware";
+    }
+    // A field tuple permits guarded validation only. Never order EC versions or
+    // combine a BIOS from one board with an EC from another. The OEM profile
+    // establishes the register, a matching tuple alone does not authorize writes.
+    public static bool RequiresThresholdProbe(Route route,Identity id)
+    {
+        var g=route.FirmwareGate;
+        return route.RouteId==EcProvider.X2MiniProRouteId && g.Kind=="oxp-x2-mini-pro-field-firmware" &&
+            route.Identity.DeviceClass=="OneXPlayerX2MiniPro" &&
+            route.Identity.Values.Any(v=>Norm(v)==Norm(id.SystemProduct)&&Norm(v)==Norm(id.BoardProduct)) &&
+            id.EcMajor is >=0 and <255 && id.EcMinor is >=0 and <255 &&
+            g.ProbeFirmware?.Any(pair=>string.Equals(id.Bios.Trim(),pair.Bios,StringComparison.Ordinal)&&
+                id.EcMajor==pair.EcMajor&&id.EcMinor==pair.EcMinor)==true;
+    }
+    // Field evidence bounds an EC protocol line, never a cross-product of versions.
+    // A nearby numeric BIOS on a known EC can use the guarded first-apply flow.
+    // A new EC stepping also needs two distinct vendor-set limits in this session.
+    internal enum Compatibility { None, SameEc, AdjacentEc }
+    internal static Compatibility ClassifyFirmware(Route route,Identity id)
+    {
+        var gate=route.FirmwareGate;
+        if(route.RouteId!=EcProvider.X2MiniProRouteId||gate.Kind!="oxp-x2-mini-pro-field-firmware"||
+           route.Identity.DeviceClass!="OneXPlayerX2MiniPro"||gate.Bios is null||
+           !route.Identity.Manufacturers.Any(m=>Norm(m)==Norm(id.Manufacturer))||
+           !route.Identity.Values.Any(v=>Norm(v)==Norm(id.BoardProduct)&&Norm(v)==Norm(id.SystemProduct))||
+           id.EcMajor is <0 or >=255||id.EcMinor is <0 or >=255||
+           !Regex.IsMatch(Norm(id.Processor),@"\AAMD RYZEN AI MAX\+ 395(?: W/ RADEON 8060S(?: GRAPHICS)?)?\z",
+               RegexOptions.CultureInvariant))return Compatibility.None;
+        static int Minor(string text)=>text.Length==4&&text[0]=='0'&&text[1]=='.'&&
+            char.IsAsciiDigit(text[2])&&char.IsAsciiDigit(text[3])?(text[2]-'0')*10+text[3]-'0':-1;
+        int bios=Minor(id.Bios.Trim());
+        if(bios<=0)return Compatibility.None;
+        var result=Compatibility.None;
+        foreach(var anchor in (gate.ProbeFirmware??[]).Prepend(new FirmwareTuple(gate.Bios,gate.EcMajor,gate.EcMinor)))
+        {
+            int known=Minor(anchor.Bios);
+            // A familiar BIOS with different EC numbers is a conflict.
+            if(known==bios)return Compatibility.None;
+            if(known<=0||id.EcMajor!=anchor.EcMajor||Math.Abs(known-bios)>2)continue;
+            int step=id.EcMinor-anchor.EcMinor;
+            if(step==0)result=Compatibility.SameEc;
+            else if(result==Compatibility.None&&step==1&&bios>known)result=Compatibility.AdjacentEc;
+        }
+        return result;
     }
     public static bool ValueAllowed(Route route,int value)=>route.Choices.Contains(value);
     public static int? BypassDecision(int? percent,bool ac,int target,bool paused)

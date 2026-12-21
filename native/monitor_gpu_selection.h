@@ -28,6 +28,15 @@ struct Identity {
         return id==other.id && instance==other.instance && deviceName()==other.deviceName() &&
             (stable() || anonymousIndex==other.anonymousIndex);
     }
+    // HWiNFO labels the adapter class before the slot. Do not infer it
+    // from the vendor, device model, power or the current slot number.
+    bool discrete()const {
+        const MonitorFoldedText label(monitorTextFieldView(name.data(),name.size()));
+        return label.startsWith("dgpu ") || label.startsWith("egpu ");
+    }
+    bool integrated()const {
+        return MonitorFoldedText(monitorTextFieldView(name.data(),name.size())).startsWith("igpu ");
+    }
     int fallbackRank()const {
         const MonitorFoldedText low(monitorTextFieldView(name.data(),name.size()));
         return (low.find("dgpu")!=std::string::npos?3:0)+(low.find("[#0]")!=std::string::npos?2:0);
@@ -211,7 +220,10 @@ public:
     const Device* best()const {
         const Device* best=nullptr;
         for(std::size_t i=0;i<count_;++i){const auto& d=devices_[i].value;
-            if(!best || d.power>best->power || (d.power==best->power && d.fallbackRank()>best->fallbackRank()))best=&d;
+            if(!best){best=&d;continue;}
+            const bool discrete=d.key.discrete();
+            if(discrete!=best->key.discrete()){if(discrete)best=&d;continue;}
+            if(d.power>best->power || (d.power==best->power && d.fallbackRank()>best->fallbackRank()))best=&d;
         }
         return best;
     }
@@ -260,7 +272,7 @@ public:
     }
 };
 // Process-lifetime identity and observed CURRENT-power high-water mark only.
-// Do not cache old readings. Missing/unplugged winner => unknown, not lower card.
+// Keep the discrete identity across a temporary integrated-only sample.
 // A higher observation can promote a new device; idling never demotes it.
 class StickySelection {
     Identity selected_{}; bool selectedValid_=false; double peak_=-1;
@@ -274,10 +286,18 @@ public:
             // Only fresh, identified rows affect the session latch. No HWiNFO
             // historical maximum/average, old frames, or unstable retries.
             for(std::size_t i=0;i<readings.size();++i){const auto& d=readings.at(i);
-                if(d.key.stable() && d.power>=0 && d.power>peak_){selected_=d.key;selectedValid_=true;peak_=d.power;}
+                if(!d.key.stable())continue;
+                const bool higherClass=d.key.discrete()&&!selected_.discrete();
+                if(higherClass || (d.power>=0 && d.power>peak_ && d.key.discrete()==selected_.discrete())){
+                    selected_=d.key;selectedValid_=true;peak_=d.power;
+                }
             }
         }
-        return selectedValid_?readings.find(selected_):(fresh?best:nullptr);
+        if(!selectedValid_)return fresh?best:nullptr;
+        const auto* current=readings.find(selected_);
+        if(current||!fresh||!selected_.discrete())return current;
+        const auto* fallback=readings.best();
+        return fallback&&fallback->key.integrated()?fallback:nullptr;
     }
 };
 } // namespace ymcc::monitorgpu

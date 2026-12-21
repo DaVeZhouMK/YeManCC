@@ -44,28 +44,34 @@ public:
 // Only the active GameLink worker lends a buffer. Delayed readers keep a
 // separate immutable observation until its last reference is released.
 class ConsoleTailScope final {
-    static inline thread_local std::string* slot_=nullptr;
-    std::string* previous_;
+    static inline thread_local ConsoleTailScope* active_=nullptr;
+    ConsoleTailScope* previous_;
+    std::string& console_;
+    std::string* game_;
     struct Held {
         std::string bytes;
-        explicit Held(std::string&& data) noexcept:bytes(std::move(data)){}
+        SteamLogKind kind;
+        Held(std::string&& data,SteamLogKind source) noexcept:bytes(std::move(data)),kind(source){}
         ~Held(){
             // On another thread or outside a read scope just release the allocation.
-            // Allow for the allocator rounding up a full 8 MiB read.
-            if(slot_ && slot_->empty() && bytes.capacity()<=steamLogMaximumBytes(SteamLogKind::Console)+64)
-                slot_->swap(bytes);
+            // Allow for allocator rounding at each source limit.
+            auto* slot=storage(kind);
+            if(slot && slot->empty() && bytes.capacity()<=steamLogMaximumBytes(kind)+64)
+                slot->swap(bytes);
         }
     };
 public:
-    explicit ConsoleTailScope(std::string& spare) noexcept:previous_(slot_){slot_=&spare;}
-    ~ConsoleTailScope(){slot_=previous_;}
+    explicit ConsoleTailScope(std::string& spare,std::string* game=nullptr) noexcept
+        :previous_(active_),console_(spare),game_(game){active_=this;}
+    ~ConsoleTailScope(){active_=previous_;}
     ConsoleTailScope(const ConsoleTailScope&)=delete;
     static std::string* storage(SteamLogKind kind) noexcept {
-        return kind==SteamLogKind::Console?slot_:nullptr;
+        if(!active_)return nullptr;
+        return kind==SteamLogKind::Console?&active_->console_:active_->game_;
     }
     static std::shared_ptr<const std::string> publish(SteamLogKind kind,std::string&& data){
         if(!storage(kind))return std::make_shared<const std::string>(std::move(data));
-        auto held=std::make_shared<Held>(std::move(data));
+        auto held=std::make_shared<Held>(std::move(data),kind);
         const auto* bytes=&held->bytes;
         return {std::move(held),bytes};
     }

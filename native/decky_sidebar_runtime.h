@@ -354,6 +354,7 @@ struct Config {
     std::function<std::string(const std::function<bool()>&)> scopedPreflight;
     sleeppower::Reader healthPowerReader = nullptr;
     std::function<ConnectionHealth(const sleeppower::SharedPowerV1&)> scopedConnectionHealth;
+    InGameConnectionGuard::GameReader currentGameSelection=nullptr;
 };
 // A nudge is disposable, unlike a new timed check or owner cleanup. Keep its
 // original receipt; a new request may replace it, the consumer may not.
@@ -451,7 +452,6 @@ class Runtime {
     unsigned long long lastPreparationGeneration_ = 0, preparationEpoch_ = 0;
     sleeppower::SharedPowerV1 preparationPower_;
     std::optional<unsigned long long> activePreparationIntent_; // Existing worker callback only; guarded by stateMutex_.
-    ymcc::deckyhealth::PendingStop pendingSafetyStop_; // Exact current binding; normal owner-thread OFF still owns persistence.
     std::string activeBindingRun_; // Published only after typed Client admits this binding request.
     struct IdentityFaultScope {
         std::string run;
@@ -463,6 +463,13 @@ class Runtime {
     ymcc::steamfailure::FailureContext activeBindingFailure_; // Original admitted action, guarded by stateMutex_.
     ConnectionCheckNudge transportRecoveryNudge_;
     ConnectionCheckNudge connectionCheckNudge_;
+    ConnectionCheckNudge explicitQuickAccess_;
+    ConnectionCheckNudge localRetry_;
+    ULONGLONG localRetryAt_=0;
+    static bool incompatiblePackage(std::string_view failure) noexcept {
+        return failure=="resource-upgrade-required"||failure=="resource-package-invalid";
+    }
+    ULONGLONG quickAccessAt_=0;
     std::optional<unsigned long long> connectionPublicationIntent_; // Current read or parked for shared proof; guarded by stateMutex_.
     inline static std::atomic<std::uint64_t> failureActionSerial_{0};
     std::uint64_t failureEpisode_=0; // Existing owner worker only; diagnostic correlation.
@@ -474,6 +481,9 @@ class Runtime {
     bool previousSteamProcessVerified_ = false; // Adjacent typed observations only; guarded by lifecycleMutex_.
     unsigned long long admissionEpoch_ = 0; // Explicit/session intents renew admission; a completed start can later have a new outage.
     std::atomic<std::uint64_t> retainedLoaderNativeGeneration_{0}; // Existing Owner queue; no cleanup timer.
+    // A failed first controller has no recipient for snapshot or wallpaper
+    // requests. Reopening Steam cannot supply the missing local document.
+    std::atomic<bool> startupViewMissing_{false};
     Config config_;
     State state_;
     std::string exhaustedHealthReadIdentity_; // Process/account/power scope; not a presentation field.
@@ -551,7 +561,12 @@ class Runtime {
     }
     bool launchAllowed(unsigned long long intent) {
         std::lock_guard lock(stateMutex_);
-        return !exitFenced_.load(std::memory_order_acquire) && !pendingSafetyStop_.active(intent_) && !stopping_ && state_.enabled && state_.steamKnown && state_.steamRunning && intent_ == intent;
+        return !exitFenced_.load(std::memory_order_acquire) && !stopping_ && state_.enabled && state_.steamKnown && state_.steamRunning && intent_ == intent;
+    }
+    LaunchAdmission readLaunchAdmission() {
+        if(startupViewMissing_.load(std::memory_order_acquire))
+            return {false,"decky-local-view-pending",false};
+        return config_.launchAdmission();
     }
     bool hasConnectionHealth() const noexcept { return config_.scopedConnectionHealth || config_.connectionHealth; }
     bool healthPowerCurrent(const sleeppower::SharedPowerV1& power) const noexcept {
@@ -561,6 +576,11 @@ class Runtime {
         if (!config_.scopedConnectionHealth) return config_.connectionHealth();
         if (!power.generation) sleeppower::capturePower(config_.healthPowerReader, power);
         if (!healthPowerCurrent(power)) return {false,false,"decky-health-power-expired",true};
+        if(startupViewMissing_.load(std::memory_order_acquire)){
+            ConnectionHealth pending{false,false,"decky-local-view-pending",true};
+            pending.pausedReadDue=GetTickCount64()+ConnectionRecoveryWindow::intervalMs;
+            return pending;
+        }
         auto health = config_.scopedConnectionHealth(power);
         if (!healthPowerCurrent(power)) return {false,false,"decky-health-power-expired",true};
         return health;
@@ -576,7 +596,7 @@ class Runtime {
     }
     bool beginPending(unsigned long long intent) {
         std::lock_guard lock(stateMutex_);
-        if(exitFenced_.load(std::memory_order_acquire) || pendingSafetyStop_.active(intent_) || stopping_ || !state_.enabled || !state_.steamKnown || !state_.steamRunning || intent_!=intent)return false;
+        if(exitFenced_.load(std::memory_order_acquire) || stopping_ || !state_.enabled || !state_.steamKnown || !state_.steamRunning || intent_!=intent)return false;
 #ifdef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
         if(config_.beginPending)config_.beginPending();return true;
 #else
@@ -612,14 +632,6 @@ class Runtime {
             ownedBindingCleanupError_.store(stopped.fullyDestroyed?ERROR_SUCCESS:stopped.error);
             return stopped.fullyDestroyed;
         }catch(...){ownedBindingDestroyed_.store(false);ownedBindingCleanupError_.store(ERROR_GEN_FAILURE);return false;}
-    }
-    void retainTerminalForOwner(const nlohmann::json& detail,unsigned long long intent) noexcept {
-        try{std::lock_guard lock(stateMutex_);
-            if(!stopping_&&state_.enabled&&state_.steamKnown&&state_.steamRunning&&intent_==intent&&
-                pendingSafetyStop_.capture(detail,intent,activeBindingRun_)){
-                transportRecoveryNudge_.clear();retainedAdmissionWake_.clear();finalAdmissionWake_.clear();
-            }
-        }catch(...){}
     }
     void bindingDiagnostic(const nlohmann::json& detail,const char* kind) noexcept {
         // Post-start watch errors belong to the original binding, even if a new
@@ -781,7 +793,7 @@ class Runtime {
                 const auto kind=packet.value.value("kind",std::string{});
                 const auto& detail=packet.value.at("detail");
                 bindingIdentityFault(packet.value,detail,kind);
-                if(kind=="diagnostic"){retainTerminalForOwner(detail,intent);optionalBindingDiagnostic([&]() -> const nlohmann::json& {return detail;},"diagnostic");continue;}
+                if(kind=="diagnostic"){optionalBindingDiagnostic([&]() -> const nlohmann::json& {return detail;},"diagnostic");continue;}
                 if(kind=="result"){
                     trace.complete(detail);
                     optionalBindingDiagnostic([&]() -> const nlohmann::json& {return detail;},"result");
@@ -875,6 +887,13 @@ class Runtime {
         // cannot change those bytes; a new preparation or verified owner can.
         using RetainedPackageScope=std::pair<unsigned long long,unsigned long long>;
         std::optional<RetainedPackageScope> parkedRetainedPackage;
+        // A rejected manifest is shared by warmup, retained and cold launch.
+        // A file hash miss alone can be transient during installation.
+        std::string rejectedManifest;
+        const auto parkManifest=[&](const std::string& failure,RetainedPackageScope scope){
+            if(!incompatiblePackage(failure))return;
+            parkedRetainedPackage=scope;rejectedManifest=failure;
+        };
         const auto runPreparation=[&](unsigned long long intent,unsigned long long epoch){
             preparationAttemptEpoch=epoch;preparationAttemptIntent=intent;
             // Keep same-source UI hints from retiring this intent between the
@@ -885,7 +904,7 @@ class Runtime {
                 ~PreparationActivity(){std::lock_guard lock(owner.stateMutex_);owner.activePreparationIntent_.reset();}
             } active(*this,intent);
             const auto stillOwned=[this,epoch]{
-                return !stopping_ && !exitFenced_.load(std::memory_order_acquire) && !pendingSafetyStop_.active(intent_) &&
+                return !stopping_ && !exitFenced_.load(std::memory_order_acquire) &&
                     state_.enabled && state_.steamKnown && activePreparationIntent_==intent_ && preparationEpoch_==epoch &&
                     (!preparationPower_.generation||sleeppower::powerCurrent(config_.healthPowerReader,preparationPower_));
             };
@@ -898,6 +917,7 @@ class Runtime {
             if(!stillOwned())return false;
             preparationAttemptIntent=intent_;
             if(result.empty())preparedEpoch=epoch;
+            else if(incompatiblePackage(result))parkManifest(result,{epoch,crashResetEpoch_});
             else if(result=="resource-worker-deadline"||result=="resource-worker-cleanup-incomplete"||
                     result=="resource-package-mismatch")
                 parkedPreparation=std::pair{epoch,admissionEpoch_};
@@ -926,7 +946,9 @@ class Runtime {
         // resource-worker timeout into a permanent unavailable state, or refill
         // the window on each binding attempt. Only a cleaned timeout or typed
         // memory failure before the resource request write may retry.
+        RetainedPackageScope preflightScope{};
         const auto rejectedResources=[&](const std::string& failure){
+            parkManifest(failure,preflightScope);
             if(failure=="resource-worker-deadline"||failure=="resource-worker-prewrite-memory-unavailable"){
                 if(!resourceWindowOpened){resourceWindowOpened=true;resourceRetries.begin(GetTickCount64());}
                 pendingResourceFailure=failure=="resource-worker-deadline"?"resource-worker-deadline":"resource-worker-prewrite-memory-unavailable";
@@ -935,6 +957,7 @@ class Runtime {
         TransportRecoveryWindow outage;
         ConnectionRetryWindow loaderRecovery;
         ConnectionRecoveryWindow connectionFallback;
+        InGameConnectionGuard gameGuard;
         bool healthReadUnavailable=false; // Diagnostic edge only; never an action budget.
         LaunchPolicyStop launchPolicy;bool launchPolicyReported=false;
         [[maybe_unused]] bool launchPolicyObservedBeforeCreate=false;
@@ -956,7 +979,7 @@ class Runtime {
                 bool changed=false;
                 {
                     std::lock_guard lock(stateMutex_);
-                    if(intent_==intent&&(!exhausted||(!stopping_&&!exitFenced_.load()&&state_.enabled&&!pendingSafetyStop_.active(intent)))){
+                    if(intent_==intent&&(!exhausted||(!stopping_&&!exitFenced_.load()&&state_.enabled))){
                         const auto value=exhausted?std::optional<ULONGLONG>{health.powerGeneration}:std::nullopt;
                         const bool officialBackend=exhausted&&health.reason=="official-backend-unavailable";
                         changed=state_.connectionExhaustedAtPower!=value||state_.connectionExhaustedOfficialBackend!=officialBackend;
@@ -965,7 +988,7 @@ class Runtime {
                         if(exhausted){
                             try{exhaustedHealthReadIdentity_=health.identity;}
                             catch(...){exhaustedHealthReadIdentity_.clear();}
-                        }else exhaustedHealthReadIdentity_.clear();
+                        }else {exhaustedHealthReadIdentity_.clear();explicitQuickAccess_.clear();quickAccessAt_=0;}
                         if(hasPublished_){lastPublished_.connectionExhaustedAtPower=value;lastPublished_.connectionExhaustedOfficialBackend=officialBackend;}
                     }
                 }
@@ -1226,7 +1249,7 @@ class Runtime {
                     }
                 } finalRead(*this,intent);
                 LaunchAdmission finalAdmission;
-                try { finalAdmission = config_.launchAdmission(); }
+                try { finalAdmission = readLaunchAdmission(); }
                 catch (...) { finalAdmission = {false, "steam-ui-state-pending", true}; }
                 if (!launchAllowed(intent)) return;
                 if (!powerCurrent()) {retirePower();return;}
@@ -1360,7 +1383,7 @@ class Runtime {
                 {
                     std::lock_guard consent(stateMutex_);
                     powerRetired=!powerCurrent();
-                    if(assigned&&!powerRetired&&!exitFenced_.load(std::memory_order_acquire)&&!pendingSafetyStop_.active(intent_)&&
+                    if(assigned&&!powerRetired&&!exitFenced_.load(std::memory_order_acquire)&&
                        !stopping_&&state_.enabled&&state_.steamKnown&&state_.steamRunning&&intent_==intent&&retainOwnedStopLease(job,process)){
                         powerRetired=!powerCurrent();
                         if(!powerRetired)resumed=ResumeThread(child.hThread)!=static_cast<DWORD>(-1);
@@ -1540,7 +1563,8 @@ class Runtime {
 #ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
                     if(parkListenerBoundary(failure,intent,BindingMode::retained,true,revalidateSession))return;
 #endif
-                    const bool packageMismatch=failure=="resource-package-mismatch";
+                    parkManifest(failure,packageScope);
+                    const bool packageMismatch=failure=="resource-package-mismatch"||incompatiblePackage(failure);
                     if(packageMismatch)parkedRetainedPackage=packageScope;
                     const bool retry=!packageMismatch&&!failure.empty()&&(revalidateSession||retryableBinding(failure))&&transportCurrent(attemptPower);
                     if(!failure.empty())connectionFallback.bindingFailed(GetTickCount64(),failure,retry);
@@ -1549,26 +1573,33 @@ class Runtime {
                             failure.empty()?"retained-frontend-connected":failure,0,0,retry,1);
         };
         for(;;){
-            bool stop,enabled,known,steam,recoveryRequested,healthRequested,retainedAdmissionRequested,safetyPending,retainedFrontend;
-            bool independentHealthRequested=false, preparationPowerCurrent=false;
+            bool stop,enabled,known,steam,recoveryRequested,healthRequested,retainedAdmissionRequested,retainedFrontend;
+            bool independentHealthRequested=false, preparationPowerCurrent=false, retryLocal=false;
             unsigned long long intent,launchIntent,admissionEpoch,crashResetEpoch,preparationEpoch;
-            sleeppower::SharedPowerV1 healthPower, recoveryPower, retainedAdmissionPower;
+            sleeppower::SharedPowerV1 healthPower, recoveryPower, retainedAdmissionPower, localPower;
             {std::lock_guard lock(stateMutex_);stop=stopping_||exitFenced_.load(std::memory_order_acquire);enabled=state_.enabled;known=state_.steamKnown;
                 steam=state_.steamRunning;intent=intent_;launchIntent=launchIntent_;admissionEpoch=admissionEpoch_;crashResetEpoch=crashResetEpoch_;preparationEpoch=preparationEpoch_;
                 preparationPowerCurrent=!preparationPower_.generation||sleeppower::powerCurrent(config_.healthPowerReader,preparationPower_);
                 retainedFrontend=state_.phase=="frontend-attached"||(state_.phase=="reconnecting"&&state_.reason=="retained-frontend-rebind");
                 recoveryRequested=transportRecoveryNudge_.take(intent,config_.healthPowerReader,recoveryPower);
                 healthRequested=connectionCheckNudge_.take(intent,config_.healthPowerReader,healthPower);
-                retainedAdmissionRequested=retainedAdmissionWake_.take(intent,config_.healthPowerReader,retainedAdmissionPower);safetyPending=pendingSafetyStop_.active(intent_); }
+                retryLocal=localRetry_.take(intent,config_.healthPowerReader,localPower)&&GetTickCount64()-localRetryAt_<=15000;
+                retainedAdmissionRequested=retainedAdmissionWake_.take(intent,config_.healthPowerReader,retainedAdmissionPower); }
             if(outage.retireStale(intent,config_.healthPowerReader)){outageWatchRequested=false;outageDue=false;}
 #ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
             if(listenerBoundaryBlocked&&listenerBoundaryIntent!=intent)listenerBoundaryBlocked=false;
 #endif
             const RetainedPackageScope packageScope{preparationEpoch,crashResetEpoch};
-            if(parkedRetainedPackage&&parkedRetainedPackage!=packageScope){
+            preflightScope=packageScope;
+            retryLocal=retryLocal&&!stop&&enabled&&known&&steam&&!process&&ownedBindingCleanupError_.load()==ERROR_SUCCESS;
+            if(parkedRetainedPackage&&(parkedRetainedPackage!=packageScope||retryLocal)){
+                rejectedManifest.clear();preparationAttemptIntent=~0ULL;
                 parkedRetainedPackage.reset();attempted=~0ULL;launchAttempted=~0ULL;independentHealthRequested=true;
             }
             const bool retainedPackageBlocked=!process&&parkedRetainedPackage==packageScope;
+            if(retryLocal&&crashBudget.retryOnce()){
+                attempted=~0ULL;launchAttempted=~0ULL;
+            }
             if(recoveryRequested&&!retainedPackageBlocked){
                 // Retry only this pre-launch native-cleanup refusal on an
                 // existing watch request; do not renew any recovery budget.
@@ -1587,22 +1618,6 @@ class Runtime {
                 // gives no new launch authority and cannot wake healthy owners.
                 if(pendingResourceFailure)launchAttempted=~0ULL;
                 cancelResourceRetry();resourceRetries={};resourceWindowOpened=false;
-            }
-            if(safetyPending){
-                const auto now=GetTickCount64();const ConnectionHealth health{false,false,"terminal-safety-stop"};
-                reportConnection(connectionFallback.observe(now,health),health,now,intent);
-                cancelResourceRetry();
-                // The terminal page was live-read before its packet was posted.
-                // Stop only its owned binding now; retain Loader/broker authority
-                // for normal owner OFF. No timer, admission/resource work or new
-                // binding may race ahead of that queued decision. Explicit OFF
-                // and a genuinely new user/session intent still wake this wait.
-#ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
-                stopOwnedBinding();
-#endif
-                closeContext();stopWindow();admissionChecks.stop();
-                loaderRecovery.reset();loaderRecoveryDue=false;
-                WaitForSingleObject(wake_,INFINITE);continue;
             }
             if(crashEpoch!=crashResetEpoch){
                 const auto now=GetTickCount64();const ConnectionHealth health{false,false,"steam-session-changed"};
@@ -1624,7 +1639,7 @@ class Runtime {
                 const auto now=GetTickCount64();
                 if(admissionChecks.take(now)){
                     LaunchAdmission permission;
-                    try{permission=config_.launchAdmission?config_.launchAdmission():LaunchAdmission{false};}
+                    try{permission=config_.launchAdmission?readLaunchAdmission():LaunchAdmission{false};}
                     catch(...){permission={false,"steam-ui-state-pending",true};}
                     if(!launchAllowed(intent))continue;
                     // A returned, explicitly pre-write retained attempt has nothing to replay.
@@ -1666,7 +1681,7 @@ class Runtime {
             LaunchAdmission admission{};
             const auto readAdmission=[&]{
                 if(enabled && known && steam && !process && config_.launchAdmission){
-                    try { admission=config_.launchAdmission(); }
+                    try { admission=readLaunchAdmission(); }
                     catch (...) { admission={false,"steam-ui-state-pending",true,"admission-read-failed"}; }
                 }
             };
@@ -1802,7 +1817,10 @@ class Runtime {
                         // observing a miss and parking. The callback only queues a reread.
                         connectionPublicationIntent_=intent;
                     }
-                    try{health=readConnectionHealth(healthPower);}catch(...){
+                    try{
+                        health=readConnectionHealth(healthPower);
+                        gameGuard.apply(health,config_.currentGameSelection,GetTickCount64());
+                    }catch(...){
                         // A failed read is uncertainty, not OFF. Keep the original
                         // episode/stage/deadline; fresh health must still prove recovery.
                         health.paused=true;readUnavailable=true;
@@ -1828,7 +1846,20 @@ class Runtime {
                     }catch(...){} // Optional read diagnostics cannot interrupt connection observation.
 #endif
                 }
-                if(process&&health.connected)loaderWasHealthy=true;
+                if(process&&health.connected)loaderWasHealthy=true;
+                if(connectionFallback.exhausted()&&!health.paused){
+                    std::lock_guard lock(stateMutex_);
+                    sleeppower::SharedPowerV1 asked;
+                    if(quickAccessAt_&&healthNow>=quickAccessAt_&&
+                       (health.connected||!health.required||healthNow-quickAccessAt_>15000||
+                        (health.sharedModeObservationAgeMs&&*health.sharedModeObservationAgeMs<=healthNow-quickAccessAt_))){
+                        health.explicitQuickAccess=explicitQuickAccess_.take(intent,config_.healthPowerReader,asked)&&
+                            healthNow-quickAccessAt_<=15000&&health.identity==exhaustedHealthReadIdentity_&&
+                            sleeppower::samePowerRevocation(asked,healthPower);
+                        quickAccessAt_=0;
+                    }
+                }
+
 #ifndef YMCC_DECKY_RUNTIME_LEGACY_FIXTURE
                 // Complete current UI proof ends first-handshake credit. A new
                 // fault must use normal recovery, not this binding's old grace.
@@ -2037,7 +2068,7 @@ class Runtime {
                 admission.reason=="steam-ui-state-pending" && admission.detail=="shared-mode-pending" &&
                 admission.modeSteamPid && admission.modeSteamBirth && admission.modePowerGeneration &&
                 admissionChecks.attempts()<2 && !admissionChecks.recovering();
-            if(enabled && known && preparationPowerCurrent && !process && !context && !retainedFrontend && !awaitInitialMode && !(admission.allowed&&admission.bindingOnly) && config_.prepareEnvironment && preparedEpoch!=preparationEpoch &&
+            if(rejectedManifest.empty() && enabled && known && preparationPowerCurrent && !process && !context && !retainedFrontend && !awaitInitialMode && !(admission.allowed&&admission.bindingOnly) && config_.prepareEnvironment && preparedEpoch!=preparationEpoch &&
                 parkedPreparation!=std::pair{preparationEpoch,admissionEpoch} &&
                 (preparationAttemptEpoch!=preparationEpoch || preparationAttemptIntent!=intent)) {
                 if(!runPreparation(intent,preparationEpoch))continue;
@@ -2077,6 +2108,9 @@ class Runtime {
             const bool admittedOutage=outageDue&&outage.current(config_.healthPowerReader,dueOutagePower);
             if(!enabled||!known||!steam){
                 loaderRecovery.reset();loaderRecoveryDue=false;closeOwned(!enabled?"explicit-off":!known?"steam-unknown":"steam-absent");publish(!enabled?"disabled":"waiting-steam",known?"":"steam-state-unknown");
+            }else if(!process&&!rejectedManifest.empty()){
+                loaderRecovery.reset();loaderRecoveryDue=false;cancelResourceRetry();stopWindow();admissionChecks.stop();
+                publish("unavailable",rejectedManifest);
             }else if(!process && admission.allowed && admission.bindingOnly && !crashBudget.blocked()){
                 cancelResourceRetry();
                 // Never fall through to process creation, including a failed binding.
@@ -2190,7 +2224,7 @@ class Runtime {
             if(!transportOnly&&enabled&&known&&steam&&!process&&launchPolicy.blocked())continue;
             // Automatic and manual share the same repair orchestrator/budget.
             // Its exact state/session/resource checks run only on this owner.
-            if(!transportOnly&&enabled&&known&&steam&&!exitFenced_.load(std::memory_order_acquire)&&config_.connectionRecovery){try{config_.connectionRecovery();}catch(...){}}
+            if(!transportOnly&&rejectedManifest.empty()&&!crashBudget.blocked()&&enabled&&known&&steam&&!exitFenced_.load(std::memory_order_acquire)&&config_.connectionRecovery){try{config_.connectionRecovery();}catch(...){}}
             // This branch consumes only phase. Keep its original fresh lock;
             // copying every presentation string adds allocations on watch wakes.
             bool failedOrUnavailable=false;
@@ -2226,7 +2260,7 @@ class Runtime {
 #endif
             if(transportOnly)timeout=(std::min)(timeout,launchPolicy.timeout(now));
             else{
-                if(enabled&&known&&steam&&config_.connectionRecoveryTimeout)
+                if(rejectedManifest.empty()&&!crashBudget.blocked()&&enabled&&known&&steam&&config_.connectionRecoveryTimeout)
                     timeout=(std::min)(timeout,config_.connectionRecoveryTimeout());
                 if(enabled&&known&&steam&&hasConnectionHealth())
                     timeout=(std::min)(timeout,connectionFallback.timeout(now));
@@ -2263,7 +2297,7 @@ class Runtime {
                         if(stage!=detail.end()&&stage->is_string()&&(*stage=="context-invalidated"||*stage=="context-replaced"))releasePreparedBinding();
                     }
                     if(kind=="diagnostic"){
-                        retainTerminalForOwner(detail,intent);
+                        
                         // The Client has authenticated the packet's binding
                         // generation. A receipt is only wait evidence, not
                         // health, launch authority or a budget renewal.
@@ -2375,6 +2409,20 @@ public:
         std::lock_guard lock(wakeState_->mutex);
         if(wake_)SetEvent(wake_);
     }
+    // Main UI edge only. Keep the user's intent and recovery budget, even
+    // when the second creation fails and a tray reload completes much later.
+    void startupViewFailed() noexcept { startupViewMissing_.store(true,std::memory_order_release); }
+    void startupViewRestored() {
+        if(!startupViewMissing_.exchange(false,std::memory_order_acq_rel))return;
+        // A parked admission is not an attached Loader. Give the worker
+        // one same-intent health hint, including when its refusal is still
+        // being published. The worker rereads launch admission on wake.
+        std::lock_guard lock(stateMutex_);
+        if(exitFenced_.load(std::memory_order_acquire)||stopping_||!state_.enabled||
+           !state_.steamKnown||!state_.steamRunning)return;
+        connectionCheckNudge_.request(intent_,config_.healthPowerReader,nullptr);
+        notifyListenerFacts();
+    }
     State snapshot() { std::lock_guard lock(stateMutex_); return state_; }
     bool isEnabled() { std::lock_guard lock(stateMutex_); return state_.enabled; }
     // Reuse the existing explicit-enable/verified-session epoch. This is only
@@ -2468,11 +2516,6 @@ public:
         return stopJob_&&stopProcess_&&WaitForSingleObject(stopProcess_,0)==WAIT_TIMEOUT&&
             IsProcessInJob(candidate,stopJob_,&owned)&&owned;
     }
-    bool acceptsSafetyStop(const nlohmann::json& event,const std::string& currentBrokerRun) {
-        std::lock_guard lock(stateMutex_);
-        return !stopping_&&state_.enabled&&state_.steamKnown&&state_.steamRunning&&
-            pendingSafetyStop_.matches(event,intent_,currentBrokerRun);
-    }
     bool setEnabled(bool enabled, const std::string& disabledReason = {},
         const std::function<void(const std::function<void()>&)>& withOwner = {},
         const std::function<void()>& requireEnableCurrent = {}) {
@@ -2481,7 +2524,7 @@ public:
         const auto publishIntent = [&] {
         { std::lock_guard stateLock(stateMutex_);
           if(enabled&&requireEnableCurrent)requireEnableCurrent(); // Pure permit check; no owner/IO under this lock.
-          state_.enabled = enabled; state_.connectionExhaustedAtPower.reset(); state_.connectionExhaustedOfficialBackend=false; disabledReason_=enabled?std::string{}:disabledReason; pendingSafetyStop_.clear();activeBindingRun_.clear();activeBindingFailure_={}; ++intent_; if(enabled){++launchIntent_;++admissionEpoch_;++crashResetEpoch_;++preparationEpoch_;preparationPower_={};} }
+          state_.enabled = enabled; localRetry_.clear();localRetryAt_=0; state_.connectionExhaustedAtPower.reset(); state_.connectionExhaustedOfficialBackend=false; disabledReason_=enabled?std::string{}:disabledReason; activeBindingRun_.clear();activeBindingFailure_={}; ++intent_; if(enabled){++launchIntent_;++admissionEpoch_;++crashResetEpoch_;++preparationEpoch_;preparationPower_={};} }
         };
         // Serialize only intent publication with the owning settings transaction.
         // Stop/join and worker startup must run after that settings lock is released.
@@ -2526,13 +2569,13 @@ private:
           // ActiveUser can arrive after the same account was verified in Steam UI.
           // Preserve only the existing binding. Its live UI watch still owns revocation.
           if(arrivingAccount&&state_.enabled&&!stopping_&&state_.steamKnown&&state_.steamRunning&&
-             state_.pid&&state_.phase=="loader-started"&&activeUiBindingIntent_==intent_&&!pendingSafetyStop_.active(intent_)){
+             state_.pid&&state_.phase=="loader-started"&&activeUiBindingIntent_==intent_){
               const auto binding=activeUiBinding_.lock();
               if(binding&&binding->resolvedAccount()==arrivingAccount&&binding->current())return;
           }
 #endif
           const bool forwardPreparation=keepLocalPreparation&&state_.steamKnown&&state_.steamRunning&&known&&running&&
-              activePreparationIntent_==intent_&&!pendingSafetyStop_.active(intent_);
+              activePreparationIntent_==intent_;
           // Publish the new intent and cancel its predecessor atomically with beginPending.
           // Otherwise the worker can renew first and this cancellation kills the NEW token.
           if(renewCrashBudget&&known&&running)++crashResetEpoch_;
@@ -2542,7 +2585,7 @@ private:
           // window may otherwise retain the healthy 30s idle backstop. This
           // signal grants no action and keeps the original fresh health gates.
           const bool steamReturned=state_.enabled&&!stopping_&&known&&running&&(!state_.steamKnown||!state_.steamRunning);
-          state_.steamKnown = known; state_.steamRunning = running; pendingSafetyStop_.clear();activeBindingRun_.clear();activeBindingFailure_={}; ++intent_;++launchIntent_;++admissionEpoch_;
+          state_.steamKnown = known; state_.steamRunning = running; activeBindingRun_.clear();activeBindingFailure_={}; ++intent_;++launchIntent_;++admissionEpoch_;
           if(steamReturned)connectionCheckNudge_.request(intent_,config_.healthPowerReader);
           if(forwardPreparation)activePreparationIntent_=intent_;
           cancelPending(); }
@@ -2576,7 +2619,7 @@ public:
         std::lock_guard lock(lifecycleMutex_);
         if(exitFenced_.load(std::memory_order_acquire))return false;
         { std::lock_guard stateLock(stateMutex_);
-          if(pendingSafetyStop_.active(intent_) || stopping_ || !state_.enabled || !state_.steamKnown || !state_.steamRunning || state_.pid) return false;
+          if(stopping_ || !state_.enabled || !state_.steamKnown || !state_.steamRunning || state_.pid) return false;
           if(power&&!sleeppower::powerCurrent(config_.healthPowerReader,*power))return false;
           if(state_.phase=="frontend-attached"&&state_.reason=="retained-frontend-connected"){
               // An unchanged proof of the attached frontend cannot admit a new
@@ -2608,10 +2651,26 @@ public:
         if(receipt)*receipt=observation;
         return true;
     }
-    bool requestConnectionCheck(bool waitingForPublicationOnly=false,const sleeppower::SharedPowerV1* power=nullptr) {
+    bool explicitQuickAccessPending() {
+        std::lock_guard lock(stateMutex_);
+        return quickAccessAt_&&state_.connectionExhaustedAtPower&&GetTickCount64()-quickAccessAt_<=15000;
+    }
+    bool requestConnectionCheck(bool waitingForPublicationOnly=false,const sleeppower::SharedPowerV1* power=nullptr,ULONGLONG quickOpen=0) {
         std::lock_guard lock(stateMutex_);
         if(exitFenced_.load(std::memory_order_acquire))return false;
-        if(pendingSafetyStop_.active(intent_) || stopping_||!state_.enabled||!state_.steamKnown||!state_.steamRunning)return false;
+        if(stopping_||!state_.enabled||!state_.steamKnown||!state_.steamRunning)return false;
+        // Only an actual YMCC Quick Access or Steam key receipt may reopen a local
+        // failure. Background reads, page signals and resume cannot renew it.
+        if(!waitingForPublicationOnly&&quickOpen&&power&&!state_.pid&&
+           ((state_.phase=="failed"&&state_.reason=="loader-crash-loop")||
+            (state_.phase=="unavailable"&&(incompatiblePackage(state_.reason)||state_.reason=="resource-package-mismatch")))){
+            const auto now=GetTickCount64();
+            if(quickOpen>now||now-quickOpen>15000||(localRetryAt_&&now-localRetryAt_<30000)||
+               !localRetry_.request(intent_,config_.healthPowerReader,power))return false;
+            localRetryAt_=now;
+            notifyListenerFacts();
+            return true;
+        }
         // A healthy owned Loader may still await its first native completion
         // receipt. Wake only its observer; never open launch/binding authority.
         if(state_.phase!="frontend-attached"&&!(state_.pid&&state_.phase=="loader-started")&&
@@ -2620,6 +2679,8 @@ public:
         if(waitingForPublicationOnly&&connectionPublicationIntent_!=intent_)return false;
         bool changed=false;
         if(!connectionCheckNudge_.request(intent_,config_.healthPowerReader,power,&changed))return false;
+        if(quickOpen&&power&&state_.connectionExhaustedAtPower==power->generation&&
+           explicitQuickAccess_.request(intent_,config_.healthPowerReader,power))quickAccessAt_=quickOpen;
         if(changed)notifyListenerFacts();
         return true;
     }
@@ -2627,7 +2688,7 @@ public:
         // Called by the watch worker: shutdown may join it while holding lifecycleMutex_.
         std::lock_guard stateLock(stateMutex_);
         if(exitFenced_.load(std::memory_order_acquire))return false;
-        if(pendingSafetyStop_.active(intent_) || stopping_||!state_.enabled||!state_.steamKnown||!state_.steamRunning)return false;
+        if(stopping_||!state_.enabled||!state_.steamKnown||!state_.steamRunning)return false;
         bool changed=false;
         if(!transportRecoveryNudge_.request(intent_,config_.healthPowerReader,nullptr,&changed))return false;
         if(changed)notifyListenerFacts();
@@ -2640,7 +2701,7 @@ public:
         if(exitFenced_.load(std::memory_order_acquire))return false;
         {
             std::lock_guard stateLock(stateMutex_);
-            if(pendingSafetyStop_.active(intent_) || !generation || generation<=lastPreparationGeneration_ || stopping_ || !state_.enabled)return false;
+            if(!generation || generation<=lastPreparationGeneration_ || stopping_ || !state_.enabled)return false;
             if(power&&(power->generation!=generation||!sleeppower::powerCurrent(config_.healthPowerReader,*power)))return false;
             preparationPower_=power?*power:sleeppower::SharedPowerV1{};
             lastPreparationGeneration_=generation;++preparationEpoch_;
@@ -2655,7 +2716,7 @@ public:
         if(exitFenced_.load(std::memory_order_acquire))return false;
         {
             std::lock_guard stateLock(stateMutex_);
-            if(pendingSafetyStop_.active(intent_) || !generation || generation<=lastBindingGeneration_ || stopping_ ||
+            if(!generation || generation<=lastBindingGeneration_ || stopping_ ||
                 !state_.enabled || !state_.steamKnown || !state_.steamRunning ||
                 (!state_.pid && state_.phase!="frontend-attached") || (state_.phase!="loader-started" && state_.phase!="frontend-attached")) return false;
             if(power){
@@ -2684,7 +2745,7 @@ public:
         // Page signals carry a run but no power epoch. They can only use the
         // original binding scope, not the Ready at delivery time.
         if(run.empty()||run!=activeBindingRun_||run!=owner.run||owner.intent!=intent_||owner.retired||!owner.identity||
-           stopping_||exitFenced()||pendingSafetyStop_.active(intent_)||!state_.enabled||!state_.steamKnown||!state_.steamRunning||
+           stopping_||exitFenced()||!state_.enabled||!state_.steamKnown||!state_.steamRunning||
            !sleeppower::powerCurrent(config_.healthPowerReader,owner.power))return {};
         power=owner.power;
         return owner.identity;

@@ -139,7 +139,9 @@ export function installWallpaperRouteFallback({host,react:React,reactDom,ui,rout
       unwatchHomeMount=watchHomeMount?.((mountedDoc:Document)=>{if(mountedDoc===doc)check();});
       // The shared foreground hint can arrive after Steam silently publishes a
       // cached Home. Do not add a DOM observer on unknown/off-route pages.
-      unwatchForegroundHint=watchForegroundHint?.(()=>{if(!selected.current)scan(true);});
+      unwatchForegroundHint=watchForegroundHint?.(()=>{
+        if(anchor.current?.isConnected&&!selected.current?.isConnected)scan(true);
+      },()=>anchor.current?.isConnected?doc:undefined);
       doc.addEventListener('focusin',check,true);doc.addEventListener('visibilitychange',check);
       view.addEventListener('focus',check);view.addEventListener('pageshow',check);view.addEventListener('pagehide',retire);
       check();return()=>clear(false);

@@ -119,7 +119,11 @@ static BOOL WINAPI producerSetProcessInformation(HANDLE process,PROCESS_INFORMAT
 static DWORD WINAPI producerGetPriorityClass(HANDLE process){return discoveryProducerPorts?IDLE_PRIORITY_CLASS:GetPriorityClass(process);}
 static BOOL WINAPI producerSetPriorityClass(HANDLE process,DWORD value){if(discoveryProducerPorts){++discoveryProducerPriorityWrites;SetLastError(ERROR_ACCESS_DENIED);return FALSE;}return SetPriorityClass(process,value);}
 static DWORD WINAPI producerLogicalDrives(){if(discoveryProducerPorts){++discoveryProducerDriveDiscovery;return 0;}return GetLogicalDrives();}
-static UINT WINAPI producerDriveType(LPCWSTR path){return discoveryProducerPorts?DRIVE_FIXED:GetDriveTypeW(path);}
+static std::wstring offlineFixtureDrive;
+static UINT WINAPI producerDriveType(LPCWSTR path){
+    if(path&&!offlineFixtureDrive.empty()&&!_wcsicmp(path,offlineFixtureDrive.c_str()))return DRIVE_NO_ROOT_DIR;
+    return discoveryProducerPorts?DRIVE_FIXED:GetDriveTypeW(path);
+}
 static BOOL WINAPI producerConsoleOutput(UINT value){return discoveryProducerPorts?TRUE:SetConsoleOutputCP(value);}
 static BOOL WINAPI producerConsoleInput(UINT value){return discoveryProducerPorts?TRUE:SetConsoleCP(value);}
 #define GetProcessInformation producerGetProcessInformation
@@ -3663,6 +3667,34 @@ int wmain(int argc,wchar_t** argv) {
             check(active["games"].size()==1&&active["games"][0]["nativeSteamAppId"]==778811&&
                 active["unscannedGames"].size()==1&&!active["unscannedGames"][0].contains("nativeSteamScanUnconfirmed")&&
                 active==loadJsonDocument(result),"Verified scan did not replace the pending row, or elevated history");
+            struct ResetOffline { ~ResetOffline(){offlineFixtureDrive.clear();} } resetOffline;
+            offlineFixtureDrive=L"U:\\";
+            const auto offline=offlineFixtureDrive+L"SteamLibrary";
+            textFile(apps/L"libraryfolders.vdf",R"("libraryfolders" { "1" { "path" "U:\\SteamLibrary" } })");
+            check(scan(true)==0&&f.scanAck(),"Offline drive blocked mounted library");
+            const auto partial=loadJsonDocument(f.scan);
+            check(!partial.contains("nativeSteamInstallationUnavailable") &&
+                partial.at("offlineSteamLibraries").size()==1 && partial.at("games").size()==1 &&
+                partial.at("games")[0]["nativeSteamAppId"]==778811,"Offline secondary marked installed Steam unknown");
+            auto priorOffline=partial;
+            auto external=active.at("games")[0];
+            const auto remote=fs::path(offline)/L"steamapps"/L"common"/L"Offline Game";
+            external["gameDirectory"]=toUtf8(remote.wstring());
+            external["primaryExecutable"]=toUtf8((remote/L"Offline.exe").wstring());
+            external["nativeSteamAppId"]=778813;
+            priorOffline["games"].push_back(external);
+            writeJsonAtomic(f.scan,priorOffline);
+            for(int pass=0;pass<2;++pass) {
+                check(scan(true)==0&&f.scanAck(),"Cannot rescan mounted games while drive offline");
+                const auto held=loadJsonDocument(f.scan);
+                check(held["games"].size()==1 && held["missingGames"].empty() &&
+                    std::count_if(held["unscannedGames"].begin(),held["unscannedGames"].end(),[](const json& row){
+                        return jsonBoolSafe(row,"nativeSteamScanUnconfirmed",false)&&row.value("nativeSteamAppId",0)==778813;
+                    })==1,"Offline game lost or marked missing");
+            }
+            fs::remove(apps/L"libraryfolders.vdf");
+            writeJsonAtomic(f.scan,active);
+            offlineFixtureDrive.clear();
 
             selftestSteamInstallationRoot.clear();
             check(scan()==0&&f.scanAck()&&loadJsonDocument(f.scan)["games"].empty(),"Confirmed absence of a Steam installation was not publishable");

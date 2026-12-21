@@ -592,7 +592,7 @@ struct Session {DWORD pid=63648;ULONGLONG created=12341234;std::wstring root=L"D
 static Session live;static Session session(){return live;}
 struct Game {DWORD pid=10708;ULONGLONG created=134392903158823114ULL;std::wstring path=L"D:/games/Fixture.exe";};
 struct Captured {ULONGLONG generation=7,configEpoch=1,boundaryGeneration=7,powerBoundaryFileTime=134392907000000000ULL;Game game;Session client;
- std::shared_ptr<Request> request=std::make_shared<Request>();std::shared_ptr<ProcessPort> selectedProcess=std::make_shared<ProcessPort>();std::shared_ptr<Identity> identitySnapshot=std::make_shared<Identity>();};
+ std::shared_ptr<Request> request;std::shared_ptr<ProcessPort> selectedProcess;std::shared_ptr<Identity> identitySnapshot;};
 static Captured captured;
 static bool originalRulesCurrent(const Captured& v,ULONGLONG e){return v.request&&captured.request==v.request&&!v.request->revoked&&v.request->serial==9&&e==1&&v.generation==fixtureGeneration&&v.configEpoch==g_sleepRecoveryAutoConfigEpoch;}
 static Captured capturedFor(ULONGLONG g){return g==captured.generation&&captured.configEpoch==g_sleepRecoveryAutoConfigEpoch&&captured.request&&!captured.request->revoked&&captured.request->cancellation->current()?captured:Captured{};}
@@ -700,13 +700,26 @@ namespace SleepSteamRecovery {
 using CaptureRequest=Request;
 static bool withOriginalTarget(const Captured& c,const std::shared_ptr<ymcc::steamgamefacts::RequestCancellation>& action,const std::function<void()>& fn){if(!action||!action->current()||!originalTargetCurrent(c))return false;fn();return true;}
 static bool withOriginalTargetPublication(const Captured& c,const std::function<void()>& fn){if(!originalTargetCurrent(c))return false;fn();return true;}
-static json liveRequest(Session& client,const json&,const std::function<bool()>& current,ymcc::steamrecordidentity::Read* read){++privateReads;if(onPrivateRead)onPrivateRead();read->available=current();
+static std::vector<json> contactRequests;
+static std::function<json(const json&)> onContact;
+static bool primaryCurrent=true,alreadyListed=false;
+static bool nativePrimaryAllowsOriginal(const Session&,const Game&,DWORD,bool requireVerified,const std::function<bool()>& current,const std::shared_ptr<ProcessPort>&){
+    return primaryCurrent&&requireVerified&&current();
+}
+static json liveRequest(Session& client,const json& request,const std::function<bool()>& current,ymcc::steamrecordidentity::Read* read,
+    std::nullptr_t=nullptr,const std::function<bool()>& owner={}){
+if(!read){
+    if(!owner||!owner()||!current())return {{"ok",false},{"reason","cancelled"}};
+    contactRequests.push_back(request);
+    return onContact?onContact(request):json{};
+}
+++privateReads;if(onPrivateRead)onPrivateRead();read->available=current();
 #ifdef YMCC_ROUTE_TERMINAL_PUBLIC_RUNTIME
 read->available=read->available&&privateAvailable;
 #endif
-read->gameId64=10260559608980439040ULL;read->appid=static_cast<DWORD>(read->gameId64>>32);read->account64=76561197960265728ULL+client.account;return {{"ok",true},{"mutated",false}};}
+read->gameId64=10260559608980439040ULL;read->appid=static_cast<DWORD>(read->gameId64>>32);read->account64=76561197960265728ULL+client.account;return {{"ok",true},{"mutated",false},{"originalAlreadyListed",alreadyListed}};}
 }
-namespace SteamGameLink {struct TrackerRead{bool complete=true;std::string gameId="10260559608980439040";struct Binding{std::string status="tracked";DWORD appid=2388972694U;}binding;json log,primary;std::shared_ptr<ymcc::steamgamefacts::ProcessGroupLease> processGroup;
+namespace SteamGameLink {struct TrackerRead{bool complete=true;std::string gameId="10260559608980439040";struct Binding{std::string status="tracked";DWORD appid=2388972698U;}binding;json log,primary;std::shared_ptr<ymcc::steamgamefacts::ProcessGroupLease> processGroup;
 std::shared_ptr<const ymcc::steamgamefacts::StartupHandoffEvidence> startupHandoff{};
 std::function<bool()> startupHandoffCurrent{};
 std::shared_ptr<const ymcc::steamgamefacts::HistoricalStartupHandoffEvidence> historicalStartupHandoff{};
@@ -743,6 +756,7 @@ struct StartupFreshRequest;struct StartupFreshWait;struct StartupCommandWait;str
 @@PW_R_GroupRequestTarget@@
 @@PW_R_ActiveGroupRequest@@
 @@PW_R_RunningLossNotice@@
+@@PW_R_FirstBindingHint@@
 @@PW_R_Control@@
 @@PW_R_notifyStartupCommand@@
 @@PW_R_retireStartupCommandLocked@@
@@ -767,8 +781,8 @@ static void publish(const std::shared_ptr<Control>& c,json value,const Pending* 
 @@PW_R_RetiredStartupFresh@@
 @@PW_R_retireStartupFreshLocked@@
 @@PW_R_StartupFreshRunReturn@@
-static bool startupFreshScopeCurrent(const std::shared_ptr<Control>&,const std::shared_ptr<StartupFreshRequest>&,const std::shared_ptr<StartupFreshWait>& ={}){++nonWakePortCalls;return false;}
-static bool startupFreshCurrent(const std::shared_ptr<Control>&,const std::shared_ptr<StartupFreshRequest>&,const std::shared_ptr<StartupFreshWait>& ={}){++nonWakePortCalls;return false;}
+@@PW_R_startupFreshScopeCurrent@@
+@@PW_R_startupFreshCurrent@@
 @@PW_R_beginStartupFreshRequest@@
 static void armStartupFreshCompletion(const std::shared_ptr<Control>&,const std::shared_ptr<StartupFreshRequest>&,Pending,RecoveryRoute,const Scope&,bool,const std::shared_ptr<ymcc::steamnative::ReadScope>&,const ymcc::steamgamefacts::TrackerCompletionWitness&){++nonWakePortCalls;}
 @@PW_R_retainedRouteTerminal@@
@@ -806,7 +820,7 @@ using SleepRecoveryAuto::arm;using SleepRecoveryAuto::tick;using SleepRecoveryAu
 static void require(bool yes,const char* why){++parentChecks;if(!yes)throw std::runtime_error(why);}
 static void test(const char* name,const std::function<void()>& fn){if(parentCase=="boundaries"&&std::string(name)=="retry-before-runtime-dispatch-keeps-original-wake-admission")return;if(!parentCase.empty()&&parentCase!="boundaries"&&parentCase!=name)return;auto n=parentChecks;try{fn();parentRows.push_back({{"name",name},{"pass",true},{"checks",parentChecks-n}});}catch(const std::exception& e){++failed;parentRows.push_back({{"name",name},{"pass",false},{"reason",e.what()},{"checks",parentChecks-n}});}}
 static const json config={{"enabled",true},{"targetMode","generic"}};
-static std::shared_ptr<SteamOriginalRecovery::Control> setupParent(bool retry=true){runningLossSelection.reset();fixtureAllowed=fixtureClassified=true;fixtureRetrying=retry;g_exitRequested=false;g_sleepRecoveryAutoEnabled=true;g_gameRulesEpoch=1;g_sleepRecoveryAutoConfigEpoch=1;fixtureGeneration=7;fixtureTick=1000;fixtureNow=134392908258301446ULL;g_powerLifecycle=PowerLifecycle::Ready;g_sleepRecoveryAutoPending=false;g_steamSettingsObserver.current=true;SleepSteamRecovery::captured={};SleepSteamRecovery::live={};SleepRecoveryAuto::state={};fixtureQueued=0;malformedGameId=false;engineCalls=privateReads=nonWakePortCalls=eventSignals=0;requests.clear();guards.clear();published.clear();saved.clear();onPrivateRead={};engineReply={};SteamOriginalRecovery::callbackControl={};ymcc::sleeppower::nativeWakeFacts.resetLocked();ymcc::sleeppower::nativeWakeFacts.kernel(7,107,0,5,fixtureNow,fixtureNow);arm(7);auto c=std::make_shared<SteamOriginalRecovery::Control>();c->mutationAvailability=std::make_shared<ymcc::steamcommand::AvailabilityEvent>();if(!c->mutationAvailability->open())throw std::runtime_error("command-availability-open-failed");c->startupPending=false;c->enabled=true;c->latestPower=7;SteamOriginalRecovery::callbackControl=c;return c;}
+static std::shared_ptr<SteamOriginalRecovery::Control> setupParent(bool retry=true){SleepSteamRecovery::contactRequests.clear();SleepSteamRecovery::onContact={};SleepSteamRecovery::primaryCurrent=true;SleepSteamRecovery::alreadyListed=false;runningLossSelection.reset();fixtureAllowed=fixtureClassified=true;fixtureRetrying=retry;g_exitRequested=false;g_sleepRecoveryAutoEnabled=true;g_gameRulesEpoch=1;g_sleepRecoveryAutoConfigEpoch=1;fixtureGeneration=7;fixtureTick=1000;fixtureNow=134392908258301446ULL;g_powerLifecycle=PowerLifecycle::Ready;g_sleepRecoveryAutoPending=false;g_steamSettingsObserver.current=true;SleepSteamRecovery::captured={};SleepSteamRecovery::captured.request=std::make_shared<SleepSteamRecovery::Request>();SleepSteamRecovery::captured.selectedProcess=std::make_shared<SleepSteamRecovery::ProcessPort>();SleepSteamRecovery::captured.identitySnapshot=std::make_shared<SleepSteamRecovery::Identity>();SleepSteamRecovery::live={};SleepRecoveryAuto::state={};fixtureQueued=0;malformedGameId=false;engineCalls=privateReads=nonWakePortCalls=eventSignals=0;requests.clear();guards.clear();published.clear();saved.clear();onPrivateRead={};engineReply={};SteamOriginalRecovery::callbackControl={};ymcc::sleeppower::nativeWakeFacts.resetLocked();ymcc::sleeppower::nativeWakeFacts.kernel(7,107,0,5,fixtureNow,fixtureNow);arm(7);auto c=std::make_shared<SteamOriginalRecovery::Control>();c->mutationAvailability=std::make_shared<ymcc::steamcommand::AvailabilityEvent>();if(!c->mutationAvailability->open())throw std::runtime_error("command-availability-open-failed");c->startupPending=false;c->enabled=true;c->latestPower=7;SteamOriginalRecovery::callbackControl=c;return c;}
 static void drain(const std::shared_ptr<SteamOriginalRecovery::Control>& c){require(!c->pending.empty(),"actual-wake-not-enqueued");const auto event=c->pending.front();c->pending.pop_front();SteamOriginalRecovery::runOne(c,event,config);}
 static void finalWake(){tick();fixtureTick=4000;fixtureNow=134392908514042653ULL;ymcc::sleeppower::nativeWakeFacts.kernel(7,506,1,-1,fixtureNow,fixtureNow);fixtureNow=134392908524461397ULL;fixtureRetrying=false;ymcc::sleeppower::nativeWakeFacts.interactive(7,7,fixtureTick,fixtureTick,fixtureNow);ymcc::sleeppower::nativeWakeFacts.kernel(7,507,1,-1,fixtureNow,fixtureNow);ymcc::sleeppower::nativeWakeFacts.ready(7);captureReady(7);}
 #ifdef YMCC_ROUTE_TERMINAL_PUBLIC_RUNTIME
@@ -836,8 +850,88 @@ int main(){
 #else
 int main(int argc,char** argv){ymcc::steamcommand::Coordinator commands;ymcc::steamcommand::provider.store(&commands);if(argc>1)parentCase=argv[1];test("retry-before-runtime-dispatch-keeps-original-wake-admission",[]{auto c=setupParent();steamOriginalRecoveryWake(7);drain(c);require(engineCalls==0,"early-retry-consumed-runtime-wake-dispatch");finalWake();steamOriginalRecoveryPowerReady(7);drain(c);require(engineCalls==2,"current-final-wake-cannot-enter-both-original-routes");require(nonWakePortCalls==0,"non-wake-port-used-for-wake");for(const auto& x:guards)require(x["current"]==true,"current-final-engine-guard-refused");steamOriginalRecoveryWake(7);drain(c);require(engineCalls==2,"duplicate-wake-refunded-original-route-budget");});
 
+ for(const std::string mode:{"running","stopped","launching","wrong-id","wrong-primary","changed-after","retired","consumed","publisher","ambiguous","other-error","late-loss","late-account","late-power","late-commit","unknown-count","listed","new-reason","not-preflight"})
+ test(("rog-contact-after-compat-"+mode).c_str(),[mode]{
+    using namespace SleepSteamRecovery;
+    auto c=setupParent(false);
+    const bool late=mode.starts_with("late-");
+    primaryCurrent=mode!="wrong-primary";alreadyListed=late||mode=="listed";
+    engineReply=[&](const json& req){
+        if(mode=="retired"&&req.at("recoveryRoute")=="semi-static")captured.selectedProcess->live=false;
+        const bool loss=req.at("trigger").at("kind")=="running-lost";
+        if(loss&&req.at("recoveryRoute")=="semi-static"){
+            if(mode=="late-account")++live.account;
+            if(mode=="late-power")++fixtureGeneration;
+        }
+        return json{{"status","refused"},{"reason",mode=="other-error"?"unrelated":"native-compatibility-contract"},
+            {"consumed",mode=="consumed"},{"mutationCommitAttempted",loss&&mode=="late-commit"},{"publisherCallsKnown",mode!="unknown-count"},{"publisherCalls",mode=="publisher"?1:0},
+            {"failureDiagnostic",{{"stage","disk-code-and-data-contract-before-target-read"},{"beforeMemoryRead",mode!="not-preflight"},
+                {"clientReason",mode=="ambiguous"?"compatibility-contract-ambiguous":mode=="new-reason"?"future-diagnostic":"compatibility-contract-unrecognized"},
+                {"uiReason","compatibility-contract-unrecognized"}}}};
+    };
+    onContact=[&](const json& req){
+        if(mode=="changed-after")captured.selectedProcess->live=false;
+        const auto status=mode=="launching"?1:(mode=="stopped"||mode=="new-reason"||mode=="ambiguous")?11:4;
+        const auto app=req.at("appids").at(0);
+        const json card={{"appid",app},{"overviewAvailable",true},{"localDisplayStatus",status},{"inRunningList",true},
+            {"appType",0x40000000},{"localRunning",true},{"gameidString",mode=="wrong-id"?"730":"10260559608980439040"}};
+        return json{{"ok",true},{"runtimeAccepted",true},{"contactRecovery",{{"requested",true},{"proofAccepted",true},{"accepted",true}}},
+            {"after",{{"overviews",json::array({card})}}}};
+    };
+    steamOriginalRecoveryWake(7);drain(c);
+    if(late){
+        require(contactRequests.empty()&&engineCalls==2,"wake-already-healthy");alreadyListed=false;
+        runningLossSelection=NativeGameSelectionReceipt{};
+        const std::string hint=steamOriginalRecoveryRunningLost(captured.game.pid,captured.game.created,captured.client.pid,
+            captured.client.created,c->boundGameId,c->boundAppId,1,1,7,0);
+        require(hint=="loss-queued","loss-did-not-queue");
+        drain(c);
+        require(engineCalls==4&&requests.back().at("trigger").at("generation")=="0","loss-did-not-dispatch");
+    }
+    const bool sent=mode=="running"||mode=="late-loss"||mode=="ambiguous"||mode=="new-reason"||mode=="stopped"||mode=="launching"||mode=="wrong-id"||mode=="changed-after";
+    require(contactRequests.size()==(sent?1u:0u),"contact-request-count");
+    require(!c->ownsRunning,"contact-became-native-ownership");
+    if(sent){
+        const auto& q=contactRequests.front();const auto& proof=q.at("contactProof");
+        require(q.at("operation")=="sleep.reconcile"&&q.at("contactRecovery")==true&&proof.at("power")=="7"&&
+            proof.at("pid")==captured.game.pid&&proof.at("created")==std::to_string(captured.game.created)&&
+            q.at("appids")==json::array({2388972698u})&&proof.at("appid")==2388972698u,"contact-identity");
+        const auto& r=c->snapshot.at("dualRoutes").at(1).at("result");
+        require(r.at("consumed")==false&&r.at("publisherCalls")==0&&r.at("status")=="refused","native-result-overwritten");
+        require(r.at("contactFallback").at("requested")==true&&r.at("contactFallback").at("confirmed")== (mode=="running"||mode=="late-loss"),"false-confirmation");
+    }
+    steamOriginalRecoveryWake(7);
+    if(mode=="late-power")require(c->pending.empty(),"old-wake-entered-new-generation");else drain(c);
+    require(contactRequests.size()==(sent?1u:0u),"repeated-contact-request");
+ });
  test("private-read-retry-before-reservation-keeps-wake",[]{auto c=setupParent(false);onPrivateRead=[]{fixtureRetrying=true;};SteamOriginalRecovery::runRoute(c,{SteamOriginalRecovery::Trigger::Wake,7,1},config,ymcc::steamOriginal::RecoveryRoute::SemiStatic,true);require(engineCalls==0,"private-read-retry-consumed-runtime-wake");fixtureRetrying=false;onPrivateRead={};SteamOriginalRecovery::runRoute(c,{SteamOriginalRecovery::Trigger::Wake,7,2},config,ymcc::steamOriginal::RecoveryRoute::SemiStatic,true);require(engineCalls==1&&guards.back()["current"]==true,"retry-refusal-consumed-semi-static-budget");});
  test("classification-not-ready-preserves-original-route",[]{auto c=setupParent(false);fixtureClassified=false;SteamOriginalRecovery::runRoute(c,{SteamOriginalRecovery::Trigger::Wake,7,1},config,ymcc::steamOriginal::RecoveryRoute::SemiStatic,true);require(engineCalls==0,"unclassified-wake-dispatched");fixtureClassified=true;steamOriginalRecoveryWake(7);drain(c);require(engineCalls==2,"classification-refusal-consumed-wake");});
+ for(const std::string first:{"healthy","recovered-native","unqualified"})
+ test(("wake-dynamic-then-semistatic-"+first).c_str(),[first]{
+    using namespace ymcc::steamOriginal;
+    auto c=setupParent(false);
+    engineReply=[&](const json& request){
+        const bool dynamic=request.at("recoveryRoute")==routeName(RecoveryRoute::LegacyDynamic);
+        const bool publish=request.at("recoveryAllowed")==true;
+        const std::string status=dynamic?first:publish?"recovered-native":"healthy";
+        return json{{"status",status},{"reason","fixture-engine-reply"},{"consumed",status=="recovered-native"}};
+    };
+    steamOriginalRecoveryWake(7);drain(c);
+    require(requests.size()==2&&requests[0].at("recoveryRoute")==routeName(RecoveryRoute::LegacyDynamic)&&
+        requests[1].at("recoveryRoute")==routeName(RecoveryRoute::SemiStatic),"wake-route-order");
+    require(requests[0].at("recoveryAllowed")==true&&requests[1].at("recoveryAllowed")== (first=="unqualified"),
+        "wake-second-publisher-admission");
+    const auto& a=requests[0].at("trigger");const auto& b=requests[1].at("trigger");
+    for(const char* field:{"eventId","kind","generation","rulesEpoch"})
+        require(a.at(field)==b.at(field),"wake-pair-trigger-changed");
+    require(a.at("kind")=="wake"&&a.at("generation")=="7"&&
+        a.at("wakeWitness").at("source")=="admitted-power-owner"&&
+        b.at("wakeWitness").at("source")=="kernel-witness","wake-route-witness-changed");
+    require(requests[0].at("target")==requests[1].at("target")&&requests[0].at("steam")==requests[1].at("steam"),
+        "wake-pair-target-changed");
+    steamOriginalRecoveryWake(7);drain(c);
+    require(engineCalls==2,"duplicate-wake-replayed-route");
+ });
  test("late old wake cannot replace successor pending Ready",[]{
     auto c=setupParent(false);
     SteamGameLink::afterOriginalTrackerRead=[&]{
@@ -902,7 +996,7 @@ int main(int argc,char** argv){ymcc::steamcommand::Coordinator commands;ymcc::st
     runningLossSelection=NativeGameSelectionReceipt{};
     const auto hint=[&](unsigned long long observedPower=7)->std::string{
         return steamOriginalRecoveryRunningLost(captured.game.pid,captured.game.created,
-            captured.client.pid,captured.client.created,c->boundGameId,c->boundAppId,1,1,observedPower);
+            captured.client.pid,captured.client.created,c->boundGameId,c->boundAppId,1,1,observedPower,0);
     };
     steamOriginalRecoveryWake(7);
     drain(c);
@@ -1017,7 +1111,24 @@ int main(int argc,char** argv){ymcc::steamcommand::Coordinator commands;ymcc::st
     require(hint()=="relay-already-used","repeat-relay-result");
     require(c->pending.size()==1&&c->pending.front().kind==Trigger::Wake&&c->pending.front().generation==7,
         "matched-final-proof-did-not-relay-once");
+    const auto press=[&](ULONGLONG edge,ULONGLONG power=7)->std::string{
+        return steamOriginalRecoveryRunningLost(captured.game.pid,captured.game.created,
+            captured.client.pid,captured.client.created,c->boundGameId,c->boundAppId,1,1,power,edge);
+    };
+    if(capacity==Capacity::Open){
+        const auto admission=SleepRecoveryAuto::state.wakeAdmission;
+        SleepRecoveryAuto::state.wakeAdmission.erase("eventFileTime");
+        drain(c);
+        require(!engineCalls&&c->deferredWake==7&&hint()=="relay-already-used","relay-lost-unspent-wake");
+        require(press(100)=="wake-proof-unavailable"&&c->pending.empty(),"qam-absent-proof");
+        SleepRecoveryAuto::state.wakeAdmission=admission;
+        require(press(101,6)=="power-changed"&&c->pending.empty(),"qam-stale-generation");
+        require(press(102)=="qam-wake-requested"&&c->pending.size()==1,"qam-new-edge-requeues");
+        require(press(102)=="qam-edge-used"&&press(101)=="qam-edge-used"&&c->pending.size()==1,"qam-replayed-edge");
+        require(hint()=="relay-already-used","qam-refunded-automatic-relay");
+    }
     drain(c);
+    require(press(103)=="no-deferred-wake"&&c->pending.empty(),"qam-after-terminal");
     require(engineCalls==2&&requests.front().at("trigger").at("kind")=="wake"&&guards.front()["current"]==true,
         "relayed-hint-did-not-use-current-wake-guards");
     hint();
@@ -1036,7 +1147,7 @@ int main(int argc,char** argv){ymcc::steamcommand::Coordinator commands;ymcc::st
     runningLossSelection=NativeGameSelectionReceipt{};
     const auto hint=[&](unsigned long long power)->std::string{
         return steamOriginalRecoveryRunningLost(original.game.pid,original.game.created,original.client.pid,
-            original.client.created,c->boundGameId,c->boundAppId,1,1,power);
+            original.client.created,c->boundGameId,c->boundAppId,1,1,power,0);
     };
     require(hint(7)=="loss-queued","first-notice-outcome");
     require(c->pending.size()==1&&c->runningLossNotice&&c->runningLossNotice->powerGeneration==7,"first-notice-not-queued");
@@ -1081,7 +1192,7 @@ int main(int argc,char** argv){ymcc::steamcommand::Coordinator commands;ymcc::st
         runningLossSelection=NativeGameSelectionReceipt{};
         const auto hint=[&]{
             steamOriginalRecoveryRunningLost(original.game.pid,original.game.created,original.client.pid,
-                original.client.created,c->boundGameId,c->boundAppId,g_sleepRecoveryAutoConfigEpoch.load(),g_gameRulesEpoch.load(),7);
+                original.client.created,c->boundGameId,c->boundAppId,g_sleepRecoveryAutoConfigEpoch.load(),g_gameRulesEpoch.load(),7,0);
         };
         hint();
         require(c->pending.size()==1&&!!runningLossCurrent(c,c->pending.front()),"same-wake-first-notice");

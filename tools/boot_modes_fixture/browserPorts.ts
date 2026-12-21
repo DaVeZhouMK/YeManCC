@@ -1,7 +1,8 @@
 import {BootSettingsVersionError,cloneBootValue,createBootModeDocument,resolveBootMode,sameBootModeEditableContent,BOOT_PREPARATION_STEPS,type BootModeDocument,type BootModePreparation} from '@/bridge/bootModeModel';
 import {screenTouchpadDefaults,screenTouchpadProfile} from '@/bridge/screenTouchpads';
 import seed from 'boot-seed';
-import {calls} from './runtimePorts';
+import {calls,state,settings} from './runtimePorts';
+import {ccdState} from '@/bridge/ccdRuntime';
 const copy=cloneBootValue;
 for(const persona of ['disabled','elite','steamdeck','dualsense-edge']) seed.touch.profiles[persona]=screenTouchpadDefaults(screenTouchpadProfile(persona));
 // Dedicated negative replay only: remembered presets may contain pre-activation native defaults.
@@ -17,9 +18,38 @@ export const memory={supportReads:[] as string[],holdSupportCategory:'',releaseS
 const connectionFixture={useMockRows:false,hold:false,release:null as null|(()=>void)};
 (window as any).__bootMemory=Object.assign(memory,{
  connectionFixture,
+ seedCcdRetry(){
+  support.hybridCores.state='unsupported';
+  state.ccdTopology={supported:true,available:true,performanceSupported:true,multiCcdConfirmed:true,
+   coreArchitectureDetected:true,heterogeneous:false,operation:'process_affinity',mechanism:'fixture',effectScope:'fixture',
+   physicalCcdPowerOff:false,topologySource:'fixture',logical:16,physical:8,l3Domains:2,ccdMasks:['ff','ff00'],
+   domains:[{index:1,mask:'ff',logical:8},{index:2,mask:'ff00',logical:8}],
+   lease:{owner:'fixture',active:true,mode:2,generation:7}};
+  settings.cpu={...settings.cpu,ccdMode:1};
+  Object.assign(ccdState,{capability:copy(state.ccdTopology),mode:2,savedMode:1,saveUnconfirmed:true,
+   receipt:{mode:2,generation:7,applicationState:'applied'}});
+ },
+ setCcdFailure(reason:string){
+  ccdState.capability={...ccdState.capability!,supported:false,available:false,performanceSupported:false,reason,performanceReason:reason};
+ },
+ setCcdProbeAvailable(available:boolean){state.ccdTopology.available=available;},
+ ccdSaved(){return settings.cpu?.ccdMode;},
+ setCommonApps(value:unknown){state.commonApps=copy(value);},
  failPreparationWrite:false,
  replaceBootChoice(){document={...document,boot:'steam',bootEnabled:true,revision:document.revision+1};},
  replaceInputAtSameRevision(){document.global.input={...document.global.input,mouse:document.global.input.mouse==='off'?'joyxoff':'off'};},
+ setWallpaper(enabled:boolean){document.global.steamWallpaper.enabled=enabled;},
+ setIncompleteCommon(){
+  document.unresolvedGlobal=['softwareLaunch','audioOptimization','display'];
+  document.global.softwareLaunch={paths:[],delay:7};
+  document.global.audioOptimization={};
+ },
+ setSmtFixture(value:string,silent=false){
+  Object.assign(support,{smt:{state:'supported',reason:'fixture'}});
+  settings.performanceSchedule.hyperThreadPolicy=value;
+  if(silent)return;
+  window.dispatchEvent(new CustomEvent('performance-schedule:changed',{detail:{hyperThreadPolicy:value}}));
+ },
  setGlobalAudio(enabled:boolean){document.global.audioOptimization.enabled=enabled;},
  setGlobalMonitor(preferences:BootModeDocument['global']['monitor']['preferences']){document.global.monitor.preferences=copy(preferences);},
  setGlobalPerformance(value:BootModeDocument['global']['performance']){document.global.performance=copy(value);},
@@ -27,7 +57,7 @@ const connectionFixture={useMockRows:false,hold:false,release:null as null|(()=>
  markUnresolvedPerformance(){document.unresolvedGlobal=['performance'];},
 });
 export async function loadBootModes(options:any={}){if((window as any).__bootUnsupportedVersion)throw new BootSettingsVersionError('fixture incompatible version');const captured=options.overviewOnly&&memory.snapshotNextOverviewRead?copy(document):null;if(options.overviewOnly)memory.snapshotNextOverviewRead=false;if(options.overviewOnly){memory.overviewReads++;if(memory.holdNextOverviewRead||(window as any).__bootHoldInitialOverview){memory.holdNextOverviewRead=false;(window as any).__bootHoldInitialOverview=false;await new Promise<void>(resolve=>memory.releaseOverviewRead=resolve);memory.releaseOverviewRead=null;}if((window as any).__bootFailNextOverviewRead){(window as any).__bootFailNextOverviewRead=false;throw Error('fixture overview read failure');}}else {memory.editorReads++;if(memory.holdNextEditorRead){memory.holdNextEditorRead=false;await new Promise<void>(resolve=>memory.releaseEditorRead=resolve);memory.releaseEditorRead=null;}if(memory.failNextEditorRead){memory.failNextEditorRead=false;throw Error('fixture editor refresh failure');}}return {document:copy(captured??document),startupResult:startupResult?copy(startupResult):undefined,apps:copy(apps),requiresCapture:options.overviewOnly&&memory.requiresCapture,support:options.overviewOnly||options.editorOnly?{}:copy(support)};}
-export async function saveBootModes(draft:any,expected=draft.revision,_initialSource?:unknown,origin?:BootModeDocument){if((window as any).__bootUnsupportedVersion)throw new BootSettingsVersionError('fixture incompatible version');memory.calls.push({op:'save',expected,revision:document.revision});if(memory.holdNextSave){memory.holdNextSave=false;await new Promise<void>(resolve=>memory.releaseSave=resolve);memory.releaseSave=null;}if(memory.failNextSave){memory.failNextSave=false;throw new Error('fixture save failure');}if(!origin||origin.revision!==expected||expected!==document.revision||!sameBootModeEditableContent(origin,document))throw new Error('fixture revision conflict');document={...copy(draft),current:document.current,boot:document.boot,bootEnabled:document.bootEnabled,activeSnapshot:copy(document.activeSnapshot),revision:document.revision+1};return copy(document);}
+export async function saveBootModes(draft:any,expected=draft.revision,_initialSource?:unknown,origin?:BootModeDocument,openingHudTiming?:string){if((window as any).__bootUnsupportedVersion)throw new BootSettingsVersionError('fixture incompatible version');memory.calls.push({op:'save',expected,revision:document.revision,openingHudTiming});if(memory.holdNextSave){memory.holdNextSave=false;await new Promise<void>(resolve=>memory.releaseSave=resolve);memory.releaseSave=null;}if(memory.failNextSave){memory.failNextSave=false;throw new Error('fixture save failure');}if(!origin||origin.revision!==expected||expected!==document.revision||!sameBootModeEditableContent(origin,document))throw new Error('fixture revision conflict');document={...copy(draft),current:document.current,boot:document.boot,bootEnabled:document.bootEnabled,activeSnapshot:copy(document.activeSnapshot),revision:document.revision+1};return copy(document);}
 export async function chooseBootMode(id:any,draft:any,enabled=true){
  if(draft.revision!==document.revision)throw new Error('fixture revision conflict');
  memory.calls.push({op:'choose',id,enabled});
@@ -74,6 +104,6 @@ export async function addBootSharedApplication(name:string,path:string,expected:
 export async function readBootModeSupport(category?:string){
  memory.supportReads.push(category||'all');
  if(memory.holdSupportCategory===category){memory.holdSupportCategory='';await new Promise<void>(resolve=>memory.releaseSupportRead=resolve);memory.releaseSupportRead=null;}
- const keys=category==='performance'?['hybridCores','performance','charge','fan']:category==='input'?['gyro']:category?[]:Object.keys(support);
+ const keys=category==='performance'?['hybridCores','performance','smt','charge','fan']:category==='input'?['gyro']:category?[]:Object.keys(support);
  return Object.fromEntries(keys.filter(key=>key in support).map(key=>[key,copy(support[key])]));
 }

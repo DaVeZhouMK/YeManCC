@@ -55,10 +55,23 @@ static std::atomic<bool> g_win5MenuProofQueued{false};
 static std::atomic<bool> g_win5MenuRuleDemand{false};
 static std::atomic<uint64_t> g_win5MenuSourceRevision{1};
 
-// Only the UI sample below writes this observation, under g_gamepadReadMx.
+// Protected by g_gamepadReadMx. Only the UI publishes a source and a level.
+// Keep one real UI neutral across the next interval. USB confirmation may
+// arrive during that interval. Only a matching BUS read may contribute DOWN.
+// A confirmed neutral has already reached MenuGesture and must not be replayed.
+struct RogGuidePending {
+    ymcc::win5Menu::Session session{};
+    uint64_t neutral = 0, down = 0;
+    bool consumedNeutral = false;
+    bool fresh(uint64_t now) const noexcept {
+        return neutral && now >= neutral && now - neutral <= ymcc::win5Menu::ShortPress::maximumSampleGapMs;
+    }
+};
 struct Win5MenuSample {
     ymcc::win5Menu::Source source;
     ymcc::win5Menu::Reading reading = ymcc::win5Menu::Reading::Unavailable;
+    RogGuidePending pending{};
+    ymcc::sleeppower::SharedPowerV1 observationPower{};
 };
 static Win5MenuSample g_win5MenuSample;
 
@@ -97,6 +110,23 @@ static void win5MenuConfirmUsbAsync(const ymcc::win5Menu::Source& source, std::w
     g_win5MenuProofQueued.store(false, std::memory_order_release);
 }
 
+// The caller already checked the selected slot, physical read route and
+// current power/identity. Never start a USB probe or wait on one from the BUS.
+static bool rogGuidePendingDown(const ymcc::win5Menu::Source& read, std::wstring_view path,
+        uint64_t now) noexcept {
+    auto& p = g_win5MenuSample.pending;
+    if (!p.fresh(now) || now <= p.neutral || p.session.source != read || path.empty() ||
+        p.session.ruleEpoch != g_oemShortcutEdgeEpoch.load(std::memory_order_acquire) ||
+        !p.session.foreground || p.session.foreground != reinterpret_cast<uintptr_t>(GetForegroundWindow()) ||
+        g_shortcutRecordingActive.load(std::memory_order_acquire) || g_inputReleaseRequired.load(std::memory_order_acquire))
+        return false;
+    std::unique_lock lock(g_win5MenuProofMx, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    const auto& proof = g_win5MenuUsbProof;
+    return proof.source == read && proof.path == path && proof.portKind == 0 &&
+        (proof.usb.matches(0x0b05, 0x1b4c) || proof.usb.matches(0x0b05, 0x1abe));
+}
+
 static void win5MenuPublishSample(bool requested, const std::array<Win5GuideRead, 4>& reads,
         const ymcc::sleeppower::SharedPowerV1& samplePower, ULONGLONG power,
         unsigned topology, unsigned identity, ULONGLONG intent, DWORD admitted) noexcept {
@@ -124,12 +154,19 @@ static void win5MenuPublishSample(bool requested, const std::array<Win5GuideRead
                     portKind = g_win5MenuUsbProof.portKind;
                 }
             }
-            if (!known) win5MenuConfirmUsbAsync(source, path);
+            if (!known) {
+                if (status == Win5GuideProbe::Up && embeddedGuideRoute() == ymcc::win5Menu::Route::XboxAlly)
+                    next.pending.session.source = source;
+                win5MenuConfirmUsbAsync(source, path);
+            }
             if (ymcc::win5Menu::qualifies(true, known, win5MenuSourceCurrent(source), true, false, false, portKind))
                 next = {source, status == Win5GuideProbe::Down ? ymcc::win5Menu::Reading::Down :
                     status == Win5GuideProbe::Up ? ymcc::win5Menu::Reading::Up : ymcc::win5Menu::Reading::Unavailable};
         }
     }
+    if (next.source.valid()) next.observationPower = samplePower;
+    if (g_win5MenuSample.pending.neutral && next.source == g_win5MenuSample.pending.session.source)
+        next.pending = g_win5MenuSample.pending;
     if (g_win5MenuSample.source != next.source) g_win5MenuSourceRevision.fetch_add(1, std::memory_order_release);
     g_win5MenuSample = next;
 }

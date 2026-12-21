@@ -1,6 +1,6 @@
 import fs from 'node:fs';import path from 'node:path';import {fileURLToPath}from'node:url';import {createHash}from'node:crypto';import{spawnSync as spawnProcess}from'node:child_process';
 import{extract}from'./fixtures/legion_motion_consumer/extract_main.mjs';import{closeBrace}from'./fixtures/hc_remaining_model_capabilities/expectations.mjs';import{calibrationToolchainPreamble as installedToolchainPreamble}from'./fixtures/hc_reviewed_calibration/toolchain.mjs';
-const runner=fileURLToPath(import.meta.url),repo=path.resolve(path.dirname(runner),'..'),ws=path.resolve(repo,'../../..'),root=path.resolve(process.env.YMCC_PROBE_EVIDENCE||path.join(ws,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/WindowsCandidateProbe-20261018')),control=process.argv[2]||'';
+const runner=fileURLToPath(import.meta.url),repo=path.resolve(path.dirname(runner),'..'),ws=path.resolve(repo,'../../..'),control=process.argv[2]||'';
 function calibrationToolchainPreamble(installed){
  const explicit=process.env.YMCC_BASELINE_ENV_CMD;
  if(!explicit)return installedToolchainPreamble(installed);
@@ -13,33 +13,22 @@ function spawnSync(program,args,options){
  return run;
 }
 if(!['','--ignore-owner','--accept-nonfinite','--omit-cleanup','--write-selected-input','--ignore-command-cancel','--skip-request-owner-recheck','--discard-ambiguous-sources','--pair-by-order','--write-report-interval','--accept-after-sta-close'].includes(control)||process.argv.length>3)throw Error('Unknown control');
-const samePath=(a,b)=>a.toLowerCase()===b.toLowerCase();
-const relative=path.relative(ws,root);
-if(path.isAbsolute(relative)||relative.split(path.sep)[0]==='..'||/["%\r\n]/.test(root))throw Error('Probe evidence must stay inside the workspace');
-// Reject redirected parents before creating any directories.
-let parent=ws;
-for(const part of ['',...relative.split(path.sep).filter(Boolean)]){
- parent=path.join(parent,part);
- try{const stat=fs.lstatSync(parent);if(!stat.isDirectory()||stat.isSymbolicLink()||!samePath(fs.realpathSync.native(parent),parent))throw Error('Probe evidence parent redirects');}
- catch(e){if(e.code!=='ENOENT')throw e;fs.mkdirSync(parent);}
-}
-const out=path.join(root,new Date().toISOString().replace(/[:.]/g,'-')+(control||'-baseline'));fs.mkdirSync(out);
-for(const key of ['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'])process.env[key]=out;
+import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {pinInventoryProbeBuild,releaseLinkedBatch} from './fixtures/baseline_build_storage.mjs';
+// Evidence requests name a fresh leaf, not a timestamped parent.
+await withMotionOutput(ws,process.env.YMCC_PROBE_EVIDENCE,async(out,retained)=>{
+const builds=[];
 const sha=b=>createHash('sha256').update(b).digest('hex'),result={schema:1,status:'running',control,configurations:[],inputs:[],sourceBindings:[],newProductDlls:[],hardwareIo:false,normalAppStarted:false},save=()=>fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(result,null,2)+'\n');const freeze=p=>{const b=fs.readFileSync(p);result.inputs.push({path:p,sha256:sha(b)});return b;};save();
 function retireSuccessfulBuilds(){
- result.removedBuildFiles=[];
- for(const {name} of result.configurations)for(const file of ['probe.exe','probe.obj']){
-  const target=path.join(out,name,file);
-  try{
-   if(!fs.lstatSync(target).isFile()||!samePath(fs.realpathSync.native(target),target))throw Error('Unexpected build artifact');
-   const data=fs.readFileSync(target),row={path:path.relative(out,target),bytes:data.length,sha256:sha(data)};
-   fs.unlinkSync(target);
-   result.removedBuildFiles.push(row);
-  }catch(error){(result.buildCleanupErrors??=[]).push({path:path.relative(out,target),error:error.message});}
- }
+ if(builds.length!==2)throw Error('Incomplete probe build pair');
+ releaseLinkedBatch(builds);
+ result.removedBuildFiles=builds.flatMap(build=>{
+  const {removedObject,executable}=build.retire(false);
+  return [removedObject,executable].map(row=>({...row,path:path.relative(out,row.path)}));
+ });
 }
 try{
- const source=freeze(path.join(repo,'native/main.cpp')).toString('utf8');fs.writeFileSync(path.join(out,'main.cpp.snapshot'),source);
+ const source=freeze(path.join(repo,'native/main.cpp')).toString('utf8');if(retained)fs.writeFileSync(path.join(out,'main.cpp.snapshot'),source,{flag:'wx'});
  let base=freeze(path.join(repo,'tools/fixtures/hc_windows_inventory/harness.cpp')).toString('utf8').replace('int main(','int inventoryBaselineMain(').replace('static void inputCaptureRunWindowsSourceProbe(bool = false) {}','static void inputCaptureRunWindowsSourceProbe(bool = false) noexcept;');
  const inventoryTypes=source.match(/^struct WindowsInventoryPermit \{[\s\S]*?^static .* g_windowsSensorInventory;$/m)?.[0];if(!inventoryTypes)throw Error('Inventory cache owner');
  base=base.replace('// @@INVENTORY_TYPES@@',inventoryTypes).replace('// @@CACHED_STATUS@@','static json inputCaptureWindowsSensorStatus();');
@@ -60,8 +49,8 @@ try{
  if(control==='--ignore-owner'){const p=path.join(out,'windows_sensor_probe.h');let h=fs.readFileSync(p,'utf8').replace(/\r\n/g,'\n');const anchor='||!inventory::sameScope(scope_,current)||\n            !windows_motion::current(scope_.binding)||!windows_motion::current(current.binding)';if(!h.includes(anchor))throw Error('owner anchor');fs.writeFileSync(p,h.replace(anchor,'||false'));}
  if(control==='--discard-ambiguous-sources'||control==='--pair-by-order'){const p=path.join(out,'windows_sensor_probe.h');let h=fs.readFileSync(p,'utf8');const anchor='const auto size=(std::max)(group.enabled[0].size(),group.enabled[1].size());';if(!h.includes(anchor))throw Error('independent sources anchor');h=h.replace(anchor,(control==='--discard-ambiguous-sources'?'continue;':'if(!group.enabled[0].empty()&&!group.enabled[1].empty()){append({provider,group.enabled[0][0]->id,group.enabled[1][0]->id});continue;}')+'\n            '+anchor);fs.writeFileSync(p,h);}
  if(control==='--accept-nonfinite'){const p=path.join(out,'windows_sensor_probe.h');let h=fs.readFileSync(p,'utf8');if(!h.includes('if(!finite(value))'))throw Error('numeric anchor');fs.writeFileSync(p,h.replace('if(!finite(value))','if(false)'));}
- for(const p of [runner,path.join(repo,'tools/fixtures/legion_motion_consumer/extract_main.mjs'),path.join(repo,'tools/fixtures/hc_remaining_model_capabilities/expectations.mjs'),path.join(repo,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs')])freeze(p);
- for(const [name,flags]of [['Release','/O2 /DNDEBUG /MT'],['Checked','/Od /RTC1 /MTd /D_ITERATOR_DEBUG_LEVEL=2']]){const dir=path.join(out,name);fs.mkdirSync(dir);const exe=path.join(dir,'probe.exe'),cmd=path.join(dir,'build.cmd');fs.writeFileSync(cmd,calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+`cl /nologo /std:c++17 /EHsc /utf-8 ${flags} "${path.join(out,'probe.cpp')}" /Fo"${path.join(dir,'probe.obj')}" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);const build=spawnSync('cmd.exe',['/d','/c',cmd],{cwd:dir,windowsHide:true,encoding:'utf8',timeout:60000,maxBuffer:5e6});fs.writeFileSync(path.join(dir,'build.log'),(build.stdout||'')+(build.stderr||''));if(build.status!==0)throw Error('Compile '+name);const report=path.join(dir,'REPORT.json'),run=spawnSync(exe,[report],{cwd:dir,windowsHide:true,encoding:'utf8',timeout:30000,maxBuffer:8e6});fs.writeFileSync(path.join(dir,'run.log'),(run.stdout||'')+(run.stderr||'')+(run.error?.stack||''));const data=fs.existsSync(report)?JSON.parse(fs.readFileSync(report,'utf8')):null;result.configurations.push({name,exitCode:run.status,report:data});save();if(control){if(run.status!==1||!data?.failures?.length)throw Error('Control must fail executable assertions');}else if(run.status!==0||data?.status!=='pass')throw Error('Assertions '+name);}
- const current=fs.readFileSync(path.join(repo,'native/main.cpp'),'utf8');result.sourceStability=result.sourceBindings.map(x=>({symbol:x.symbol,match:extract(current,x.symbol).sha256===x.sha256}));if(result.sourceStability.some(x=>!x.match))throw Error('Relevant source drift');result.inputIntegrity=result.inputs.map(x=>({...x,unchanged:sha(fs.readFileSync(x.path))===x.sha256}));if(result.inputIntegrity.some(x=>!x.unchanged&&x.path!==path.join(repo,'native/main.cpp')))throw Error('Fixture/header input drift');result.status=control?'negative-control-detected':'pass';save();if(!control){retireSuccessfulBuilds();save();}console.log(JSON.stringify({status:result.status,out,configurations:result.configurations.map(x=>({name:x.name,exitCode:x.exitCode,checks:x.report?.checks,failures:x.report?.failures?.length}))},null,2));
-}catch(e){result.status='fail';result.error=e.stack;save();console.error(e.stack);console.error(out);process.exitCode=1;}
-
+ for(const p of [runner,path.join(repo,'tools/fixtures/baseline_build_storage.mjs'),path.join(repo,'tools/fixtures/legion_motion_consumer/extract_main.mjs'),path.join(repo,'tools/fixtures/hc_remaining_model_capabilities/expectations.mjs'),path.join(repo,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs')])freeze(p);
+ for(const [name,flags]of [['Release','/O2 /DNDEBUG /MT'],['Checked','/Od /RTC1 /MTd /D_ITERATOR_DEBUG_LEVEL=2']]){const dir=path.join(out,name);fs.mkdirSync(dir);const exe=path.join(dir,'probe.exe'),cmd=path.join(dir,'build.cmd');fs.writeFileSync(cmd,calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')+`cl /nologo /std:c++17 /EHsc /utf-8 ${flags} "${path.join(out,'probe.cpp')}" /Fo"${path.join(dir,'probe.obj')}" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);const build=spawnSync('cmd.exe',['/d','/c',cmd],{cwd:dir,windowsHide:true,encoding:'utf8',timeout:60000,maxBuffer:5e6});fs.writeFileSync(path.join(dir,'build.log'),(build.stdout||'')+(build.stderr||''));if(build.status!==0)throw Error('Compile '+name+': '+((build.stdout||'')+(build.stderr||'')).slice(0,1200));builds.push(pinInventoryProbeBuild(dir));const report=path.join(dir,'REPORT.json'),run=spawnSync(exe,[report],{cwd:dir,windowsHide:true,encoding:'utf8',timeout:30000,maxBuffer:8e6});fs.writeFileSync(path.join(dir,'run.log'),(run.stdout||'')+(run.stderr||'')+(run.error?.stack||''));const data=fs.existsSync(report)?JSON.parse(fs.readFileSync(report,'utf8')):null;result.configurations.push({name,exitCode:run.status,report:data});save();if(control){if(run.status!==1||!data?.failures?.length)throw Error('Control must fail executable assertions');}else if(run.status!==0||data?.status!=='pass')throw Error('Assertions '+name+': '+JSON.stringify(data?.failures)?.slice(0,1200));}
+ const current=fs.readFileSync(path.join(repo,'native/main.cpp'),'utf8');result.sourceStability=result.sourceBindings.map(x=>({symbol:x.symbol,match:extract(current,x.symbol).sha256===x.sha256}));if(result.sourceStability.some(x=>!x.match))throw Error('Relevant source drift');result.inputIntegrity=result.inputs.map(x=>({...x,unchanged:sha(fs.readFileSync(x.path))===x.sha256}));if(result.inputIntegrity.some(x=>!x.unchanged&&x.path!==path.join(repo,'native/main.cpp')))throw Error('Fixture/header input drift');result.status=control?'negative-control-detected':'pass';save();if(!control){retireSuccessfulBuilds();save();}console.log(JSON.stringify({status:result.status,out:retained?out:null,configurations:result.configurations.map(x=>({name:x.name,exitCode:x.exitCode,checks:x.report?.checks,failures:x.report?.failures?.length}))},null,2));
+}catch(e){result.status='fail';result.error=e.stack;save();console.error(e.stack);if(retained)console.error(out);process.exitCode=1;}
+});

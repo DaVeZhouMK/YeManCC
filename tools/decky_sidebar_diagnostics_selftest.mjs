@@ -7,7 +7,7 @@ if(process.argv.includes('--repair-reply-only')){
  const filename=path.join(root,'src/views/SteamView.vue'),view=fs.readFileSync(filename,'utf8');
  const {descriptor,errors}=parse(view,{filename});assert.deepEqual(errors,[]);compileScript(descriptor,{id:'decky-repair-reply',inlineTemplate:true});
  const source=descriptor.scriptSetup.content,start=source.indexOf('const deckyState = ref<DeckySidebarState | null>(null);'),end=source.indexOf('async function setDeckyEnabled(');
- const detail=descriptor.template.content.match(/class="decky-connection-detail">\{\{([^}]+)\}\}/)?.[1];
+ const detail=descriptor.template.content.match(/class="decky-connection-detail" role="status">\{\{([^}]+)\}\}/)?.[1];
  assert.ok(start>=0&&end>start&&detail,'production Decky state/repair/view binding must exist');
  const actual=transformSync(
   '(ports=>{const {ref,computed,steamUiState,deckySidebar,deckySidebarCanRepair,deckyConnectionSummary,deckySidebarDescription,showNotice,captureSharedPowerPublicationPermit}=ports;'+'const captureKeyFeedbackPopupActivation=()=>null;let steamSectionFeedbackEpoch=0;'+source.slice(start,end)+
@@ -74,6 +74,10 @@ if(process.argv.includes('--repair-reply-only')){
 }else{
 const {deckySidebarSetupFailure:format}=module.exports,cases=[],skipped=[];const launchOnly=process.argv.includes('--launch-only');const check=(name,fn)=>{if(launchOnly&&!name.startsWith('launch-')){skipped.push(name);return;}fn();cases.push(name);};
 check('legacy bare resource code produces readable Chinese failure',()=>{assert.match(format(new Error('resource-missing')),/加载器资源尚未部署/);});
+check('original preparation error precedes a different follow-up receipt',()=>{
+ const text=format(new Error('resource-missing'),{ready:false,reason:'resource-upgrade-required'});
+ assert.match(text,/加载器资源尚未部署.*复查结果.*版本不匹配/);
+});
 check('actual override and missing path are visible rather than guessing normal install',()=>{const s=format(new Error('resource-missing'),{ready:false,reason:'resource-missing',missingPath:'G:/Temp/decky/Loader.exe',directorySource:'environment-override',error:3,logPath:'C:/Local/YeManCC/decky-sidebar.log'});assert.match(s,/缺失路径：G:.*Loader/);assert.match(s,/YEMAN_POWER_CONTROL_DIR/);assert.match(s,/Windows 错误码：3/);assert.match(s,/诊断日志/);});
 check('launch-failed includes real Windows error and exact stage, no admin fallback suggested',()=>{const message=module.exports.deckySidebarDescription({enabled:true,phase:'failed',reason:'launch-failed',error:1346,launchStage:'shell-token-duplicate'});assert.match(message,/降权启动失败/);assert.match(message,/1346/);assert.match(message,/shell-token-duplicate/);});
 check('launch-linked-token failure names the actual session stage and preserves 1312',()=>{const text=module.exports.deckySidebarDescription({enabled:true,phase:'failed',reason:'launch-failed',error:1312,launchStage:'linked-token-query'});assert.match(text,/关联令牌/);assert.match(text,/1312/);assert.match(text,/linked-token-query/);assert.doesNotMatch(text,/未以管理员权限运行/);});
@@ -92,12 +96,12 @@ const cpp=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8'),setup=fs.rea
 check('native records resolved paths, override source, low frequency runtime and failed preference saves',()=>{for(const text of ['configuredOverride','directorySource','deckySidebarDiagnostic("runtime"','deckySidebarDiagnostic("settings-save"','deckySidebarDiagnostic("set-enabled"'])assert.ok(cpp.includes(text));assert.ok(setup.includes('missingPath'));assert.ok(setup.includes('resourceDirectory'));});
 check('dedup, bounded rotate and export use existing native infrastructure, without polling',()=>{assert.ok(cpp.includes('if(!force&&last==signature)return'));const start=cpp.indexOf('static std::wstring deckySidebarLogPath() {'),end=cpp.indexOf('static void deckySidebarAdmissionWakeDiagnostic(',start);assert.ok(start>=0&&end>start);const writer=cpp.slice(start,end);assert.ok(writer.includes('bytes>=ymcc::deckydiag::maxBytes'));assert.ok(writer.includes('fspath::rename(path,path+L".1",rotationError)'));assert.ok(!writer.includes('fspath::remove('));assert.ok(cpp.split('\n').some(line=>line.includes('addRotated(dataDir')&&line.includes('decky-sidebar.log')));assert.ok(view.includes('enabled&&!powerExpired?await deckySidebar.environment(permit ?? undefined).catch(()=>null):null'));
 assert.ok(view.includes('if(canPublish())showNotice(deckySidebarSetupFailure(error,environment))'));assert.ok(!view.includes("'YMCC 控制台设置失败：' + (error as Error).message"));});
-check('Decky connection status follows its own toggle and uses live summary and detail bindings',()=>{
- const integration=view.indexOf('<template #integration>'),end=view.indexOf('</section>',integration);
+check('Decky connection status shares its plugin card with repair and toggle and uses live summary and detail bindings',()=>{
+ const integration=view.indexOf('<template #integration="{ active }">'),end=view.indexOf('</section>',integration);
  assert.ok(integration>=0&&end>integration);const section=view.slice(integration,end);
- const toggle=section.indexOf(':commit="setDeckyEnabled"'),status=section.indexOf('class="decky-connection"');
- assert.ok(toggle>=0&&status>toggle);const statusBlock=section.slice(status,section.indexOf('data-steam-setting="controller-cursor-hide"',status));
- assert.match(statusBlock,/role="status" aria-live="polite"/);assert.ok(statusBlock.includes('{{deckyConnection.label}}'));assert.ok(statusBlock.includes('{{deckyRepairDetail}}'));
+ const toggle=section.indexOf(':commit="setDeckyEnabled"'),status=section.indexOf('class="plugin-heading decky-connection"');
+ const repair=section.indexOf('@click="repairDeckyConnection"');assert.ok(status>=0&&repair>status&&toggle>repair);const statusBlock=section.slice(status);
+ assert.match(statusBlock,/role="status" aria-live="polite"/);assert.ok(statusBlock.includes("{{deckyConnection.tone==='connected' ? '已连接' : deckyConnection.label}}"));assert.ok(statusBlock.includes('{{deckyRepairDetail}}'));
  assert.ok(view.includes('deckyConnectionSummary(deckyState.value)'));assert.ok(view.includes('deckyConnection.value.detail'));
 });
 check('admission diagnostics carry a scheduled recovery and underlying read reason through an explicit allowlist',()=>{const diag=fs.readFileSync(path.join(root,'native/decky_sidebar_diagnostics.h'),'utf8');for(const name of ['admissionRetry','admissionAttempts','admissionDetail','admissionElapsedMs','admissionNextRetryMs','admissionRecovery']){assert.ok(cpp.includes('state.'+name));assert.ok(diag.includes('"'+name+'"'));}const runtime=fs.readFileSync(path.join(root,'native/decky_sidebar_runtime.h'),'utf8');

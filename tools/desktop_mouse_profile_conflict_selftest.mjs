@@ -28,7 +28,7 @@ const bodies = [
   block('static bool desktopMouseStoredProfile(', 'static json mouseModeStateLocked() {'),
   block('static std::shared_ptr<MouseAutoRulesState> mouseAutoRulesParse(', 'static void summonLoad() {'),
   block('static json mouseAutoRulesSnapshot(){', 'static json mousePolicyAdvance('),
-  block('static void mousePolicyStart() {', '    g_mousePolicy.start({[]{return mouseModeObserveForeground();}'),
+  block('static void mousePolicyStart() {', '    ymccBackgroundUi::mouseFseChanged.store(desktopMouseFseChanged,'),
   block('    ipc_on("summon.syncShortcutRules", [](const json& a) -> json {', '    ipc_on("summon.set",'),
 ];
 const ownerBodies = ['ymSettingsBootWriteMatches', 'mouseModeRequestExpired', 'mouseModeBootOwnerCheck', 'mouseModeAuthorizeBootIntent']

@@ -41,6 +41,51 @@ struct PowerPolicyWriteScope {
 };
 #include "input-capture-writer-extracted.h"
 
+// Exercise the actual writer (owned and borrowed), including reuse after a
+// rejected UTF-8 key or value. Check bytes, including escaped control characters.
+static bool checkCaptureEncoding(const std::wstring& target, DWORD pid, const std::string& birth) {
+    g_inputCaptureLog.close();
+    g_inputCaptureLog.clear();
+    g_inputCapturePath=target;
+    g_inputCaptureBytes=g_inputCaptureSampleWrites=0;
+    std::string expected;
+    for (unsigned i=0;i<256;++i) {
+        const std::string varied=std::string("a")+static_cast<char>(i)+"z";
+        json payload={{"text","中文😀\n\"\\"},{"empty",json::object()},
+                      {"array",json::array({-0.0,nullptr,UINT64_MAX})}};
+        for(unsigned j=0;j<i%9;++j)payload=json{{"inner",std::move(payload)}};
+        for (bool owned : {true,false}) {
+            json row={{"kind","sample"},{"writerPid",pid},{"writerProcessCreation100ns",birth},
+                      {"payload",payload},{"counter",i}};
+            if(owned)row["value"]=varied;
+            else row[varied]="key";
+            std::string line;
+            bool invalid=false;
+            try { line=row.dump(); }
+            catch(const json::type_error&) { invalid=true; }
+            try {
+                if(owned)inputCaptureAppendOwned(std::move(row));
+                else inputCaptureAppend(row);
+                if(invalid)return false;
+                expected+=line+'\n';
+            } catch(const json::type_error&) {
+                if(!invalid)return false;
+            }
+        }
+    }
+    for(bool owned : {true,false}){
+        json row={{"kind","sample"},{"writerPid",pid},{"writerProcessCreation100ns",birth},
+                  {"afterInvalid",true},{"传感器","正常"}};
+        expected+=row.dump()+'\n';
+        if(owned)inputCaptureAppendOwned(std::move(row));
+        else inputCaptureAppend(row);
+    }
+    g_inputCaptureLog.close();
+    std::ifstream file(target,std::ios::binary);
+    const std::string actual(std::istreambuf_iterator<char>(file),{});
+    return file.is_open()&&actual==expected&&g_inputCaptureBytes==expected.size();
+}
+
 // LF-inclusive lengths from two retained Win5 tails. The missing final
 // record is synthetic; never infer its payload or original size.
 static bool checkVisibleRows(const std::wstring& target, const std::vector<unsigned>& sizes,
@@ -541,12 +586,51 @@ static std::wstring yemancc_data_dir(){return fspath::current_path().wstring();}
 static std::mutex g_domainLogMx;
 static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];
 #include "neptune-domain.h"
+#include "../../capabilities/SteamDeckCapability.h"
+
+// Simulated Deck source. The snapshot and logs use the same fixture process.
+namespace ymcc::neptune_source {
+    struct MotionEvidence {
+        uint64_t nonzero{},zero{},zeroRun{},lastNonzeroTick{},lastNonzeroRevision{};
+        struct {uint64_t batches{},earlierValid{},earlierInvalid{},earlierMotion{},motionBeforeZeroTail{};} batch{};
+    };
+    struct Sample {
+        unsigned revision=22;
+        struct {bool observed=true;unsigned sequence{};double gyro[3]{1,2,3},accel[3]{4,5,6};} motion;
+    };
+    static MotionEvidence fixtureEvidence;
+    static Sample fixtureSample;
+    static std::atomic<uint64_t> processedMotion{},emptyMotionResult{};
+    static bool chassis(){return true;}
+    static Sample read(uint64_t,uint64_t,unsigned,unsigned,MotionEvidence* out){
+        *out=fixtureEvidence;
+        return fixtureSample;
+    }
+}
+static std::atomic<unsigned> g_xinputTopologyEpoch{},g_xinputSlotIdentityEpoch{};
+static uint64_t currentPowerGeneration(){return 1;}
+static struct {std::string deviceClass="fixture";} g_machineIdentity;
+static bool sgWriteFileAtomic(const std::wstring& path,const std::string& data){
+    if(fspath::path(path)!=fspath::current_path()/L"controller-motion-evidence.json" || fspath::exists(path))return false;
+    std::ofstream stream(fspath::path(path),std::ios::binary);
+    stream<<data;
+    stream.close();
+    return !stream.fail();
+}
+#include "neptune-snapshot.h"
 
 static int neptuneFixture(unsigned count,bool mixed,bool pending=false){
     g_inputCapturePath=(fspath::current_path()/L"input-capture.jsonl").wstring();
     if(fspath::exists(g_inputCapturePath)||fspath::exists(L"gyro-motion-samples.log"))return 21;
     const auto now=GetTickCount64();
     const bool deckMotionRoute=true;
+    struct Frame {
+        bool live=true,connectedMask=false,readContextStable=true;
+        unsigned neptuneRevision=22;
+        std::string inputSource="neptune-hid";
+        struct {bool observed=true;} neptuneMotion;
+    } frame;
+    const Frame* t_commonFrameSource=&frame;
     const double gx=1,gy=2,gz=3,ax=4,ay=5,az=6;
     struct {std::string gyroFamily="winrt";} sensorMeta;
     if(mixed)inputCaptureQueueSample({{"kind","sample"},{"t",now}});
@@ -565,8 +649,34 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false){
 #include "neptune-status.inc"
                 {"sampleTickMs",statusTick},{"gyroSeq",0}});
         }
+        if(i==0 && pending){
+            controllerMotion.reset();
+            const auto statusTick=GetTickCount64();
+            auto emit=[&]{
+                appendDomainLog("gyro","gyro-status-second",{
+#include "neptune-status.inc"
+                    {"sampleTickMs",statusTick},{"motionEnabled",true},{"hostAlive",true}});
+            };
+            t_commonFrameSource=nullptr;emit();
+            t_commonFrameSource=&frame;frame.live=false;emit();
+            frame.live=true;frame.readContextStable=false;emit();
+            frame.readContextStable=true;frame.neptuneRevision=0;emit();
+            frame.neptuneRevision=22;frame.inputSource="other";emit();
+            frame.inputSource="neptune-hid";frame.neptuneMotion.observed=false;emit();
+            frame.neptuneMotion.observed=true;emit();
+        }
     }
     if(!pending)inputCaptureDrainQueuedSamples();
+    auto& evidence=ymcc::neptune_source::fixtureEvidence;
+    evidence.nonzero=count;
+    evidence.lastNonzeroTick=now;
+    evidence.lastNonzeroRevision=22;
+    ymcc::neptune_source::fixtureSample.motion.sequence=count-1;
+    const auto pid=GetCurrentProcessId();
+    const json operation={{"schema",1},{"id",std::to_string(pid)+"-1000-1"},{"writerPid",pid},
+        {"writerProcessCreation100ns",ymcc::sleepfactlog::writerCreation100nsJson()},
+        {"ordinal","1"},{"startedTickMs","1000"},{"scope","admitted-ordinary-log-export;diagnostic-correlation-only"}};
+    if(exportControllerMotionEvidence(operation).empty())return 26;
     std::ofstream("queue.json")<<inputCaptureQueueEvidenceForExport().dump();
     if(!domainLogExportSourceBoundary("gyro-sampling",[]{
         fspath::copy_file("gyro-motion-samples.log","status-boundary.log");
@@ -653,5 +763,6 @@ int wmain(int argc, wchar_t** argv) {
     if(!checkClearControls(root))return 14;
     if(!checkRestart(root))return 15;
     if(!checkRestartWindow(root))return 16;
+    if(!checkCaptureEncoding(root+L".encoding",pid,birth))return 27;
     std::cout << json{{"writerPid",pid},{"writerProcessCreation100ns",birth}}.dump() << '\n';
 }

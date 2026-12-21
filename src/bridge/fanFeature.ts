@@ -46,19 +46,18 @@ const initialized = ref(false);
 const handshakeSupported = ref(false);
 export const fanMotionEnabled = ref(DEFAULT_FAN_SETTINGS.motionEnabled);
 export const fanControlActive = ref(false);
-export const fanNavigationMotion = computed(() => fanControlActive.value && fanMotionEnabled.value);
 /** Expected duty used by the navigation fan glyph.  This is deliberately
  * separate from hardware telemetry: HC may expose no independent RPM value. */
 const navigationCurve = shallowRef<FanNode[]>([]);
 // Ignore unrelated monitor fields while preserving current temperature validity.
 const navigationTemperature = computed(() => monitorCpuTemperature(topMonitorData.value));
 const previewNavigationDuty = ref(0);
-export const fanNavigationDuty = computed(() => {
+const navigationTarget = computed<number | null>(() => {
   if (FAN_FORCE_PREVIEW) return previewNavigationDuty.value;
-  if (!fanControlActive.value || navigationCurve.value.length === 0) return 0;
+  if (!fanControlActive.value || navigationCurve.value.length === 0) return null;
   // Reuse the existing shared monitor sample; navigation owns no reader/timer.
   const temperature = navigationTemperature.value;
-  if (temperature === null) return 0;
+  if (temperature === null) return null;
   const curve = navigationCurve.value;
   if (temperature <= curve[0].tempC) return curve[0].dutyPercent;
   for (let i = 1; i < curve.length; i += 1) {
@@ -70,9 +69,14 @@ export const fanNavigationDuty = computed(() => {
   }
   return curve[curve.length - 1].dutyPercent;
 });
-export const fanNavigationSpinDuration = computed(() => {
-  const duty = Math.max(0, Math.min(100, fanNavigationDuty.value));
-  return `${Math.max(0.35, 2.2 - duty * 0.018)}s`;
+// Keep the numeric projection for existing consumers. Only the sidebar distinguishes
+// an unavailable sample from a valid zero. Preserve the saved motionEnabled toggle.
+export const fanNavigationDuty = computed(() => navigationTarget.value ?? 0);
+export const fanNavigationLevel = computed<0 | 1 | 2 | 3 | 4 | null>(() => {
+  if (!fanControlActive.value || !fanMotionEnabled.value) return null;
+  const duty = navigationTarget.value;
+  if (duty === null || !Number.isFinite(duty) || duty < 0 || duty > 100) return null;
+  return duty === 0 ? 0 : duty < 25 ? 1 : duty < 50 ? 2 : duty < 75 ? 3 : 4;
 });
 
 /** Preview compatibility only. Page/mirror state cannot override live navigation. */

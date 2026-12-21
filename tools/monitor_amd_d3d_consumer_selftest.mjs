@@ -3,10 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath} from 'node:url';
+import {importMonitorBundle,resolveHwinfoInput,withMonitorModelOutput,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 const root=process.cwd();
-const task=path.resolve(process.env.YMCC_AMD_USED_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/amd-d3d-used-source-20261016');
+const task=path.resolve(process.env.YMCC_AMD_USED_INPUT||process.env.YMCC_AMD_USED_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/amd-d3d-used-source-20261016');
 const archive=path.resolve(process.env.YMCC_AMD_ARCHIVE_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/amd-vram-three-machine-20261016');
+const read=file=>fs.readFileSync(resolveHwinfoInput(file),'utf8');
+export async function checkAmdHud(native,beforeNative=null){
 const {build}=createRequire(root+'/package.json')('esbuild');
 const noIO=()=>{throw Error('test attempted external IO or a timer');};
 const modules=['monitorData','monitorHudModel','monitorHudFreshness','monitorDisplayFeed'];
@@ -19,15 +22,13 @@ async function load(frozen){
  plugins:[{name:'frozen-or-current-no-io',setup(b){
   b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:undefined);
   b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));
-  if(frozen)b.onLoad({filter:/monitor(Data|DisplayFeed)\.ts$/},a=>({contents:fs.readFileSync(task+'/before/src/bridge/'+path.basename(a.path),'utf8'),loader:'ts',resolveDir:path.dirname(a.path)}));
+  if(frozen)b.onLoad({filter:/monitor(Data|DisplayFeed)\.ts$/},a=>({contents:read(task+'/before/src/bridge/'+path.basename(a.path)),loader:'ts',resolveDir:path.dirname(a.path)}));
  }}]});
- const file=task+'/'+(frozen?'consumer-before':'consumer-after')+'.mjs';
- fs.writeFileSync(file,result.outputFiles[0].text);return import(pathToFileURL(file).href);
+ return importMonitorBundle(result,frozen?'consumer-before':'consumer-after');
 }
-const before=await load(true),after=await load(false),now=1700000000000,checks=[];
+const before=beforeNative?await load(true):null,after=await load(false),now=1700000000000,checks=[];
 function test(name,fn){fn();checks.push(name);}
-const native=JSON.parse(fs.readFileSync(task+'/native/after.json','utf8'));
-const beforeNative=JSON.parse(fs.readFileSync(task+'/native/before.json','utf8'));
+assert(native.ok && Object.keys(native.cases).length>0);
 const view=(m,top,at=now,extra={})=>{
  const hub=m.createMonitorDataHub({now:()=>at,invoke:noIO,readTextFile:noIO,setTimer:noIO,clearTimer(){}});
  const result=hub.admitDisplayPublication({schema:1,available:true,session:1,generation:1,seq:1,collectedAt:at,topActive:true,fpsActive:false,hwDown:false,top:JSON.stringify(top),fps:null,...extra});assert(result);return result;
@@ -59,7 +60,7 @@ test('all corrected native cases survive the sole consumer with same effective v
   const v=view(after,packet);for(const key of ['gpuMemorySource','gpuMemoryUsedMb','gpuMemoryAvailableMb','gpuMemoryTotalMb','gpuMemoryLoadPct'])assert.equal(v.top[key],packet[key]);
  }
 });
-test('all original no-source native packets preserve exact legacy facade and HUD shape',()=>{
+if(beforeNative)test('all original no-source native packets preserve exact legacy facade and HUD shape',()=>{
  for(const packet of Object.values(beforeNative.cases)){
   assert(!Object.hasOwn(packet,'gpuMemorySource'));const a=view(before,packet),b=view(after,packet);
   assert.deepEqual(b,a);assert(!Object.hasOwn(b.top,'gpuMemorySource'));assert.deepEqual(after.hudFromUniformSnapshot(b,now),before.hudFromUniformSnapshot(a,now));
@@ -79,19 +80,32 @@ test('hardware-down clears both effective values and their source at the native 
  const d=after.hudFromUniformSnapshot(view(after,packet),now);assert.equal(d.values.vramUsed,null);
 });
 const replay={};
-for(const machine of ['Win5','ROGXbox2025'])test(machine+' archived top packets remain unchanged; no invented dedicated values or capacity',()=>{
- const rows=fs.readFileSync(archive+'/input/'+machine+'/monitor-detail.log','utf8').trim().split(/\r?\n/).map(JSON.parse);
+for(const machine of ['Win5','ROGXbox2025'])test(machine+' archived top packets preserve missing VRAM evidence',()=>{
+ const rows=read(archive+'/input/'+machine+'/monitor-detail.log').trim().split(/\r?\n/).map(JSON.parse);
  for(const row of rows){const project=m=>{const hub=m.createMonitorDataHub({now:()=>row.observedAtMs,invoke:noIO,readTextFile:noIO,setTimer:noIO,clearTimer(){}});const v=hub.admitDisplayPublication(row.snapshot);assert(v);return{view:v,hud:m.hudFromUniformSnapshot(v,row.observedAtMs)}};
-  const a=project(before),b=project(after);
+  const a=before?project(before):null,b=project(after);
   // The earlier frame-hardware proof fix intentionally retires copied GPU /
   // power in legacy RTSS packets. Preserve exact comparison for every other
   // archived field and the entire HUD; this round changes no VRAM values.
-  if(a.view.fps?.fpsSource==='rtss'&&a.view.fps.hardwareObservedAt===undefined){
+  if(a?.view.fps?.fpsSource==='rtss'&&a.view.fps.hardwareObservedAt===undefined){
     assert.equal(b.view.fps.gpu,null);assert.equal(b.view.fps.packagePower,-1);
     a.view.fps.gpu=null;a.view.fps.packagePower=-1;
   }
-  assert.deepEqual(b,a);assert(!Object.hasOwn(b.view.top,'gpuMemorySource'));assert.equal(b.hud.values.vramUsage,null);
+  if(a)assert.deepEqual(b,a);assert(!Object.hasOwn(b.view.top,'gpuMemorySource'));assert.equal(b.hud.values.vramUsage,null);
  }replay[machine]=rows.length;
 });
-const result={ok:true,checks:checks.length,cases:checks,archiveReplay:replay,hardwareReads:false,newTimers:false,capacityOrPercentageInvented:false};
-fs.writeFileSync(task+'/CONSUMER-RESULT.json',JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
+return {ok:true,historicalComparison:!!before,checks:checks.length,cases:checks,archiveReplay:replay,hardwareReads:false,newTimers:false,capacityOrPercentageInvented:false};
+}
+
+if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+ const current=process.argv[2]==='--current-only';
+ assert(process.argv.length===(current?3:2),'Use [--current-only]');
+ const after=JSON.parse(read(task+'/native/after.json'));
+ const before=current?null:JSON.parse(read(task+'/native/before.json'));
+ if(before)for(const name of ['monitorData','monitorDisplayFeed'])resolveHwinfoInput(task+'/before/src/bridge/'+name+'.ts');
+ await withMonitorModelOutput(process.env.YMCC_AMD_CONSUMER_OUT,'amd-d3d-consumer',async output=>{
+  const result=await checkAmdHud(after,before);
+  if(output)fs.writeFileSync(path.join(output,'CONSUMER-RESULT.json'),monitorReportJson(result),{flag:'wx'});
+  console.log(JSON.stringify(result,null,2));
+ });
+}

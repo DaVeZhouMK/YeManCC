@@ -59,7 +59,7 @@ export const shell={run:actualShell.run,execute:async()=>{throw Error('unscoped 
 `;
 const output = await build({
  stdin:{contents:configStorm?`export * from ${JSON.stringify(sourcePath)};`:`export * from './src/bridge/optiscalerClientSync';export * from './src/bridge/quickapp';export * from './src/bridge/optiImportPolicy';export {captureTaskBatchPower} from './yeman';`,resolveDir:root,sourcefile:'opti-selftest.ts'},
- bundle:true,platform:'node',format:'esm',write:false,metafile:true,
+ bundle:true,platform:'node',format:'esm',write:false,metafile:true,loader:{'.xml':'text'},
  plugins:[{name:'mock-all-native',setup(b){
   b.onLoad({filter:/\.[cm]?[jt]sx?$/,namespace:'file'},args=>{
    const bytes=fs.readFileSync(args.path);compiledInputs.push({path:args.path,bytes:bytes.length,sha256:crypto.createHash('sha256').update(bytes).digest('hex')});
@@ -295,6 +295,20 @@ await test('BOM catalog and malformed pending record are handled safely',async()
  fixture({files:{[paths.games]:'\uFEFF[]'}});assert.equal((await m.syncOptiClientGame(game,true)).status,'synced');
  const f=fixture({files:{[paths.games]:'[]',[paths.pending]:'{"broken":true}'}});
  assert.equal((await m.syncOptiClientGame(game,true)).status,'error');assert.equal(f.files[paths.pending],'{"broken":true}');assert.equal(f.files[paths.games],'[]');
+});
+await test('unlinked OPT uses local backup without catalog writes and keeps restore and process guards',async()=>{
+ for(const uninstall of [false,true]){
+  const f=fixture();
+  const result=await m.oneClickOptiScaler(game,uninstall,'fsr',{linkClient:false});
+  assert.equal(result.ok,true);assert.equal(f.preparations,undefined);assert.equal(f.writes.length,0);
+  assert.equal(f.runs.length,1);assert.equal(f.runs[0].args.includes('--game-exe'),uninstall);
+  if(uninstall)assert.deepEqual(f.runs[0].args.slice(-2),['--game-exe',game]);
+  assert(!f.runs[0].args.includes('--acknowledge-anticheat-risk'));
+  assert.equal(f.executions.length,0);
+  const busy=fixture({running:true});
+  assert.equal((await m.oneClickOptiScaler(game,uninstall,'fsr',{linkClient:false})).ok,false);
+  assert.equal(busy.preparations,undefined);assert.equal(busy.writes.length,0);assert.equal(busy.runs.length,0);
+ }
 });
 await test('CLI acknowledgement is explicit and install-only',async()=>{
  let f=fixture({prepareResult:{status:'unavailable'}});assert.equal((await m.oneClickOptiScaler(game,false,'fsr')).ok,true);assert(!f.runs[0].args.includes('--acknowledge-anticheat-risk'));assert(!f.runs[0].args.includes('--game-exe'));

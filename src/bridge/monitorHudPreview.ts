@@ -5,7 +5,7 @@ import { subscribeMonitorGameLogo } from './monitorGameLogo';
 import { windowApi } from './api';
 import { isNativeRuntime, on } from './ipc';
 import { acquireMonitorDemand, readMonitorSnapshot, subscribeMonitorSnapshot, subscribeMonitorTdpState, type MonitorSnapshotView, type TdpRuntimeSnapshot } from './monitorData';
-import { hudFromUniformSnapshot, hudNativeDemand, normalizeMonitorOutput, type HudData, type HudNativeDemand, type MonitorOutputPreferences } from './monitorHudModel';
+import { hudLayoutFields, hudFromUniformSnapshot, hudNativeDemand, normalizeMonitorOutput, type HudData, type HudNativeDemand, type MonitorOutputPreferences } from './monitorHudModel';
 import { createLatestDisplayFeed, monitorSnapshotDisplayKey } from './monitorDisplayFeed';
 import { monitorSnapshotHasFreshData } from './monitorHudFreshness';
 import { captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey } from './powerLifecycleState';
@@ -54,7 +54,7 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
   function publishData(sample: PreviewSample) {
     const owned = current; if (!owned || !previewCurrent(owned) || !owned.ready) return;
     const now = deps.now(), value = sample.snapshot;
-    const data = { ...hudFromUniformSnapshot(value, now, sample.tdpState, prefs.ymcc.fields.clock === true), gameLogo: sample.gameLogo || '' };
+    const data = { ...hudFromUniformSnapshot(value, now, sample.tdpState, hudLayoutFields(prefs.ymcc).clock === true,'',prefs.ymcc.layout==='rtssClassic'), gameLogo: sample.gameLogo || '' };
     const deadlines = Object.values(data.freshUntil ?? {}).filter((v): v is number => typeof v === 'number' && v > now && v <= now + 6000);
     owned.channel.postMessage({ kind: 'ymcc-hud-preview', token: owned.token, seq: ++seq,
       data, expiresAt: deadlines.length ? Math.max(...deadlines) : now } satisfies HudPreviewPacket);
@@ -64,8 +64,8 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
     owned.channel.postMessage({ kind: 'ymcc-hud-preview-appearance', token: owned.token, seq: ++seq, preferences: prefs } satisfies HudPreviewPacket);
   }
   function updatePreferences(preferences: MonitorOutputPreferences) {
-    const next = normalizeMonitorOutput(preferences), clockChanged = next.ymcc.fields.clock !== prefs.ymcc.fields.clock;
-    const owned = current && previewCurrent(current) ? current : null, wanted = hudNativeDemand(next.ymcc.fields);
+    const next = normalizeMonitorOutput(preferences), clockChanged = hudLayoutFields(next.ymcc).clock !== hudLayoutFields(prefs.ymcc).clock;
+    const owned = current && previewCurrent(current) ? current : null, wanted = hudNativeDemand(hudLayoutFields(next.ymcc));
     if (owned?.demand && (owned.demand.top !== wanted.top || owned.demand.fps !== wanted.fps || monitorFileSystemDemand(owned.demand) !== monitorFileSystemDemand(wanted))) {
       // Replace the same facade owner before retiring its old token. A failed
       // acquire leaves both the old fields and their existing demand intact.
@@ -76,9 +76,9 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
     prefs = next; current?.setLogo();
     // Enabling sends populated clock data before revealing the field. Disabling
     // hides it before clearing data; neither path adds a read or freshness lease.
-    if (clockChanged && prefs.ymcc.fields.clock) current?.refreshData();
+    if (clockChanged && hudLayoutFields(prefs.ymcc).clock) current?.refreshData();
     publishAppearance();
-    if (clockChanged && !prefs.ymcc.fields.clock) current?.refreshData();
+    if (clockChanged && !hudLayoutFields(prefs.ymcc).clock) current?.refreshData();
   }
   function release(owned: NonNullable<typeof current>, close: boolean) {
     if (current === owned) { current = null; currentPower = null; openingCommitted = false; }
@@ -115,7 +115,7 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
       };
       const owned = { demand: null as HudNativeDemand | null, dataOff: () => {}, feed, id: null as number | null, token, channel, release: () => {}, off: () => {}, tdpOff: () => {}, logoOff: null as (() => void) | null, setLogo: () => {}, refreshData: () => publishData(sample), closedOff: () => {}, deadline: null as any, readyTimer: null as any, ready: false, resolve, reject };
       owned.setLogo = () => {
-        const wanted = prefs.enabled && prefs.output === 'ymcc' && prefs.ymcc.underlay === 'game-logo';
+        const wanted = prefs.enabled && prefs.output === 'ymcc' && prefs.ymcc.layout!=='rtssClassic' && prefs.ymcc.layout!=='steamOs' && prefs.ymcc.underlay === 'game-logo';
         if (wanted && !owned.logoOff && deps.subscribeGameLogo) owned.logoOff = deps.subscribeGameLogo(image => {
           if (current !== owned) return;
           sample = { ...sample, gameLogo: image, logoRevision: (sample.logoRevision ?? 0) + 1 }; feed.push(sample);
@@ -149,7 +149,7 @@ export function createHudPreviewOwner(deps: HudPreviewOwnerDeps) {
         else if (owned.id === id) release(owned, false);
       });
       if (!previewCurrent(owned)) return await ready;
-      const wanted = hudNativeDemand(prefs.ymcc.fields);
+      const wanted = hudNativeDemand(hudLayoutFields(prefs.ymcc));
       owned.release = deps.acquire(wanted); owned.demand = wanted;
       owned.deadline = deps.setTimer(() => { if (current === owned) release(owned, true); }, HUD_PREVIEW_MAX_MS);
       owned.readyTimer = deps.setTimer(() => { if (current === owned && !owned.ready) release(owned, true); }, 15000);

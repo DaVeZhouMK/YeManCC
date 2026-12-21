@@ -33,7 +33,15 @@ static PDH_STATUS WINAPI fakeRaw(PDH_HCOUNTER counter,LPDWORD type,PPDH_RAW_COUN
 using Json=nlohmann::json;
 struct Passive {void stop(){}void reset(){}};
 namespace before {static void edge(bool top,ymcc::monitorfs::Reader& fileSystemReader){Passive batteryFallback,batteryModel,fpsLimitReader;__BEFORE__}}
-namespace after {static void edge(bool top,ymcc::monitorfs::Reader& fileSystemReader){Passive batteryFallback,batteryModel,fpsLimitReader;__AFTER__}}
+namespace after {
+static void edge(bool top,ymcc::monitorfs::Reader& fileSystemReader,bool fileSystemDemand=true){__AFTER__}
+static auto sample(bool fileSystemDemand,ymcc::monitorfs::Reader& fileSystemReader,long long nowEpochMs){
+#define GetTickCount64() fixtureTick
+ const auto rates=__SAMPLE__;
+#undef GetTickCount64
+ return rates;
+}
+}
 int main(int argc,char**argv){try{
  if(argc!=2)return 2;Json checks=Json::array();const auto check=[&](const char*name,bool good){if(!good)throw std::runtime_error(name);checks.push_back(name);};
  {
@@ -50,6 +58,24 @@ int main(int argc,char**argv){try{
   fixtureTick=9000;const auto fresh=reader.sample(fixtureTick,18000);check("next real sample publishes measured rates and its genuine timestamp",fresh.readMBps==10&&fresh.writeMBps==10&&fresh.ts==18000);
   failCollect=true;fixtureTick=10000;const auto failed=reader.sample(fixtureTick,19000);check("ordinary provider failure still closes query and invalidates rates",active==0&&failed.ts==0);failCollect=false;
   after::edge(false,reader);fixtureTick=11000;const auto retry=reader.sample(fixtureTick,20000);check("fresh global top demand resets retired provider backoff and warms once",active==1&&retry.ts==0);
+ }
+ {
+  ymcc::monitorfs::Reader reader;
+  fixtureTick=13000;after::sample(true,reader,22000);
+  fixtureTick=14000;check("explicit disk demand returns measured rates",after::sample(true,reader,23000).readMBps==10);
+  const auto c=closes,o=opens,r=readCalls,p=collects;
+  bool quiet=true;
+  for(unsigned i=0;i<10000;++i){
+   after::edge(true,reader,false);
+   const auto v=after::sample(false,reader,24000+i);
+   quiet=quiet&&v.ts==0&&v.readMBps<0&&v.writeMBps<0;
+  }
+  check("disk demand off closes once with top active",!active&&closes==c+1&&opens==o);
+  check("no disk demand means no polling or false zero",quiet&&readCalls==r&&collects==p);
+  fixtureTick=26000;after::edge(true,reader,true);
+  check("renewed disk demand starts a fresh baseline",after::sample(true,reader,35000).ts==0&&opens==o+1);
+  fixtureTick=27000;const auto v=after::sample(true,reader,36000);
+  check("renewed disk demand reports the next interval",v.ts==36000&&v.readMBps==10&&v.writeMBps==10);
  }
  check("all owned query handles released",active==0&&opens==closes);
  std::ofstream(argv[1])<<Json{{"ok",true},{"passed",checks.size()},{"checks",checks},{"opens",opens},{"closes",closes},{"collects",collects},{"rawReads",readCalls},{"realCounterOrHardwareCalls",false},{"productionReaderUsed",true},{"productionDemandEdgeUsed",true}}.dump(2);std::cout<<"FILESYSTEM_DEMAND_PASS "<<checks.size()<<"\n";return 0;

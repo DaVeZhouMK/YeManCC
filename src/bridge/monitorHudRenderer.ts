@@ -52,7 +52,9 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
       // Retry may shrink the panel, never the native placement coordinate space.
       const reserve=viewport.value?.fitRetry===true?8:0;
       const panelLimit=(axis:number)=>Math.max(1,Math.floor((axis-reserve)*share)-1);
-      const fit=Math.min(1,panelLimit(area.width)/w,panelLimit(area.height)/h);
+      const fit=preferences.value.ymcc.layout==='steamOs'
+        ? Math.min(1,Math.max(1,area.width-reserve)/w,area.height/h)
+        : Math.min(1,panelLimit(area.width)/w,panelLimit(area.height)/h);
       if(Math.abs(fit-previous)>0.000001){
         box.style.transformOrigin='top left';
         box.style.transform=fit<1?`scale(${fit})`:'';
@@ -70,13 +72,17 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
     // With a viewport the renderer owns fitting. Do not also zoom to the
     // parent width, which can be the previous HWND size during rotation.
     const panel=()=>h('div',{'data-hud-footprint':'',style:{display:'flex',width:'max-content'}},[
-      h(MonitorHudTemplate,{appearance,fields:appearance.fields,data:data.value,fitSingleRow:!v,onLayout:measure})
+      h(MonitorHudTemplate,{appearance,fields:appearance.fields,data:data.value,viewportWidth:v?.workArea?.width??v?.width,fitSingleRow:!v,onLayout:measure})
     ]);
     // Keep the panel at the same depth so toggling the crosshair preserves
     // the FPS gate and measurements. The inner block supplies the fit width.
     if(!v||!appearance.crosshair||appearance.crosshair==='none')return h('div',[h('div',[panel()])]);
     const a=v.workArea??{left:0,top:0,width:v.width,height:v.height};
     const p=hudPlacement(a.width,a.height,boardSize.value.width,boardSize.value.height,appearance.position);
+    if((appearance.layout==='rtssClassic'||appearance.layout==='steamOs')&&appearance.position===5){
+      p.left=Math.floor((a.width-p.width)/2);
+      p.top=0;
+    }
     if(appearance.dragX!==undefined&&appearance.dragY!==undefined){p.left=Math.min(Math.max(0,a.width-boardSize.value.width),Math.round(appearance.dragX*a.width));p.top=Math.min(Math.max(0,a.height-boardSize.value.height),Math.round(appearance.dragY*a.height));}
     return h('div',{'data-monitor-scene':'',style:{position:'relative',width:v.width+'px',height:v.height+'px',pointerEvents:'none'}},[
       h('div',{'data-monitor-panel':'',style:{position:'absolute',left:(a.left+Math.min(p.left,Math.max(0,a.width-boardSize.value.width)))+'px',top:(a.top+Math.min(p.top,Math.max(0,a.height-boardSize.value.height)))+'px',width:a.width+'px',pointerEvents:'none'}},[panel()]),
@@ -112,7 +118,7 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
       return appearance===previous?'reused':geometryChanged?'measuring':'updated';
     },
     setPlacement(p:HudDragPlacement){
-      if(disposed)return;preferences.value={...preferences.value,ymcc:{...preferences.value.ymcc,dragX:p.dragX,dragY:p.dragY,...p}};
+      if(disposed||preferences.value.ymcc.layout==='steamOs')return;preferences.value={...preferences.value,ymcc:{...preferences.value.ymcc,dragX:p.dragX,dragY:p.dragY,...p}};
     },
     setViewport(next:HudViewport):boolean{
       if(disposed||!validHudViewport(next))return false;

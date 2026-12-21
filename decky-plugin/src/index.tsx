@@ -1,6 +1,6 @@
 // 野蛮系统控制台: one passive mirror. No Python/main.py or own settings.
 import { MirrorClient, type Bootstrap, type ClientState, type Choice, type MirrorSnapshot, type MirrorCommand, type MirrorField, type MirrorPerformanceIntentView } from './mirrorClient';
-import { DECKY_GYRO_CHOICES } from '../../src/bridge/deckyInputOptions';
+import { DECKY_GYRO_CHOICES, DECKY_GYRO_CONTROLS, gyroControlEnabled } from '../../src/bridge/deckyInputOptions';
 import {losslessProgramLabel,losslessToggleLabel} from '../../src/bridge/losslessProgramState';
 import { FRAME_RATE_CEILINGS } from '../../src/bridge/frameRateModel';
 import { AnchoredDropdown } from './AnchoredDropdown';
@@ -17,7 +17,7 @@ import { installSteamMonitorHud } from './steamMonitorHud';
 import {installSteamWallpaper} from './steamWallpaper';
 // Official Decky owns its store, plugin install and catalog/update API.
 // YMCC consumes the public plugin API and adds only its own product/update bridge.
-import {installLoaderUpdateRow} from './deckyLoaderUpdate';
+import {installLoaderUpdateRow,MenuSettings,DisplaySettings,MenuPage} from './deckyLoaderUpdate';
 declare const __YMCC_HUD_PROBE_BUILD__: boolean;
 declare const __YMCC_DECKY_BUILD_ID__: string;
 declare const __YMCC_DECKY_PANEL_STYLE__: string;
@@ -47,13 +47,17 @@ if (typeof useQuickAccessVisible !== 'function') throw new Error('YMCC QAM 可�
 if (!SliderField || !DropdownItem || !ToggleField) throw new Error('YMCC 需要 Steam 原生调节控件；未启动镜像连接');
 let dismounted=false;
 const client = new MirrorClient({ bootstrap: () => window.__YMCC_DECKY_MIRROR__, socket: url => new WebSocket(url),
-  connectionCheckCompleted:()=>{if(!dismounted)window.dispatchEvent(new Event('ymcc-decky-connection-result'));},
+  connectionCheckCompleted:()=>{
+    if(!dismounted&&window.__YMCC_DECKY_FRONTEND__===frontendReceipt)
+      window.dispatchEvent(new Event('ymcc-decky-connection-result'));
+  },
   transportDisconnected:facts=>{try{window.console.info('[YMCC:DeckyClient] '+JSON.stringify({schema:1,stage:'mirror-disconnect',...facts}));}catch{}},
   nativeSnapshotObserved:facts=>{try{window.console.info('[YMCC:DeckyClient] '+JSON.stringify({schema:1,stage:'mirror-native-snapshot',...facts}));}catch{}},
   tdpActionSettled:facts=>{try{window.console.info('[YMCC:DeckyClient] '+JSON.stringify({schema:1,stage:'tdp-action-settled',...facts}));}catch{}},
   schedule: (action, delay) => setTimeout(action, delay), cancel: handle => clearTimeout(handle), clientId: crypto.randomUUID(),buildId:typeof __YMCC_DECKY_BUILD_ID__==='string'?__YMCC_DECKY_BUILD_ID__:undefined,steam:() => observeSteamRunning(DFL.Router) });
 // Keep the authenticated link while loaded; hidden QAM requests no business snapshots.
 client.setPassiveDemand('connection',true);
+const mountHealth:{missing?:()=>boolean;unmounted?:()=>boolean;reconcileMain?:()=>void}={};
 const {disposeMonitorHud,disposeWallpaper,disposeLoaderUpdate}=(()=>{
   const initialized:Array<()=>void>=[];
   try{
@@ -61,7 +65,7 @@ const {disposeMonitorHud,disposeWallpaper,disposeLoaderUpdate}=(()=>{
       :installSteamMonitorHud({host:window,react:React,reactDom:typeof SP_REACTDOM==='undefined'?undefined:SP_REACTDOM,ui:DFL,routerHook,client});
     if(disposeMonitorHud)initialized.push(disposeMonitorHud);
     const disposeWallpaper=typeof __YMCC_HUD_PROBE_BUILD__ !== 'undefined' && __YMCC_HUD_PROBE_BUILD__?null
-      :installSteamWallpaper({host:window,react:React,reactDom:typeof SP_REACTDOM==='undefined'?undefined:SP_REACTDOM,ui:DFL,routerHook,client});
+      :installSteamWallpaper({host:window,react:React,reactDom:typeof SP_REACTDOM==='undefined'?undefined:SP_REACTDOM,ui:DFL,routerHook,client,mountHealth});
     if(disposeWallpaper)initialized.push(disposeWallpaper);
     const disposeLoaderUpdate=typeof __YMCC_HUD_PROBE_BUILD__ !== 'undefined' && __YMCC_HUD_PROBE_BUILD__?null
       :installLoaderUpdateRow({host:window,ui:DFL,reactDom:typeof SP_REACTDOM==='undefined'?undefined:SP_REACTDOM,routerHook,client});
@@ -107,8 +111,16 @@ const performanceChoice=new PerformanceIntentQueue<MirrorPerformanceIntentView>(
   activeContentIntents.add(intents);
   return intents;
 }
-const bootstrapListener = () => client.bootstrapChanged();
-const qamConnectionListener=()=>{void client.checkConnectionOnOpen().catch(()=>false);};
+const bootstrapListener = () => {
+  client.bootstrapChanged();
+  mountHealth.reconcileMain?.();
+};
+const qamConnectionListener=(event?:Event&{ymccMainMenu?:boolean})=>{
+  // v4 can publish a successor before the previous onDismount runs.
+  if(dismounted||window.__YMCC_DECKY_FRONTEND__!==frontendReceipt)return;
+  void client.checkConnectionOnOpen().catch(()=>false);
+  if(event?.ymccMainMenu!==false)placement?.opened?.();
+};
 // Recover a missed initial native notification even when no sidebar, wallpaper
 // or updater owns transport yet. The existing observation lease reads only the
 // native property and shares the client's original capped local retry. It ends
@@ -128,18 +140,29 @@ function startBootstrapReconcile(){
 const directContent = <Content />;
 // Steam centers QAM SVG icons with native dimensions/margins; a text span skips that rule.
 // Keep the Y outline centered in its viewBox and leave the tab height to Steam.
-const consoleIcon = <svg aria-label="野蛮系统控制台" role="img" viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
+const consoleIcon = <svg ref={(node:SVGSVGElement|null)=>{if(node)placement?.mounted?.(node);}} aria-label="野蛮系统控制台" role="img" viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
   <style>{'[role="tablist"][aria-orientation="vertical"] > #quickaccess_tab_100019 { order: -1; }'}</style>
   <path d="M4.5 4H8L12 10.5L16 4H19.5L13.5 13.25V20H10.5V13.25Z" />
 </svg>;
 let placement:ReturnType<typeof installConsoleTab>|undefined;
 let directConsoleInstalled=false;
-const committedQamPanels=new Map<object,{runId:string;readyReceipt:number|undefined;root:Element}>();
-const fieldLabels: Record<string, string> = { audioOptimization:'掌机专用低音强化', monitor:'监控总开关', padPersona: '虚拟手柄', gyroEnabled: '陀螺仪', gyroPreset: '陀螺仪预设', speedFactor: '游戏变速', losslessScaling: 'LosslessScaling 插帧' };
+let qamCommitSerial=0;
+const committedQamPanels=new Map<object,{serial:number;runId:string;readyReceipt:number|undefined;root:Element}>();
+const fieldLabels: Record<string, string> = { padPersona: '虚拟手柄', gyroEnabled: '陀螺仪', gyroPreset: '陀螺仪预设', speedFactor: '游戏变速', losslessScaling: 'LosslessScaling 插帧' };
 const labelStyle = { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '8px', width: '100%', fontSize: '12px', lineHeight: '16px' };
 const smallLabel = (label: string) => <span className="ymcc-field-label">{label}</span>;
 const touchpadLabels:Record<string,string>={layout:'触摸板',singleMode:'触摸板映射',standaloneSpecialMode:'专用按键',specialMask:'专用按键',rearMask:'背部按键'};
 function menuField(snapshot:MirrorSnapshot|undefined|null,key:string):MirrorField|undefined {
+  if(key.startsWith('gyro.')){
+    const name=key.slice(5),tuning=snapshot?.global?.tuning;
+    const control=DECKY_GYRO_CONTROLS[name];
+    if(!tuning||!control||typeof tuning.values[name]!=='string')return;
+    const fields=snapshot?.game?.fields??snapshot?.global?.fields;
+    return {value:tuning.values[name],choices:'choices' in control?control.choices:[],
+      supported:fields?.gyroPreset?.supported===true&&fields.gyroPreset.value===tuning.preset&&
+        fields.gyroEnabled?.value==='on'&&snapshot?.virtualController?.locked!==true&&gyroControlEnabled(name,tuning.values)};
+  }
+  if(key==='speedFactor')return snapshot?.game?.fields.speedFactor;
   if(key.startsWith('performance.')){const control=snapshot?.performance?.controls.find(c=>c.key===key.slice(12));return control?.kind==='choice'?{value:control.value,choices:control.choices,supported:snapshot?.performance?.enabled===true&&control.enabled}:undefined;}
   if(key.startsWith('touchpad.'))return snapshot?.touchpads?.fields[key.slice(9)];
   if(key==='acCeiling'||key==='dcCeiling'){
@@ -166,6 +189,9 @@ function sameInputMenuSource(a:MirrorSnapshot,b:MirrorSnapshot,key:string){
 function sameMenuSource(a:MirrorSnapshot,b:MirrorSnapshot,key:string):boolean {
   if(a.runId!==b.runId||a.generation!==b.generation||a.game?.identity!==b.game?.identity||a.powerSource!==b.powerSource||menuCommand(key,a)!==menuCommand(key,b)||!menuAllowed(b,menuCommand(key,b))||menuField(b,key)?.supported!==true)return false;
   if(key==='acCeiling'||key==='dcCeiling')return sameFrameSource(a,b);
+  if(key.startsWith('gyro.'))return sameInputMenuSource(a,b,key)&&
+    a.performancePowerRevision===b.performancePowerRevision&&a.global?.tuning?.revision===b.global?.tuning?.revision&&a.global?.tuning?.preset===b.global?.tuning?.preset&&
+    JSON.stringify(a.global?.tuning?.values)===JSON.stringify(b.global?.tuning?.values);
   if(key==='padPersona'||key==='gyroPreset')return sameInputMenuSource(a,b,key);
   if(key.startsWith('touchpad.'))return JSON.stringify(a.touchpads)===JSON.stringify(b.touchpads);
   if(a.game?.fields.profile?.sourceRevision!==b.game?.fields.profile?.sourceRevision)return false;
@@ -174,13 +200,15 @@ function sameMenuSource(a:MirrorSnapshot,b:MirrorSnapshot,key:string):boolean {
     JSON.stringify(a.performance?.controls.find(c=>c.key==='powerScheme'))===JSON.stringify(b.performance?.controls.find(c=>c.key==='powerScheme'));
   return JSON.stringify(menuField(a,key))===JSON.stringify(menuField(b,key));
 }
-function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(observed:boolean):void}}={}) {
+function Content({qamVisibility,gear=false,controller=false,nativeOrder}:{gear?:boolean;controller?:boolean;nativeOrder?:any;qamVisibility?:{read():boolean;reconcile(observed:boolean):void}}={}) {
   const intentsRef=React.useRef(null) as {current:ContentIntents|null};
   if(!intentsRef.current)intentsRef.current=createContentIntents();
   const intents=intentsRef.current;
   const performanceChoice=intents.performance,fanChoice=intents.fan;
   const observedVisible = useQuickAccessVisible();
-  const visible = qamVisibility?.read()??observedVisible;
+  // The native gear is projected only for the active, visible Steam page.
+  // Its Decky visibility context belongs to the Y registration, not this tab.
+  const visible = qamVisibility?.read()??(gear || observedVisible);
   React.useLayoutEffect(()=>{
     if(qamVisibility&&observedVisible!==visible)qamVisibility.reconcile(observedVisible);
   },[qamVisibility,observedVisible,visible]);
@@ -210,7 +238,7 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
   },[performancePageToken]);
   const [toggleEpoch,setToggleEpoch]=React.useState({}) as [Record<string,number>,(update:(value:Record<string,number>)=>Record<string,number>)=>void];
   const rollbackFocus=React.useRef(null) as {current:string|null};
-  React.useEffect(()=>{const key=rollbackFocus.current;rollbackFocus.current=null;if(!key||!visible||typeof document==='undefined')return;const label=key==='fan'?'风扇控制':fieldLabels[key];const node=Array.from(document.querySelectorAll('.ymcc-decky-sidebar [role=checkbox]')).find(e=>document.getElementById(e.getAttribute('aria-labelledby')??'')?.innerText===label) as HTMLElement|undefined;node?.focus();},[toggleEpoch,visible]);
+  React.useEffect(()=>{const key=rollbackFocus.current;rollbackFocus.current=null;if(!key||!visible||typeof document==='undefined')return;const label=key==='fan'?'风扇控制':fieldLabels[key];const node=Array.from(document.querySelectorAll(controller?'.ymcc-controller-panel [role=checkbox]':'.ymcc-decky-sidebar [role=checkbox]')).find(e=>document.getElementById(e.getAttribute('aria-labelledby')??'')?.innerText===label) as HTMLElement|undefined;node?.focus();},[toggleEpoch,visible]);
   const toggleKey=(field:string)=>`${field}:${state.snapshot?.runId??''}:${field==='fan'?'':state.snapshot?.game?.identity??''}:${toggleEpoch[field]??0}`;
   const [menuActive, setMenuActive] = React.useState(false);
   const menu = React.useRef(null) as { current: null | { snapshot: MirrorSnapshot; field: string; selecting: boolean; timer: ReturnType<typeof setTimeout> | null } };
@@ -262,6 +290,9 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
     if(!ownsSliderSource()&&!performanceChoice.hasWork())performanceChoice.end();
     committedSlider.current=state;
   },[state]);
+  React.useLayoutEffect(()=>{
+    if(visible&&sidebarRoot.current)placement?.mounted?.(sidebarRoot.current);
+  },[visible]);
   const panelRun=window.__YMCC_DECKY_MIRROR__?.runId;
   const panelNativeReady=state.connected===true&&snapshot?.ready===true&&snapshot.runId===panelRun&&snapshot.provenance?.kind==='ymcc-native';
   const panelReadyReceipt=panelNativeReady?state.qamReadyReceipt:undefined;
@@ -271,7 +302,8 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
     const root=sidebarRoot.current;
     if(dismounted||!visible||!panelRun||root?.isConnected!==true)return;
     const owner=visibilityOwner.current;
-    committedQamPanels.set(owner,{runId:panelRun,readyReceipt:panelReadyReceipt,root});
+    committedQamPanels.set(owner,{serial:++qamCommitSerial,runId:panelRun,readyReceipt:panelReadyReceipt,root});
+    placement?.committed?.();
     const binding=window.__YMCC_DECKY_MIRROR__;
     if(binding?.runId===panelRun&&panelReadyReceipt!==undefined)client.observeQamCommit(binding,panelReadyReceipt);
     return()=>{committedQamPanels.delete(owner);};
@@ -279,7 +311,7 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
   React.useEffect(()=>{if(!visible){frameStart.current=null;setFrameDraft(null);}else if(!sameFrameSource(frameStart.current,snapshot))setFrameDraft(null);},[snapshot?.revision,snapshot?.powerSource,snapshot?.game?.identity,visible]);
   const disabled = !visible || menuActive || !state.connected || !snapshot?.ready || state.busy;
   const entryTdp=snapshot?.performance?.controls.find(control=>control.key==='tdp'&&control.kind==='slider');
-  const canFocusTdp=!disabled&&snapshot?.actions?.performance===true&&snapshot.performance?.enabled===true&&entryTdp?.enabled===true&&entryTdp.kind==='slider'&&entryTdp.min<entryTdp.max;
+  const canFocusTdp=!controller&&!gear&&!disabled&&snapshot?.actions?.performance===true&&snapshot.performance?.enabled===true&&entryTdp?.enabled===true&&entryTdp.kind==='slider'&&entryTdp.min<entryTdp.max;
   React.useEffect(()=>{
     if(!canFocusTdp||performancePageToken.focusClaimed||!performancePageToken.visible)return;
     const element=tdpEntryElement.current,host=element?.ownerDocument?.defaultView;
@@ -295,7 +327,10 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
       if(bounds.width<=0||bounds.height<=0||style.visibility==='hidden'||style.visibility==='collapse')return;
       const doc=element.ownerDocument;
       const fromTab=()=>doc.activeElement?.id==='quickaccess_tab_100019'&&doc.activeElement.getAttribute('aria-selected')==='true';
-      const restored=()=>doc.visibilityState==='hidden'&&sidebarRoot.current?.contains(doc.activeElement)&&
+      // Reopening a retained Steam popup can leave the selected, visible
+      // console with focus on BODY. Reuse this opening's one guarded pass.
+      const restored=()=>doc.visibilityState==='hidden'&&
+        (doc.activeElement===doc.body||sidebarRoot.current?.contains(doc.activeElement))&&
         doc.getElementById('quickaccess_tab_100019')?.getAttribute('aria-selected')==='true';
       if(typeof node?.TakeFocus!=='function'&&!fromTab()&&!restored())return;
       performancePageToken.focusClaimed=true;
@@ -309,7 +344,7 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
     if(doc.visibilityState==='hidden'&&typeof window.setTimeout==='function'){
       const timer=window.setTimeout(()=>{
         const tab=doc.getElementById('quickaccess_tab_100019');
-        if(tab?.getAttribute('aria-selected')!=='true'||(doc.activeElement!==tab&&
+        if(tab?.getAttribute('aria-selected')!=='true'||(doc.activeElement!==tab&&doc.activeElement!==doc.body&&
            !sidebarRoot.current?.contains(doc.activeElement)))return;
         focusEntry();
       },180);
@@ -385,10 +420,20 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
   // strings were corrupted during an export. Values and support gates stay live.
   const choiceLabels=(key:string,choices:Choice[])=>choices.map(o=>key==='gyroPreset'?{...o,label:DECKY_GYRO_CHOICES.find(c=>c.data===o.data)?.label??o.label}:key==='speedFactor'&&/^(0\.5|0\.8|1|1\.2|1\.5|2|4|8)$/.test(o.data)?{...o,label:o.data+'×'}:o);
   const renderDropdown=(key:string,label:string)=>{
-    const data=menuField(snapshot,key)??(key==='speedFactor'?{value:'1',choices:[{data:'1',label:'1×'}],supported:false}:undefined);if(!data)return <PanelSectionRow key={key}><AnchoredDropdown fallbackFocus={fallbackFocus} label={smallLabel(label)} selectedOption="unavailable" rgOptions={[{data:'unavailable',label:'暂无游戏'}]} opened={false} disabled={true} onMenuWillOpen={()=>false} onCancel={()=>{}} onChange={()=>{}}/></PanelSectionRow>;
+    const speed = key === 'speedFactor';
+    const data = speed && (!state.connected || !snapshot?.ready) ? undefined : menuField(snapshot,key);
+    if (!data) {
+      const noGame = state.connected && snapshot?.ready && !snapshot.game;
+      const value = speed ? (noGame ? 'off' : 'unknown') : 'unavailable';
+      const text = speed ? (noGame ? '未启用加速' : '状态待确认') : '暂无游戏';
+      return <PanelSectionRow key={key}><AnchoredDropdown fallbackFocus={fallbackFocus} label={smallLabel(label)} selectedOption={value} rgOptions={[{data:value,label:text}]} opened={false} disabled={true} onMenuWillOpen={()=>false} onCancel={()=>{}} onChange={()=>{}}/></PanelSectionRow>;
+    }
+    // Older hosts used '1' for both idle and live 1×. Never infer a session from it.
+    const speedLabel = speed && typeof data.displayLabel === 'string' && data.displayLabel.length <= 64 ? data.displayLabel : undefined;
+    const selectedLabel = speed ? speedLabel || (data.value === 'off' ? '未启用加速' : data.value === '1' || data.value === 'unknown' ? '状态待确认' : undefined) : undefined;
     const owned=menu.current?.field===key?menu.current:null;
-    const speedWaiting=key==='speedFactor' && owned && menu.current?.selecting===true;
-    return <PanelSectionRow key={key}><AnchoredDropdown fallbackFocus={fallbackFocus} label={smallLabel(speedWaiting ? '游戏变速 · 等待确认' : label)} selectedOption={data.value} rgOptions={choiceLabels(key,data.choices)}
+    const speedWaiting=speed && owned?.selecting;
+    return <PanelSectionRow key={key}><AnchoredDropdown fallbackFocus={fallbackFocus} label={smallLabel(speedWaiting ? '游戏变速 · 等待确认' : label)} selectedOption={data.value} selectedLabel={selectedLabel} rgOptions={speedLabel ? data.choices : choiceLabels(key,data.choices)}
       opened={menuActive && !!owned && !owned.selecting} disabled={!!owned?.selecting || !!performancePending || !!fanPending || key==='padPersona'&&snapshot?.virtualController?.locked===true || (disabled && !owned)||!data.supported || !menuAllowed(snapshot,menuCommand(key,snapshot)) || key==='gyroPreset'&&menuField(snapshot,'gyroEnabled')?.value!=='on'}
       onMenuWillOpen={(show:()=>void)=>openMenu(key,show)} onCancel={()=>cancelMenu(owned)} onChange={(option:{data:string})=>selectMenu(key,option,owned)}/>
       {key==='padPersona'&&snapshot?.virtualController&&<div className="ymcc-controller-status" role="status" title={snapshot.virtualController.detail}>{snapshot.virtualController.text}</div>}
@@ -399,23 +444,25 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
     open:(key:string)=>openMenu('performance.'+key,()=>{}),
     cancel:()=>cancelMenu(performanceMenuOwner),select:(key:string,value:string)=>selectMenu('performance.'+key,{data:value},performanceMenuOwner)};
   const actionDisabled=disabled||!!performancePending||!!fanPending;
-  return <div ref={sidebarRoot} className={"ymcc-decky-sidebar ymcc-panel-"+panelStyle}>
-    <style>{`.ymcc-decky-sidebar{--ymcc-edge:rgba(171,194,215,.14);--ymcc-muted:#8e9dad;color:#dce5ec;}
+  const panelCss=<style>{`:is(.ymcc-decky-sidebar,.ymcc-controller-panel){--ymcc-edge:rgba(171,194,215,.14);--ymcc-muted:#8e9dad;color:#dce5ec;}
 .ymcc-field-label{font-size:12px;line-height:1.35;}
+.ymcc-controller-panel .ymcc-section-heading{color:#a9ccee;font-size:12px;margin:10px 0 3px}
+.ymcc-controller-panel .ymcc-controller-feedback{font-size:11px;line-height:16px;color:var(--ymcc-muted);padding:3px 0}
+.ymcc-controller-panel .ymcc-performance-label{flex-wrap:wrap;row-gap:0}
 .ymcc-controller-status{margin:3px 0 5px;color:var(--ymcc-muted);font-size:11px;line-height:1.4;}
 .ymcc-section-heading{display:flex;align-items:center;gap:10px;width:100%;margin:12px 0 5px;color:#91a8bb;font-size:11px;font-weight:600;letter-spacing:.6px;line-height:18px;}
 .ymcc-section-heading:after{content:'';height:1px;flex:1;background:var(--ymcc-edge);}
-.ymcc-decky-sidebar .ymcc-decky-slider{padding-top:5px!important;padding-bottom:5px!important;}
+:is(.ymcc-decky-sidebar,.ymcc-controller-panel) .ymcc-decky-slider{padding-top:5px!important;padding-bottom:5px!important;}
 .ymcc-decky-slider [role=slider] > .SliderControl + div > div > div{width:2px!important;height:6px!important;}
 .ymcc-anchored-dropdown{width:100%;min-width:0;}
 .ymcc-anchored-dropdown>div:first-child{display:grid!important;grid-template-columns:88px minmax(0,1fr);column-gap:10px;width:100%;min-width:0;box-sizing:border-box;padding-top:5px!important;padding-bottom:5px!important;}
 .ymcc-anchored-dropdown [id$="_Label"]{font-size:12px!important;line-height:18px!important;}
 .ymcc-anchored-dropdown>div:first-child>div{min-width:0;width:auto!important;padding-left:0!important;padding-right:0!important;}
 .ymcc-anchored-dropdown>div:first-child>div:last-child>div,.ymcc-anchored-dropdown>div:first-child>div:last-child>div>div{width:100%!important;min-width:0;box-sizing:border-box;}
-.ymcc-decky-sidebar [role=combobox]{width:100%!important;min-width:0;min-height:32px!important;height:auto!important;box-sizing:border-box;margin:0!important;padding:7px 10px!important;border-radius:7px!important;font-size:12px!important;line-height:18px!important;box-shadow:none;}
-.ymcc-decky-sidebar [role=combobox]:focus,.ymcc-decky-sidebar [role=combobox].gpfocus{outline:2px solid #93cafa;outline-offset:1px;}
-.ymcc-decky-sidebar [role=combobox] span{font-size:12px!important;}
-.ymcc-decky-sidebar [role=combobox] svg{width:13px;height:13px;flex-shrink:0;opacity:.7;}
+:is(.ymcc-decky-sidebar,.ymcc-controller-panel) [role=combobox]{width:100%!important;min-width:0;min-height:32px!important;height:auto!important;box-sizing:border-box;margin:0!important;padding:7px 10px!important;border-radius:7px!important;font-size:12px!important;line-height:18px!important;box-shadow:none;}
+:is(.ymcc-decky-sidebar,.ymcc-controller-panel) [role=combobox]:focus,:is(.ymcc-decky-sidebar,.ymcc-controller-panel) [role=combobox].gpfocus{outline:2px solid #93cafa;outline-offset:1px;}
+:is(.ymcc-decky-sidebar,.ymcc-controller-panel) [role=combobox] span{font-size:12px!important;}
+:is(.ymcc-decky-sidebar,.ymcc-controller-panel) [role=combobox] svg{width:13px;height:13px;flex-shrink:0;opacity:.7;}
 .ymcc-anchored-options{margin:3px 0 7px auto;width:calc(100% - 98px);box-sizing:border-box;max-height:238px;overflow-y:auto;background:#1a2530;border:1px solid #42586b;border-radius:7px;}
 .ymcc-anchored-option{box-sizing:border-box;overflow-wrap:anywhere;padding:9px 11px;min-height:32px;font-size:12px;line-height:16px;cursor:pointer;}
 .ymcc-anchored-option[aria-selected=true]{color:#86c8ff;background:rgba(45,136,210,.12);}
@@ -452,9 +499,9 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
 .ymcc-trainer-field{display:grid!important;grid-template-columns:88px minmax(0,1fr);gap:10px;padding-top:5px!important;padding-bottom:5px!important;width:100%;min-width:0;max-width:100%;box-sizing:border-box;}
 .ymcc-trainer-field>div{min-width:0;width:auto!important;padding-left:0!important;padding-right:0!important;}
 .ymcc-trainer-field>div:last-child>div,.ymcc-trainer-field>div:last-child>div>div{width:100%;min-width:0;max-width:100%;box-sizing:border-box;}
-.ymcc-decky-sidebar .ymcc-trainer-button{width:100%!important;min-width:0!important;max-width:100%;min-height:32px;height:auto;box-sizing:border-box!important;margin:0!important;padding:7px 10px!important;border-radius:7px;font-size:12px!important;line-height:18px!important;white-space:normal;overflow-wrap:anywhere;}
+:is(:is(.ymcc-decky-sidebar,.ymcc-controller-panel),.ymcc-menu-surface) .ymcc-trainer-button{width:100%!important;min-width:0!important;max-width:100%;min-height:32px;height:auto;box-sizing:border-box!important;margin:0!important;padding:7px 10px!important;border-radius:7px;font-size:12px!important;line-height:18px!important;white-space:normal;overflow-wrap:anywhere;}
 .ymcc-decky-unavailable{font-size:11px;color:var(--ymcc-muted);padding:3px 0;line-height:16px;}
-.ymcc-decky-sidebar .ymcc-decky-notice,.ymcc-pending-notice{font-size:11px;line-height:16px;overflow-wrap:anywhere;padding:4px 0;color:#9ecbef;}
+:is(.ymcc-decky-sidebar,.ymcc-controller-panel) .ymcc-decky-notice,.ymcc-pending-notice{font-size:11px;line-height:16px;overflow-wrap:anywhere;padding:4px 0;color:#9ecbef;}
 .ymcc-panel-minimal [role=combobox]{padding:6px 9px!important;background:rgba(255,255,255,.025)!important;border:1px solid #354250!important;border-radius:4px!important;}
 .ymcc-panel-minimal [role=combobox]:focus,.ymcc-panel-minimal [role=combobox].gpfocus{background:#24435b!important;color:#eff8ff!important;}
 .ymcc-panel-minimal .ymcc-section-heading{font-weight:500;letter-spacing:0;margin-top:9px;color:#8399aa;}
@@ -464,9 +511,141 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
 .ymcc-panel-minimal .ymcc-performance-label>span:last-child{color:#dce6ee;}
 .ymcc-panel-minimal .ymcc-anchored-dropdown>div:first-child{padding-top:3px!important;padding-bottom:3px!important;}
 .ymcc-panel-minimal .ymcc-fan-labels [data-selected=true]{color:#dce6ee;}
-`}</style>
+`}</style>;
+  const profile=!state.connected||!snapshot?.ready ? <PanelSectionRow>
+        <div className="ymcc-profile-header" role="status">
+          <div className="ymcc-profile-title"><strong>{state.connected?'等待控制数据':'未连接 YMCC'}</strong></div>
+          <div className="ymcc-profile-hint">{state.connected?(snapshot?.notice||'正在读取控制状态…'):'请确认 YMCC 主程序已运行，连接后将自动刷新。'}</div>
+        </div>
+      </PanelSectionRow> : <GameProfileControls gear={gear} fallbackFocus={fallbackFocus} snapshot={snapshot} disabled={disabled} pending={!!performancePending||!!fanPending||frameDraft!==null} change={(value,owned)=>{if(ownsPerformanceInteraction()&&!disabled&&!performancePending&&!fanPending&&frameDraft===null)void client.mutate('game.setField',{field:'profile',value},owned).catch(()=>{});}}/>;
+  // A gamepad step or drag only edits a local draft. A completed gesture
+  // commits once against the input revision where that gesture started.
+  type GyroDrag={key:string;tick:number;source:MirrorSnapshot};
+  const gyroDrag=React.useRef(null) as {current:GyroDrag|null};
+  const [gyroDraft,setGyroDraft]=React.useState(null as GyroDrag|null);
+  React.useLayoutEffect(()=>{
+    const drag=gyroDrag.current;
+    if(drag&&(!visible||menuActive||!state.connected||state.busy||!snapshot?.ready||!sameMenuSource(drag.source,snapshot,drag.key))){
+      gyroDrag.current=null;setGyroDraft(null);
+    }
+  },[visible,menuActive,state.connected,state.busy,snapshot]);
+  const gyroControl=(name:string)=>{
+    const key='gyro.'+name,control=DECKY_GYRO_CONTROLS[name],data=menuField(snapshot,key);
+    if(!data||!snapshot)return null;
+    if('choices' in control)return renderDropdown(key,control.label);
+    const {min,max,scale,unit}=control;
+    const locked=actionDisabled||!data.supported||!menuAllowed(snapshot,menuCommand(key,snapshot));
+    const tick=gyroDraft?.key===key?gyroDraft.tick:Math.round(Number(data.value)*scale);
+    const display=tick/scale;
+    const text=name==='aimingSightsMultiplier'
+      ?Math.round(display*100)+'%（'+(display===1?'不变速':display<1?'变慢':'加速')+'）'
+      :display.toFixed(scale===1?0:1)+(unit??'');
+    const own=()=>{
+      const view=committedSlider.current.snapshot;
+      return !locked&&ownsPerformanceInteraction()&&!menu.current&&view?.generation===snapshot.generation&&
+        view.runId===snapshot.runId&&view.game?.identity===snapshot.game?.identity&&
+        view.performancePowerRevision===snapshot.performancePowerRevision&&view.global?.tuning?.revision===snapshot.global?.tuning?.revision;
+    };
+    return <PanelSectionRow key={key}><SliderField className="ymcc-decky-slider" layout="below" bottomSeparator="none"
+      label={<span className="ymcc-performance-label"><span>{control.label}</span><span>{text}</span></span>}
+      min={min*scale} max={max*scale} step={1} validValues="steps" minimumDpadGranularity={1}
+      showValue={false} editableValue={false} value={tick} disabled={locked}
+      onChange={(raw:number)=>{
+        if(!own()||!Number.isInteger(raw)||raw<min*scale||raw>max*scale)return;
+        const start=gyroDrag.current;
+        const drag={key,tick:raw,source:start?.key===key?start.source:snapshot};
+        gyroDrag.current=drag;setGyroDraft(drag);
+      }}
+      onChangeComplete={(raw:number)=>{
+        const drag=gyroDrag.current;
+        if(!own()||!drag||drag.key!==key||drag.source.global?.tuning?.revision!==snapshot.global?.tuning?.revision)return;
+        gyroDrag.current=null;setGyroDraft(null);
+        const current=client.snapshot(),latest=current.snapshot;
+        if(!current.connected||current.busy||!latest?.ready||raw!==drag.tick||
+          !sameMenuSource(drag.source,latest,key)||String(raw/scale)===data.value)return;
+        void client.mutate(menuCommand(key,latest),{field:key,value:String(raw/scale)},latest).catch(()=>{});
+      }}/></PanelSectionRow>;
+  };
+  const controllerFields=()=><>
+      {heading('手柄')}
+      {renderDropdown('padPersona','虚拟手柄')}
+      {visible&&snapshot&&client.sendControls&&window.crypto?.randomUUID&&MenuPage&&
+        <MenuPage key={[snapshot.runId,snapshot.generation,snapshot.performancePowerRevision,snapshot.game?.identity].join(':')} kind="rumbleMenu" host={window}
+          ui={DFL} client={client} disabled={actionDisabled||snapshot.virtualController?.locked===true}/>}
+      {heading('陀螺仪设置')}
+      {(() => {const data=menuField(snapshot,'gyroEnabled'),command=menuCommand('gyroEnabled',snapshot),allowed=menuAllowed(snapshot,command);return <PanelSectionRow><ToggleField key={toggleKey('gyroEnabled')} label={smallLabel('陀螺仪')} checked={data?.value==='on'} bottomSeparator="none" disabled={actionDisabled||!allowed||!data?.supported||!['on','off'].includes(data?.value??'')} onChange={(enabled:boolean)=>{if(allowed&&data?.supported&&typeof enabled==='boolean'&&enabled!==(data.value==='on'))apply(command,{field:'gyroEnabled',value:enabled?'on':'off'},'gyroEnabled');}} /></PanelSectionRow>;})()}
+      {state.connected&&snapshot?.ready&&menuField(snapshot,'padPersona')?.value==='disabled'&&
+        menuField(snapshot,'padPersona')?.supported===true&&!snapshot.virtualController?.locked&&
+        <PanelSectionRow><div className="ymcc-controller-feedback" role="status">请先开启虚拟手柄</div></PanelSectionRow>}
+      {renderDropdown('gyroPreset','陀螺仪预设')}
+      {menuField(snapshot,'gyroEnabled')?.value==='on'&&(
+        menuField(snapshot,'gyroPreset')?.value==='steam'
+         ?<PanelSectionRow><div className="ymcc-controller-feedback">触发方式和体感输出由 Steam 管理</div></PanelSectionRow>
+         :snapshot?.global?.tuning&&<>
+          {heading('输入')}
+          {gyroControl('motionMode')}
+          {snapshot.global.tuning.values.motionMode!=='on'&&gyroControl('motionTrigger')}
+          {gyroControl('aimingSightsTrigger')}
+          {gyroControl('aimingSightsMultiplier')}
+          {gyroControl('motionInput')}
+          {gyroControl('velocityMode')}
+          {snapshot.global.tuning.values.velocityMode==='velocity'&&gyroControl('velocityScale')}
+          {snapshot.global.tuning.values.motionInput==='joystick-steering'&&<>
+            {heading('赛车倾斜')}
+            {gyroControl('steeringMaxAngle')}
+            {gyroControl('steeringPower')}
+            {gyroControl('steeringDeadzone')}
+          </>}
+          {heading('输出')}
+          {gyroControl('outputStick')}
+          {gyroControl('gyroWeight')}
+         </>)}
+  </>;
+  // A controller panel is never a ready witness or a TDP focus target for Y.
+  if(controller)return <div className={"ymcc-controller-panel ymcc-panel-"+panelStyle}>
+    {panelCss}
     <PanelSection>
-      <GameProfileControls fallbackFocus={fallbackFocus} snapshot={snapshot} disabled={disabled} pending={!!performancePending||!!fanPending||frameDraft!==null} change={(value,owned)=>{if(ownsPerformanceInteraction()&&!disabled&&!performancePending&&!fanPending&&frameDraft===null)void client.mutate('game.setField',{field:'profile',value},owned).catch(()=>{});}}/>
+      {visible&&nativeOrder}
+      {!state.connected||!snapshot?.ready?profile:controllerFields()}
+      {state.notice&&<PanelSectionRow><div role="status" className="ymcc-decky-notice">{state.notice}</div></PanelSectionRow>}
+    </PanelSection>
+  </div>;
+  if(gear){
+    const display=visible&&state.connected&&snapshot?.ready&&client.sendControls&&window.crypto?.randomUUID&&DisplaySettings&&
+        <DisplaySettings key={snapshot.runId+':'+snapshot.generation} client={client} ui={DFL} host={window}
+          Dropdown={AnchoredDropdown} fallbackFocus={fallbackFocus} disabled={actionDisabled||frameDraft!==null}/>;
+    const trainer=<PanelSectionRow>{ButtonItem ? <ButtonItem label={smallLabel('修改器')} layout="inline" bottomSeparator="none"
+        fieldClassName="ymcc-trainer-field" className="ymcc-trainer-button" childrenContainerWidth="max" highlightOnFocus={false}
+        disabled={actionDisabled||!snapshot?.game||!snapshot?.actions?.game||!snapshot?.trainer?.available||snapshot.trainer.pending===true}
+        onClick={()=>{if(snapshot?.game&&snapshot?.actions?.game&&snapshot?.trainer?.available&&!snapshot.trainer.pending)apply('game.setField',{field:'trainer',value:'open'});}}>
+        {snapshot?.trainer?.pending?'启动中…':'打开修改器'}
+      </ButtonItem> : <div className="ymcc-decky-unavailable">修改器</div>}</PanelSectionRow>;
+    const lossless=<DFL.DialogButton className="gear-heading"
+      disabled={actionDisabled||!snapshot?.game||!snapshot.actions?.game||!losslessData?.supported}
+      aria-label={losslessToggleLabel(losslessNext)}
+      onClick={()=>{if(snapshot?.game&&snapshot.actions?.game&&losslessData?.supported)
+        apply('game.setField',{field:'losslessScaling',value:losslessNext},'losslessScaling')}}>
+      <span className="gear-line"><span aria-hidden="true" style={{width:7,height:7,borderRadius:'50%',background:!losslessProgram?.known?'#d6a34c':losslessProgram.running?'#4cc38a':'#c4c4c4'}}/>
+        <span title={losslessProgramLabel(losslessProgram)}>小黄鸭插帧</span>
+        <span className="gear-action">{state.busy?'处理中…':losslessNext==='off'?'关闭':'启用'}</span>
+      </span>
+    </DFL.DialogButton>;
+    const notice=<><PanelSectionRow><div role="status" className="ymcc-decky-notice" style={{minHeight:24,boxSizing:'border-box'}}>{state.notice&&state.notice!==snapshot?.notice?state.notice:'\u00a0'}</div></PanelSectionRow>
+      {!!snapshot?.trainer?.notice&&<PanelSectionRow><div role="status" className="ymcc-decky-notice">{snapshot.trainer.notice}</div></PanelSectionRow>}</>;
+    return <>{panelCss}
+      {state.connected&&snapshot?.ready?<MenuPage key={JSON.stringify([snapshot.runId,snapshot.generation,snapshot.game?.identity])}
+        host={window} ui={DFL} client={client} kind="quick" identity={snapshot.game?.identity??''}
+        Dropdown={AnchoredDropdown} fallbackFocus={fallbackFocus} disabled={actionDisabled}
+        slots={{profile,display,trainer,speed:renderDropdown('speedFactor','游戏变速'),lossless,notice}}/>:
+        <PanelSection>{profile}{renderDropdown('speedFactor','游戏变速')}{notice}
+          <MenuSettings host={window} ui={DFL} client={client}/>
+        </PanelSection>}
+    </>;
+  }
+  return <div ref={sidebarRoot} className={"ymcc-decky-sidebar ymcc-panel-"+panelStyle}>
+    {panelCss}
+    <PanelSection>
+      {profile}
       {heading('性能调度')}
       {/* YMCC requires a standalone power-scheme transaction; do not batch it with delayed slider edits. */}
       {snapshot?.performance ? <PerformanceControls fallbackFocus={fallbackFocus} menus={performanceMenus} entryElementRef={tdpEntryElement} entryNavRef={tdpEntryNav} begin={()=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction())performanceChoice.begin();}} end={()=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction())performanceChoice.end();}} view={snapshot.performance} disabled={disabled||!snapshot.actions?.performance} draft={performancePending?.patch??{}} status={performancePending?.phase==='confirming'?'等待状态确认…':performancePending?.phase==='applying'?'正在应用…':performancePending?'松开后 2 秒应用':''} change={(field,value)=>{if(!ownsSliderSource())return;if(ownsPerformanceInteraction()&&!disabled&&snapshot){fanChoice.cancel();if(field==='powerScheme'){if(performanceChoice.hasWork())return;void client.mutate('performance.setControls',{patch:{powerScheme:value}},snapshot).catch(()=>{});}else performanceChoice.choose(field,value,snapshot);}}}/> : unavailable('性能调度待读取')}
@@ -498,10 +677,7 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
         <div className="ymcc-fan-labels">{FAN_CHOICES.map(o=><span key={o.data} data-selected={o.data===(fanPending?.value??(snapshot?.fan.enabled?snapshot.fan.preset:'off'))}>{o.label}</span>)}</div>
         {!fanPending&&snapshot?.fan.pending&&<div role="status" className="ymcc-decky-notice">等待 YMCC 风扇真实信号</div>}
       </div></PanelSectionRow>
-      {heading('手柄与陀螺仪')}
-      {renderDropdown('padPersona','虚拟手柄')}
-      {(() => {const data=menuField(snapshot,'gyroEnabled'),command=menuCommand('gyroEnabled',snapshot),allowed=menuAllowed(snapshot,command);return <PanelSectionRow><ToggleField key={toggleKey('gyroEnabled')} label={smallLabel('陀螺仪')} checked={data?.value==='on'} bottomSeparator="none" disabled={actionDisabled||!allowed||!data?.supported||!['on','off'].includes(data?.value??'')} onChange={(enabled:boolean)=>{if(allowed&&data?.supported&&typeof enabled==='boolean'&&enabled!==(data.value==='on'))apply(command,{field:'gyroEnabled',value:enabled?'on':'off'},'gyroEnabled');}} /></PanelSectionRow>;})()}
-      {renderDropdown('gyroPreset','陀螺仪预设')}
+      {!placement?.controllerActive&&controllerFields()}
       {heading('屏幕触控')}
       {snapshot?.touchpads && Object.entries(touchpadLabels).map(([field,label])=>{
         const layout=snapshot.touchpads!.fields.layout?.value;
@@ -511,30 +687,7 @@ function Content({qamVisibility}:{qamVisibility?:{read():boolean;reconcile(obser
         return renderDropdown('touchpad.'+field,label);
       })}
 
-      {heading('监控/软件')}
-      <PanelSectionRow><ToggleField key={toggleKey('monitor')} label={smallLabel('监控总开关')} checked={snapshot?.monitor?.enabled??false}
-        bottomSeparator="none" disabled={actionDisabled||!snapshot?.actions?.monitor||!snapshot.monitor}
-        onChange={(enabled:boolean)=>{if(snapshot?.actions?.monitor&&snapshot.monitor&&typeof enabled==='boolean'&&enabled!==snapshot.monitor.enabled)apply('monitor.setEnabled',{enabled},'monitor');}}/></PanelSectionRow>
-      <PanelSectionRow><ToggleField key={toggleKey('audioOptimization')} label={smallLabel('掌机专用低音强化')} checked={snapshot?.audioOptimization?.enabled??false}
-        bottomSeparator="none" disabled={actionDisabled||!snapshot?.actions?.audioOptimization||!snapshot?.audioOptimization?.known}
-        onChange={(enabled:boolean)=>{if(snapshot?.actions?.audioOptimization&&typeof enabled==='boolean')apply('audioOptimization.setEnabled',{enabled},'audioOptimization');}}/></PanelSectionRow>
-      <PanelSectionRow><div className="ymcc-control-gap" /></PanelSectionRow>
-      {renderDropdown('speedFactor','游戏变速')}
-      <PanelSectionRow>{ButtonItem ? <ButtonItem label={<span className="ymcc-field-label" role="status" title="仅表示程序运行状态"><span aria-hidden="true" style={{display:'inline-block',width:7,height:7,borderRadius:'50%',marginRight:6,background:!losslessProgram?.known?'#d6a34c':losslessProgram.running?'#4cc38a':'#c4c4c4'}} />{losslessProgramLabel(losslessProgram)}</span>}
-        layout="inline" bottomSeparator="none" childrenContainerWidth="max" highlightOnFocus={false}
-        fieldClassName="ymcc-trainer-field" className="ymcc-trainer-button"
-        disabled={actionDisabled||!snapshot?.game||!snapshot?.actions?.game||!losslessData?.supported}
-        onClick={()=>{if(snapshot?.game&&snapshot?.actions?.game&&losslessData?.supported)apply('game.setField',{field:'losslessScaling',value:losslessNext},'losslessScaling');}}>
-        {state.busy?'处理中…':losslessToggleLabel(losslessNext)}
-      </ButtonItem> : <div className="ymcc-decky-unavailable">{losslessProgramLabel(losslessProgram)} · 一键缩放不可用</div>}</PanelSectionRow>
-      <PanelSectionRow>{ButtonItem ? <ButtonItem label={smallLabel('修改器')} layout="inline" bottomSeparator="none"
-        fieldClassName="ymcc-trainer-field" className="ymcc-trainer-button" childrenContainerWidth="max" highlightOnFocus={false}
-        disabled={actionDisabled||!snapshot?.game||!snapshot?.actions?.game||!snapshot?.trainer?.available||snapshot.trainer.pending===true}
-        onClick={()=>{if(snapshot?.game&&snapshot?.actions?.game&&snapshot?.trainer?.available&&!snapshot.trainer.pending)apply('game.setField',{field:'trainer',value:'open'});}}>
-        {snapshot?.trainer?.pending?'启动中…':'打开修改器'}
-      </ButtonItem> : <div className="ymcc-decky-unavailable">修改器</div>}</PanelSectionRow>
-      <PanelSectionRow><div role="status" className="ymcc-decky-notice" style={{minHeight:24,boxSizing:'border-box'}}>{!snapshot?.ready&&snapshot?.notice?snapshot.notice:state.notice&&state.notice!==snapshot?.notice?state.notice:'\u00a0'}</div></PanelSectionRow>
-      {!!snapshot?.trainer?.notice&&<PanelSectionRow><div role="status" className="ymcc-decky-notice">{snapshot.trainer.notice}</div></PanelSectionRow>}
+      <PanelSectionRow><div role="status" className="ymcc-decky-notice" style={{minHeight:24,boxSizing:'border-box'}}>{state.notice&&state.notice!==snapshot?.notice?state.notice:'\u00a0'}</div></PanelSectionRow>
     </PanelSection>
   </div>;
 }
@@ -564,11 +717,20 @@ function dismount(source:'plugin-disposed'|'plugin-pagehide'|'plugin-initializat
   cleanup('placement',()=>placement?.dispose());
 }
 const frontendReceipt=Object.freeze({buildId:__YMCC_DECKY_BUILD_ID__,active:true,
+  get homeMountMissing(){return !dismounted&&mountHealth.missing?.()===true;},
   get connectionReady(){return !dismounted && client.connectionReady(window.__YMCC_DECKY_MIRROR__?.runId);},
   get connectionVerified(){return !dismounted && client.connectionVerified(window.__YMCC_DECKY_MIRROR__?.runId);},
   get connectionChecking(){return !dismounted && client.connectionChecking(window.__YMCC_DECKY_MIRROR__?.runId);},
   get connectionState(){return dismounted?'module-dismounted':client.connectionDiagnostic(window.__YMCC_DECKY_MIRROR__?.runId);},
-  get qamReady(){return !dismounted && (!directConsoleInstalled || placement?.active===true);},
+  get qamReady(){return !dismounted && (!directConsoleInstalled || (placement?.active===true&&!placement.panelMissing));},
+  get qamCommitSerial(){return qamCommitSerial;},
+  // Only one currently visible, newly committed root may answer a press.
+  // No layout read. A React commit alone cannot prove pixel presentation.
+  qamCommitAfter(serial:number){
+    if(committedQamPanels.size!==1||!Number.isSafeInteger(serial)||serial<0)return 'unobserved';
+    for(const panel of committedQamPanels.values())if(panel.serial>serial)return this.qamPanelState;
+    return 'unobserved';
+  },
   get qamPanelState(){
     const binding=window.__YMCC_DECKY_MIRROR__;
     if(dismounted||!binding?.runId||binding.revoked===true)return 'unobserved';
@@ -585,12 +747,27 @@ try {
   window.addEventListener('ymcc-decky-bootstrap',bootstrapListener);
   window.addEventListener('ymcc-decky-connection-check',qamConnectionListener);
   startBootstrapReconcile();
-  placement=installConsoleTab(DFL,window,directContent,consoleIcon,React.cloneElement);
+  const GamepadIcon=DFL.IconsModule?.Controller??DFL.IconsModule?.GenericGamepad;
+  const padIcon=GamepadIcon?<GamepadIcon aria-label="手柄与陀螺仪"/>:
+    <svg aria-label="手柄与陀螺仪" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path d="M7 6h10c3 0 4 4 5 11q-1 5-6-2H8q-5 7-6 2C3 10 4 6 7 6ZM5 11h6M8 8v6M15 12h2M17 9h2"/>
+    </svg>;
+  placement=installConsoleTab(DFL,window,directContent,consoleIcon,React.cloneElement,
+    panel=><><Content gear/>{panel}</>,()=>mountHealth.unmounted?.()===true,frontendReceipt,
+    panel=><MenuPage host={window} ui={DFL} client={client} kind="monitorMenu" nativePanel={panel}
+      Dropdown={AnchoredDropdown} fallbackFocus={fallbackFocus}/>,
+    {controller:{icon:padIcon,content:<Content controller/>},
+     soundtrack:panel=><MenuPage host={window} ui={DFL} client={client} kind="musicMenu" nativePanel={panel}
+       Dropdown={AnchoredDropdown} fallbackFocus={fallbackFocus}/>});
   directConsoleInstalled=placement.active;
   const plugin={alwaysRender:true,name:'野蛮系统控制台',titleView:<></>,content:directConsoleInstalled?null:directContent,
     icon:consoleIcon,onDismount:()=>dismount()};
   window.addEventListener('pagehide',pagehideListener);
   Object.defineProperty(window,'__YMCC_DECKY_FRONTEND__',{value:frontendReceipt,configurable:true});
+  // The overlay may have received both official patches first. Check the
+  // retained main window on install or a late bootstrap, never by polling.
+  mountHealth.reconcileMain=placement.reconcileMain;
+  mountHealth.reconcileMain?.();
   window.dispatchEvent(new Event('ymcc-decky-frontend-ready'));
   return plugin;
 }catch(error){

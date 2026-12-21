@@ -327,6 +327,39 @@ public:
         }
         return {entries_.front(), {}};
     }
+    // Read-only game/radio consumer. A reason or an interactive PBT alone
+    // cannot prove a split. Read both adjacent 506s and Windows accounting
+    // under one lock, without consuming the coordinator's wake evidence.
+    bool pairedSleepContinuation(std::uint64_t generation,std::uint64_t suspendAt,
+                                 std::uint64_t exitAt,std::uint64_t adjacent) const noexcept {
+        std::lock_guard lock(mutex_);
+        const auto& start=entries_[1];
+        const auto& next=entries_[0];
+        const auto& split=exits_[0];
+        if(!generation||!suspendAt||!exitAt||!start.at||!start.generation||
+           (start.reason!=1&&start.reason!=3)||start.at>suspendAt||suspendAt>=exitAt||
+           start.generation>generation||generation-start.generation>1||
+           split.at!=exitAt||split.generation!=generation||!split.continuing||split.sessionEnded||
+           (split.reason!=28&&split.reason!=briefSleepSegmentReason)||
+           next.generation!=generation||next.reason!=split.reason||
+           next.at<exitAt||next.at-exitAt>adjacent||
+           start.conflictingOriginal||next.conflictingOriginal||split.conflictingOriginal||
+           unknownBoundaryGeneration_>=generation||latestUnclassifiedExit_.at>=start.at||
+           latestUnclassifiedClassicResume_.at>=start.at||exits_[1].at>=start.at||
+           originalButtonWakeAt_>=start.at)return false;
+        const auto& id=split.identity;
+        if(!id.boot||!id.scenarioV2||!id.exitScenario||id.scenarioV2==id.exitScenario||
+           start.identity.boot!=id.boot||next.identity.boot!=id.boot||
+           start.identity.scenarioV2!=id.scenarioV2||next.identity.scenarioV2!=id.exitScenario)return false;
+        const auto& parsed=continuingExits_.front();
+        if(parsed.at!=exitAt||parsed.generation!=generation||parsed.reason!=split.reason||
+           !parsed.continuing||parsed.sessionEnded||parsed.conflictingOriginal||
+           !parsed.sleepUs||parsed.sleepUs>parsed.sessionUs||completedExits_.front().at>=start.at)return false;
+        const auto elapsed=(exitAt-start.at)/10;
+        if((elapsed>parsed.sessionUs?elapsed-parsed.sessionUs:parsed.sessionUs-elapsed)>16000)return false;
+        return split.reason!=28||(!split.acSplit.displayUs&&split.acSplit.sessionUs==parsed.sessionUs&&
+                                  split.acSplit.sleepUs==parsed.sleepUs);
+    }
     void recordUnclassifiedClassicResume(KernelCycleSample sample) noexcept {
         if(!sample.at||!sample.generation)return;
         std::lock_guard lock(mutex_);
@@ -620,6 +653,28 @@ public:
         if(recognizeIdleDisplayExitLocked(exit,nativeBoundaryKnown,nativeBoundary,systemWake))return true;
         if(exit.at&&exit.generation&&exit.reason>=0&&exit.reason!=20&&
            !exit.continuing&&exit.sessionEnded&&exit.sessionUs&&!exit.sleepUs)insert(pendingIdleDisplayExits_,exit,true);
+        return false;
+    }
+    // A negative 507 can retire only its own button intent, never authorize wake.
+    bool canceledButtonPair(std::uint64_t origin,std::uint64_t at,std::uint64_t generation,
+                            std::uint64_t durationUs) const noexcept {
+        if(!origin||at<=origin||generation<=1||!durationUs)return false;
+        std::lock_guard lock(mutex_);
+        const auto& entry=entries_[0];
+        const auto& exit=exits_[0];
+        if(entry.at!=origin||entry.generation!=generation-1||entry.reason!=1||
+           entry.entryAdmission!=KernelEntryAdmission::ControlSuspend||entry.conflictingOriginal||
+           exit.at!=at||(exit.generation!=generation&&exit.generation!=entry.generation)||
+           exit.reason!=1||exit.conflictingOriginal||
+           exit.continuing||!exit.sessionEnded||!displayExitUncontradictedLocked(entry,exit,true)||
+           unknownBoundaryGeneration_>=entry.generation||latestUnclassifiedClassicResume_.at>=origin||
+           !entry.identity.boot||!entry.identity.scenarioV2||entry.identity.boot!=exit.identity.boot||
+           entry.identity.scenarioV2!=exit.identity.scenarioV2)return false;
+        const auto elapsed=(at-origin)/10;
+        if((elapsed>durationUs?elapsed-durationUs:durationUs-elapsed)>16000)return false;
+        for(const auto& negative:pendingIdleDisplayExits_)
+            if(negative.at==at&&negative.generation==exit.generation&&negative.reason==1&&
+               negative.sessionUs==durationUs&&negative.identity==exit.identity)return true;
         return false;
     }
     std::uint64_t finalNoSleepDuration(std::uint64_t at,std::uint64_t generation,

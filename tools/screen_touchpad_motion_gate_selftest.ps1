@@ -11,6 +11,20 @@ if(!$CursorSourceDirectory){$CursorSourceDirectory=Join-Path $motionProject 'nat
 $CursorSourceDirectory=[IO.Path]::GetFullPath($CursorSourceDirectory)
 $ReplayDirectory=[IO.Path]::GetFullPath($ReplayDirectory)
 $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
+$motionWorkspace = 'G:\YeManCC-Work'
+function Assert-MotionWorkspacePath([string]$Value) {
+    $current = [IO.Path]::GetFullPath($Value)
+    if(!$current.StartsWith($motionWorkspace+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Motion path outside workspace'}
+    while($current -and $current.Length -ge $motionWorkspace.Length){
+        if(Test-Path -LiteralPath $current){
+            if([IO.File]::GetAttributes($current) -band [IO.FileAttributes]::ReparsePoint){throw 'Redirected motion path'}
+        }
+        $current=[IO.Path]::GetDirectoryName($current)
+    }
+}
+foreach($motionPath in $motionProject,$CursorSourceDirectory,$ReplayDirectory,$OutputDirectory){Assert-MotionWorkspacePath $motionPath}
+if([IO.DriveInfo]::new('G').AvailableFreeSpace -lt 21GB){throw 'Insufficient motion fixture space'}
+if(Test-Path -LiteralPath $OutputDirectory){throw 'Use a fresh motion output directory'}
 $motionReplayPrefix=$ReplayDirectory.TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar
 if(!$OutputDirectory.StartsWith($motionReplayPrefix,[StringComparison]::OrdinalIgnoreCase)){throw 'Output must be a child of ReplayDirectory.'}
 $motionReceiptPath=Join-Path $OutputDirectory 'receipt.json'
@@ -29,6 +43,10 @@ $motionFiles=@($motionSource,$PSCommandPath,$motionHarness,$motionCursor,$motion
 function Get-MotionHashes {
     @($motionFiles | ForEach-Object { [ordered]@{path=$_;sha256=(Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash} })
 }
+foreach($motionFile in $motionFiles){
+    Assert-MotionWorkspacePath $motionFile
+    if(!(Test-Path -LiteralPath $motionFile -PathType Leaf)){throw "Missing motion input $motionFile"}
+}
 $motionCursorText=Get-Content -LiteralPath $motionCursor -Raw
 $motionFeature=$motionCursorText.Contains('cursorResetDeckMotion')
 $motionContactShapeFeature=$motionCursorText.Contains('cursorDeckContactShapeBridgeShows')
@@ -37,10 +55,16 @@ New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $motionReceipt=[ordered]@{ok=$false;status='started';startedAtUtc=[DateTime]::UtcNow.ToString('o');baseline=[bool]$ExpectBaseline;motionGateFeatureCompiled=$motionFeature;sources=(Get-MotionHashes);realWindowsCreated=0;realHooksRegistered=0;realInputInjected=0;fieldFlickerVerified=$false;processCpuMeasured=$false}
 function Save-MotionReceipt { $motionReceipt | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $motionReceiptPath -Encoding utf8 }
 Save-MotionReceipt
-$motionTempRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$motionTempRoot=$OutputDirectory
 $motionBuild=[IO.Path]::GetFullPath((Join-Path $motionTempRoot ('ymcc-motion-gate-'+[guid]::NewGuid().ToString('N'))))
 $motionArtifacts=@()
 try {
+    $priorMotionEnv=@{}
+    foreach($key in 'TEMP','TMP','TMPDIR','CL','_CL_','LINK','_LINK_'){
+        $priorMotionEnv[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
+        [Environment]::SetEnvironmentVariable($key,$null,'Process')
+    }
+    $env:TEMP=$env:TMP=$env:TMPDIR=$motionBuild
     $motionVcvars='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat'
     if(!(Test-Path -LiteralPath $motionVcvars)){throw 'MSVC x64 BuildTools are required.'}
     New-Item -ItemType Directory -Path $motionBuild | Out-Null
@@ -130,6 +154,7 @@ The dedicated fixture uses its own raw start/sample helpers. The original harnes
 } catch {
     $motionReceipt.status='failed';$motionReceipt.error=$_.Exception.Message;throw
 } finally {
+    foreach($key in $priorMotionEnv.Keys){[Environment]::SetEnvironmentVariable($key,$priorMotionEnv[$key],'Process')}
     # Remove only explicitly named temporary build files, using one shell.
     $motionTempPrefix=$motionTempRoot.TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar
     if(!$motionBuild.StartsWith($motionTempPrefix,[StringComparison]::OrdinalIgnoreCase)){throw 'Temporary cleanup target escaped its verified root.'}

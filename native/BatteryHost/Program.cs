@@ -118,7 +118,10 @@ internal static class Program
         string op=root.GetProperty("op").GetString()??"";
         Snapshot result=op switch
         {
-            "get"=>controller.ReadForGet(requireOperationAdmission),"refresh"=>controller.Acknowledge(requireOperationAdmission),"release"=>controller.Release(requireOperationAdmission),
+            "get"=>controller.ReadForGet(requireOperationAdmission,
+                root.TryGetProperty("settingsObservation",out var observation)&&observation.ValueKind==JsonValueKind.True),"refresh"=>controller.Acknowledge(requireOperationAdmission),"release"=>controller.Release(requireOperationAdmission),
+            "set" when root.TryGetProperty("settingsApply",out var manual)&&manual.ValueKind==JsonValueKind.True=>
+                controller.ApplyFromSettings(root.GetProperty("fence").GetString()??"",root.GetProperty("target").GetInt32(),requireOperationAdmission),
             "set"=>controller.Apply(root.GetProperty("fence").GetString()??"",root.GetProperty("target").GetInt32(),requireOperationAdmission),
             "restore"=>Restore(controller),_=>throw new IOException("未知电池操作")
         };

@@ -24,6 +24,7 @@ static ULONGLONG fixtureGetTickCount64();
 #include "msi_virtual_report_diagnostic.h"
 #include "input_host_shared_power.h"
 #include "input_host_compact_frame_reply.h"
+#include "win5_menu_shortcut_policy.h"
 #include <memory>
 #include <atomic>
 #include <cstring>
@@ -384,6 +385,17 @@ int main(){
    const auto retired=submit(&sample,false,fast,{},true);
    require(retired.rejected&&!retired.accepted&&!retired.fault&&pipeWrites==0,"source retirement before write issues no command");
    require(inputHostConfiguredPersona()=="steamdeck","retirement leaves requestedSteamDeck unchanged");
+  });
+  if(source!="rog-hid-raw")for(const std::string persona:{"elite","steamdeck"})
+  for(const bool owned:{false,true})for(const bool inPad:{false,true})
+  run(prefix+"ROG-Guide/"+persona+(owned?"/bound/":"/passthrough/")+(inPad?"both":"ordinal"),[&]{
+   g_realStickTest.virtualTargetPersona=g_inputHostBoundPersona=persona;
+   sample.rogGuideOwned=owned;sample.specialXbox=true;
+   if(inPad)sample.pad.wButtons|=0x0400;
+   const auto r=submit(&sample,false,fast);
+   require(inputHostConfiguredPersona()==persona,"physical Guide preserves requested persona");
+   require(r.accepted&&!r.neutral&&pipeWrites==1,"verified Guide keeps the rest of the physical frame");
+   require(wire["buttons"]==(owned?0x1001:0x1401)&&wire["backButtons"]==3,"only the owned physical Guide is removed");
   });
   for(const bool capturedGuide:{false,true})run(prefix+"same-generation-Guide/"+(capturedGuide?"press":"release"),[&]{
    sample.specialXbox=capturedGuide;g_xinputSpecialButton=!capturedGuide;

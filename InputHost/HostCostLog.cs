@@ -72,12 +72,21 @@ internal static class HostCostLog
                 try { owned = mutex.WaitOne(0); }
                 catch (AbandonedMutexException) { owned = true; }
                 if (!owned) { Interlocked.Increment(ref _contended); return false; }
-                Directory.CreateDirectory(root);
                 var path = Path.Combine(root, "input-host-cost.log");
                 FileStream? stream = null;
                 try
                 {
-                    stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+                    // The configured state directory normally exists. Only a missing
+                    // parent needs creation. A failure after opening is never retried.
+                    try
+                    {
+                        stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+                    }
+                    catch (DirectoryNotFoundException)
+                    {
+                        Directory.CreateDirectory(root);
+                        stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+                    }
                     long size = stream.Length;
                     bool separator = false;
                     if (size > 0) { stream.Seek(-1, SeekOrigin.End); separator = stream.ReadByte() != '\n'; }

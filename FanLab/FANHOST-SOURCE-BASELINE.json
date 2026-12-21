@@ -5,9 +5,9 @@
   "sourceDirectory": "real-host",
   "sourceFileCount": 54,
   "sourceFilesIndex": "fanhost-source-files.sha256",
-  "sourceFilesIndexSha256": "15E72F6E35AE012AED4A7C396656FFA9D0BD7ACF8145D75C52B3960EAB8D377A",
+  "sourceFilesIndexSha256": "A6F154BCA414659685168649FB0224C5856094190294697BF168016C8EC591C4",
   "coreFiles": {
-    "Program.cs": "6A6304375A55D1ADCE20BA09A7E9C6D2220C3F61C7707975E332073FAAADCD28",
+    "Program.cs": "8964E4B230876A59582BE6DDE50C47D3E545602BB56408A40ED5883769B0391A",
     "YeManFanHost.csproj": "6A06A6A2820F6DE8FD0D5CA192AE11B07F19DC913B70E1ED1EBC233995D0C5E3"
   },
   "omittedArtifacts": {
@@ -19,8 +19,8 @@
   "importedFrom": "C:\\SOFT\\YeManCC-Work\\FanLab\\real-host",
   "hcSourceBaseline": "HC-CANDIDATE-0.32.4.0-06c0b954-20260902",
   "rebaseline": {
-    "approvedBy": "package-release.ps1 / build-workspace.ps1 (export chain, batch export)",
-    "date": "2026-12-17",
+    "approvedBy": "v0.0.53 isolated export chain",
+    "date": "2026-12-22",
     "previousBaselineId": "FANHOST-REAL-HOST-20260902-HC-BOUNDARY",
     "previousRebaseline": {
       "approvedBy": "package-release.ps1 / build-workspace.ps1 (export chain, batch export)",
@@ -1946,9 +1946,9 @@
     },
     "current": {
       "sourceFileCount": 54,
-      "sourceFilesIndexSha256": "15E72F6E35AE012AED4A7C396656FFA9D0BD7ACF8145D75C52B3960EAB8D377A",
+      "sourceFilesIndexSha256": "A6F154BCA414659685168649FB0224C5856094190294697BF168016C8EC591C4",
       "coreFiles": {
-        "Program.cs": "6A6304375A55D1ADCE20BA09A7E9C6D2220C3F61C7707975E332073FAAADCD28",
+        "Program.cs": "8964E4B230876A59582BE6DDE50C47D3E545602BB56408A40ED5883769B0391A",
         "YeManFanHost.csproj": "6A06A6A2820F6DE8FD0D5CA192AE11B07F19DC913B70E1ED1EBC233995D0C5E3"
       }
     },

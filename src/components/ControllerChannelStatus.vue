@@ -25,29 +25,50 @@ const detail = computed(() => lights.value.find(light => light.id === selected.v
 </script>
 <template>
   <aside class="controller-feature-status" aria-label="手柄功能状态">
-    <div class="controller-output-status" :data-tone="status.tone" role="status" :title="status.detail"><span>虚拟输出</span><strong>{{ virtualLabel }}</strong></div>
+    <slot/>
+    <div class="controller-output-status" :data-tone="status.tone" role="status" :title="status.detail" :aria-label="'虚拟输出：' + virtualLabel">
+      <i class="channel-led"/><span>虚拟输出</span><strong>{{ virtualLabel }}</strong>
+    </div>
     <div class="controller-channel-list">
       <button v-for="light in lights" :key="light.id" type="button" class="controller-channel" :data-feature="light.id" :data-tone="light.tone"
-        :title="light.detail" :aria-label="light.name + '：' + light.value + '，' + light.hint" :aria-expanded="selected === light.id"
+        :title="light.value + ' · ' + light.hint" :aria-label="light.name + '：' + light.value + '，' + light.hint" :aria-expanded="selected === light.id"
         @click="selectFeature(light.id)">
-        <span class="channel-name"><i class="channel-led"/>{{ light.name }}</span>
-        <strong>{{ light.value }}</strong><small>{{ light.hint }}</small>
+        <i class="channel-led"/><span class="channel-name">{{ light.name }}</span>
+        <strong v-if="light.id !== 'gyro'" class="channel-count">{{ light.keyCount ?? '—' }}</strong>
       </button>
     </div>
-    <p v-if="detail" class="controller-channel-detail" role="status"><template v-if="detail.id !== 'gyro'">来源状态为最近一次查询结果。</template>{{ detail.detail }}</p>
+    <div v-if="detail" class="controller-channel-detail" role="status">
+      <strong>{{ detail.name }} · {{ detail.value }}</strong>
+      <p>{{ detail.hint }} · {{ detail.detail }}</p>
+    </div>
   </aside>
 </template>
 <style scoped>
-.controller-feature-status{min-width:0;border-top:1px solid rgba(139,159,186,.15);padding-top:7px}
-.controller-output-status{display:flex;align-items:center;gap:7px;margin:0 0 7px;font-size:11px;line-height:1.4;color:var(--text-dim)}
-.controller-output-status strong{font-weight:600}.controller-output-status[data-tone=on] strong{color:var(--accent)}.controller-output-status[data-tone=warning] strong{color:#e5b66e}
-.controller-channel-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;min-width:0;margin:0}
-.controller-channel{display:grid;grid-template-rows:auto auto auto;gap:3px;min-width:0;text-align:left;padding:8px;border:1px solid rgba(139,159,186,.16);border-radius:7px;background:var(--bg-input,rgba(139,159,186,.04));font:inherit;cursor:pointer;color:var(--text-dim)}
-.controller-channel:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.controller-channel[aria-expanded=true]{border-color:var(--accent)}
-.channel-name{display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:1.4}.channel-led{width:5px;height:5px;flex:0 0 auto;border-radius:50%;background:#667282}
-.controller-channel strong{display:block;min-width:0;font-size:12px;line-height:1.5;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.controller-channel small{display:block;min-width:0;font-size:10px;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.controller-channel[data-tone=on] strong{color:var(--accent)}.controller-channel[data-tone=on] .channel-led{background:var(--accent)}
-.controller-channel[data-tone=warning] strong{color:#e5b66e}.controller-channel[data-tone=warning] .channel-led{background:#e5b66e}
-.controller-channel-detail{margin:7px 0 0;padding:8px;border:1px solid rgba(139,159,186,.16);border-radius:7px;color:var(--text-dim);font-size:11px;line-height:1.65;overflow-wrap:anywhere}
+.controller-feature-status{
+  display:grid;grid-template-columns:minmax(0,1fr);align-items:center;
+  gap:5px;min-width:0;
+}
+.controller-channel-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;min-width:0}
+.controller-channel,.controller-output-status{
+  display:flex;justify-content:center;align-items:center;gap:6px;min-width:0;padding:0 4px;
+  font-size:13px;line-height:1.3;color:var(--text-dim);
+}
+.controller-output-status{min-height:22px}
+.controller-output-status strong{font-weight:600;overflow-wrap:anywhere}
+.controller-channel{
+  min-height:40px;color:var(--text);background:var(--bg-input);white-space:nowrap;
+  border:1px solid var(--console-line);border-radius:8px;cursor:pointer;font-family:inherit;
+}
+.controller-channel:hover,.controller-channel[aria-expanded=true]{border-color:var(--accent)}
+.channel-name{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.channel-count{flex:none;font-variant-numeric:tabular-nums;font-weight:600;color:var(--text-dim)}
+.controller-channel[data-tone=on] .channel-count{color:var(--accent)}
+.channel-led{width:8px;height:8px;flex:none;border-radius:50%;background:#677589}
+[data-tone=on] .channel-led{background:var(--accent)}
+[data-tone=warning] .channel-led{background:#f6bd65}
+[data-tone=pending] .channel-led{background:transparent;box-shadow:inset 0 0 0 2px #879cb0}
+.controller-output-status[data-tone=on]{color:var(--accent)}
+.controller-output-status[data-tone=warning]{color:#f6bd65}
+.controller-channel-detail{grid-column:1/-1;border-top:1px solid var(--console-line);padding:8px 2px 0;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.controller-channel-detail p{margin:3px 0 0;color:var(--text-dim)}
 </style>

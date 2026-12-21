@@ -32,7 +32,9 @@ inline updateconfig::Image protectedRead(const std::wstring& root,const std::wst
     if(h==INVALID_HANDLE_VALUE)return rejected;
     BY_HANDLE_FILE_INFORMATION info{};
     const bool valid=updaterecovery::secureHandle(h)&&GetFileInformationByHandle(h,&info)&&updateconfig::sameInfo(image.info,info);
-    CloseHandle(h);return valid?image:rejected;
+    CloseHandle(h);
+    if(!valid)return rejected;
+    return image;
 }
 inline bool receipt(const Json& value){try{
     return detail::keys(value,{"schema","nativeBuildId","nativeSha256","nativeBytes"})&&value.at("schema")=="ymcc.native-build-identity.v1"&&

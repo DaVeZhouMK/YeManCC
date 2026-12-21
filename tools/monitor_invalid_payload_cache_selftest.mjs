@@ -5,11 +5,22 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import {resolveHwinfoBaseline,withMonitorModelOutput,importMonitorBundle,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 const root = process.cwd();
-const task = path.resolve(process.env.YMCC_INVALID_PAYLOAD_OUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-invalid-payload-cache-20261016');
-const out = path.join(task, 'tests'), baseline = path.join(task, 'before');
-fs.mkdirSync(out, { recursive: true });
+const baseline = path.resolve(process.env.YMCC_INVALID_PAYLOAD_INPUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-invalid-payload-cache-20261016/before');
+const historicalSources = {
+  "src/bridge/monitorAppliedTdp.ts": "09ca9e6801bfcf3933cf10a74f51a674531c8a60a6d7d42d4a33d66c3061f3b2",
+  "src/bridge/monitorData.ts": "64a1e8e0f169523681a0428aeab52dc075cbc85d86a7aa7341b7a8b9aabe1c41",
+  "src/bridge/monitorHudModel.ts": "bd7de1b91368623b9fef44bd4e8f305451ac5aa5c317579e217e0d0c0d542344",
+  "src/bridge/monitorPayloadDecoder.ts": "a8bc65b6902779ee663d539f8dd6e3863c0843ac384a4fafbeb559cff7e39543"
+};
+const currentOnly=process.argv.length===3&&process.argv[2]==='--current-only';
+assert(currentOnly||process.argv.length===2);
+if(!currentOnly)for (const [relative, digest] of Object.entries(historicalSources))
+  resolveHwinfoBaseline(path.join(baseline, relative), digest);
+await withMonitorModelOutput(process.env.YMCC_INVALID_PAYLOAD_OUT, 'invalid-payload-cache', async task => {
+let bundleId = 0;
+
 const { build } = createRequire(path.join(root, 'package.json'))('esbuild');
 const io = globalThis.__monitorInvalidIO = {}, pins = {}, checks = [], operations = {};
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -23,7 +34,7 @@ function state() {
     setTimer(fn, ms) { timers.set(++next, { fn, at: this.now + ms }); return next; },
     clearTimer(id) { timers.delete(id); },
     setReply(value) { reply = value; },
-    async invoke(cmd, args) { calls.push({ cmd, args }); return cmd === 'monitor.snapshot' ? reply : { ok: true, cleaned: true, top: args?.top === true, fps: args?.fps === true }; },
+    async invoke(cmd, args) { calls.push({ cmd, args }); if(cmd==='power.lifecycle')return {known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1,notificationPending:false}; return cmd === 'monitor.snapshot' ? reply : { ok: true, cleaned: true, top: args?.top === true, fps: args?.fps === true }; },
     async readTextFile() { ++counts.fileReads; throw Error('Unexpected fallback read'); },
   };
 }
@@ -41,7 +52,7 @@ async function load(side) {
       let text = fs.readFileSync(a.path, 'utf8');
       (pins[side] ??= {})[path.relative(base, a.path).replaceAll('\\', '/')] = hash(text);
       if (a.path.endsWith('monitorData.ts')) {
-        for (const [needle, counter] of [['function parseTopPayload(raw: string): TopMonData | null {', 'topParses'], ['function parseFpsPayload(raw: string): MonitorFpsPayload | null {', 'fpsParses']]) {
+        for (const [needle, counter] of [['function parseTopPayload(raw: string): TopMonData | null {', 'topParses'], [side==='after'?'function parseFpsPayload(raw: string): DecodedFpsPayload | null {':'function parseFpsPayload(raw: string): MonitorFpsPayload | null {', 'fpsParses']]) {
           assert.equal(text.split(needle).length, 2); text = text.replace(needle, needle + ' ++' + ref + '.counts.' + counter + ';');
         }
         text = text.replaceAll('Date.now()', ref + '.now').replaceAll('performance.now()', ref + '.now')
@@ -52,17 +63,17 @@ async function load(side) {
   } };
   const contents = ['monitorData', 'monitorPayloadDecoder', 'monitorHudModel'].map(name => 'export * from ' + JSON.stringify(path.join(base, 'src/bridge/' + name + '.ts')) + ';').join('\n');
   const compiled = await build({ stdin: { contents, loader: 'ts', resolveDir: root }, bundle: true, platform: 'node', format: 'esm', write: false, plugins: [plugin] });
-  const file = path.join(out, side + '.mjs'); fs.writeFileSync(file, compiled.outputFiles[0].text);
-  return { m: await import(pathToFileURL(file).href + '?' + Date.now()), h };
+  ;
+  return { m: await importMonitorBundle(compiled,'model-'+(++bundleId)), h };
 }
-const sides = { before: await load('before'), after: await load('after') };
+const sides = currentOnly ? {after:await load('after')} : {before:await load('before'),after:await load('after')};
 const top = () => ({ ts: 200000, hwDown: false, tdpW: 30, tempC: 65, freqMhz: 4000, cpuUsage: 20,
   cpuUsageValid: true, cpuUsageTs: 200000, coreUsageTs: 200000, coreUsage: [10, 20, 30], coreLabels: ['CPU1', 'CPU2', 'CPU3'],
   hasBattery: false, gpuName: 'Selected fixture GPU', gpuUsagePct: 70, gpuSelectionPresent: true, gpuSelectionPinned: true,
   gpuMemoryUsedMb: 1000, gpuMemoryTotalMb: 8000, physicalMemoryUsedMb: 8000, physicalMemoryAvailableMb: 8000, physicalMemoryTotalMb: 16000, physicalMemoryLoadPct: 50 });
 const fps = () => ({ ts: 200000, fps: 120, fps1: 90, gpu: 70, packagePower: 30, game: 'fixture', pid: 2077,
-  processCreated: '123456789', fpsSource: 'rtss', fpsObservedAt: 200000, fpsValidUntil: 205000, fpsPollPeriodMs: 0,
-  frametime: 8.3, frameTimeSource: 'rtss-current-frame', frameTimeTs: 200000, frameTimeValidUntil: 205000,
+  processCreated: '123456789', fpsSource: currentOnly?'hwinfo-presented':'rtss', fpsObservedAt: 200000, fpsValidUntil: 205000, fpsPollPeriodMs: 0,
+  frametime: 8.3, frameTimeSource: currentOnly?'hwinfo-presented-avg':'rtss-current-frame', frameTimeTs: 200000, frameTimeValidUntil: 205000,
   frameTimePollPeriodMs: 0, frameTimes: [8, 8.3] ,fps1Source:'hwinfo-presented-1percent-low',fps1ObservedAt:Math.floor((200000)/1000)*1000,fps1ValidUntil:Math.floor((200000)/1000)*1000+5000,fps1PollPeriodMs:1000});
 const packet = (patch = {}) => ({ schema: 1, available: true, session: 1, generation: 1, seq: 1, relayEpoch: 0,
   collectedAt: 200000, heartbeatAt: 200000, hwinfoOkAt: 200000, topActive: false, fpsActive: false,
@@ -78,7 +89,7 @@ async function check(name, run) { try { await run(); checks.push(name); } catch 
 
 for (const family of ['top', 'fps']) for (const mode of ['malformed', 'structurally-invalid']) await check('200 identical rejected ' + family + ' documents, ' + mode, async () => {
   const result = {};
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const hub = hubFor(side), { h } = sides[side];
     const bad = mode === 'malformed' ? family === 'top' ? malformedTop : malformedFps : family === 'top' ? '[]' : JSON.stringify({ ...fps(), fps: '120' });
     for (let i = 0; i < 200; ++i) {
@@ -96,7 +107,7 @@ for (const family of ['top', 'fps']) for (const mode of ['malformed', 'structura
 });
 
 await check('a changed valid payload recovers on the very next read without retiring the old publisher', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const hub = hubFor(side), { h } = sides[side]; h.setReply(packet()); assert(await hub.read());
     for (let i = 0; i < 20; ++i) { h.setReply(packet({ session: 2, seq: 99999, top: malformedTop })); assert.equal(await hub.read(), null); }
     assert.equal(hub.session(), 1);
@@ -106,7 +117,7 @@ await check('a changed valid payload recovers on the very next read without reti
 });
 
 await check('valid-invalid-valid-old-invalid replaces one slot and never caches good values as a failed result', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const hub = hubFor(side), { h } = sides[side];
     for (const [i, wire] of [JSON.stringify(top()), malformedTop, JSON.stringify(top()), malformedTop, malformedTop].entries()) {
       h.setReply(packet({ seq: i + 1, top: wire })); const value = await hub.read(); assert.equal(value === null, wire === malformedTop);
@@ -116,7 +127,7 @@ await check('valid-invalid-valid-old-invalid replaces one slot and never caches 
 });
 
 await check('changing bad text is retried every time, with no growing history cache', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const hub = hubFor(side), { h } = sides[side];
     for (let i = 0; i < 200; ++i) { h.setReply(packet({ seq: i + 1, top: i % 2 ? malformedTop : malformedTop + 'x' })); assert.equal(await hub.read(), null); }
     assert.equal(h.counts.topParses, 200);
@@ -124,7 +135,7 @@ await check('changing bad text is retried every time, with no growing history ca
 });
 
 await check('a stable bad top does not suppress revalidation of changing FPS payloads', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const hub = hubFor(side), { h } = sides[side];
     for (let i = 0; i < 200; ++i) { h.setReply(packet({ seq: i + 1, top: malformedTop, fps: JSON.stringify({ ...fps(), fps: i + 1 }) })); assert.equal(await hub.read(), null); }
     assert.equal(h.counts.topParses, side === 'before' ? 200 : 1); assert.equal(h.counts.fpsParses, 200);
@@ -132,7 +143,7 @@ await check('a stable bad top does not suppress revalidation of changing FPS pay
 });
 
 await check('200 valid repeated reads keep parser reuse, fresh outer objects and mutable control isolation', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const hub = hubFor(side), { h } = sides[side]; h.setReply(packet()); let previous;
     for (let i = 0; i < 200; ++i) {
       const value = await hub.read(); assert.equal(value.top.tdpW, 30); assert.deepEqual(value.top.coreUsage, [10, 20, 30]);
@@ -144,7 +155,7 @@ await check('200 valid repeated reads keep parser reuse, fresh outer objects and
 });
 
 await check('200 normal high-frequency publications retain original parse work and use no control clones', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const hub = hubFor(side), { h } = sides[side];
     for (let i = 0; i < 200; ++i) assert(hub.admitDisplayPublication(packet({ seq: i + 1 })));
     assert.equal(h.counts.topParses, 1); assert.equal(h.counts.fpsParses, 1); assert.equal(h.counts.clones, 0); assert.equal(h.calls.length, 0);
@@ -153,7 +164,7 @@ await check('200 normal high-frequency publications retain original parse work a
 });
 
 await check('oversized UTF-8 and combined documents still fail before either parser or lifecycle admission', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const hub = hubFor(side), { h } = sides[side];
     const padded = (base, pad) => JSON.stringify({ ...base, padding: pad });
     for (const patch of [{ top: malformedTop + 'x'.repeat(10000) }, { top: padded(top(), '坏'.repeat(6000)) },
@@ -165,7 +176,7 @@ await check('oversized UTF-8 and combined documents still fail before either par
 });
 
 await check('authoritative unavailable replacement ignores payload text and retires the publisher', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const hub = hubFor(side), { h } = sides[side]; assert(hub.admitDisplayPublication(packet())); h.reset();
     assert.equal(hub.admitDisplayPublication(packet({ session: 2, available: false, top: malformedTop, fps: malformedFps })), null);
     assert.equal(hub.session(), 2); assert.equal(h.counts.topParses, 0); assert.equal(h.counts.fpsParses, 0);
@@ -174,7 +185,7 @@ await check('authoritative unavailable replacement ignores payload text and reti
 });
 
 await check('uncacheable legacy nested metadata remains uncached and independent', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const hub = hubFor(side), { h } = sides[side];
     const legacy = { ts: 200000, fps: 120, fps1: 90, gpu: 70, packagePower: 30, game: 'legacy', pid: 2077, fps1ValidUntil: { odd: true } };
     h.setReply(packet({ fps: JSON.stringify(legacy) }));
@@ -184,7 +195,7 @@ await check('uncacheable legacy nested metadata remains uncached and independent
 });
 
 await check('public decoder default preserves an impure caller that becomes available later', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const { m } = sides[side]; let ready = false, parses = 0;
     const decode = m.createMonitorPayloadDecoder({ parse: raw => { ++parses; return ready ? { raw } : null; }, copy: value => ({ ...value }) });
     assert.equal(decode('same'), null); assert.equal(decode('same'), null); ready = true;
@@ -193,7 +204,7 @@ await check('public decoder default preserves an impure caller that becomes avai
 });
 
 for (const count of [0, 16384, 16385, 65537]) await check('explicit pure null reuse has a character cap, length=' + count, async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const { m } = sides[side]; let parses = 0, copies = 0;
     const decode = m.createMonitorPayloadDecoder({ cacheInvalid: true, parse: () => { ++parses; return null; }, copy: value => { ++copies; return value; } });
     const raw = 'x'.repeat(count); for (let i = 0; i < 20; ++i) assert.equal(decode(raw), null);
@@ -202,7 +213,7 @@ for (const count of [0, 16384, 16385, 65537]) await check('explicit pure null re
 });
 
 await check('parse exceptions are never installed as failed results', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const { m } = sides[side]; let parses = 0;
     const decode = m.createMonitorPayloadDecoder({ cacheInvalid: true, parse: () => { ++parses; throw Error('caller'); }, copy: value => value });
     for (let i = 0; i < 20; ++i) assert.throws(() => decode('x'), /caller/); assert.equal(parses, 20);
@@ -210,7 +221,7 @@ await check('parse exceptions are never installed as failed results', async () =
 });
 
 await check('a refused cacheable value is not installed as either success or failure', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const { m } = sides[side]; let parses = 0, copies = 0;
     const decode = m.createMonitorPayloadDecoder({ cacheInvalid: true, cacheable: () => false, parse: raw => { ++parses; return { raw }; }, copy: value => { ++copies; return { ...value }; } });
     assert.notStrictEqual(decode('x'), decode('x')); assert.equal(parses, 2); assert.equal(copies, 0);
@@ -225,8 +236,9 @@ await check('pure helper releases failed state when valid copying resumes', asyn
   assert.equal(parses, 3); assert.equal(copies, 2);
 });
 
-await check('2000 complete parser/projection A-B packets preserve values, identities and rejection semantics except retiring unproved RTSS hardware', async () => {
-  const before = hubFor('before'), after = hubFor('after');
+await check(currentOnly?'2000 current packets checked against explicit rejection, sequence and recovery rules':'2000 complete parser/projection A-B packets preserve values, identities and rejection semantics except retiring unproved RTSS hardware', async () => {
+  const before = currentOnly?null:hubFor('before'), after = hubFor('after');
+  let rejected=0;
   for (let i = 0; i < 2000; ++i) {
     const mode = Math.floor(i / 10) % 10;
     const patch = mode === 1 ? { top: malformedTop } : mode === 2 ? { fps: malformedFps } :
@@ -234,7 +246,22 @@ await check('2000 complete parser/projection A-B packets preserve values, identi
       mode === 5 ? { top: JSON.stringify({ ...top(), tdpW: 0, physicalMemoryLoadPct: 95, coreUsage: [0, 50, null] }) } :
       mode === 6 ? { fps: JSON.stringify({ ...fps(), fps: 0 }) } : mode === 7 ? { top: null } :
       mode === 8 ? { fps: JSON.stringify({ ...fps(), fps1ValidUntil: { invalid: true } }) } : {};
-    const wire = packet({ seq: i + 1, ...patch }), a = before.admitDisplayPublication(wire), b = after.admitDisplayPublication(wire);
+    const wire = packet({ seq: i + 1, ...patch }), a = before?.admitDisplayPublication(wire), b = after.admitDisplayPublication(wire);
+    if(currentOnly){
+      if([1,2,3,4].includes(mode)){
+        assert.equal(b,undefined,'rejected mode '+mode);
+        ++rejected;
+      }else{
+        assert.equal(b.seq,i+1);
+        assert.equal(b.session,1);
+        assert.equal(b.fps.fps,mode===6?0:120);
+        if(mode===7)assert.equal(b.top,null);
+        else assert.equal(b.top.tdpW,mode===5?0:30);
+        const projected=sides.after.m.hudFromUniformSnapshot(b,200000);
+        assert(projected);
+      }
+      continue;
+    }
     // The only intentional compatibility change: old RTSS packets carry no
     // independent HWiNFO proof, so copied GPU/power values are withdrawn.
     if (a?.fps?.fpsSource === 'rtss' && a.fps.hardwareObservedAt === undefined) {
@@ -243,11 +270,14 @@ await check('2000 complete parser/projection A-B packets preserve values, identi
     assert.deepEqual(b, a);
     assert.deepEqual(sides.after.m.hudFromUniformSnapshot(b ?? null, 200000), sides.before.m.hudFromUniformSnapshot(a ?? null, 200000));
   }
-  operations.fullReplay = { packets: 2000, before: { ...sides.before.h.counts }, after: { ...sides.after.h.counts } };
+  if(currentOnly){
+    assert.equal(rejected,800);
+    operations.fullReplay={packets:2000,rejected,accepted:2000-rejected,after:{...sides.after.h.counts}};
+  }else operations.fullReplay = { packets: 2000, before: { ...sides.before.h.counts }, after: { ...sides.after.h.counts } };
 });
 
 await check('real production feed ignores bad pushes, preserves its last admitted data, then recovers immediately', async () => {
-  for (const side of ['before', 'after']) {
+  for (const side of Object.keys(sides)) {
     const { m, h } = sides[side]; h.reset(); const bar = [], hud = [];
     const offBar = m.subscribeMonitorSnapshot(value => bar.push(value)), offHud = m.subscribeMonitorHudSnapshot(value => hud.push(value));
     m.acceptPublishedMonitorSnapshot(packet());
@@ -261,7 +291,9 @@ await check('real production feed ignores bad pushes, preserves its last admitte
 });
 
 for (const [file, pin] of Object.entries(pins.after)) assert.equal(hash(fs.readFileSync(path.join(root, file))), pin, 'Source changed during invalid-payload test: ' + file);
-const result = { ok: true, cases: checks.length, checks, operations, sourcePins: pins,
-  scope: 'Actual frozen/current hub, pure parser cache, display singleton and full HUD projection. Inert IPC, virtual clock and synthetic native-like payloads. Counts are not CPU percentage or live hardware evidence.' };
-fs.writeFileSync(path.join(task, 'INVALID-PAYLOAD-RESULT.json'), JSON.stringify(result, null, 2));
-console.log(JSON.stringify({ ok: true, cases: checks.length, operations }, null, 2));
+const result = { ok: true, currentOnly, cases: checks.length, checks, operations, sourcePins: pins,
+  scope: currentOnly?'Current production parser cache and projection with inert IPC and virtual clock. No historical comparison.':'Actual frozen/current hub, pure parser cache, display singleton and full HUD projection. Inert IPC, virtual clock and synthetic native-like payloads. Counts are not CPU percentage or live hardware evidence.' };
+if(task)fs.writeFileSync(path.join(task, 'INVALID-PAYLOAD-RESULT.json'), monitorReportJson(result),{flag:'wx'});
+console.log(JSON.stringify({ ok: true, currentOnly, cases: checks.length, operations }, null, 2));
+
+});

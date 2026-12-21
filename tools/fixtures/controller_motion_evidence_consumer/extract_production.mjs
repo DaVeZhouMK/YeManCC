@@ -19,7 +19,7 @@ function powerEnum(text){
 export function freeze(repo,out){
  const bytes=fs.readFileSync(path.join(repo,'native/main.cpp')),text=bytes.toString('utf8'),entries=functions.map(name=>extract(text,name)),type=powerEnum(text);
  const ipc=/ipc_on\("gyro\.controllerSensor\.get",\s*\[\]\(const json&\)\s*->\s*json\s*\{\s*return inputCaptureControllerSensorStatus\(\);\s*\}\);/.exec(text);
- const log=/const auto controllerMotionEvidence=exportControllerMotionEvidence\(\);\s*if\(!controllerMotionEvidence\.empty\(\)\)addFile\(controllerMotionEvidence\);\s*else availability\["files"\]\.push_back\(\{\{"name","controller-motion-evidence\.json"\},\{"present",false\},\s*\{"missingReason","current-controller-motion-snapshot-not-saved"\}\}\);/.exec(text);
+ const log=/const auto controllerMotionEvidence=exportControllerMotionEvidence\(exportOperation\);\s*if\(!controllerMotionEvidence\.empty\(\)\)addFile\(controllerMotionEvidence\);\s*else availability\["files"\]\.push_back\(\{\{"name","controller-motion-evidence\.json"\},\{"present",false\},\s*\{"missingReason","current-controller-motion-snapshot-not-saved"\}\}\);/.exec(text);
  const manifest=/manifest << "controllerMotionEvidence=controller-motion-evidence\.json;readOnly=true;queueTimeNotFirmwareSampling=true;hostAndGameConsumptionNotProven=true\\n";/.exec(text);
  assert(ipc&&log&&manifest,'Expected static IPC/export/manifest wiring');
  const anchors=[anchor(text,'gyro.controllerSensor.get delegation',ipc[0]),anchor(text,'logs.exportAll only includes successful current export',log[0]),anchor(text,'manifest read-only evidence boundary',manifest[0])];

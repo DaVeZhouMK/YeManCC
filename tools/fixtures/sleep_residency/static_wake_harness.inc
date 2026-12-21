@@ -15,6 +15,41 @@
 namespace static_wake_fixture {
 using Json=ymcc::staticwake::Json;
 using Policy=ymcc::staticwake::Policy;
+namespace status_read {
+using json=Json;
+#include "static_wake_status_binding.inc"
+struct Reader {
+    std::string bytes;
+    bool denied=false,retired=false,ready=false;
+    int reads=0,parses=0,probes=0;
+    bool time(std::string& e) const {
+        if(!retired)return true;
+        e="operation-canceled";return false;
+    }
+    bool readJournalBytes(std::string& out,std::string& e) {
+        ++reads;
+        if(denied){e="journal-file-security-rejected";return false;}
+        out=bytes;return true;
+    }
+    bool decodeJournal(std::string& input,Json& out,std::string& e) {
+        if(input.empty()){out=nullptr;return true;}
+        ++parses;
+        out=Json::parse(input,nullptr,false);
+        if(!time(e))return false;
+        if(out.is_discarded()){e="journal-JSON-invalid";return false;}
+        return true;
+    }
+    ymcc::staticwake::Ports ports() {
+        ymcc::staticwake::Ports p;
+        p.load=[this](Json& out,std::string& e){
+            std::string current;
+            return readJournalBytes(current,e)&&decodeJournal(current,out,e);
+        };
+        p.sourceReady=[this](){++probes;return ready;};
+        return p;
+    }
+};
+} // namespace status_read
 inline Json item(const std::string& key,const std::string& kind,const Json& expected) {
     return {{"key",key},{"kind",kind},{"name",key},{"target",{{"id",key}}},{"expected",expected}};
 }
@@ -61,7 +96,9 @@ struct Memory {
             const auto load=[&](Values& values,std::string& why) {
                 const auto actual=[&](std::string& error) {
                     ++snapshotLoads;if(kind=="software")++softwareLoads;else ++deviceLoads;
-                    Json ignored;if(!fresh(a,ignored,error))return false;
+                    Json requested;if(!fresh(a,requested,error))return false;
+                    // A registered override can outlive process/service discovery.
+                    if(kind=="software")values[a["key"].get<std::string>()]=requested;
                     for(const auto& candidate:candidates)if(candidate["kind"]==kind)values[candidate["key"].get<std::string>()]=current.at(candidate["key"].get<std::string>());
                     return true;
                 };
@@ -378,6 +415,31 @@ inline unsigned run() {
             if(!saved||!next.at("scanInProgress").get<bool>())cached={};
             return saved;
         };
+        {
+            ymcc::staticwake::native::ProgressEncoding indexed;
+            Json probe={{"entries",Json::array({1,"abc",3,4})},{"history",Json::array({"x"})}};
+            expect(indexed.dump(probe)==probe.dump(),"initial journal encoding is compact");
+            for(const auto row:{1u,0u,2u,1u}){
+                probe["entries"][row]=std::string(row*50+1,'\\')+"\"}],\n";
+                expect(indexed.dump(probe,false,row)==probe.dump(),"escaped row replacement preserves offsets");
+            }
+            probe["entries"].back()=false;
+            expect(indexed.dump(probe,true)==probe.dump(),"tail after indexed edits uses current offset");
+            probe["entries"]=Json::array();
+            probe["entries"][decltype(indexed)::maxIndexedRows]=true;
+            expect(indexed.dump(probe)==probe.dump()&&indexed.offsets.empty(),"oversize journal omits row index");
+            probe["entries"][0]="changed";
+            expect(indexed.dump(probe,false,0)==probe.dump(),"unindexed journal falls back to full serialization");
+        }
+        unsigned edited=0;
+        ports.persistScanRow=[&](const Json& next,std::string& error,std::size_t i){
+            ++edited;
+            auto pending=std::exchange(cached,{});
+            const auto bytes=pending.dump(next,false,i);
+            expect(bytes==next.dump(),"indexed journal edit preserves every byte of adjacent records");
+            if(!write(Json::parse(bytes),error))return false;
+            cached=std::move(pending);return true;
+        };
         unsigned tails=0;
         ports.persistScanTail=[&](const Json& next,std::string& error){
             ++tails;
@@ -409,10 +471,22 @@ inline unsigned run() {
         expect(Policy(ports).scan()["ok"]==true&&tails>=prior+4,"reopened scan appends and commits multiple entries");
         m.current[device.at("key").get<std::string>()]=true;
         const auto beforeExternal=m.writes;
+        const auto previousEntries=m.disk.at("entries");
+        const auto commitRow=ports.persistScanRow;
+        ports.persistScanRow=[&](const Json& next,std::string& error,std::size_t i){
+            m.failSaveAt=m.saves+1;
+            return commitRow(next,error,i);
+        };
+        const auto interrupted=Policy(ports).scan();
+        expect(!interrupted.at("ok").get<bool>()&&cached.entries.empty()&&edited==1&&
+               m.disk.at("entries")==previousEntries&&m.writes==beforeExternal,
+               "failed middle-row commit drops encoding and leaves the durable entries intact");
+        ports.persistScanRow=commitRow;
+        edited=0;
         const auto external=Policy(ports).scan();
         expect(external["ok"]==false&&m.disk["entries"][0]["stage"]=="external-change"&&
-               m.writes==beforeExternal&&m.current.at(device.at("key").get<std::string>())==true,
-               "non-tail edits invalidate the previous prefix before finishing");
+               edited>0&&m.writes==beforeExternal&&m.current.at(device.at("key").get<std::string>())==true,
+               "non-tail edits are durable before finishing");
         const auto off=Policy(ports).restore();
         expect(off["status"]["restorePending"]==0&&m.writes==beforeExternal+1&&
                m.current.at(device.at("key").get<std::string>())==true,"OFF after non-tail edit preserves external baseline");
@@ -606,6 +680,53 @@ inline unsigned run() {
         expect(result["ok"]==false&&m.writes==0&&m.reads==3&&m.disk["scanInProgress"]==true,"priority never extends the original scan deadline or writes through expired reads");
         expect(m.disk["entries"].size()==2&&m.disk["entries"][0]["key"]==steam["key"]&&m.disk["entries"][1]["key"]==web["key"],"original budget visits Steam before ordinary software tail without claiming full coverage");
     }
+    // A per-user service may disappear before the interrupted scan resumes.
+    for(const std::string outcome:{"expected","baseline","external","unreadable","deadline","retry"}) {
+        Memory m;
+        auto service=item("SERVICE\nnpsmsvc_748e1","software",software["expected"]);
+        service["target"]={{"type","SERVICE"},{"name","NPSMSvc_748e1"}};
+        m.add(service,Json::array());m.failReadAt=3;
+        Policy first(m.ports());first.scan();
+        auto& prior=m.disk["entries"][0];
+        expect(prior["stage"]=="retry-pending"&&prior["owned"]==true,"interrupted service write keeps its baseline");
+        if(outcome!="retry"){prior["stage"]="prepared";prior["error"]="";}
+        m.candidates.clear();m.writes=m.reads=0;
+        m.failReadAt=outcome=="unreadable"?1:0;
+        if(outcome=="deadline")m.readStep=180000;
+        if(outcome=="baseline")m.current[service["key"]]=Json::array();
+        if(outcome=="external")m.current[service["key"]]=Json::array({"SYSTEM"});
+        Policy next(m.snapshotPorts(true));const auto result=next.scan();
+        const auto saved=m.disk["entries"][0];
+        expect(m.reads==1&&m.observations==0&&!m.writes,"absent service requires a fresh read without rewrite");
+        if(outcome=="unreadable"||outcome=="deadline"){
+            expect(result["ok"]==false&&saved["owned"]==true&&saved["stage"]=="prepared",
+                "failed or expired retained service read cannot clear pending ownership");
+        }else if(outcome=="expected"||outcome=="retry"){
+            expect(result["ok"]==true&&saved["stage"]=="applied"&&saved["owned"]==true,
+                "confirmed service write settles while preserving OFF ownership");
+            Policy off(m.ports());
+            expect(off.restore()["ok"]==true&&m.writes==1&&m.current[service["key"]]==Json::array(),
+                "OFF restores original service baseline after read-only reconciliation");
+        }else{
+            expect(saved["owned"]==false&&saved["stage"]==(outcome=="baseline"?"restored":"external-change"),
+                "absent service outside expected state cannot retain write authority");
+            m.candidates.push_back(service);
+            Policy returned(m.ports());returned.scan();
+            expect(!m.writes,"returning service cannot reacquire a relinquished setting in the same generation");
+            Policy off(m.ports());off.restore();expect(!m.writes,"OFF preserves independent service changes");
+        }
+    }
+    {
+        Memory m;
+        for(unsigned i=0;i<3;++i)m.add(item("missing"+std::to_string(i),"software",software["expected"]),Json::array());
+        Policy initial(m.ports());initial.scan();
+        for(auto& saved:m.disk["entries"])saved["stage"]="prepared";
+        m.candidates.clear();m.writes=m.reads=0;m.failReadAt=1;
+        Policy stopped(m.snapshotPorts(true));const auto r=stopped.scan();
+        expect(m.reads==1&&!m.writes&&r["status"]["restorePending"]==3&&m.disk["scanErrors"].size()==1&&
+            m.disk["scanErrors"][0]["affected"]==3&&m.disk["scanErrors"][0]["phase"]=="scan-retained-software",
+            "one unavailable override snapshot preserves all absent service intents");
+    }
     // Continue old uncertain device results even when successful disabling
     // removes the device from the next wake_armed candidate snapshot.
     const auto absentPending=[&](Memory& m) {
@@ -742,6 +863,32 @@ inline unsigned run() {
         expect(result["status"]["software"]==1&&result["status"]["devices"]==1&&result["status"]["timers"]==2,"independent confirmed category counts");
         expect(result["status"]["protectedDevices"]==1,"protected devices counted separately");
         expect(result["status"]["lastScanEpoch"]==m.epoch,"scan records epoch");
+        {
+            status_read::Reader reader;
+            status_read::StaticWakeStatusMemo memo;
+            const auto checkStatus=[&](const std::string& bytes,int parses){
+                reader.bytes=bytes;
+                const auto control=status_read::swStatusSummary(Policy::loadStatus(reader.ports()));
+                const auto reads=reader.reads,before=reader.parses,probes=reader.probes;
+                const auto actual=memo.read(reader);
+                expect(actual==control,"UI summary matches the freshly loaded status");
+                expect(reader.reads==reads+1&&reader.probes==probes+1&&reader.parses==before+parses,
+                       "UI memo always rechecks bytes and diagnostics, only skips identical validated parsing");
+            };
+            const auto first=m.disk.dump();
+            checkStatus(first,1);
+            reader.ready=true;checkStatus(first,0);
+            reader.denied=true;checkStatus(first,0);reader.denied=false;
+            reader.retired=true;checkStatus(first,0);reader.retired=false;
+            Json changed=m.disk;changed["lastScanEpoch"]=m.epoch+1;
+            const auto second=changed.dump();
+            expect(first.size()==second.size(),"status memo exercises a same-size change");
+            checkStatus(second,1);checkStatus(second,0);
+            for(const auto* bad:{"{","{}","null"}){checkStatus(bad,1);checkStatus(bad,1);}
+            checkStatus("",0);
+            const auto duplicate=changed["entries"].at(0);changed["entries"].push_back(duplicate);
+            checkStatus(changed.dump(),1);checkStatus(changed.dump(),1);
+        }
         {
             Memory copy;copy.disk=m.disk;
             auto compare=[&](bool valid) {

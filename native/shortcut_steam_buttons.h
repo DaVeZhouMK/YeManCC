@@ -37,9 +37,12 @@ static bool nativeSteamShortcutEmit(ymcc::FrontendButton button,uint64_t sourceE
             {"generation",std::to_string(actionEpoch)},{"inputRevision",std::to_string(revision)},
             {"powerGeneration",std::to_string(generation)},{"powerSource","native-before-action-queue"}};
         }catch(...){} // Diagnostics must not change the original receipt or key.
-        const bool ok=result.value("ok",false);
+        // ok is transport acceptance. Do not announce a menu change for
+        // a returned key suppressed by Steam, and never reissue the toggle.
+        const bool ok=result.value("ok",false)&&result.value("keyDelivered",json{})==true;
         if(ok&&(statusDemand&3u)==1&&allowed())gamepadStatusSteamShortcut(quick,power,statusDemand);
-        nativeFrontendButtonReceipt(button,ok,ok?"steam-native-button-sent":
+        nativeFrontendButtonReceipt(button,ok,ok?(result.value("runtimeAccepted",json{})!=true?
+            (quick?"steam-qam-delivered-unconfirmed":"steam-main-delivered-unconfirmed"):"steam-native-button-sent"):
             result.value("mutated",false)?"steam-menu-result-uncertain":"steam-menu-unavailable",result,&power,revision);
     },SerialJobKind::ExternalInjection,sourceEpoch,wmiGeneration,wmiSequence,keyboardWmiFallback,producerTokens);
     if(!queued)nativeFrontendButtonReceipt(button,false,"action-queue-unavailable",json(),&power,revision);

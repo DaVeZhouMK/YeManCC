@@ -67,10 +67,14 @@ static void monitorTestBarrierPause(int){}
 `;
 const recordStart = source.lastIndexOf('static void monitorRecordDetailedSnapshot(');
 const record = extract(source.slice(recordStart, source.indexOf('{', recordStart) + 1));
+const targetHeader=fs.readFileSync('native/monitor_presented_target.h','utf8');
+const suffixStart=targetHeader.indexOf('inline unsigned asciiLower(');
+const suffixEnd=targetHeader.indexOf('inline bool validUtf8Caption',suffixStart);
+assert(suffixStart>=0&&suffixEnd>suffixStart);
 const recorderDeps = String.raw`
-namespace ymcc::monitorgpu { struct Device { double temperature = 0; }; }
+namespace ymcc::monitorgpu { struct Device { double temperature=0,memoryUsageMb=-1,d3dLoad=-1; }; }
 namespace ymcc::monitorpresented {
-enum class TargetMatch { Foreign, Unknown, Exact };
+${targetHeader.slice(suffixStart,suffixEnd)}
 static TargetMatch match(std::string_view,std::wstring_view){return TargetMatch::Foreign;}
 }
 namespace ymcc::sleepfactlog { static json writerCreation100nsJson(){return 1;} }
@@ -86,6 +90,10 @@ struct NativeMonitorHw {
     double fps=0,displayedFps=0;
     std::array<char,1> fpsTargetCaption{},displayedTargetCaption{};
     int gpuReadings=0;
+    bool deckGpu=false,deckCapacityChecked=false;
+    double gpuLoad=-1;
+    struct {double used=-1,total=-1,load=-1;} gpuMemory;
+    const char* gpuMemorySource="unavailable";
     bool cpuTempValid=false;
     struct { json record(bool,bool,bool,bool)const{return json::object();} } cpuTemperatureCandidates;
 };
@@ -125,7 +133,7 @@ try {
   const result = JSON.parse(fs.readFileSync(out + '/RESULT.json', 'utf8'));
   const sha = text => crypto.createHash('sha256').update(text).digest('hex');
   result.proposedOnly = probe;
-  result.sourcePins = { state: sha(state), captureState: sha(captureState), modeChange: sha(modeChange), activeWait: sha(waitPredicate), snapshotGeneration: sha(snapshotGeneration), setMode: sha(setMode), publish: sha(publish), record: sha(record), before: Object.fromEntries(Object.entries(before).map(([k,v])=>[k,sha(v)])), after: Object.fromEntries(Object.entries(after).map(([k,v])=>[k,sha(v)])), contract: sha(fs.readFileSync('native/monitor_snapshot_contract.h')), detailHeader: sha(fs.readFileSync('native/monitor_detail_log.h')) };
+  result.sourcePins = { targetHeader: sha(targetHeader), state: sha(state), captureState: sha(captureState), modeChange: sha(modeChange), activeWait: sha(waitPredicate), snapshotGeneration: sha(snapshotGeneration), setMode: sha(setMode), publish: sha(publish), record: sha(record), before: Object.fromEntries(Object.entries(before).map(([k,v])=>[k,sha(v)])), after: Object.fromEntries(Object.entries(after).map(([k,v])=>[k,sha(v)])), contract: sha(fs.readFileSync('native/monitor_snapshot_contract.h')), detailHeader: sha(fs.readFileSync('native/monitor_detail_log.h')) };
   fs.writeFileSync(out + '/RESULT.json', JSON.stringify(result, null, 2));
   console.log(JSON.stringify({ ok: result.ok, proposedOnly: probe, cases: result.cases, powerReceiptChecks: result.powerReceiptChecks, diagnosticQueuePowerChecks: result.diagnosticQueuePowerChecks, beforeMixed: result.beforeMixed, afterMixed: result.afterMixed, stress: result.stress }, null, 2));
 } finally {

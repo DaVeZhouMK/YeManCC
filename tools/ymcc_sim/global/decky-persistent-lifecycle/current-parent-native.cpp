@@ -155,7 +155,7 @@ inline Json stopAndLate(const std::filesystem::path& output,const std::string& r
     need(live.handles>0&&live.processId!=0,"current-owned-client-live");
     if(!reason.empty()){
         const std::string run(32,'a');
-        need(ymcc::deckyhealth::matches(Json{{"reason",reason},{"runId",run}},Json{{"enabled",true},{"phase","loader-started"}},run),"original-fatal-policy-admits-scoped-error");
+        need(ymcc::deckyhealth::frontendFault(reason),"historical disabled reason recognized");
     }
     const auto began=GetTickCount64();
     if(late)harness.runtime.shutdown();else harness.runtime.setEnabled(false,reason);

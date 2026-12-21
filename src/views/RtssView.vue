@@ -516,7 +516,11 @@ if (globalRefreshKey) {
   watch(globalRefreshKey, () => refresh());
 }
 
-onMounted(() => nextTick(refresh));
+// KeepAlive activates on first mount too. Only use the next-tick fallback
+// when no refresh has started and page work has not been retired.
+onMounted(() => nextTick(() => {
+  if (refreshRevision === 0) return refresh();
+}));
 async function onBootMirrorChanged() {
   const powerKey = rtssPagePowerKey();
   if (!powerKey) return;

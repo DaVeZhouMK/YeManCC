@@ -51,7 +51,6 @@ import { acceptMouseModeState, mouseModeState } from '@/bridge/mouseModeState';
 import { currentBackgroundHls, loadBackgroundHls, type BackgroundHls } from '@/bridge/backgroundHls';
 import {
   backgroundGet,
-  getBackgroundBlur,
   getBackgroundOpacity,
   getBackgroundPosition,
   type BackgroundKind,
@@ -87,7 +86,8 @@ import {startSteamWallpaperHost} from '@/bridge/steamWallpaperHost';
 import {wallpaperPowerBlocked,subscribeWallpaperPowerChanged,startWallpaperBatteryPreferenceRecovery} from '@/bridge/wallpaperPowerPolicy';
 let stopWallpaperPower:(()=>void)|null=null;
 const wallpaperPowerPaused=ref(wallpaperPowerBlocked());
-function dynamicBackgroundAllowed(){return getDynamicBackgroundConfig().enabled&&!wallpaperPowerPaused.value;}
+import { wallMode, fixedMedia, receiveFixed, watchGameWallpaper, wallSeconds, panAllowed, previewOpen } from '@/bridge/wallpaperModes';
+function dynamicBackgroundAllowed(){return wallMode.value==='video'&&getDynamicBackgroundConfig().enabled&&!wallpaperPowerPaused.value;}
 let stopSharedGameMedia:(()=>void)|null=null;
 let steamWallpaperHost:ReturnType<typeof startSteamWallpaperHost>|null=null;
 let updatePredownloadHost: ReturnType<typeof startUpdatePredownload> | null = null;
@@ -106,7 +106,7 @@ let deckyMirrorHost: ReturnType<typeof startDeckyMirrorHost> | null = null;
 let stopSpeedCleanupReadback: (() => void) | undefined;
 let controllerShortcutRuntime: ReturnType<typeof startControllerShortcutRuntime> | null = null;
 import { startGameProfileAutoMemory, stopGameProfileAutoMemory } from '@/bridge/gameProfileAutoMemory';
-import { healBootMirror, ensureRtssOverlayInstalled, setPowerControlDir } from '@/bridge/yeman';
+import { healBootMirror, ensureRtssStartupExclusions, setPowerControlDir } from '@/bridge/yeman';
 import { withStartupTaskPower } from '@/bridge/startupTaskPower';
 import { getUiSetting, loadUiSettings } from '@/bridge/uiSettings';
 import { topMonitorData, type TopMonData } from '@/bridge/topmon';
@@ -302,7 +302,6 @@ const backgroundUrl = ref('');
 const backgroundKind = ref<BackgroundKind>('image');
 const backgroundVideo = ref<HTMLVideoElement | null>(null);
 const backgroundOpacity = ref(getBackgroundOpacity());
-const backgroundBlur = ref(getBackgroundBlur());
 const backgroundPosition = ref(getBackgroundPosition());
 const backgroundObjectPosition = computed(() => `${backgroundPosition.value.x}% ${backgroundPosition.value.y}%`);
 const backgroundVideoAutoPause = ref(getUiSetting('videoBatteryPause'));
@@ -384,7 +383,6 @@ provide(videoPreviewBackgroundHoldKey, () => {
   if (++playingWallpaperPreviews === 1) {
     // Keep the full-window frame visible while the settings preview plays.
     ++backgroundPlayAttempt;
-    cancelFactoryVideoStart();
     if (backgroundSource.value === 'dynamic') clearBackgroundRetry();
     videoDesired.value = false;
     backgroundVideo.value?.pause();
@@ -401,24 +399,6 @@ const videoDesired = ref(false);
 const backgroundVideoGeneration = ref(0);
 const dynamicBackgroundActive = ref(false);
 const backgroundSource = ref<'fixed' | 'dynamic'>('fixed');
-const factoryBackgroundVideo = computed(() =>
-  backgroundSource.value === 'fixed' &&
-  backgroundKind.value === 'video' &&
-  backgroundUrl.value.startsWith('https://default-background.localhost/SteamDeck.mp4?v='),
-);
-// A small copy of the first frame of the shipped SteamDeck.mp4. The optional
-// native asset can be replaced; different advertised sizes use normal preload.
-const factoryBackgroundPoster = computed(() => factoryBackgroundVideo.value &&
-  backgroundUrl.value === 'https://default-background.localhost/SteamDeck.mp4?v=3026151'
-  ? 'data:image/webp;base64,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' : undefined);
-let factoryVideoStartTimer: number | null = null;
-let factoryWindowForeground: boolean | null = null;
-let softwareWebViewRendering = false;
-function cancelFactoryVideoStart(): void {
-  if (factoryVideoStartTimer === null) return;
-  window.clearTimeout(factoryVideoStartTimer);
-  factoryVideoStartTimer = null;
-}
 const backgroundFallbackUrls = ref<string[]>([]);
 const backgroundPlayback=ref<MediaPlayback|null>(null);
 let activeDynamicMediaKey='';
@@ -569,8 +549,6 @@ function destroyHls(): void {
 function invalidateBackgroundMedia(): number {
   deferredBackgroundRecovery = null;
   cancelDynamicPauseTimer();
-  cancelFactoryVideoStart();
-  factoryWindowForeground = null;
   backgroundMediaEpoch += 1;
   destroyHls();
   return backgroundMediaEpoch;
@@ -627,7 +605,7 @@ function scheduleBackgroundRetry(message: string): void {
       if (epoch !== backgroundMediaEpoch || generation !== backgroundVideoGeneration.value || backgroundVideoSuspended.value) return;
       const video = backgroundVideo.value;
       if (!video || backgroundKind.value !== 'video') return;
-      if (!factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
+      if (!isHlsUrl(backgroundUrl.value)) video.load();
       await setupBackgroundVideo();
       await reconcileBackgroundVideo();
     });
@@ -691,18 +669,42 @@ async function setupBackgroundVideo(): Promise<void> {
   if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = sourceUrl;
   else if (!HlsCtor) onBackgroundVideoError('HLS 播放组件加载失败', video, true);
 }
+watchGameWallpaper(()=>uiVisible.value && documentVisible.value && !isStandaloneEditor.value);
+watch(wallMode,()=>{
+  if (isStandaloneEditor.value) return;
+  if (wallMode.value!=='video') {
+    ++dynamicBackgroundGeneration;
+    stopDynamicBackgroundWatch();
+    dynamicBackgroundActive.value=false;
+    dynamicOriginalFallback=null;
+    lastDynamicGameIdentity=null;
+  }
+  applyBackgroundState(fixedMedia.value);
+  if (dynamicBackgroundAllowed()) startDynamicBackgroundWatch();
+});
+watch(fixedMedia, state=>{
+  if (!isStandaloneEditor.value && !dynamicBackgroundActive.value) applyBackgroundState(state);
+});
+const panImage=computed(()=>wallSeconds.value>0 && backgroundSource.value==='fixed');
 const backgroundStyle = computed(() =>
   backgroundUrl.value && backgroundKind.value === 'image'
     ? {
         backgroundImage: `url("${backgroundUrl.value}")`,
         backgroundPosition: backgroundObjectPosition.value,
+        animationDuration: panImage.value ? wallSeconds.value+'s' : undefined,
+        animationTimingFunction: panImage.value ? 'steps('+wallSeconds.value*16+',end)' : undefined,
+        animationPlayState: uiVisible.value && documentVisible.value && nativeWindowVisible.value &&
+          // The visible overlay can keep focus in the game. Reserve foreground checks for video.
+          !backgroundEditorPaused.value && !previewOpen.value &&
+          !lowBatteryStatic.value && panAllowed.value ? 'running' : 'paused',
         opacity: String(backgroundOpacity.value),
-        filter: `blur(${backgroundBlur.value}px) saturate(1.12) contrast(1.08)`,
+        filter: panImage.value ? undefined : `saturate(1.12) contrast(1.08)`,
       }
     : undefined,
 );
 function applyBackgroundState(state: BackgroundState | null | undefined, source: 'fixed' | 'dynamic' = 'fixed'): void {
-  if(source==='dynamic'&&isFailedDynamicVariant(state,dynamicOriginalFallback))return;
+  if (source==='dynamic' && (wallMode.value!=='video'||isFailedDynamicVariant(state,dynamicOriginalFallback))) return;
+  if(source==='fixed') state=fixedMedia.value;
   const previousPlayback=backgroundPlayback.value;
   backgroundPlayback.value=source==='dynamic'?state?.playback||null:null;
   const previousAsset = activeDynamicMediaAsset;
@@ -779,7 +781,7 @@ function applyBackgroundState(state: BackgroundState | null | undefined, source:
     // Vue can mount only the last selection while retaining every queued callback.
     if (epoch !== backgroundMediaEpoch || generation !== backgroundVideoGeneration.value || backgroundVideoSuspended.value) return;
     const video = backgroundVideo.value;
-    if (video && backgroundKind.value === 'video' && !factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
+    if (video && backgroundKind.value === 'video' && !isHlsUrl(backgroundUrl.value)) video.load();
     await setupBackgroundVideo();
     await reconcileBackgroundVideo();
   });
@@ -787,6 +789,7 @@ function applyBackgroundState(state: BackgroundState | null | undefined, source:
 function onBackgroundChanged(e: Event): void {
   const state = (e as CustomEvent<BackgroundState>).detail;
   lastFixedBackgroundState = state || null;
+  receiveFixed(lastFixedBackgroundState,getDynamicBackgroundConfig().enabled);
   if (dynamicBackgroundActive.value) return;
   applyBackgroundState(state);
 }
@@ -794,11 +797,6 @@ function onBackgroundOpacityChanged(e: Event): void {
   const opacity = Number((e as CustomEvent<{ opacity?: number }>).detail?.opacity);
   if (Number.isFinite(opacity)) backgroundOpacity.value = opacity;
 }
-function onBackgroundBlurChanged(e: Event): void {
-  const blur = Number((e as CustomEvent<{ blur?: number }>).detail?.blur);
-  if (Number.isFinite(blur)) backgroundBlur.value = blur;
-}
-
 function onBackgroundPositionChanged(e: Event): void {
   const position = (e as CustomEvent<{ x: number; y: number }>).detail;
   if (position && Number.isFinite(position.x) && Number.isFinite(position.y)) backgroundPosition.value = position;
@@ -809,8 +807,6 @@ function backgroundVideoPlaybackEligible(video = backgroundVideo.value): boolean
     video &&
     backgroundKind.value === 'video' &&
     backgroundUrl.value &&
-    // Keep the factory poster in software recovery mode without opening the video.
-    !(softwareWebViewRendering && factoryBackgroundPoster.value) &&
     (backgroundSource.value === 'fixed' || dynamicBackgroundAllowed()) &&
     !backgroundVideoSuspended.value &&
     !backgroundEditorPaused.value &&
@@ -818,7 +814,6 @@ function backgroundVideoPlaybackEligible(video = backgroundVideo.value): boolean
     !backgroundPresentationDisposed &&
     documentVisible.value &&
     nativeWindowVisible.value &&
-    (!factoryBackgroundVideo.value || factoryBackgroundPoster.value || document.hasFocus()) &&
     !lowBatteryStatic.value &&
     !isVideoPlaybackBlockedByPower(),
   );
@@ -827,8 +822,7 @@ function backgroundVideoPlaybackEligible(video = backgroundVideo.value): boolean
 function backgroundVideoShouldPlay(video = backgroundVideo.value): boolean {
   return backgroundVideoPlaybackEligible(video) &&
     !(backgroundSource.value === 'dynamic' && (backgroundFocusDeferred || backgroundFocusProbe?.holdStart)) &&
-    (factoryBackgroundPoster.value ? factoryWindowForeground === true :
-      (decorativeWindowForeground.value ?? document.hasFocus()));
+    (decorativeWindowForeground.value ?? document.hasFocus());
 }
 
 async function reconcileBackgroundVideo(readiness?: Event): Promise<void> {
@@ -840,29 +834,12 @@ async function reconcileBackgroundVideo(readiness?: Event): Promise<void> {
   const video = backgroundVideo.value;
   const epoch = backgroundMediaEpoch;
   const editorRevision = backgroundEditorPauseRevision;
-  const eligible = backgroundVideoPlaybackEligible(video);
-  const factoryPoster = factoryBackgroundPoster.value;
   const shouldPlay = backgroundVideoShouldPlay(video);
-  if (!eligible) cancelFactoryVideoStart();
   if (!video) {
     videoDesired.value = shouldPlay;
     return;
   }
   if (epoch !== backgroundMediaEpoch || video !== backgroundVideo.value) return;
-  if (eligible && factoryPoster && factoryWindowForeground === null && factoryVideoStartTimer === null) {
-    // DOM focus may be assigned even while another app owns the foreground.
-    const timer = window.setTimeout(async () => {
-      const state = await windowApi.getState().catch(() => null);
-      if (factoryVideoStartTimer !== timer) return;
-      factoryVideoStartTimer = null;
-      if (epoch !== backgroundMediaEpoch || video !== backgroundVideo.value ||
-          !factoryBackgroundPoster.value || !backgroundVideoPlaybackEligible(video)) return;
-      // A frontend temporarily paired with an older host keeps its legacy focus check.
-      if (state) factoryWindowForeground = state.visible && !state.minimized && (state.foreground ?? document.hasFocus());
-      if (factoryWindowForeground) void reconcileBackgroundVideo();
-    }, video.hasAttribute('src') ? 0 : 300);
-    factoryVideoStartTimer = timer;
-  }
   if (shouldPlay && deferredBackgroundRecovery?.epoch === epoch) {
     const { localOnly, originalEditorRevision } = deferredBackgroundRecovery;
     if (originalEditorRevision === editorRevision && dynamicOriginalFallback &&
@@ -875,7 +852,6 @@ async function reconcileBackgroundVideo(readiness?: Event): Promise<void> {
       return;
     }
   }
-  if (shouldPlay && factoryPoster && !video.hasAttribute('src')) video.src = backgroundUrl.value;
   // Losing playback eligibility ends the retry budget even if already paused.
   if (!shouldPlay && backgroundPauseRepair) {
     cancelDynamicPauseTimer();
@@ -917,7 +893,7 @@ async function reconcileBackgroundVideo(readiness?: Event): Promise<void> {
   // The element is intentionally not marked autoplay. Wait for metadata so
   // the explicit play() below cannot turn a newly mounted or HLS-backed video
   // into a false playback failure while its source is still being attached.
-  if (video.readyState < 1 && !factoryBackgroundPoster.value) {
+  if (video.readyState < 1) {
     videoDesired.value = false;
     return;
   }
@@ -996,7 +972,7 @@ function onBackgroundFocusChanged(event?: Event): void {
     backgroundFocusProbe = null;
     if (resume) void reconcileBackgroundVideo();
   }
-  // A covered video or poster needs no IPC until it can actually play.
+  // A covered video needs no IPC until it can actually play.
   const covered = backgroundEditorPaused.value || playingWallpaperPreviews > 0;
   const deferred = backgroundFocusDeferred && !event && backgroundKind.value === 'video';
   backgroundFocusDeferred = decorativeWindowForeground.value === !focused &&
@@ -1044,15 +1020,7 @@ function onBackgroundFocusChanged(event?: Event): void {
       if (probe.holdStart) void reconcileBackgroundVideo();
     });
   }
-  if (!factoryBackgroundVideo.value && decorativeWindowForeground.value !== null) return;
-  // A DOM focus edge is a hint to recheck, never a foreground grant.
-  if (factoryBackgroundPoster.value && factoryWindowForeground !== true) {
-    // Preserve any in-flight confirmation. Native foreground loss revokes it.
-    factoryWindowForeground = null;
-  } else if (factoryBackgroundPoster.value && !document.hasFocus()) {
-    cancelFactoryVideoStart();
-    factoryWindowForeground = null;
-  }
+  if (decorativeWindowForeground.value !== null) return;
   void reconcileBackgroundVideo();
 }
 
@@ -1065,10 +1033,6 @@ function onBackgroundWindowActivation(event: Event): void {
   if (active && decorativeWindowForeground.value === false && backgroundSource.value === 'dynamic')
     backgroundPauseRepair = null;
   decorativeWindowForeground.value = active;
-  if (factoryBackgroundPoster.value) {
-    cancelFactoryVideoStart();
-    factoryWindowForeground = active ? null : false;
-  }
   if (backgroundKind.value !== 'video') return;
   void reconcileBackgroundVideo();
 }
@@ -1177,8 +1141,6 @@ function pauseBackgroundVideoForWindow(): void {
     if (!backgroundVideoSuspended.value) suspendBackgroundVideo();
     return;
   }
-  cancelFactoryVideoStart();
-  factoryWindowForeground = null;
   clearBackgroundRetry();
   videoDesired.value = false;
   backgroundVideo.value?.pause();
@@ -1199,7 +1161,7 @@ function resumeBackgroundVideo(): void {
     if (epoch !== backgroundMediaEpoch || backgroundVideoSuspended.value || shouldSuspendBackgroundVideo()) return;
     const video = backgroundVideo.value;
     if (!video || backgroundKind.value !== 'video' || !backgroundUrl.value) return;
-    if (!factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
+    if (!isHlsUrl(backgroundUrl.value)) video.load();
     await setupBackgroundVideo();
     // Media recovery is independent from the power transaction. A decoder
     // that does not resolve play() after S3 must never hold input/hardware
@@ -1419,7 +1381,7 @@ function onBackgroundVideoError(message = 'Steam 在线视频播放失败', fail
     if (epoch !== backgroundMediaEpoch || generation !== backgroundVideoGeneration.value || backgroundVideoSuspended.value) return;
     const video = backgroundVideo.value;
     if (!video || backgroundKind.value !== 'video') return;
-    if (!factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
+    if (!isHlsUrl(backgroundUrl.value)) video.load();
     await setupBackgroundVideo();
     await reconcileBackgroundVideo();
   });
@@ -1557,7 +1519,6 @@ function onBackgroundWindowShown(): void {
   ++nativeWindowVisibilityRevision;
   nativeWindowVisible.value = true;
   undervoltWindowVisible.value = true;
-  if (factoryWindowForeground === false) factoryWindowForeground = null;
   setNativeWindowVisible(true);
   queueSharedBackgroundRefresh();
   resumeBackgroundVideo();
@@ -1926,7 +1887,6 @@ function scheduleBackgroundVideoResume(): void {
 function onUiSettingsLoaded(): void {
   backgroundPosition.value = getBackgroundPosition();
   backgroundOpacity.value = getBackgroundOpacity();
-  backgroundBlur.value = getBackgroundBlur();
   const before = backgroundVideoAutoPause.value, wasStatic = lowBatteryStatic.value;
   backgroundVideoAutoPause.value = getUiSetting('videoBatteryPause');
   updateLowBatteryStatic(topMonitorData.value);
@@ -3234,6 +3194,10 @@ onMounted(async () => {
     window.dispatchEvent(new CustomEvent('app-startup-ready'));
     return;
   }
+  // Keep the early fallback in sync even while native startup awaits its first receipt.
+  stopUiVisibility = onUiVisibilityChange(({ visible }) => { uiVisible.value = visible; });
+  // Paint a local fallback even if startup is waiting on the native settings bridge.
+  if (!backgroundUrl.value && !dynamicBackgroundActive.value) applyBackgroundState(fixedMedia.value);
   controllerShortcutRuntime = startControllerShortcutRuntime();
   stopSpeedCleanupReadback = startSpeedCleanupReadback();
   deckyMirrorHost = startDeckyMirrorHost();
@@ -3508,11 +3472,9 @@ onMounted(async () => {
     startupPerformanceResumeGeneration = latestResumeGeneration;
   }, () => { startupPerformanceIntent = ''; });
   startGamePolicyRuntime();
-  // Provision the RTSS bridge at every main YMCC startup, not just when
-  // monitoring is enabled. This optional repair must not delay UI readiness,
-  // start/restart RTSS, or change the user's currently selected template.
-  if (!aiCpuIsolated) void ensureRtssOverlayInstalled(startupTaskLifetime.signal).catch((error) => {
-    store.pushLog({ cmd: 'rtss.startup-install', args: {}, ok: false, error: String(error) });
+  // Preserve the frame limiter exclusions without installing any OSD plugins.
+  if (!aiCpuIsolated) void ensureRtssStartupExclusions(startupTaskLifetime.signal).catch((error) => {
+    store.pushLog({ cmd: 'rtss.startup-exclusions', args: {}, ok: false, error: String(error) });
   });
   // GP-926R3: sidebar/routes are resident. Do not probe optional input assets at shell startup.
   // Fan settings must load only after the native-resolved PowerControl path is
@@ -3545,7 +3507,6 @@ onMounted(async () => {
   // tray initialization; those hosts keep their original later readiness gate.
   if (!aiFanMockActive && !aiCpuIsolated) steamWallpaperHost?.ready();
   backgroundOpacity.value = getBackgroundOpacity();
-  backgroundBlur.value = getBackgroundBlur();
   backgroundVideoAutoPause.value = getUiSetting('videoBatteryPause');
   windowPlacement.value = getUiSetting('windowPlacement');
   // Await saved placement before signalling first-paint readiness; never place using defaults first.
@@ -3555,7 +3516,6 @@ onMounted(async () => {
   window.addEventListener('ui-settings:loaded', onWindowPlacementSettingsChanged);
   window.addEventListener('background:changed', onBackgroundChanged as EventListener);
   window.addEventListener('background:opacity-changed', onBackgroundOpacityChanged as EventListener);
-  window.addEventListener('background:blur-changed', onBackgroundBlurChanged as EventListener);
   window.addEventListener('background:position-changed', onBackgroundPositionChanged as EventListener);
   window.addEventListener('ipc:window.minimized', onBackgroundWindowHidden as EventListener);
   window.addEventListener('ipc:window.hidden', onBackgroundWindowHidden as EventListener);
@@ -3581,7 +3541,6 @@ onMounted(async () => {
         startupBackgroundFocus !== initialWindowState.foreground &&
         initialWindowState.visible === true && !initialWindowState.minimized;
     }
-    softwareWebViewRendering = initialWindowState.softwareRendering === true;
     // A summon or hide delivered during this read is newer than the startup seed.
     if (initialVisibilityRevision === nativeWindowVisibilityRevision) {
       nativeWindowVisible.value = Boolean(initialWindowState.visible && !initialWindowState.minimized);
@@ -3592,11 +3551,13 @@ onMounted(async () => {
   startupBackgroundFocus = null;
   const initialBackgroundState = await backgroundGet().catch(() => null);
   lastFixedBackgroundState = initialBackgroundState;
+  receiveFixed(initialBackgroundState,getDynamicBackgroundConfig().enabled);
   applyBackgroundState(initialBackgroundState, 'fixed');
   startDynamicBackgroundWatch(initialBackgroundState != null);
   startGameProfileAutoMemory();
   stopLosslessRuntimeOwner=startLosslessRuntimeOwner();
   if (!aiFanMockActive && !aiCpuIsolated) stopGameTrainerAutoPrepare = startGameTrainerAutoPrepare();
+  stopUiVisibility?.();
   stopUiVisibility = onUiVisibilityChange(({ visible }) => {
     uiVisible.value = visible;
     if (visible) {
@@ -3913,7 +3874,6 @@ onUnmounted(() => {
   stopUiVisibility = null;
   window.removeEventListener('background:changed', onBackgroundChanged as EventListener);
   window.removeEventListener('background:opacity-changed', onBackgroundOpacityChanged as EventListener);
-  window.removeEventListener('background:blur-changed', onBackgroundBlurChanged as EventListener);
   window.removeEventListener('background:position-changed', onBackgroundPositionChanged as EventListener);
   window.removeEventListener('ipc:gamepad.refresh', onGamepadRefresh as EventListener);
   window.removeEventListener('ipc:gamepad.tdp-delta', onGamepadTdpDelta as EventListener);
@@ -4003,13 +3963,12 @@ onUnmounted(() => {
       :data-background-generation="backgroundVideoGeneration"
       ref="backgroundVideo"
       class="user-background-video"
-      :src="factoryBackgroundPoster || isHlsUrl(backgroundUrl) ? undefined : backgroundUrl"
-      :style="{ opacity: String(backgroundOpacity), filter: `blur(${backgroundBlur}px) saturate(1.12) contrast(1.08)`, objectFit: backgroundPlayback?.fit || 'cover', objectPosition: backgroundObjectPosition }"
+      :src="isHlsUrl(backgroundUrl) ? undefined : backgroundUrl"
+      :style="{ opacity: String(backgroundOpacity), filter: `saturate(1.12) contrast(1.08)`, objectFit: backgroundPlayback?.fit || 'cover', objectPosition: backgroundObjectPosition }"
       muted
       loop
       playsinline
-      :poster="factoryBackgroundPoster"
-      :preload="factoryBackgroundPoster ? 'none' : factoryBackgroundVideo ? 'auto' : 'metadata'"
+      preload="metadata"
       disablepictureinpicture
       tabindex="-1"
       aria-hidden="true"
@@ -4023,7 +3982,7 @@ onUnmounted(() => {
     />
     <div
       v-else-if="backgroundUrl"
-      class="user-background-image"
+      class="user-background-image" :class="{panning:panImage}"
       :style="backgroundStyle"
       aria-hidden="true"
     />
@@ -4129,13 +4088,27 @@ onUnmounted(() => {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  opacity: var(--background-video-opacity, 0.64);
+  opacity: var(--background-video-opacity, 1);
   pointer-events: none;
   background: transparent;
 }
 /* 自定义图片背景层：与视频层同为铺满 stage 的绝对定位层。此前缺少定位/尺寸规则，
    该 div 高度为 0，图片背景完全不可见（且 empty-background 会被 hasVisibleBackgroundMedia
    关掉，导致没有底板托底）。 */
+@media (prefers-reduced-motion:no-preference) {
+  .app-root .user-background-image.panning {
+    width:160%;height:160%;align-self:start;justify-self:start;
+    animation-name:wallpaper-pan;animation-iteration-count:infinite;animation-direction:alternate;
+  }
+}
+/* A moving image would otherwise resample the same cards' blur every frame. */
+@media (prefers-reduced-motion:no-preference) {
+  .user-background-image.panning ~ .app-stage :deep(.integrated-page-body :is(.card,.fan-card)),
+  .user-background-image.panning ~ .app-stage :deep(.continuous-performance :is(.control-bubble,.performance-tabs)) {
+    backdrop-filter: none !important;
+  }
+}
+@keyframes wallpaper-pan { from{transform:translate3d(0,-37.5%,0)} to{transform:translate3d(-37.5%,0,0)} }
 .user-background-image {
   position: absolute;
   inset: 0;

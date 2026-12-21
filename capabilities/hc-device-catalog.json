@@ -17238,12 +17238,12 @@
             {
               "role": "protocol",
               "path": "FanLab/LightSetter/DeviceCore/PinnedX2MiniProProtocol.cs",
-              "sha256": "49257929a8d670c6c823be78e7695410b9606909d4419100bd92287f580cd330"
+              "sha256": "1414f049510c485a81be635d4b20c00da5a4e16efcfbddb40afc02c299c51314"
             },
             {
               "role": "entry",
               "path": "FanLab/LightSetter/DeviceCore/X2MiniProDeviceCore.cs",
-              "sha256": "602d14ce95f00a6f85972dbdfcb2816b7bfb3a2750a989be46b960fd3619ebb5"
+              "sha256": "44f0f71f692ca1e66db76e238eb99e550442252857552a85658d3058c9397c55"
             },
             {
               "role": "transport",
@@ -17263,7 +17263,7 @@
           "presets": [],
           "fixedSpeed": true,
           "requestLimits": [
-            "Only the exact newer source five-zone solid/breathing and brightness writers are consumed. Main color=01/02/07; secondary=05/06; no side0 aggregate.",
+            "X2 Mini Pro compatibility: main 01/02/07 stay solid (FE), secondary 05/06 use F0 for breathing. No side0 aggregate.",
             "The existing native OneX owner must finish source initialization and lend its exact current-generation path. Revocation/deadline/cleanup remain mandatory; no independent device discovery or OXP3 wire protocol.",
             "Existing off uses five brightness-zero and five explicit black solid reports; no SetLedStatus, serial preset, guessed cached colors or physical confirmation.",
             "speedIgnored/fixedSpeed are effective consumer facts. Source did not declare DynamicLightingFixedSpeed; inherited LEDPreset declaration does not prove a five-zone preset writer."
@@ -17386,12 +17386,12 @@
             {
               "role": "protocol",
               "path": "FanLab/LightSetter/DeviceCore/PinnedX2MiniProProtocol.cs",
-              "sha256": "49257929a8d670c6c823be78e7695410b9606909d4419100bd92287f580cd330"
+              "sha256": "1414f049510c485a81be635d4b20c00da5a4e16efcfbddb40afc02c299c51314"
             },
             {
               "role": "entry",
               "path": "FanLab/LightSetter/DeviceCore/X2MiniProDeviceCore.cs",
-              "sha256": "602d14ce95f00a6f85972dbdfcb2816b7bfb3a2750a989be46b960fd3619ebb5"
+              "sha256": "44f0f71f692ca1e66db76e238eb99e550442252857552a85658d3058c9397c55"
             },
             {
               "role": "transport",
@@ -17406,7 +17406,7 @@
           ],
           "presetIds": [],
           "requestLimits": [
-            "Only the exact newer source five-zone solid/breathing and brightness writers are consumed. Main color=01/02/07; secondary=05/06; no side0 aggregate.",
+            "X2 Mini Pro compatibility: main 01/02/07 stay solid (FE), secondary 05/06 use F0 for breathing. No side0 aggregate.",
             "The existing native OneX owner must finish source initialization and lend its exact current-generation path. Revocation/deadline/cleanup remain mandatory; no independent device discovery or OXP3 wire protocol.",
             "Existing off uses five brightness-zero and five explicit black solid reports; no SetLedStatus, serial preset, guessed cached colors or physical confirmation.",
             "speedIgnored/fixedSpeed are effective consumer facts. Source did not declare DynamicLightingFixedSpeed; inherited LEDPreset declaration does not prove a five-zone preset writer."
@@ -17416,7 +17416,7 @@
       "independentCore": {
         "provider": "ymcc-onex-hid-v1",
         "assemblyFile": "YeManLightDeviceCore.dll",
-        "sha256": "924576fffd04ead813fc7cb0f1ddbda4b15d8e43416b564c1107b88a76211675",
+        "sha256": "b7a5caecd0b97cf2cac7735cbf963f6a6f0e646aa00c28c1eba5a6c3953b1c45",
         "models": [
           {
             "device": "OneXPlayerX1Mini",
@@ -17780,12 +17780,12 @@
           "reason": "Retain the reviewed in-process MSI command-interface HID writer; exact model registration replaces family-only dispatch"
         }
       ],
-      "catalogSha256": "4205d85eaa3a253c320fd991dfeb8fcf6a42c55ba1bad36bf4aa1c5c5880cc75"
+      "catalogSha256": "6b1f0755c048118cb69228d1fe0f774a50e0a65607d45e95782c376becb26915"
     },
     "battery": {
       "schemaVersion": 1,
       "ruleDocument": "native/BatteryHost/battery-routes.json",
-      "ruleDocumentSha256": "ab8962055ba5f589f6ebf62a4bf04d0a9eee6cf11c18ddf10cac335adddf4c64",
+      "ruleDocumentSha256": "5c1a9baa93cf44c26aee3898c65e6d0362dc96b84362a5e7a04aa4f0b9ce0b70",
       "registeredRules": 49,
       "frozenModelRules": 36,
       "reviewedExtensionRules": 13,
@@ -18915,7 +18915,19 @@
             "kind": "oxp-x2-mini-pro-field-firmware",
             "bios": "0.22",
             "ecMajor": 0,
-            "ecMinor": 12
+            "ecMinor": 12,
+            "probeFirmware": [
+              {
+                "bios": "0.20",
+                "ecMajor": 3,
+                "ecMinor": 15
+              },
+              {
+                "bios": "0.25",
+                "ecMajor": 0,
+                "ecMinor": 13
+              }
+            ]
           },
           "min": 50,
           "kind": "firmware-percent"
@@ -20209,19 +20221,19 @@
         },
         {
           "file": "native/BatteryHost/Policy.cs",
-          "sha256": "f8bc49499fb012e2b48a22393c2b8ad52d495a71bd22501afff9399f5175bcce"
+          "sha256": "be9b94a469f2e30f3e561cf19f03086c71803804b9df1700ce72d1b49f4700a1"
         },
         {
           "file": "native/BatteryHost/Controller.cs",
-          "sha256": "aeb6332e952c2941e0c069cdd8f7b6ba1f92c0f27042a396df375041ba5826dd"
+          "sha256": "b53d39eced72af7272495677b127d66fddcb56abb4ea4b19858a21234c9d6396"
         },
         {
           "file": "native/BatteryHost/Providers.cs",
-          "sha256": "37da4c522ea48094c03ed386e33a9c5e79100bccadeacf77893a8f09793e7208"
+          "sha256": "290884587d73c3b9a9240af13536269bc721db73e9cc820c16a31908beb72975"
         },
         {
           "file": "native/BatteryHost/MsiWmi.cs",
-          "sha256": "af73ce512d2ba4c1b54972cc7d18d9d3fe91de20885f238efc805562bfe83db1"
+          "sha256": "898ffce929d8f898d20415b6b3d6835d333975f5d9e75159c86ca2347abecf1b"
         },
         {
           "file": "native/BatteryHost/MsiApProvider.cs",
@@ -20245,7 +20257,7 @@
         },
         {
           "file": "tools/lib/hc_battery_catalog.mjs",
-          "sha256": "b9c86a61fbe422d57b305b3cf8a8e313e0d2f2eef304c398df5a03e60cd46196"
+          "sha256": "767bba117c86164ba590085e5ccc464ede4972299b815d626c294722f923fc89"
         },
         {
           "file": "native/BatteryHost/SuperXUmaChargeReader.cs",
@@ -20269,7 +20281,7 @@
         },
         {
           "file": "native/BatteryHost/Program.cs",
-          "sha256": "eacb947b7c194e6fb3c40468557c382ba279b8790bfa7e87683228004d411414"
+          "sha256": "3a394725d417b7180a7ee9060d37221a9737da8bbc5933c60ee58aedf5b04c64"
         },
         {
           "file": "native/BatteryHost/InProcessEntry.cs",
@@ -20292,7 +20304,7 @@
           "sha256": "5c0f9ae26f1b01233d0ffee78dc7831df2bf2447dacbbea7145f8a321617371a"
         }
       ],
-      "catalogSha256": "2ca59f6628127b469b23e02c7afd32a3af35c3b29d079ef8f7a30f9d73e32055"
+      "catalogSha256": "05ff7f2869aa5b765caf34a3c360c1f7d43dbf5165f41552972a9754ab8972e4"
     },
     "motion": {
       "schemaVersion": 1,

@@ -42,6 +42,24 @@ export function batteryChargeOptions(state: BatteryChargeState): DropdownOption[
 }
 export function batteryChargeStatus(state: BatteryChargeState): string {
   if (!state.supported && state.model && !state.batteryPresent) return '不支持（未检测到内置电池）';
+  if (state.family === 'OneXPlayer X2 Mini Pro') {
+    if (!state.supported && state.verification === 'probe-observe' && state.currentLimit !== null)
+      return `候选读数 ${state.currentLimit}%。请用原厂工具调整一次上限，退出原厂工具后重新进入此页`;
+    if (state.ok && state.supported && state.verification === 'probe-readback' && state.currentLimit !== null)
+      return `当前：${state.currentLimit}%，首次请选择不同档位并手动应用`;
+    if (!state.ok && state.reason === '当前 EC 或 BIOS 版本尚未通过充电接口校验') return '当前固件组合尚未验证';
+    if (!state.ok && ['充电上限读数不在支持的档位内', '充电上限读数不稳定，请重新读取', 'EC 充电阈值未知'].includes(state.reason)) return '充电上限读数异常，已停止设置';
+  }
+  if (state.family === 'MSI Claw' && state.kind === 'firmware-percent') {
+    if (state.ok && state.supported && state.currentLimit === null && state.verification === 'unknown')
+      return state.managed && state.requestedLimit !== null
+        ? '当前：未确认，请手动应用所选档位'
+        : '当前上限未知，可手动选择后应用';
+    if (!state.supported && state.verification !== 'unconfirmed' && state.reason === '未找到厂商接口：MSI_ACPI')
+      return '未找到微星充电接口，请检查 MSI_ACPI 驱动';
+    if (!state.ok && state.verification !== 'unconfirmed' && state.reason === 'MSI 充电阈值未知')
+      return '微星充电读数异常，已停止设置';
+  }
   if (!state.supported && state.kind === 'unsupported' && state.model) return '此设备暂不支持充电上限';
   if (!state.supported && state.family === 'Valve Steam Deck' && state.kind === 'firmware-percent') {
     if (state.reason === 'Steam Deck 06 仅支持 Jupiter F7A0119/F7A0120') return state.reason;

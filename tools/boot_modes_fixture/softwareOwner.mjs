@@ -28,10 +28,18 @@ export async function runSoftwareBridge(out){
  await api.shell.execute('owned.exe',['a'],context,{wire,current:()=>true});expected.push({command:'shell.execute',args:{program:'owned.exe',args:['a'],bootContext:context,...wire}});
  await assert.rejects(api.fxSound.setEnabled(true),/FXSOUND_POWER_NOT_READY/);
  const permit={wire,current:()=>true};
- await api.fxSound.setEnabled(true,undefined,undefined,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,...wire}},{command:'power.lifecycle',args:{}});
- await api.fxSound.setEnabled(true,4,undefined,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,expectedGeneration:4,...wire}},{command:'power.lifecycle',args:{}});
- await api.fxSound.setEnabled(true,undefined,context,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,bootContext:context,...wire}},{command:'power.lifecycle',args:{}});
- await api.fxSound.setEnabled(true,4,context,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,expectedGeneration:4,bootContext:context,...wire}},{command:'power.lifecycle',args:{}});
+ const lifecycle={command:'power.lifecycle',args:{includeHibernate:false}};
+ for(const quickAppGrant of [{},{id:'original'}]){
+  await api.shell.execute('owned.exe',[],context,permit,{quickAppGrant});
+  expected.push({command:'shell.execute',args:{program:'owned.exe',args:[],bootContext:context,...wire,quickAppGrant}});
+ }
+ const commonStartup={id:'steamscale',token:'original'};
+ await api.shell.execute('linked.exe',[],context,permit,commonStartup);
+ expected.push({command:'shell.execute',args:{program:'linked.exe',args:[],bootContext:context,...wire,commonStartup}});
+ await api.fxSound.setEnabled(true,undefined,undefined,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,...wire}},lifecycle);
+ await api.fxSound.setEnabled(true,4,undefined,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,expectedGeneration:4,...wire}},lifecycle);
+ await api.fxSound.setEnabled(true,undefined,context,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,bootContext:context,...wire}},lifecycle);
+ await api.fxSound.setEnabled(true,4,context,permit);expected.push({command:'fxsound.setEnabled',args:{enabled:true,expectedGeneration:4,bootContext:context,...wire}},lifecycle);
  assert.deepEqual(api.calls,expected);
  const inputs=evidenceInputs(compiled.metafile).filter(file=>!file.startsWith('owned-ipc:')),result={status:'PASS',actualRequests:api.calls.length,sourceHashes:fingerprints(inputs),
   nativeEndpoint:'NOT_RUN in bridge scope',realEffects:0};
@@ -43,6 +51,7 @@ export async function runSoftwareNative(out,args){
  const selection=args.find(v=>v.startsWith('--software-native-selection='))?.split('=')[1]??'current';
  assert(['current','inverse-shell','inverse-fx'].includes(selection));
  const dir=path.join(out,'native-software');fs.mkdirSync(dir);
+ fs.mkdirSync(path.join(dir,'owned-memory'));
  const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
  const pin=file=>({path:file,sha256:hash(file),bytes:fs.statSync(file).size});
  const write=(name,value)=>fs.writeFileSync(path.join(dir,name),JSON.stringify(value,null,2)+'\n',{flag:'wx'});
@@ -73,12 +82,12 @@ export async function runSoftwareNative(out,args){
   .replace('// ORIGINAL_FXSOUND_BINDER',()=>fx)
   .replace('// ORIGINAL_HANDLERS',()=>shell);
  const cpp=path.join(dir,'probe.cpp'),exe=path.join(dir,'probe.exe');fs.writeFileSync(cpp,source,{flag:'wx'});
- const inputs=['native/main.cpp','native/steam_launch_path.h','native/fxsound_control.h','native/settings_baseline.h','PowerControl/settings-defaults-v1.json','tools/boot_modes_fixture/softwareOwner.mjs','tools/boot_modes_fixture/softwareOwner.cpp.in','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'].map(v=>pin(path.join(root,v)));
+ const inputs=['native/main.cpp','native/steam_linked_config.h','native/sleep_legacy_resume_journal.h','native/steam_launch_path.h','native/fxsound_control.h','native/settings_baseline.h','PowerControl/settings-defaults-v1.json','tools/boot_modes_fixture/softwareOwner.mjs','tools/boot_modes_fixture/softwareOwner.cpp.in','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'].map(v=>pin(path.join(root,v)));
  const offline=process.env.YMCC_OFFLINE_CL;
  if(offline)assert(path.isAbsolute(offline)&&!/["%\r\n]/.test(offline)&&fs.existsSync(offline),'Invalid explicit offline compiler');
  const preamble=offline?'@echo off\r\n':calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
  const command=path.join(dir,'compile.cmd');
- fs.writeFileSync(command,preamble+'set "CL="\r\nset "_CL_="\r\nset "LINK="\r\nset "_LINK_="\r\n'+(offline?'"'+offline+'"':'cl.exe')+' /nologo /std:c++20 /EHsc /utf-8 /W4 /permissive- /O2 /DNDEBUG /MT /I"'+root+'/native" /I"'+root+'/deps/json" "'+cpp+'" /Fo"'+dir+'/probe.obj" /Fe"'+exe+'" /sourceDependencies "'+dir+'/dependencies.json" /link user32.lib ole32.lib\r\nexit /b %errorlevel%\r\n',{flag:'wx'});
+ fs.writeFileSync(command,preamble+'set "CL="\r\nset "_CL_="\r\nset "LINK="\r\nset "_LINK_="\r\n'+(offline?'"'+offline+'"':'cl.exe')+' /nologo /std:c++20 /EHsc /utf-8 /W4 /permissive- /O2 /DNDEBUG /MT /I"'+root+'/native" /I"'+root+'/deps/json" "'+cpp+'" /Fo"'+dir+'/probe.obj" /Fe"'+exe+'" /sourceDependencies "'+dir+'/dependencies.json" /link user32.lib ole32.lib bcrypt.lib crypt32.lib\r\nexit /b %errorlevel%\r\n',{flag:'wx'});
  write('TASK.json',{existingId:'settings.boot-modes-runtime',selection,inputs,fragments:fragments.map(({code,...identity})=>identity),generated:pin(cpp),originalNativeCompileLimitMs:60000,scope:'Actual native owner guard, shell/FxSound IPC and original FxSound setEnabled body. Settings/process/config/audio are inert memory leaves. No Win32 storage or installed program actions.'});
  const execute=(label,program,argv,timeout)=>{
   const begin=Date.now(),p=spawnSync(program,argv,{cwd:dir,env:bootFixtureChildEnvironment(dir),windowsHide:true,encoding:'utf8',timeout,maxBuffer:8*1024*1024});
@@ -92,11 +101,11 @@ export async function runSoftwareNative(out,args){
  assert(run.status===0||run.status===1,'Native consumer exited abnormally; inspect original process/raw before parsing');
  const actual=JSON.parse(run.stdout);
  if(selection==='current'){
-  assert.equal(run.status,0,actual.error);assert.equal(actual.status,'PASS');assert.equal(actual.rows.length,216);
+  assert.equal(run.status,0,actual.error);assert.equal(actual.status,'PASS');assert.equal(actual.rows.length,216);assert.equal(actual.library.length,11);
   assert.deepEqual(actual.queue,[false,true].map(bootScoped=>({bootScoped,revokedDenied:true,freshEffects:3})));
  }else {assert.equal(run.status,1);assert.equal(actual.rows.length,1);assert.match(actual.error,/expired native startup action reached an effect/);}
  const drift=inputs.filter(v=>hash(v.path)!==v.sha256);assert.equal(drift.length,0,'Native input changed during original consumer execution');
- const result={status:selection==='current'?'PASS':'EXPECTED_SEMANTIC_REJECTION',selection,actualRows:actual.rows.length,queueRows:actual.queue.length,
+ const result={status:selection==='current'?'PASS':'EXPECTED_SEMANTIC_REJECTION',selection,actualRows:actual.rows.length,queueRows:actual.queue.length,libraryRows:actual.library.length,
   elapsedMs:Date.now()-started,inputs,generated:pin(cpp),executable:pin(exe),actual:pin(path.join(dir,'execute.stdout.raw')),
   originalFxSoundServiceBody:true,realProcessOrDeviceActions:0,fullNativeMain:'NOT_RUN'};
  write('RESULT.json',result);return result;

@@ -136,26 +136,42 @@ static Device inspect(HANDLE handle,const std::wstring& slotPath) {
     return d;
 }
 static constexpr ULONGLONG fseCacheMs=1000;
+static std::atomic<void (*)(bool)> mouseFseChanged{nullptr};
 static std::atomic<ULONGLONG> knownInactiveFseAt{0};
 static bool freshInactiveFse(ULONGLONG now) {
     const auto sampled=knownInactiveFseAt.load(std::memory_order_acquire);
     return sampled && now>=sampled && now-sampled<fseCacheMs;
 }
-static bool fseActive() {
+// A mouse admission can cross a session change during the cached negative.
+// Refresh at the takeover boundary and share the result with all lanes.
+static bool queryFseActive(bool admission,bool idleMouse=false) {
     // Shared by the existing UI lane and the common BUS data reader.
     // This lock is independent of g_gamepadReadMx and never acquires it.
     static std::mutex cacheMutex;
-    std::lock_guard cacheLock(cacheMutex);
-    static ULONGLONG last=0;static bool active=false;
-    const auto now=GetTickCount64();
-    if(!last || now<last || now-last>=fseCacheMs) {
+    bool sample;
+    {
+        std::lock_guard cacheLock(cacheMutex);
+        static ULONGLONG last=0;static bool active=false,unavailable=false;
+        const auto now=GetTickCount64();
+        // Keep the missing API backoff limited to idle mouse observations.
+        if(!admission&&last&&now>=last){
+            if(now-last<fseCacheMs)return active;
+            if(idleMouse&&unavailable&&now-last<30000)return false;
+        }
         knownInactiveFseAt.store(0,std::memory_order_release);
         const auto observed=ymcc::bootmode::readInputActive();
+        const bool changed=observed&&active!=*observed;
+        unavailable=!observed.has_value();
         active=observed.value_or(false);last=now;
         if(observed.has_value() && !active)knownInactiveFseAt.store(now,std::memory_order_release);
+        if(!changed)return active;
+        sample=active;
     }
-    return active;
+    // Only a confirmed edge needs to notify the worker, outside the cache lock.
+    if(const auto notify=mouseFseChanged.load(std::memory_order_acquire))notify(sample);
+    return sample;
 }
+static bool fseActive() {return queryFseActive(false);}
 static bool eligible() {
     // A fresh negative platform observation can only deny this lane, not admit it.
     // Keep the settings-first path whenever a new platform read could matter.

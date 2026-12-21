@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { getUiSetting } from '@/bridge/uiSettings';
 // [AI:USER:QUICK] 添加/重命名/删除自定义应用→改变快捷入口；启动→打开所选程序，删除入口不代表卸载程序。
 // 游戏工具只对已确认目标执行相应动作；取消不误操作其他游戏，导入与“卸载并还原”分别说明结果，不能把请求当完成。
 import IntegratedPage from '@/components/IntegratedPage.vue';
@@ -956,7 +957,7 @@ async function onOptiScalerCurrent() {
 
     statusMsg.value = `${action}中，请稍候…`;
     power.check();
-    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged, power });
+    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged, power, linkClient: getUiSetting('steamOptiClientLink') });
     if (!ownsAction()) return;
     if (!result.ok) {
       errMsg.value = `${action}失败：${result.msgs?.join('；') || '未知错误'}`;
@@ -1184,7 +1185,8 @@ async function addLaunchApp(event: MouseEvent) {
       errMsg.value = '该应用已在列表中。';
       return;
     }
-    if (await saveLaunchApps([...launchApps.value, { name, path: picked }], power, stillOwnsPicker) && stillOwnsPicker()) {
+    // Match the boot panel: a re-added path is not the same queued startup entry.
+    if (await saveLaunchApps([...launchApps.value, { id: crypto.randomUUID(), name, path: picked }], power, stillOwnsPicker) && stillOwnsPicker()) {
       statusMsg.value = `已添加：${name}`;
       sendKeyFeedback('DefaultOk', trigger, origin);
     }
@@ -1665,7 +1667,7 @@ onUnmounted(() => {
           @keydown.esc.prevent="closeOptiBackendPicker(null)"
         >
           <div class="rc-title"><InlineIcon name="bolt" />选择 OptiScaler 方案</div>
-          <p class="rc-desc opti-picker-desc">FSR4 / XeSS 套用本地缓存并登记到 OPT 客户端；反作弊目标须确认风险，不执行绕过。</p>
+          <p class="rc-desc opti-picker-desc">FSR4 / XeSS 套用本地缓存，按联动设置同步到 OPT 客户端；反作弊目标须确认风险，不执行绕过。</p>
           <div class="opti-picker-options" role="group" aria-label="OptiScaler 方案">
             <button
               v-for="backend in OPTI_BACKEND_CHOICES"
@@ -2372,7 +2374,9 @@ body .app-root .integrated-page-body>.page.quick-app-page,
 body .app-root .integrated-page-body .quick-app-page .card { padding-block:7px; margin-block:0; min-width:0; }
 .quick-app-page .err-bar { margin-bottom:0; padding-block:5px; }
 .quick-app-page .launch-grid { row-gap:4px; margin-top:4px; grid-auto-rows:minmax(40px,auto); }
-.quick-app-page .launch-card { padding:3px 6px; gap:6px; }
+.quick-app-page .launch-card { padding:3px; gap:4px; }
+.quick-app-page .launch-grid { column-gap:5px; }
+.quick-app-page .launch-icon { width:28px; height:28px; }
 .quick-app-page .launch-apps-head,.quick-app-page .sub-head { margin-block:0 4px; }
 .quick-app-page .card-title { margin-block:0 4px; padding-block:0 4px; }
 .quick-app-page .quick-btn { padding-block:6px; }

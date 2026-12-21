@@ -44,7 +44,7 @@ function Get-ProductionIpcBody([string]$signature){
 $gates=(Get-ProductionFunction 'static bool fanHostPhysicalWakeCurrent() {')+"`n"+(Get-ProductionFunction 'static bool fanHostPowerMayWrite() {')+"`n"+(Get-ProductionFunction 'static bool fanHostPowerMayResume() {')
 $lifecycle=Get-ProductionIpcBody '    ipc_on("power.fanLifecycle", [](const json&) -> json {'
 $manual=Get-ProductionIpcBody '    ipc_on("power.fanManualWake", [](const json& a) -> json {'
-$sharedSnapshot=(Get-ProductionFunction 'static json sharedPowerLifecycleSnapshot() {')+"`n"+
+$sharedSnapshot=(Get-ProductionFunction 'static json sharedPowerLifecycleSnapshot(bool includeHibernate = true) {')+"`n"+
     (Get-ProductionFunction 'static void publishSharedFanWake(unsigned long long generation) noexcept {')
 $fanDeliveryAnchor='static constexpr UINT_PTR kSharedFanWakeDeliveryTimer='
 if($native.Contains($fanDeliveryAnchor)){
@@ -52,7 +52,7 @@ if($native.Contains($fanDeliveryAnchor)){
     $deliveryPublish='static void publishSharedFanWake(unsigned long long generation) noexcept {'
     $publishStart=$native.IndexOf($deliveryPublish,[StringComparison]::Ordinal)
     if($publishStart -le $deliveryStart){throw 'production Fan delivery block is out of order'}
-    $sharedSnapshot=(Get-ProductionFunction 'static json sharedPowerLifecycleSnapshot() {')+"`n"+
+    $sharedSnapshot=(Get-ProductionFunction 'static json sharedPowerLifecycleSnapshot(bool includeHibernate = true) {')+"`n"+
         $native.Substring($deliveryStart,$publishStart-$deliveryStart)+
         (Get-ProductionFunction $deliveryPublish)
 }

@@ -6,7 +6,9 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {withMotionOutput,calibrationFixtureChildEnvironment,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+import {pinTransitionBuild} from './fixtures/baseline_build_storage.mjs';
 import {readVirtualControllerSource} from './virtual_controller_runtime_source.mjs';
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const args=process.argv.slice(2);
@@ -30,44 +32,113 @@ const allowedVariants=[...originalVariants,'cache-ignores-source','cache-ignores
 const variants=option('--variants')?.split(',')??(args.includes('--fixed-only')?['fixed']:originalVariants);
 assert(variants.length&&new Set(variants).size===variants.length&&variants.every(v=>allowedVariants.includes(v)),'Invalid explicit native variants');
 if(savedNativeUi) assert(!prepareOnly&&!selectedCase&&!args.includes('--fixed-only')&&!option('--variants')&&!option('--profiles'),'saved UI bridge does not execute native selections');
-const outputArg=process.argv.indexOf('--output');
-const out=path.resolve(outputArg>=0?process.argv[outputArg+1]:path.join(repo,'../../../Build/Validation/VirtualController-Lifecycle-20261019/player-switch-lock12/transition-status-'+Date.now()));
-assert(!fs.existsSync(out),'Fresh output directory required; preserve prior evidence');
-fs.mkdirSync(out,{recursive:true});
+await withMotionOutput(path.resolve(repo,'../../..'),option('--output')??undefined,async(out,retained)=>{
+const childEnv=calibrationFixtureChildEnvironment(out);
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 // The normal native tail and explicit saved-receipt path use the same UI bridge.
 // Expectations are the declared source-unconfirmed contract, never the returned view.
-function runSourceWindowUi(frozenRoot, nativeReceipt) {
+function validateNative(report,status,name,selectedCases){
+  // A selection error also returns 1. Never count it as a killed mutation.
+  const ids=report.cases.map(c=>c.id);
+  assert(ids.length&&ids.every(id=>typeof id==='string'&&id.length)&&new Set(ids).size===ids.length,name+' invalid case list');
+  if(selectedCases.length)assert.deepEqual([...ids].sort(),[...selectedCases].sort(),name+' incomplete case selection');
+  assert.equal(report.tests,ids.length);
+  assert(report.cases.every(c=>typeof c.passed==='boolean'&&Number.isSafeInteger(c.assertions)&&c.assertions>=0));
+  assert.equal(report.assertions,report.cases.reduce((total,c)=>total+c.assertions,0));
+  assert.equal(report.failed,report.cases.filter(c=>!c.passed).length);
+  assert.equal(report.passed,report.failed===0);
+  assert.equal(status,report.passed?0:1);
+  assert.equal(report.hardwareOperations,0);
+  assert.equal(report.networkOperations,0);
+}
+function runSourceWindowUi(frozenRoot, native) {
+ assert.equal(native?.passed,true,'UI replay requires passing native input');
+ validateNative(native,0,'UI input',[]);
+ const expected=new Map();
+ for(const id of ['F3-crossed-topology','F3-crossed-power','topology-after-read','power-after-read','zero-attempt',
+   ...Array.from({length:7},(_,i)=>'invalid-window-'+i),'read-window-too-old','delayed-presentation',
+   'expired-completion','confirmed-source-absence','uncertain-source-absence'])expected.set(id,'pending');
+ for(const id of ['fresh-read-restores-active','stationary-read'])expected.set(id,'on');
+ for(const id of ['transport-fault','backend-fault-hold','physical-fallback','host-not-alive',
+   'persona-mismatch','target-not-admitted','suppression-degraded'])expected.set(id,'warning');
+ assert.equal(native.presentationReceipts.length,expected.size);
+ for(const {id,receipt,expectedTone} of native.presentationReceipts){
+  assert(expected.has(id),'Duplicate or unexpected UI scenario: '+id);
+  assert.equal(expectedTone,expected.get(id),id);
+  if(expectedTone==='warning'){
+   assert.equal(receipt.state,'suspected-failed',id);
+   assert.equal(receipt.reason,id,id);
+  }else if(expectedTone==='on'){
+   assert.equal(receipt.state,'active',id);
+   assert.equal(receipt.sourceCurrent,true,id);
+  }
+  expected.delete(id);
+ }
+ assert.equal(expected.size,0);
+
  const require=createRequire(path.join(repo,'package.json'));const esbuild=require('esbuild');
- const uiProbe=`import fs from 'node:fs';import assert from 'node:assert/strict';import {virtualOutputPresentation} from './frozen-source/src/bridge/virtualOutputStatus';const report=JSON.parse(fs.readFileSync(${JSON.stringify(nativeReceipt)},'utf8'));let assertions=0;const views=[];assert.equal(report.presentationReceipts.length,26,'original source-window receipt set');++assertions;for(const item of report.presentationReceipts){const view=virtualOutputPresentation(item.receipt,true,'elite');const confirmedAbsent=item.id==='confirmed-source-absence';const expectedTone=confirmedAbsent?'pending':item.expectedTone;assert.equal(view.tone,expectedTone,item.id);++assertions;if(expectedTone==='pending'){if(confirmedAbsent){assert.equal(item.receipt.reason,'physical-source-unavailable',item.id+' confirmed absence cause');assert.equal(item.receipt.sourceCurrent,true,item.id+' confirmed current window');assert.equal(item.receipt.sourceLive,false,item.id+' actual absence');assertions+=3;}else{assert.equal(item.receipt.reason,'physical-source-unconfirmed',item.id+' declared pending cause');assert.equal(item.receipt.sourceCurrent,false,item.id+' source window remains unconfirmed');assertions+=2;}assert.equal(view.text,'虚拟手柄-等待输入',item.id);++assertions;}views.push({id:item.id,...view});}console.log(JSON.stringify({passed:true,assertions,views},null,2));`;
+ const uiProbe=`import fs from 'node:fs';import assert from 'node:assert/strict';import {virtualOutputPresentation} from './frozen-source/src/bridge/virtualOutputStatus';const report=JSON.parse(fs.readFileSync(0,'utf8'));let assertions=0;const views=[];assert.equal(report.presentationReceipts.length,26,'original source-window receipt set');++assertions;for(const item of report.presentationReceipts){const view=virtualOutputPresentation(item.receipt,true,'elite');const confirmedAbsent=item.id==='confirmed-source-absence';const expectedTone=confirmedAbsent?'pending':item.expectedTone;assert.equal(view.tone,expectedTone,item.id);++assertions;if(expectedTone==='pending'){if(confirmedAbsent){assert.equal(item.receipt.reason,'physical-source-unavailable',item.id+' confirmed absence cause');assert.equal(item.receipt.sourceCurrent,true,item.id+' confirmed current window');assert.equal(item.receipt.sourceLive,false,item.id+' actual absence');assertions+=3;}else{assert.equal(item.receipt.reason,'physical-source-unconfirmed',item.id+' declared pending cause');assert.equal(item.receipt.sourceCurrent,false,item.id+' source window remains unconfirmed');assertions+=2;}assert.equal(view.text,'虚拟手柄-等待输入',item.id);++assertions;}views.push({id:item.id,...view});}console.log(JSON.stringify({passed:true,assertions,views},null,2));`;
  assert.equal(frozenRoot,path.join(out,'frozen-source'),'UI bridge consumes captured sources');
- fs.writeFileSync(path.join(out,'source_window_ui_probe.ts'),uiProbe);const uiFile=path.join(out,'source_window_ui_probe.mjs');esbuild.buildSync({entryPoints:[path.join(out,'source_window_ui_probe.ts')],bundle:true,platform:'node',format:'esm',outfile:uiFile,logLevel:'silent'});const ui=command('source-window-ui',process.execPath,[uiFile]);const report=JSON.parse(ui.stdout);fs.writeFileSync(path.join(out,'source-window-ui-results.json'),JSON.stringify(report,null,2)+'\n');return report;
+ fs.writeFileSync(path.join(out,'source_window_ui_probe.ts'),uiProbe);const uiFile=path.join(out,'source_window_ui_probe.mjs');esbuild.buildSync({entryPoints:[path.join(out,'source_window_ui_probe.ts')],bundle:true,platform:'node',format:'esm',outfile:uiFile,logLevel:'silent'});const ui=command('source-window-ui',process.execPath,[uiFile],0,JSON.stringify({presentationReceipts:native.presentationReceipts}));const report=JSON.parse(ui.stdout);fs.writeFileSync(path.join(out,'source-window-ui-results.json'),JSON.stringify(report,null,2)+'\n');return report;
 }
 if(savedNativeUi){
- const receiptPath=path.resolve(savedNativeUi),receiptBytes=fs.readFileSync(receiptPath),native=JSON.parse(receiptBytes);
+ const receiptPath=resolveHwinfoInput(path.resolve(savedNativeUi));
+ const size=fs.statSync(receiptPath).size;
+ assert(size>0&&size<=2*1024*1024,'Invalid native UI receipt size');
+ const buffer=Buffer.alloc(size+1),fd=fs.openSync(receiptPath,'r');
+ let used=0;
+ try{
+  while(used<buffer.length){
+   const n=fs.readSync(fd,buffer,used,buffer.length-used,null);
+   if(!n)break;
+   used+=n;
+  }
+ }finally{fs.closeSync(fd);}
+ assert.equal(used,size,'Native UI receipt changed size');
+ const receiptBytes=buffer.subarray(0,size),native=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(receiptBytes));
  const frozenRoot=path.join(out,'frozen-source'),inputs=[];
  for(const rel of ['src/bridge/virtualOutputStatus.ts','src/bridge/virtualTargetPolicy.ts','tools/virtual_output_transition_status_selftest.mjs']){
   const override=candidateRoot?path.resolve(candidateRoot,rel):null,sourceFile=override&&fs.existsSync(override)?override:path.join(repo,rel),bytes=fs.readFileSync(sourceFile),target=path.join(frozenRoot,rel);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,bytes);inputs.push({file:rel,sourceFile,sha256:sha(bytes),bytes:bytes.length});
  }
  const result={scope:'original source-window UI bridge only',nativeExecutedThisRun:false,frontend283ExecutedThisRun:false,savedNative:{path:receiptPath,sha256:sha(receiptBytes),passed:native.passed,tests:native.tests,assertions:native.assertions,presentationReceipts:native.presentationReceipts.length,meaning:'Saved input reference only; no fresh native PASS'},inputs,hardwareOperations:0,networkOperations:0};
  fs.writeFileSync(path.join(out,'source-manifest.json'),JSON.stringify({capturedAt:new Date().toISOString(),files:inputs,savedNative:result.savedNative},null,2)+'\n');
- try{result.sourceWindowUi=runSourceWindowUi(frozenRoot,receiptPath);result.passed=true;}catch(error){result.passed=false;result.error=String(error);}
+ try{result.sourceWindowUi=runSourceWindowUi(frozenRoot,native);result.passed=true;}catch(error){result.passed=false;result.error=String(error);}
  result.sourceChangedDuringRun=inputs.filter(row=>sha(fs.readFileSync(row.sourceFile))!==row.sha256).map(row=>row.file);if(result.sourceChangedDuringRun.length)result.passed=false;
- result.completedAt=new Date().toISOString();fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result,null,2));process.exit(result.passed?0:1);
+ result.completedAt=new Date().toISOString();fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result,null,2));process.exitCode=result.passed?0:1;return;
 }
-const runtime=readVirtualControllerSource(path.join(repo,'native/main.cpp'));
-const files=['native/main.cpp','native/input_host_lifecycle_claim.h','native/controller_persona.h','native/virtual_target_policy.h','native/virtual_output_status.h','native/virtual_output_transition_status.h','src/bridge/virtualOutputStatus.ts','src/bridge/virtualTargetPolicy.ts','tools/virtual_output_status_selftest.ts','tools/virtual_output_transition_status_selftest.mjs','deps/json/json.hpp','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/virtual_controller_runtime_source.mjs','native/virtual_start_protection.h','native/virtual_controller_queued_start_runtime.h','native/virtual_controller_runtime_contract.h','native/ps_endpoint_ownership.h','native/input_host_diagnostic_dispatch.h','tools/controller_snapshot_wire_selftest.cpp',...runtime.inputs.slice(1).map(row=>path.relative(repo,row.file).replaceAll('\\','/'))];
+const frozen=path.join(out,'frozen-source'),manifest=[];
+const captured=new Set();
+function capture(rel){
+ const override=candidateRoot?path.resolve(candidateRoot,rel):null;
+ const sourceFile=override&&(rel==='native/main.cpp'||fs.existsSync(override))
+  ?resolveHwinfoInput(override):path.join(repo,rel);
+ const bytes=fs.readFileSync(sourceFile);
+ // main.cpp is only consumed by the extractor, never by the compiler.
+ const memoryOnly=!retained&&rel==='native/main.cpp';
+ if(!memoryOnly){
+  const target=path.join(frozen,rel);
+  fs.mkdirSync(path.dirname(target),{recursive:true});
+  fs.writeFileSync(target,bytes,{flag:'wx'});
+ }
+ manifest.push({file:rel,sourceFile,sha256:sha(bytes),bytes:bytes.length,...(memoryOnly?{memoryOnly}: {})});
+ captured.add(rel);
+ return bytes;
+}
+// Discover the actual include graph and extract from the same bytes, including
+// candidate overrides. No preliminary expansion of an unrelated mainline.
+const expanded=readVirtualControllerSource(path.join(frozen,'native/main.cpp'),{
+ readFile:file=>capture(path.relative(frozen,file).split(path.sep).join('/'))
+});
+const main=expanded.source;
+const files=['native/main.cpp','native/input_host_lifecycle_claim.h','native/controller_persona.h','native/virtual_target_policy.h','native/virtual_output_status.h','native/virtual_output_transition_status.h','src/bridge/virtualOutputStatus.ts','src/bridge/virtualTargetPolicy.ts','tools/virtual_output_status_selftest.ts','tools/virtual_output_transition_status_selftest.mjs','deps/json/json.hpp','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/virtual_controller_runtime_source.mjs','tools/fixtures/baseline_build_storage.mjs','native/virtual_start_protection.h','native/virtual_controller_queued_start_runtime.h','native/virtual_controller_runtime_contract.h','native/ps_endpoint_ownership.h','native/input_host_diagnostic_dispatch.h','tools/controller_snapshot_wire_selftest.cpp'];
 files.push('native/input_application_receipt.h','native/virtual_recovery_intent.h','native/game_input_override.h','native/sleep_power_state.h','native/sleep_power_observation.h');
 if(retiredPlayerCase)files.push('native/startup_readiness.h');
-const snapshotVersionEnabled=fs.readFileSync(path.join(candidateRoot??repo,'native/main.cpp'),'utf8').includes('static ymcc::virtualOutputPublication::SnapshotVersion g_virtualOutputSnapshotVersion;');
+const snapshotVersionEnabled=expanded.inputs[0].data.includes('static ymcc::virtualOutputPublication::SnapshotVersion g_virtualOutputSnapshotVersion;');
 if(snapshotVersionEnabled)files.push('native/virtual_output_publication_cache.h');
-const frozen=path.join(out,'frozen-source');const manifest=[];
-for(const rel of files){const override=candidateRoot?path.resolve(candidateRoot,rel):null;const sourceFile=override&&fs.existsSync(override)?override:path.join(repo,rel);const b=fs.readFileSync(sourceFile);const target=path.join(frozen,rel);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,b);manifest.push({file:rel,sourceFile,sha256:sha(b),bytes:b.length});}
+for(const rel of files)if(!captured.has(rel))capture(rel);
 fs.writeFileSync(path.join(out,'source-manifest.json'),JSON.stringify({capturedAt:new Date().toISOString(),repo,files:manifest},null,2)+'\n');
-const expanded=readVirtualControllerSource(path.join(frozen,'native/main.cpp'));
-const main=expanded.source;
 fs.writeFileSync(path.join(out,'runtime-expansion.json'),JSON.stringify(expanded.manifest,null,2)+'\n');
-fs.writeFileSync(path.join(out,'runtime-expanded.cpp'),main); 
+if(retained)fs.writeFileSync(path.join(out,'runtime-expanded.cpp'),main,{flag:'wx'});
 const masked=main.replace(/\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,m=>' '.repeat(m.length));
 const ranges=[];
 function record(name,a,b){assert(a>=0&&b>a,'missing '+name);const code=main.slice(a,b);ranges.push({name,startLine:main.slice(0,a).split('\n').length,endLine:main.slice(0,b).split('\n').length,sha256:sha(code),code});return code;}
@@ -212,6 +283,9 @@ static std::mutex g_inputHostPersonaMx,g_virtualOutputObservationMx;
 static ymcc::VirtualOutputAdmissionStatus g_inputHostAdmissionStatus;
 static ymcc::inputHost::VirtualRecoveryIntent g_inputHostRecoveryIntent;
 static const std::string& gameInputOwnerSession(){static const std::string session="offline-transition-fixture";return session;}
+namespace ymcc::nativeForeground {enum class Profile { Unsupported, Gpd };}
+static bool mockGpd=false;
+static ymcc::nativeForeground::Profile nativeForegroundProfile(){return mockGpd?ymcc::nativeForeground::Profile::Gpd:ymcc::nativeForeground::Profile::Unsupported;}
 static const bool nativeWriterWaitMayQueue=false; // No GPD native writer in this existing XInput-only fixture.
 static Flag g_wakeHoldPhysicalUnhide;
 static std::atomic<unsigned long long> g_inputHostVirtualIntentRevision{0};
@@ -273,7 +347,7 @@ ${snapshot}
 ${inactiveOwner}
 ${inactiveFrame}
 struct XINPUT_GAMEPAD {std::uint16_t wButtons=0;std::uint8_t bLeftTrigger=0,bRightTrigger=0;std::int16_t sThumbLX=0,sThumbLY=0,sThumbRX=0,sThumbRY=0;};
-static struct {ymcc::sleeppower::SharedPowerV1 sharedPower;unsigned physicalReaderPid=0,physicalReaderPacket=0,physicalReaderActualSlot=4;unsigned long long physicalReaderSequence=0;XINPUT_GAMEPAD physicalReaderRawPad{};unsigned long long readAttemptSequence=0,readPowerGeneration=0,readMsiSourceRevision=0;ULONGLONG readStartedTick=0,readCompletedTick=0;unsigned readTopologyGeneration=0,readIdentityGeneration=0;bool readContextStable=false;} g_inputCaptureGamepadSnapshot;
+static struct {ymcc::sleeppower::SharedPowerV1 sharedPower;bool rogGuideOwned=false;unsigned physicalReaderPid=0,physicalReaderPacket=0,physicalReaderActualSlot=4;unsigned long long physicalReaderSequence=0;XINPUT_GAMEPAD physicalReaderRawPad{};unsigned long long readAttemptSequence=0,readPowerGeneration=0,readMsiSourceRevision=0;ULONGLONG readStartedTick=0,readCompletedTick=0;unsigned readTopologyGeneration=0,readIdentityGeneration=0;bool readContextStable=false;} g_inputCaptureGamepadSnapshot;
 static ULONGLONG mockReadStarted=0;static unsigned long long mockReadPower=0;static unsigned mockReadTopology=0;
 static unsigned mockReceiptPhase=0, mockReceiptSequence=0;
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t bytes){
@@ -284,6 +358,7 @@ static ymcc::VirtualOutputSourceWindow captureProduction(){
     const bool diagnosticReadPowerKnown=ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,diagnosticReadSharedPower);
     ymcc::VirtualOutputSourceWindow statusSourceWindow;
 ${splitSequenceCapture?'    static unsigned long long nextDiagnosticReadSequence=0;\n'+splitSequenceCapture:'    static unsigned long long diagnosticReadSequence=0;'}
+    const bool rogGuideOwned=false; // No ROG guide source in these controlled reads.
     const auto probeNow=mockReadStarted;
     const auto diagnosticReadPower=mockReadPower;
     const auto diagnosticReadTopology=mockReadTopology;
@@ -467,7 +542,7 @@ static void sourceReceipt(const char* id,const json& receipt,const char* tone){p
 static auto context(){return ymcc::VirtualOutputAdmissionStatus::Context{g_inputHostEpochMirror.load(),currentPowerGeneration(),g_inputHostPresentationWorkGeneration.load()};}
 static bool waiting(){const auto r=inputHostPresentationRequest();std::lock_guard<std::mutex> l(g_inputHostPersonaMx);return g_inputHostAdmissionStatus.pending(r,context());}
 // Every display case starts a fresh actual R3 object; no algorithm is copied.
-static void reset(){g_psEndpointOwnership.clear();std::destroy_at(&g_virtualStartProtection);std::construct_at(&g_virtualStartProtection);ownerAtDispatch=false;g_inputHostLifecycleWorkRequested.afterExchange={};g_inputHostLifecycleWorkInFlight.afterExchange={};g_inputHostLifecycleWorkRequested.store(false);g_inputHostLifecycleWorkInFlight.store(false);g_inputHostPresentationWorkGeneration.store(0);g_inputHostAdmissionStatus=ymcc::VirtualOutputAdmissionStatus{};g_externalPriorityVirtualSuspended.store(false);g_inputHostFaultHoldsStart.store(false);g_inputHostRecoveryPending.store(false);g_inputHostRecoveryFallbackState.store(0);g_msiOwnedReturnWorking.store(false);g_msiOwnedReturnFailed.store(false);g_powerLifecycle.store(PowerLifecycle::Ready);g_inputHostEpoch=42;g_inputHostEpochMirror.store(42);mockPower=7;mockTick+=10000;g_xinputTopologyEpoch.store(9);mockReadStarted=mockTick-1;mockReadPower=mockPower;mockReadTopology=9;mockSourceWindow={1,mockReadStarted,mockTick,mockPower,9,true};g_realStickTest.enabled=true;configureProduction("elite",true);mockBound="elite";mockAlive=g_inputHostPrepared=g_inputHostNeutralized=g_inputHostActive=true;g_machineIdentity.resolved=false;g_machineIdentity.family=YmccFamily::Unknown;g_inputHostTransportFault=g_inputHostReleaseQuarantined=mockMsi=false;g_inputHostMx.deny=false;g_inputHostMx.afterTryLock={};g_virtualOutputSuppression={};g_xinputPhysicalSourceLocked=false;g_msiDinputRouteDinputArmed.store(false);mockSourceAdmitted=false;mockPersonaTransition=false;beforeQueue={};g_inputHostExitFence.store(false);g_inputHostExitFenceRefusals.store(0);g_inputHostExitFenceRefusalRows.store(0);g_inputHostLifecycleWorkQueue.clear();g_inputHostSwitchRecoveryStartDeadline=g_inputHostSwitchRecoveryStartRequestId=g_inputHostSwitchRecoveryStartPower=0;ymcc::inputHost::queuedPlayerStart::lastExpiredPlayerWorkNoted.store(0);timeoutNotes=json::array();g_hidHideStartDeferredLogged=false;g_hidHideStartDeferredSinceTick=g_hidHideLastStartAttemptTick=0;admissionCalls=boundaryCalls=queueCalls=dirtyCalls=0;throwNextLifecycleLog=false;lifecycleNotes=queueReasons=json::array();}
+static void reset(){mockGpd=false;g_psEndpointOwnership.clear();std::destroy_at(&g_virtualStartProtection);std::construct_at(&g_virtualStartProtection);ownerAtDispatch=false;g_inputHostLifecycleWorkRequested.afterExchange={};g_inputHostLifecycleWorkInFlight.afterExchange={};g_inputHostLifecycleWorkRequested.store(false);g_inputHostLifecycleWorkInFlight.store(false);g_inputHostPresentationWorkGeneration.store(0);g_inputHostAdmissionStatus=ymcc::VirtualOutputAdmissionStatus{};g_externalPriorityVirtualSuspended.store(false);g_inputHostFaultHoldsStart.store(false);g_inputHostRecoveryPending.store(false);g_inputHostRecoveryFallbackState.store(0);g_msiOwnedReturnWorking.store(false);g_msiOwnedReturnFailed.store(false);g_powerLifecycle.store(PowerLifecycle::Ready);g_inputHostEpoch=42;g_inputHostEpochMirror.store(42);mockPower=7;mockTick+=10000;g_xinputTopologyEpoch.store(9);mockReadStarted=mockTick-1;mockReadPower=mockPower;mockReadTopology=9;mockSourceWindow={1,mockReadStarted,mockTick,mockPower,9,true};g_realStickTest.enabled=true;configureProduction("elite",true);mockBound="elite";mockAlive=g_inputHostPrepared=g_inputHostNeutralized=g_inputHostActive=true;g_machineIdentity.resolved=false;g_machineIdentity.family=YmccFamily::Unknown;g_inputHostTransportFault=g_inputHostReleaseQuarantined=mockMsi=false;g_inputHostMx.deny=false;g_inputHostMx.afterTryLock={};g_virtualOutputSuppression={};g_xinputPhysicalSourceLocked=false;g_msiDinputRouteDinputArmed.store(false);mockSourceAdmitted=false;mockPersonaTransition=false;beforeQueue={};g_inputHostExitFence.store(false);g_inputHostExitFenceRefusals.store(0);g_inputHostExitFenceRefusalRows.store(0);g_inputHostLifecycleWorkQueue.clear();g_inputHostSwitchRecoveryStartDeadline=g_inputHostSwitchRecoveryStartRequestId=g_inputHostSwitchRecoveryStartPower=0;ymcc::inputHost::queuedPlayerStart::lastExpiredPlayerWorkNoted.store(0);timeoutNotes=json::array();g_hidHideStartDeferredLogged=false;g_hidHideStartDeferredSinceTick=g_hidHideLastStartAttemptTick=0;admissionCalls=boundaryCalls=queueCalls=dirtyCalls=0;throwNextLifecycleLog=false;lifecycleNotes=queueReasons=json::array();}
 static void dead(){mockAlive=g_inputHostPrepared=g_inputHostNeutralized=g_inputHostActive=false;}
 static void test(const char* id,const std::function<void()>& body){static const std::vector<std::string> selected=${JSON.stringify(selectedCases).replace('[','{').replace(']','}')};if(!selected.empty()&&std::find(selected.begin(),selected.end(),std::string(id))==selected.end())return;reset();const unsigned before=assertions;try{body();cases.push_back({{"id",id},{"passed",true},{"assertions",assertions-before}});}catch(const std::exception& e){++failed;cases.push_back({{"id",id},{"passed",false},{"assertions",assertions-before},{"error",e.what()}});}}
 int main(){
@@ -609,7 +684,20 @@ int main(){
  });
  test("existing-lifecycle-and-release-pending",[]{dead();g_inputHostReleaseQuarantined=true;require(snap()["switchPending"]==true,"release remains pending");g_inputHostReleaseQuarantined=false;g_inputHostRecoveryPending.store(true);require(snap()["state"]=="recovering","recovery remains distinct");});
  test("msi-off-return-unconfirmed-unchanged",[]{configureProduction("disabled",false);mockMsi=true;g_msiOwnedReturnWorking.store(true);g_msiOwnedReturnFailed.store(true);require(snap(false)["reason"]=="physical-return-pending","active return precedes old failure");g_msiOwnedReturnWorking.store(false);require(snap(false)["reason"]=="physical-return-unconfirmed","settled unconfirmed preserved");});
- test("hid-and-locked-xbox-admission-not-changed",[]{configureProduction("steamdeck",true);dead();admissionProduction();require(queueCalls==1&&!waiting(),"HID source-less allowance unchanged");reset();dead();g_xinputPhysicalSourceLocked=true;admissionProduction();require(queueCalls==1&&!waiting(),"locked Xbox source-less allowance unchanged");reset();dead();g_msiDinputRouteDinputArmed.store(true);admissionProduction();require(queueCalls==1&&!waiting(),"managed route allowance unchanged");});
+ test("hid-and-locked-xbox-admission-not-changed",[]{configureProduction("steamdeck",true);dead();admissionProduction();require(queueCalls==1&&!waiting(),"HID source-less allowance unchanged");reset();dead();g_xinputPhysicalSourceLocked=true;admissionProduction();require(queueCalls==1&&!waiting(),"locked Xbox source-less allowance unchanged");reset();dead();g_msiDinputRouteDinputArmed.store(true);admissionProduction();require(queueCalls==1&&!waiting(),"managed route allowance unchanged");
+  for(const char* persona : {"steamdeck","dualsense-edge","elite"}){
+   reset();configureProduction(persona,true);dead();mockGpd=true;
+   const auto ticket=g_virtualStartProtection.admit(persona,mockTick);
+   require(ticket.accepted&&ticket.requestId,"fresh physical-source wait has an original player");
+   admissionProduction();admissionProduction();
+   require(waiting()&&queueCalls==0&&dirtyCalls==1,"no premature GPD Host, one discovery request across repeated empty reads");
+   mockTick+=6700;mockSourceAdmitted=true;admissionProduction();
+   require(!waiting()&&queueCalls==1&&g_inputHostLifecycleWorkRequested.load(),"late GPD source queues original Start once");
+   require(g_virtualStartProtection.view(mockTick).requestId==ticket.requestId,"late GPD source never renews request");
+  }
+  reset();configureProduction("steamdeck",true);dead();mockGpd=true;mockPersonaTransition=true;
+  admissionProduction();require(queueCalls==1,"old target can still reach its persona transition");
+ });
  test("zero-power-cannot-establish-wait",[]{dead();mockPower=0;admissionProduction();require(!waiting(),"unknown power cannot create durable pending");});
  ${inputReceiptScopeTest?`
  test("input-receipt-public-power-scope",[]{
@@ -756,11 +844,12 @@ ${protectionEdgeVersioned?` test("protection-edge-follows-snapshot-version",[]{
  std::cout<<json({{"passed",failed==0},{"protectionEdgeReceipts",protectionEdgeReceipts},{"queueBoundaryReceipts",queueBoundaryReceipts},{"cases",cases},{"statusConstructionReceipts",statusConstructionReceipts},{"inactiveFrameConstructionReceipts",inactiveFrameConstructionReceipts},{"presentationReceipts",presentationReceipts},{"statusChurnReceipts",statusChurnReceipts},{"tests",cases.size()},{"assertions",assertions},{"failed",failed},{"hardwareOperations",0},{"networkOperations",0}}).dump(2)<<std::endl;return failed?1:0;
 }
 `;
-function command(name,exe,args,expected=0){const r=spawnSync(exe,args,{cwd:out,encoding:'utf8',timeout:60000,windowsHide:true});fs.writeFileSync(path.join(out,name+'.log'),[JSON.stringify({exe,args,status:r.status,error:r.error?.message}),r.stdout||'',r.stderr||''].join('\n'));assert(!r.error,name+' timed out');if(expected!==null)assert.equal(r.status,expected,name+' failed; see log');return r;}
+function command(name,exe,args,expected=0,input){const r=spawnSync(exe,args,{input,cwd:out,env:childEnv,encoding:'utf8',timeout:60000,windowsHide:true});fs.writeFileSync(path.join(out,name+'.log'),[JSON.stringify({exe,args,status:r.status,error:r.error?.message}),r.stdout||'',r.stderr||''].join('\n'));assert(!r.error,name+' timed out');if(expected!==null)assert.equal(r.status,expected,name+' failed '+(r.stdout+r.stderr).slice(-1600));return r;}
 const vcvars=process.env.YMCC_VCVARS64??'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
 assert(fs.existsSync(vcvars),'MSVC x64 not found');
 const preparedSources=[];
-const results={profiles:{},mutations:{},hardwareOperations:0,networkOperations:0,selectedCase,selectedProfiles,selectedVariants:variants,sourceRoot:candidateRoot??repo,fullOriginalMatrix:!selectedCase&&variants.length===originalVariants.length&&variants.every((v,i)=>v===originalVariants[i])};
+let uiInput;
+const results={evidence:retained?out:null,retiredBuildBytes:0,profiles:{},mutations:{},hardwareOperations:0,networkOperations:0,selectedCase,selectedProfiles,selectedVariants:variants,sourceRoot:candidateRoot??repo,fullOriginalMatrix:!selectedCase&&variants.length===originalVariants.length&&variants.every((v,i)=>v===originalVariants[i])};
 for(const profile of selectedProfiles){
  for(const variant of variants){
   let source=cpp;
@@ -783,7 +872,7 @@ for(const profile of selectedProfiles){
   if(variant==='raw-publication-equality'){assert(source.includes(publicationCompare));source=source.replace(publicationCompare,'(virtualOutput == publishedVirtualOutput)');}
   if(variant==='omit-ps-return-status'){const from='(!facts.enabled && current && previous.psReturnPending)';assert(source.includes(from));source=source.replace(from,'(false && !facts.enabled && current && previous.psReturnPending)');}
   if(variant==='cache-ignores-source'){const from='    const SnapshotState state{current ? previous.epoch : 0, facts, steamPresence,';assert(source.includes(from));source=source.replace(from,'    facts.sourceCurrent = true;\n'+from);}
-  if(variant==='cache-ignores-protection'){const from='    const SnapshotState state{current ? previous.epoch : 0, facts, steamPresence,';assert(source.includes(from));source=source.replace(from,'    displayedProtection = ymcc::VirtualStartProtection::View{};\n'+from);}
+  if(variant==='cache-ignores-protection'){const from=' && previousKey->protection == protectionView';assert(source.includes(from));source=source.replace(from,'');}
    if(variant==='retain-rejected-wait'){const from='                    inputHostPresentationDeferred(admissionStatusRequest, admissionStatusContext, false);';assert(source.includes(from));source=source.replace(from,'                    if(queuedStart)inputHostPresentationDeferred(admissionStatusRequest, admissionStatusContext, false);');}
    if(variant==='clear-wrong-context'){const from='else g_inputHostAdmissionStatus.clear(request, context);';assert(source.includes(from));source=source.replace(from,'else g_inputHostAdmissionStatus.clear(request);');}
   if(variant.startsWith('edge-ignores-')){const field=variant==='edge-ignores-request'?'0':variant==='edge-ignores-phase'?'1':'2';const names={'0':'protectionRequest','1':'protectionPhase','2':'protectionLock'};const term='publishedStartProtectionEdge['+field+'] != '+names[field];assert(source.includes(term));source=source.replace(term,'((void)'+names[field]+', false)');}
@@ -799,17 +888,30 @@ for(const profile of selectedProfiles){
   const opts=['/nologo','/std:c++20','/utf-8','/EHsc','/W4','/WX','/permissive-','/GF','/MT',...(profile==='Release'?['/O2','/DNDEBUG']:['/Od','/RTC1']),'/I"'+path.join(frozen,'native')+'"','/I"'+path.join(frozen,'deps/json')+'"','"'+sourcePath+'"','/Fo"'+path.join(out,name+'.obj')+'"','/Fe"'+exe+'"'];
   const batch=path.join(out,name+'.cmd');fs.writeFileSync(batch,calibrationToolchainPreamble(vcvars)+'cl '+opts.join(' ')+'\r\nexit /b %errorlevel%\r\n');
   if(prepareOnly){preparedSources.push({profile,variant,path:sourcePath,sha256:sha(Buffer.from(source)),bytes:Buffer.byteLength(source)});continue;}
-  command(name+'-build','cmd.exe',['/d','/c',batch]);const r=command(name+'-execute',exe,[],null);const report=JSON.parse(r.stdout);fs.writeFileSync(path.join(out,name+'-results.json'),JSON.stringify(report,null,2)+'\n');
+  command(name+'-build','cmd.exe',['/d','/c',batch]);
+  const build=pinTransitionBuild(out,name);
+
+  const r=command(name+'-execute',exe,[],null);const report=JSON.parse(r.stdout);fs.writeFileSync(path.join(out,name+'-results.json'),JSON.stringify(report,null,2)+'\n');
+  validateNative(report,r.status,name,selectedCases);
+  if(name==='Release-fixed'&&!selectedCase&&report.passed)uiInput=report;
   if(variant==='fixed'){results.profiles[profile]={passed:r.status===0&&report.passed,failedCases:report.cases.filter(c=>!c.passed),tests:report.tests,assertions:report.assertions,exeSha256:sha(fs.readFileSync(exe)),statusConstructionReceipts:report.statusConstructionReceipts,inactiveFrameConstructionReceipts:report.inactiveFrameConstructionReceipts};}
   else{const requiredCase=variant==='old-handoff'?'claim-handoff':variant==='ignore-source-window'?'source-window-crossed-topology':variant==='raw-cycle-clock'?'completed-lifecycle-status-stable-success':variant==='omit-early-protection'?'external-priority-publishes-protection-contract':variant==='raw-inspection-clock'?'active-lifecycle-publication-bounded-verifying':variant==='raw-publication-equality'?'publication-expiry-only-ignored-with-current-valid-lock':variant==='omit-ps-return-status'?'retired-PS-return-is-visible-without-MSI':variant==='cache-ignores-source'?'source-window-age-bound-and-recovery':variant==='cache-ignores-protection'?'completed-lifecycle-status-stable-failure':variant==='retain-rejected-wait'?'rejected-queue-does-not-retain-wait':variant==='clear-wrong-context'?'new-attempt-failure-without-new-host-epoch':variant.startsWith('inactive-frame-')?'steady-status-no-extra-host-blocking-or-publication':variant.startsWith('edge-ignores-')?'external-priority-publishes-protection-contract':'deferred-source';assert(r.status!==0&&report.cases.some(c=>c.id===requiredCase&&!c.passed),'mutation not killed: '+name);results.mutations[name]={killed:true,failedCases:report.cases.filter(c=>!c.passed).map(c=>c.id)};}
+  if(variant!=='fixed'||results.profiles[profile].passed){
+    build.releaseObject();
+    const retired=build.retire(false);
+    results.retiredBuildBytes+=retired.removedObject.bytes+retired.executable.bytes;
+  }
   console.log(name+': '+(variant==='fixed'?(report.passed?'PASS ':'FAIL ')+report.tests+'/'+report.assertions:'MUTATION_KILLED'));
  }
 }
-if(prepareOnly){fs.writeFileSync(path.join(out,'PREPARATION.json'),JSON.stringify({status:'PREPARED_NOT_COMPILED',sources:preparedSources,selectedCases,selectedProfiles,variants,snapshotVersionEnabled,nativeExecuted:false,sourceReady:false},null,2)+'\n');console.log(JSON.stringify({status:'PREPARED_NOT_COMPILED',sources:preparedSources.length}));process.exit(0);}
+if(prepareOnly){
+ for(const row of manifest)assert.equal(sha(fs.readFileSync(row.sourceFile)),row.sha256,'Source changed during preparation: '+row.file);
+ fs.writeFileSync(path.join(out,'PREPARATION.json'),JSON.stringify({status:'PREPARED_NOT_COMPILED',sources:preparedSources,selectedCases,selectedProfiles,variants,snapshotVersionEnabled,nativeExecuted:false,sourceReady:false},null,2)+'\n');console.log(JSON.stringify({status:'PREPARED_NOT_COMPILED',sources:preparedSources.length}));return;}
 if(!selectedCase&&variants.includes('fixed')&&selectedProfiles.includes('Release')){
 const require=createRequire(path.join(repo,'package.json'));const esbuild=require('esbuild');const frontend=path.join(out,'virtual_output_status_selftest.mjs');esbuild.buildSync({entryPoints:[path.join(frozen,'tools/virtual_output_status_selftest.ts')],bundle:true,platform:'node',format:'esm',outfile:frontend,logLevel:'silent'});const front=command('frontend-existing',process.execPath,[frontend]);results.frontend=front.stdout.trim();
 
-results.sourceWindowUi=runSourceWindowUi(frozen,path.join(out,'Release-fixed-results.json'));
+results.sourceWindowUi=runSourceWindowUi(frozen,uiInput);
 }else{results.frontend='NOT_RUN_EXPLICIT_SELECTION';results.sourceWindowUi={passed:null,assertions:0,views:[],status:'NOT_RUN_EXPLICIT_SELECTION'};}
 results.sourceChangedDuringRun=manifest.filter(x=>sha(fs.readFileSync(x.sourceFile??path.join(repo,x.file)))!==x.sha256).map(x=>x.file);results.passed=Object.keys(results.profiles).length===(variants.includes('fixed')?selectedProfiles.length:0)&&Object.values(results.profiles).every(p=>p.passed)&&Object.keys(results.mutations).length===variants.filter(v=>v!=='fixed').length*selectedProfiles.length&&results.sourceChangedDuringRun.length===0;results.completedAt=new Date().toISOString();
 fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(results,null,2)+'\n');console.log(JSON.stringify({...results,sourceWindowUi:{passed:results.sourceWindowUi.passed,assertions:results.sourceWindowUi.assertions,views:results.sourceWindowUi.views.length}},null,2));process.exitCode=results.passed?0:1;
+});

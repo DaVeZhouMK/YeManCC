@@ -4115,7 +4115,84 @@ internal static partial class Program
 
     // GP-CPU2 P1：字段表**按线程复用**（原实现每条消息新建 Dictionary）。解析是同步、
     // 单消费者调用（会话锁内），ThreadStatic 足够且不跨会话串用；判据与优先级逐字不变。
-    [ThreadStatic] private static Dictionary<string, JsonElement>? t_fieldCache;
+    [ThreadStatic] private static EnvelopeFields? t_fieldCache;
+
+    // Index common frame members by decoded name. General keeps extension and
+    // command-specific fields. An escaped spelling shares its ordinary slot.
+    private sealed class EnvelopeFields
+    {
+        public readonly Dictionary<string, JsonElement> General = new(StringComparer.Ordinal);
+        private readonly JsonElement[] _values = new JsonElement[26];
+        private readonly string[] _names = new string[26];
+        private uint _present;
+
+        private static int Slot(string name) => name switch
+        {
+            "backButtons" => 0,
+            "buttons" => 1,
+            "command" => 2,
+            "compactFrameRequestVersion" => 3,
+            "imu" => 4,
+            "lt" => 5,
+            "ltRaw" => 6,
+            "lx" => 7,
+            "ly" => 8,
+            "monotonicTick" => 9,
+            "motionPairProofId" => 10,
+            "normalizedInputHash" => 11,
+            "protocolVersion" => 12,
+            "raw" => 13,
+            "requestId" => 14,
+            "rt" => 15,
+            "rtRaw" => 16,
+            "rx" => 17,
+            "ry" => 18,
+            "sampleSequence" => 19,
+            "sequence" => 20,
+            "startupNonce" => 21,
+            "frameReplyBinding" => 22,
+            "screenButtons" => 23,
+            "touchpads" => 24,
+            "sharedPowerBinding" => 25,
+            _ => -1
+        };
+
+        public void Clear()
+        {
+            General.Clear();
+            _present = 0;
+        }
+
+        public bool TryAdd(string name, JsonElement value)
+        {
+            int index = Slot(name);
+            if (index < 0) return General.TryAdd(name, value);
+            uint bit = 1u << index;
+            if ((_present & bit) != 0) return false;
+            _values[index] = value;
+            _names[index] = name;
+            _present |= bit;
+            return true;
+        }
+
+        public bool ContainsKey(string name) => TryGetValue(name, out _);
+
+        public bool TryGetValue(string name, out JsonElement value)
+        {
+            int index = Slot(name);
+            if (index < 0) return General.TryGetValue(name, out value);
+            bool found = (_present & (1u << index)) != 0;
+            value = found ? _values[index] : default;
+            return found;
+        }
+
+        public bool HasDisallowedSlot(HashSet<string> allowed)
+        {
+            for (uint bits = _present; bits != 0; bits &= bits - 1)
+                if (!allowed.Contains(_names[System.Numerics.BitOperations.TrailingZeroCount(bits)])) return true;
+            return false;
+        }
+    }
 
     private static bool TryGetVirtualOutputProfile(string persona, string profileIdentity, out string profileName)
     {
@@ -4240,6 +4317,16 @@ internal static partial class Program
         if (utf8Message is null && (string.IsNullOrWhiteSpace(message) || (message.Length > MaxMessageBytes / 3 && Encoding.UTF8.GetByteCount(message) > MaxMessageBytes))) return false;
         try
         {
+            if (utf8Message is { } wire && compactFrameTuple is not null && compactFrameBinding is not null &&
+                wire.Span.StartsWith("{\"backButtons\":"u8))
+            {
+                var reader = new CompactWireReader(wire.Span);
+                try
+                {
+                    if (reader.TryRead(compactFrameTuple, compactFrameBinding, out envelope)) return true;
+                }
+                catch (JsonException) { /* Preserve the general parser's error and precedence. */ }
+            }
             using var document = utf8Message is { } utf8
                 ? JsonDocument.Parse(utf8, new JsonDocumentOptions { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow })
                 : JsonDocument.Parse(message, new JsonDocumentOptions { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow });
@@ -4251,7 +4338,7 @@ internal static partial class Program
             //   duplicate-field 仍在此处按同一顺序失败；unknown-field 仍在（且只在）
             //   duplicate → invalid-command → unknown-command 之后判定，**绝不提前拒绝**
             //   （裁决方实跑确认：提前拒绝会改变反例的判定优先级）。
-            var properties = t_fieldCache ??= new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            var properties = t_fieldCache ??= new EnvelopeFields();
             properties.Clear();
             var needsFieldCheck = false;
             var prepareMetadataDuplicate1410 = false;
@@ -4285,8 +4372,8 @@ internal static partial class Program
             {
                 var allowed = command == "SUBMIT_FRAME" ? FrameFields :
                     (command.StartsWith("HIDHIDE_", StringComparison.Ordinal) ? HidHideFields : BaseFields);
-                var unknownFieldSeen = false;
-                foreach (var key in properties.Keys)
+                var unknownFieldSeen = properties.HasDisallowedSlot(allowed);
+                foreach (var key in properties.General.Keys)
                 {
                     if (!allowed.Contains(key) && !MsiReportChainProtocol1410.IsMetadataField(key) && key != MsiSteamDeckReleaseFence1726.PrepareField) { unknownFieldSeen = true; break; }
                 }
@@ -4401,12 +4488,12 @@ internal static partial class Program
                         PhysicalDeviceInstanceId = properties.TryGetValue("physicalDeviceInstanceId", out _)
                             ? physicalDeviceInstanceId : "",
                         HidHidePath = properties.TryGetValue("path", out _)
-                            ? (properties["path"].ValueKind == JsonValueKind.String ? properties["path"].GetString() ?? "" : "")
+                            ? (properties.General["path"].ValueKind == JsonValueKind.String ? properties.General["path"].GetString() ?? "" : "")
                             : "",
                         HidHideOn = properties.TryGetValue("on", out _)
-                            ? properties["on"].ValueKind == JsonValueKind.True : false,
+                            ? properties.General["on"].ValueKind == JsonValueKind.True : false,
                         HidHideCloak = properties.TryGetValue("cloak", out _)
-                            ? properties["cloak"].ValueKind == JsonValueKind.True : false
+                            ? properties.General["cloak"].ValueKind == JsonValueKind.True : false
                     };
                 }
             }
@@ -4447,7 +4534,12 @@ internal static partial class Program
                 var rawLx = (short)0; var rawLy = (short)0;
                 var rawRx = (short)0; var rawRy = (short)0;
                 byte rawLt = 0; byte rawRt = 0;
-                if (hasRaw)
+                // Exact neutral wire object from focusIsolationBuildTypedSubmitText.
+                // Even when the canonical buttons differ, raw buttons remain zero.
+                if (hasRaw && System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(rawElement).SequenceEqual(
+                    """{"bLeftTrigger":0,"bRightTrigger":0,"buttons":0,"sThumbLX":0,"sThumbLY":0,"sThumbRX":0,"sThumbRY":0}"""u8))
+                    rawButtons = 0;
+                else if (hasRaw)
                 {
                     if (rawElement.TryGetProperty("buttons"u8, out var rawButtonsEl) &&
                         rawButtonsEl.ValueKind == JsonValueKind.Number)
@@ -4467,11 +4559,19 @@ internal static partial class Program
                 var imuQuaternionPresent = false;
                 if (properties.TryGetValue("imu", out var imuElement) && imuElement.ValueKind == JsonValueKind.Object)
                 {
-                    if (imuElement.TryGetProperty("admitted"u8, out var admittedEl) && admittedEl.ValueKind == JsonValueKind.True)
-                        imuAdmitted = true;
-                    TryReadImuAxis(imuElement, "gyroDps"u8, ref imuGyroX, ref imuGyroY, ref imuGyroZ);
-                    TryReadImuAxis(imuElement, "accelG"u8, ref imuAccelX, ref imuAccelY, ref imuAccelZ);
-                    imuQuaternionPresent = TryReadImuQuaternion(imuElement, out imuQuatW, out imuQuatX, out imuQuatY, out imuQuatZ);
+                    // The inactive wire still carries an explicit identity quaternion.
+                    // Any other encoding or value takes the complete field-by-field path.
+                    if (System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(imuElement).SequenceEqual(
+                        """{"accelG":{"x":0.0,"y":0.0,"z":0.0},"admitted":false,"gyroDps":{"x":0.0,"y":0.0,"z":0.0},"quaternion":{"w":1.0,"x":0.0,"y":0.0,"z":0.0}}"""u8))
+                        imuQuaternionPresent = true;
+                    else
+                    {
+                        if (imuElement.TryGetProperty("admitted"u8, out var admittedEl) && admittedEl.ValueKind == JsonValueKind.True)
+                            imuAdmitted = true;
+                        TryReadImuAxis(imuElement, "gyroDps"u8, ref imuGyroX, ref imuGyroY, ref imuGyroZ);
+                        TryReadImuAxis(imuElement, "accelG"u8, ref imuAccelX, ref imuAccelY, ref imuAccelZ);
+                        imuQuaternionPresent = TryReadImuQuaternion(imuElement, out imuQuatW, out imuQuatX, out imuQuatY, out imuQuatZ);
+                    }
                 }
                 // 背键映射 Phase A（背键映射A任务书 2026-09-14 S4）：可选字段，
                 // Invalid bitsets must not saturate to all four paddles pressed.
@@ -4529,7 +4629,7 @@ internal static partial class Program
                     BackButtons = backButtons,
                 };
             }
-            envelope = AttachReportChainMetadata1410Safely(parsed, properties, prepareMetadataDuplicate1410, sourceMetadataDuplicate1410);
+            envelope = AttachReportChainMetadata1410Safely(parsed, properties.General, prepareMetadataDuplicate1410, sourceMetadataDuplicate1410);
             return true;
         }
         catch (JsonException)
@@ -4556,7 +4656,7 @@ internal static partial class Program
         catch { return parsed; }
     }
 
-    private static bool TryReadString(IReadOnlyDictionary<string, JsonElement> properties, string name, int maxLength, out string value)
+    private static bool TryReadString(EnvelopeFields properties, string name, int maxLength, out string value)
     {
         value = "";
         if (!properties.TryGetValue(name, out var element) || element.ValueKind != JsonValueKind.String) return false;
@@ -4582,13 +4682,13 @@ internal static partial class Program
         return true;
     }
 
-    private static bool TryReadUInt64(IReadOnlyDictionary<string, JsonElement> properties, string name, out ulong value)
+    private static bool TryReadUInt64(EnvelopeFields properties, string name, out ulong value)
     {
         value = 0;
         return properties.TryGetValue(name, out var element) && element.ValueKind == JsonValueKind.Number && element.TryGetUInt64(out value);
     }
 
-    private static bool TryReadInt32(IReadOnlyDictionary<string, JsonElement> properties, string name, out int value)
+    private static bool TryReadInt32(EnvelopeFields properties, string name, out int value)
     {
         value = 0;
         return properties.TryGetValue(name, out var element) && element.ValueKind == JsonValueKind.Number && element.TryGetInt32(out value);
@@ -4617,7 +4717,7 @@ internal static partial class Program
         return true;
     }
 
-    private static bool TryReadAxis(IReadOnlyDictionary<string, JsonElement> properties, string name, out float value)
+    private static bool TryReadAxis(EnvelopeFields properties, string name, out float value)
     {
         value = 0;
         return properties.TryGetValue(name, out var element) && element.ValueKind == JsonValueKind.Number &&
@@ -4626,7 +4726,7 @@ internal static partial class Program
                value is >= -1f and <= 1f;
     }
 
-    private static bool TryReadTrigger(IReadOnlyDictionary<string, JsonElement> properties, string name, out float value)
+    private static bool TryReadTrigger(EnvelopeFields properties, string name, out float value)
     {
         value = 0;
         return properties.TryGetValue(name, out var element) && element.ValueKind == JsonValueKind.Number &&
@@ -4665,7 +4765,7 @@ internal static partial class Program
     private static readonly System.Buffers.SearchValues<char> HexDigits =
         System.Buffers.SearchValues.Create("0123456789abcdefABCDEF");
 
-    private static bool TryReadSha256(IReadOnlyDictionary<string, JsonElement> properties, string name, out string value)
+    private static bool TryReadSha256(EnvelopeFields properties, string name, out string value)
     {
         value = "";
         if (!properties.TryGetValue(name, out var element) || element.ValueKind != JsonValueKind.String) return false;

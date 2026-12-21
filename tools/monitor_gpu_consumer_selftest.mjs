@@ -39,7 +39,7 @@ test('legacy highest-core switches are retired and current HUD presets remain se
   assert(m.HUD_METRICS.some(metric => metric.id === 'cpuUsageBar'));
   assertHudPresets(m);
 });
-for(const f of native.frames)test(f.name+' survives sole-facade and both output contracts',()=>{const v=view(f.top);assert(v);const d=m.hudFromUniformSnapshot(v,now);const desktop=m.admitDesktopHudFrame({type:'desktop-hud',protocol:1,hudId:1,nonce:'gpu-fixture-token',seq:1,expiresAt:now+6000,show:true,preferences:p,data:d},1,'gpu-fixture-token',now,0),steam=m.admitHudFrame({type:'hud',protocol:1,runId:'a'.repeat(32),session:'gpu-fixture-token',seq:1,operation:1,expiresAt:now+6000,show:false,game:null,preferences:p,data:d},'a'.repeat(32),now,0);assert(desktop&&steam);for(const data of [d,desktop.data,steam.data]){assert.equal(data.values.gpuPower,f.top.gpuPowerW);assert.equal(data.values.gpuTemp,f.top.gpuTempC);assert.equal(data.values.gpuUsage,f.top.gpuUsagePct);assert.equal(data.values.gpuVoltage,f.top.gpuVoltageV);assert.equal(data.values.vramUsed,f.top.gpuMemoryUsedMb===null?null:f.top.gpuMemoryUsedMb/1024);assert.equal(data.freshUntil.gpu,now+6000);}assert.equal(v.top.gpuName,f.top.gpuName);assert.equal(v.top.gpuSelectionPresent,f.top.gpuSelectionPresent);});
+for(const f of native.frames)test(f.name+' survives sole-facade and both output contracts',()=>{const v=view(f.top);assert(v);const d=m.hudFromUniformSnapshot(v,now);const desktop=m.admitDesktopHudFrame({type:'desktop-hud',protocol:1,hudId:1,nonce:'gpu-fixture-token',seq:1,expiresAt:now+6000,show:true,preferences:p,data:d},1,'gpu-fixture-token',now,0),steam=m.admitHudFrame({type:'hud',protocol:1,runId:'a'.repeat(32),session:'gpu-fixture-token',seq:1,operation:1,expiresAt:now+6000,show:false,game:null,preferences:p,data:d},'a'.repeat(32),now,0);assert(desktop&&steam);for(const data of [d,desktop.data,steam.data]){assert.equal(data.values.gpuPower,f.top.gpuPowerW);assert.equal(data.values.gpuTemp,f.top.gpuTempC);assert.equal(data.values.gpuUsage,f.top.gpuUsagePct);assert.equal(data.values.gpuVoltage,f.top.gpuVoltageV);assert.equal(data.values.vramUsed,f.top.gpuMemoryUsedMb===null?null:f.top.gpuMemoryUsedMb/1024);assert.equal(data.freshUntil.gpu,f.top.ts+(f.top.hwLifetimeMs??6000));}assert.equal(v.top.gpuName,f.top.gpuName);assert.equal(v.top.gpuSelectionPresent,f.top.gpuSelectionPresent);});
 test('unplugged selected GPU cannot borrow latched FPS gpu=99 or coerce null power/clock into 0',()=>{const d=m.hudFromUniformSnapshot(view(by('unplugged-eGPU-unknown-not-AMD')),now);for(const id of ['gpuPower','gpuClock','gpuTemp','gpuUsage','gpuVoltage','vramUsed','vramTotal'])assert.equal(m.hudValue(d,id),'—');assert.equal(m.hudPercentValue(d,'gpuUsage'),null);assert.equal(m.hudMetricAvailable(d,'gpuBar'),false);assert.equal(d.values.fps,117);});
 test('explicit absent-card proof suppresses stray lower-card readings, not fake zero',()=>{const v=view({...by('5080-beats-AMD-coherent'),gpuSelectionPresent:false});for(const key of ['gpuPowerW','gpuClockMhz','gpuTempC','gpuVoltageV','gpuMemoryUsedMb','gpuUsagePct'])assert.equal(v.top[key],null);const d=m.hudFromUniformSnapshot(v,now);for(const id of ['gpuPower','gpuClock','gpuTemp','gpuVoltage','vramUsed','gpuUsage'])assert.equal(m.hudValue(d,id),'—');});
 test('selected GPU utilization stays available without a game/FPS publication',()=>{const d=m.hudFromUniformSnapshot(view(by('5080-beats-AMD-coherent'),{fps:null,fpsActive:false}),now);assert.equal(d.values.gpuUsage,50);assert.equal(m.hudPercentValue(d,'gpuUsage'),50);assert.equal(d.values.fps,undefined);});
@@ -48,15 +48,16 @@ test('independent selected-GPU lease expires at hardware deadline despite fresh 
   const later = now + 3000;
   const data = m.hudFromUniformSnapshot(view(top, {}, later), later);
   assert.equal(data.freshUntil.fps, later + 5000);
-  assert.equal(data.freshUntil.gpu, now + 6000);
-  assert.equal(m.ageHudData(data, now + 5999).values.gpuUsage, 50);
-  const expired = m.ageHudData(data, now + 6000);
+  const deadline=top.ts+(top.hwLifetimeMs??6000);
+  assert.equal(data.freshUntil.gpu,deadline);
+  assert.equal(m.ageHudData(data,deadline-1).values.gpuUsage, 50);
+  const expired = m.ageHudData(data,deadline);
   assert.equal(expired.values.gpuUsage, null);
   assert.equal(expired.values.fps, 117);
   assert.equal(m.hudPercentValue(expired, 'gpuUsage'), null);
 });
 test('fresh selected GPU does not inherit FPS expiry or a legacy latched GPU reading', () => {
-  const top = by('5080-beats-AMD-coherent');
+  const top = {...by('5080-beats-AMD-coherent'),hwLifetimeMs:6000};
   const data = m.hudFromUniformSnapshot(view(top), now);
   assert.equal(data.values.fps, 117);
   const invalid = m.hudFromUniformSnapshot(view(top, {fps:fpsAt(now, 4000)}), now);

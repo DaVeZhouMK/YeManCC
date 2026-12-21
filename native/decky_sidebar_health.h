@@ -75,6 +75,17 @@ inline std::string exception(const Json& packet,int context){
         return "decky-frontend-incompatible";
     }catch(...){return {};}
 }
+// Decky 4 can run before Steam publishes the JSX module after a UI rebuild.
+// Only a previously admitted core entry exception may use this narrow path.
+inline bool jsxBootRace(const Json& packet,int context){
+    try{
+        if(exception(packet,context)!="decky-frontend-incompatible")return false;
+        const auto& error=packet.at("params").at("exceptionDetails").at("exception");
+        const auto& text=error.at("description").get_ref<const std::string&>();
+        return error.at("className")=="TypeError"&&
+            text.substr(0,text.find_first_of("\r\n"))=="TypeError: Cannot read properties of undefined (reading 'jsx')";
+    }catch(...){return false;}
+}
 inline constexpr size_t scopedSignalPayloadLimit=160;
 inline const char* scopedSignal(const Json& packet,int context,const std::string& run,const char* code,const char* alternate=nullptr){
     try{
@@ -91,45 +102,8 @@ inline const char* connectionSignal(const Json& packet,int context,const std::st
     const auto code=scopedSignal(packet,context,run,"decky-connection-check","decky-connection-result");
     return !code?nullptr:std::string_view(code)=="decky-connection-result"?"probe-result":"qam-open";
 }
-// A terminal watch packet is already scoped to the authenticated binding.
-// Keep its admission until the UI owner consumes it; automatic retries must not
-// replace the runId underneath that queued event. All access is under Runtime's
-// state mutex. This stores no token, process handle, timer or settings data.
-class PendingStop {
-    std::uint64_t intent_=0;
-    std::string run_,reason_;
-public:
-    bool capture(const Json& detail,std::uint64_t currentIntent,const std::string& bindingRun){
-        try{
-            const auto reason=detail.value("reason",std::string{}),run=detail.value("runId",std::string{});
-            if(!currentIntent||bindingRun.size()!=32||bindingRun.find_first_not_of("0123456789abcdef")!=std::string::npos||
-                detail.value("bootstrapStage",std::string{})!="terminal"||run!=bindingRun||
-                (reason!="decky-render-failed"&&reason!="decky-frontend-incompatible"))return false;
-            if(active(currentIntent))return reason_==reason&&run_==run;
-            reason_=reason;run_=run;intent_=currentIntent;return true;
-        }catch(...){return false;}
-    }
-    bool active(std::uint64_t currentIntent)const{return intent_&&intent_==currentIntent&&!run_.empty();}
-    bool matches(const Json& event,std::uint64_t currentIntent,const std::string& brokerRun)const{
-        try{return active(currentIntent)&&run_==brokerRun&&event.value("runId",std::string{})==run_&&event.value("reason",std::string{})==reason_;}
-        catch(...){return false;}
-    }
-    void clear(){intent_=0;run_.clear();reason_.clear();}
-};
-// Recheck a queued safety event on the YMCC owner thread; stale contexts/revisions cannot close a new session.
-inline bool matches(const Json& event,const Json& state,const std::string& currentRun){
-    try{
-        const auto code=event.value("reason",std::string{});if(!terminal(code)||!state.value("enabled",false))return false;
-        if(code=="loader-crash-loop")return state.value("phase",std::string{})=="failed"&&state.value("reason",std::string{})==code&&event.at("revision")==state.at("revision");
-        const auto phase=state.value("phase",std::string{});
-        // A retained exact frontend owns a live binding/watch but no Loader PID.
-        // Its confirmed fatal page must use the same normal OFF path; otherwise
-        // the watch deinitializes Decky while YMCC discards the owner notification.
-        // Admission is narrow: current observed Steam, exact retained phase/reason,
-        // no owned Loader, and the still-current authenticated run below.
-        const bool retained=phase=="frontend-attached"&&state.value("steamKnown",false)&&state.value("steamRunning",false)&&
-            state.value("reason",std::string{})=="retained-frontend-connected"&&state.at("pid").get<std::uint64_t>()==0;
-        return (phase=="starting"||phase=="loader-started"||retained)&&!currentRun.empty()&&event.value("runId",std::string{})==currentRun;
-    }catch(...){return false;}
+// These observations can invalidate cached health, never a preference.
+inline bool frontendFault(std::string_view code) noexcept {
+    return code=="jsx-module-unavailable"||code=="decky-frontend-incompatible"||code=="decky-render-failed";
 }
 }

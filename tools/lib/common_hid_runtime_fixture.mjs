@@ -62,7 +62,18 @@ function prepareWin5KeptWake(inc,sourceBytes,generated,bindings){
  const publish=slice('virtual_wake_execution_runtime.h','win5-wake-publish','static const char* publishWin5WakeReader(', '\nstatic bool complete(const Work& w,');
  const observe=slice('controller_isolation_hid_runtime.h','observe','static std::uint64_t readSleepBoundary=0;',null);
  put('observe.inc',publish+observe);
+ put('rog-read.inc',slice('controller_hid_source_runtime.h','rog-fse-common-read','static bool commonControllerHidRead(', '\nstatic bool commonControllerHidUiDrainPending('));
  put('raw-fence.inc',slice('controller_hid_source_runtime.h','raw-fence','namespace ymccCommonHid {\n// Called under the existing read mutex.','\n\nstatic bool commonControllerHidRead('));
+ const file='controller_hid_source_runtime.h';
+ const runtime=sourceBytes.get('native/'+file).toString('utf8').replace(/\r\n/g,'\n');
+ const captureStart='static bool commonControllerHidCapture(';
+ assert.equal(runtime.split(captureStart).length,2,'UNIQUE_RAW_CAPTURE');
+ const capture=runtime.slice(runtime.indexOf(captureStart));
+ bindings.push({file:'native/'+file,projection:'rog-raw-capture',sha256:sha(capture),lineEndings:'LF'});
+ put('rog-capture.inc',capture);
+ put('rog-device.inc',slice(file,'rog-inspection','enum class InspectionStage : unsigned {','\nstatic const char* inspectionStageName(')+
+     slice(file,'rog-device','struct Device {','\nstatic json pipelineObservation(')+
+     slice(file,'rog-reject','static void rejectSelected(', '\nenum class ReadObservation'));
  return fixture;
 }
 
@@ -190,7 +201,7 @@ export async function runCommonHidRuntime({repo,out,mainFile=path.join(repo,'nat
    (file.toLowerCase().endsWith('.lib')?libraries:dependencies).set(path.resolve(file).toLowerCase(),pin(file));
   }
   assert(dependencies.size>20,'ACTUAL_INCLUDE_GRAPH_REQUIRED');
-  if(win5)for(const name of ['observe.inc','raw-fence.inc'])assert(dependencies.has(path.join(inc,name).toLowerCase()),'WIN5_REQUIRED_COMPILED_INCLUDE '+name);
+  if(win5)for(const name of ['observe.inc','raw-fence.inc','rog-read.inc','rog-device.inc','rog-capture.inc'])assert(dependencies.has(path.join(inc,name).toLowerCase()),'WIN5_REQUIRED_COMPILED_INCLUDE '+name);
   write('ACTUAL-COMPILER-GRAPH.json',{sources:[pin(fixture),...dependencies.values()],libraries:[...libraries.values()],objects:[pin(path.join(build,'fixture.obj'))],executable:pin(exe)});
   // Add every actual compiler input to runtime admission, preserving its exact bytes.
   for(const row of [...dependencies.values(),...libraries.values()])assert.equal(pin(row.path).sha256,row.sha256);

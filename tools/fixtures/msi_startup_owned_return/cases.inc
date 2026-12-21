@@ -21,16 +21,20 @@ static void returned(unsigned long long sequence,ULONGLONG tick){
 int main(){
     Checks c;
     c.run("startup/old-owner-transfer-to-real-initial-return-and-two-fresh-signals",[&]{
-        startupSeed();lifecycle(10000);
+        startupSeed();g_fakeHostEpoch=0;lifecycle(10000);
         c.require(g_fakeInitialWrites==1,"the actual startup called the actual initial restore once");
         c.require(g_msiCrashRecord.ownerPid==GetCurrentProcessId(),"durable admission transfers the dead owner's same device");
         c.require(g_msiDinputReturnDebtEpisode.load()!=0 && g_msiOwnedReturnPending,"startup duty has a nonzero observed identity");
+        // A8: queued OFF lands after the startup unhide, before stable XInput.
+        const bool startupPending=startupNoHostStop() && g_hidHideVisibilityJournal.active &&
+            !inputHostDisabledCleanupProvenLocked();
         returned(1,11000);lifecycle(11000);
         c.require(g_msiDinputReturnOwed && g_msiCrashRecord.modeReturnPending,"one matching signal cannot settle ahead of the observer");
         returned(2,12000);lifecycle(12000);
         c.require(!g_msiDinputReturnOwed && !g_msiCrashRecord.modeReturnPending && !g_msiOwnedReturnPending,"two real fresh signal windows settle both debts");
         lifecycle(13000);
-        c.require(!g_msiCrashInheritedPending && !g_hidHideVisibilityJournal.active,"startup journal retires only after owned configuration and physical return");
+        c.require(startupPending && !g_msiCrashInheritedPending && !g_hidHideVisibilityJournal.active &&
+            inputHostDisabledCleanupProvenLocked(),"startup OFF must retire its journal after both signals without waiting for a nonexistent Host");
         c.require(g_fakeInitialWrites==1 && g_count.writes==0,"matching input requires no second mode write");
     });
 

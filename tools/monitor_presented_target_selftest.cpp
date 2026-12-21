@@ -1,5 +1,8 @@
 #include "monitor_gpu_memory_evidence.h"
 #include "monitor_lossless_output.h"
+#ifdef YMCC_TEST_LS_GAME_FRAMES
+#include "monitor_rtss_frame.h"
+#endif
 #include "fixtures/monitor_lossless_window_seam.h"
 namespace ymcc::monitorlossless {
 static Output fixtureLossless;
@@ -37,6 +40,7 @@ static void targetOrdinary(ymcc::monitorframe::Output& frameOutput,const NativeM
  bool hwReadable=true,hwFresh=!hw.producerBehind;
  const bool hwHealthy=monitorHwHealthyVerdict(hwReadable,hw.sharedOk,hw.producerPollTime,hwFresh);
  [[maybe_unused]] const char* losslessWindowEvidence="not-probed";
+    const std::optional<ymcc::monitorlossless::Output> controlOutput;
  // TARGET_WORKER_HARDWARE_BRANCH
 }
 static int liveTarget(DWORD pid){
@@ -85,6 +89,111 @@ int main(int argc,char**argv){
  auto check=[&](const std::string& name,bool ok){cases.push_back({{"name",name},{"ok",ok}});if(!ok)std::cerr<<name<<'\n';};
  auto parse=[&](std::vector<BYTE>&b,ymcc::monitorparse::Reuse<NativeMonitorHw>* reuse=nullptr,std::wstring_view target={}){NativeMonitorHw hw;bool unstable=false;const bool ok=monitorParseHWiNFOView(b.data(),b.size(),hw,unstable,false,reuse,target);if(!ok||unstable)throw std::runtime_error("valid target fixture rejected");return hw;};
  auto correct=targetBuffer("PresentMon [Cyberpunk2077.exe]");auto hw=parse(correct);
+ {
+  // The game identity comes from the GPD Mini report. Sensor rows are synthetic.
+  TargetGame gal{10648,134422291249762551ULL,L"kanojostep_chs_20200101"};
+  constexpr std::uint64_t at=1797755630000ULL;
+  constexpr unsigned sensor=48+10*268,row=48+12*268;
+  auto b=targetBuffer("PresentMon [KanojoStep_CHS_20200101.exe]");
+  targetPut(b,12,at/1000);
+  targetPut(b,sensor,0xF0000FF0u);
+  const auto replay=[&](){
+   auto sample=parse(b,nullptr,gal.name);
+   ymcc::monitorframe::Output output;
+   output.bind(gal.pid,gal.processCreated,at-10000);
+   targetOrdinary(output,sample,gal,at);
+   return json(output.packet(at));
+  };
+  check("GPD long mixed-case executable matches the original game",replay().value("fps",-1)==120);
+  const auto label=[&](unsigned i,const char* name){
+   auto* field=b.data()+row+i*316+12;
+   memset(field,0,128);memcpy(field,name,strlen(name));
+  };
+  label(0,"Framerate (Displayed)");
+  targetPut(b,row+284,23.9);
+  const auto shown=replay();
+  check("GPD exact PresentMon current Displayed alone reaches the HUD",shown.is_object()&&
+    shown["fps"]==23.9&&shown["fpsSource"]=="hwinfo-displayed");
+  check("current Displayed never becomes a control average",parse(b,nullptr,gal.name).displayedFps<0);
+  label(1,"Framerate Presented (avg)");
+  targetPut(b,row+316+284,12.);
+  check("a usable Presented average wins over a larger current Displayed",replay().value("fps",-1)==12);
+  label(1,"Framerate Displayed (avg)");
+  check("a usable Displayed average wins over a larger current Displayed",replay().value("fps",-1)==12);
+  targetPut(b,row+316+284,0.);
+  const auto zeroAvg=replay();
+  check("matching current Displayed survives a zero average",zeroAvg.is_object()&&zeroAvg["fps"]==23.9);
+  ymcc::monitorparse::Reuse<NativeMonitorHw> gameCache;
+  gameCache.begin(1);gameCache.bindSource(0);
+  const auto first=parse(b,&gameCache,gal.name);
+  check("same poll cannot transfer current Displayed to another game",
+    first.hudDisplayedCurrent==23.9&&parse(b,&gameCache,L"othergame").hudDisplayedCurrent<0);
+  ymcc::monitorframe::Output lifetime;lifetime.bind(gal.pid,gal.processCreated,at-10000);
+  targetOrdinary(lifetime,first,gal,at);
+  targetOrdinary(lifetime,first,gal,at+5999);
+  check("a repeated current Displayed does not renew the deadline",!lifetime.packet(at+5999).is_null()&&lifetime.packet(at+6000).is_null());
+  label(1,"Unrelated");auto changing=b;
+  targetRaceView=&changing;targetRaceOffset=sensor+136;
+  NativeMonitorHw sample;bool unstable=false;
+  const bool accepted=monitorParseHWiNFOView(changing.data(),changing.size(),sample,unstable,false,nullptr,gal.name);
+  targetRaceView=nullptr;
+  check("current-only target switches during reading are rejected",!accepted&&unstable);
+  using namespace ymcc::monitorpresented;
+  check("ordinary export differentiates no rows, foreign rows, zero and sub-one",
+    std::string_view(missingRowStatus(true,true,false,TargetMatch::Unknown,-1))=="no-accepted-row"&&
+    std::string_view(missingRowStatus(true,true,true,TargetMatch::Foreign,120))=="foreign-target"&&
+    std::string_view(missingRowStatus(true,true,true,TargetMatch::Exact,0))=="matched-zero"&&
+    std::string_view(missingRowStatus(true,true,true,TargetMatch::Exact,0.5))=="below-display-minimum");
+  targetPut(b,sensor,0xF00F5000u);
+  check("GPD RTSS mirror does not qualify as current Displayed",replay().is_null());
+  targetPut(b,sensor,0xF0000FF0u);
+  targetPut(b,row+284,0.);
+  check("a static scene without frames does not invent FPS",replay().is_null());
+  targetPut(b,row+284,144.);
+  memset(b.data()+sensor+136,0,128);
+  memcpy(b.data()+sensor+136,"PresentMon [dwm.exe]",sizeof("PresentMon [dwm.exe]"));
+  check("GPD desktop compositor current Displayed is never attributed to the game",replay().is_null());
+ }
+ {
+  constexpr std::uint64_t poll=1797567640ULL,at=poll*1000,end=at+6000;
+  ymcc::monitorframe::Output held;
+  held.bind(14576,134420359713837757ULL,at-10000);
+  held.hardware(poll,59.8,56.8,70,12,"fixture",at,16.7,3000);
+  held.frameTargetUnconfirmed(poll+3,true);
+  held.hardwareMetrics(poll+3,74,13,"fixture",at+3451,3000);
+  for(auto elapsed:{3451,4457,5464,5999}){
+   auto packet=held.packet(at+elapsed);
+   check("Win5 foreign pair preserves both deadlines "+std::to_string(elapsed),packet.is_object()&&
+     packet["fps"]==59.8&&packet["fps1"]==56.8&&packet["fpsObservedAt"]==at&&
+     packet["fps1ObservedAt"]==at&&packet["fpsValidUntil"]==end&&packet["fps1ValidUntil"]==end);
+  }
+  check("Win5 foreign pair expires exactly at deadline",held.packet(end).is_null()&&held.packet(end+1).is_null());
+  held.hardware(poll+6,42.7,5.4,70,12,"fixture",end+472,16.7,3000);
+  auto current=held.packet(end+472);
+  check("Win5 fresh pair follows expired foreign interval",current.is_object()&&
+     current["fps"]==42.7&&current["fps1"]==5.4&&current["fpsObservedAt"]==end);
+ }
+ {
+  // Win5 8080, seq 7..10. Binding at the first active sample is modeled.
+  constexpr std::uint64_t birth=134420359713837757ULL,poll=1797566545ULL,firstAt=1797566546581ULL;
+  ymcc::monitorframe::Output selected,earlier;
+  selected.bind(14576,birth,firstAt);
+  earlier.bind(14576,birth,poll*1000-1);
+  for(auto at:{firstAt,std::uint64_t{1797566547587ULL},std::uint64_t{1797566548604ULL}}){
+   selected.bind(14576,birth,at);
+   selected.hardware(poll,60,58.5,70,12,"fixture",at,16.7,3000,false,true);
+   check("late binding excludes old poll "+std::to_string(at),selected.packet(at).is_null());
+  }
+  earlier.hardware(poll,60,58.5,70,12,"fixture",firstAt,16.7,3000,false,true);
+  check("earlier binding admits the same poll",earlier.packet(firstAt).is_object());
+  constexpr std::uint64_t next=1797566549614ULL;
+  selected.hardware(poll+4,60,58.5,70,12,"fixture",next,16.7,3000,false,true);
+  auto packet=selected.packet(next);
+  check("next observation publishes independent FPS and Low sources",packet.is_object()&&
+    packet["fpsSource"]=="hwinfo-presented"&&packet["fps1Source"]=="hwinfo-displayed-1percent-low"&&
+    packet["fps"]==60&&packet["fps1"]==58.5&&packet["fpsObservedAt"]==(poll+4)*1000&&
+    packet["fps1ObservedAt"]==packet["fpsObservedAt"]);
+ }
 #ifdef YMCC_CHECK_LIVE_BACKGROUND
  {
   using namespace ymcc::monitorpresented;
@@ -127,7 +236,7 @@ int main(int argc,char**argv){
     const auto expected=std::round((std::max)(live.fps,live.displayedFps)*10)/10;
     if(packet.is_object()&&packet["fps"]==expected&&packet["fpsObservedAt"]==last*1000ULL)++positive;
    }
-   for(auto name:{L"metaphor",L"javaw"}){
+   for(auto name:{L"metaphor",L"javaw",L"kanojostep_chs_20200101"}){
     if((live.fps>=1&&match(live.fpsTargetCaption.data(),name)!=TargetMatch::Foreign)||
        (live.displayedFps>=1&&match(live.displayedTargetCaption.data(),name)!=TargetMatch::Foreign))continue;
     TargetGame simulated{1,99,name};
@@ -793,6 +902,62 @@ int main(int argc,char**argv){
        controlPid(hw,{},game,now),game.processCreated,W2U(game.name)));
    return top["displayedFramerate"];
   };
+#ifdef YMCC_TEST_LS_GAME_FRAMES
+  {
+   using namespace ymcc::monitorframe;
+   const DWORD self=GetCurrentProcessId();
+   const auto name=L"Local\\YMCC-LS-frames-"+std::to_wstring(self);
+   FILETIME c{},e{},k{},u{};
+   if(!GetProcessTimes(GetCurrentProcess(),&c,&e,&k,&u))std::abort();
+   const auto birth=(std::uint64_t(c.dwHighDateTime)<<32)|c.dwLowDateTime;
+   struct Mapping{RtssHeader h;RtssAppPrefix ls,app;};
+   HANDLE handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Mapping),name.c_str());
+   if(!handle || GetLastError()==ERROR_ALREADY_EXISTS)std::abort();
+   auto* map=static_cast<Mapping*>(MapViewOfFile(handle,FILE_MAP_WRITE,0,0,sizeof(Mapping)));
+   if(!map)std::abort();
+   map->h={0x52545353,0x20015,sizeof(RtssAppPrefix),offsetof(Mapping,ls),2};
+   map->ls.pid=self+1;map->app.pid=self;map->app.frameBufferPos=1000;
+   RtssReader reader(name.c_str());
+   auto sample=[&](std::uint64_t tick,std::uint64_t start){
+    GameFrameWindow w;
+    reader.sample(self,start,tick,now+tick,&w);
+    return w;
+   };
+   auto advance=[](RtssAppPrefix& app,unsigned n,unsigned us){
+    while(n--){app.frameBuffer[app.frameBufferPos]=us;app.frameBufferPos=(app.frameBufferPos+1)%1024;}
+    app.frameTimeUs=us;
+   };
+   check("LS game ring must warm up",!sample(1000,birth).count);
+   advance(map->ls,200,5000);advance(map->app,60,16000);advance(map->app,1,40000);
+   const auto window=sample(2000,birth);
+   check("LS game control follows 61 game frames across wrap with independent slow frame",
+     window.count==61 && window.fps==61 && window.low==25);
+   const json receipt={{"source","rtss-game-frames"},{"fps",window.fps},{"fps1",window.low},{"frameCount",window.count}};
+   auto readControl=[&](bool healthy,bool exact){
+    return json::parse(nativeMonitorTopPayloadText(multi,true,false,-1,-1,0,now,healthy,json::array(),0,{},0,0,{},{},{},{},true,0,nullptr,
+       exact?game.pid:0,game.processCreated,W2U(game.name),nullptr,&receipt))["displayedFramerate"];
+   };
+   check("LS game receipt only fills missing direct receipt",readControl(true,false)==receipt &&
+     readControl(true,true)["source"]=="hwinfo-displayed" && readControl(false,false).is_null());
+   auto stopped=multi;
+   stopped.displayedFps=0;stopped.displayedFps1=-1;
+   const auto stopProof=json::parse(nativeMonitorTopPayloadText(stopped,true,false,-1,-1,0,now,true,json::array(),0,{},0,0,{},{},{},{},true,0,nullptr,
+      game.pid,game.processCreated,W2U(game.name),nullptr,&receipt))["displayedFramerate"];
+   check("LS game ring cannot replace a measured zero",stopProof["fps"]==0 && stopProof["source"]=="hwinfo-displayed");
+   advance(map->ls,200,5000);
+   check("LS output alone cannot refresh game FPS",!sample(3000,birth).count);
+   advance(map->app,61,1000);
+   check("LS impossible duration rejected",!sample(4000,birth).count);
+   advance(map->app,60,16667);map->h.busy=1;
+   check("LS busy snapshot rejected",!sample(5000,birth).count);
+   map->h.busy=0;
+   check("LS process birth mismatch rejected",!sample(6000,birth+1).count);
+   check("LS rebind needs new progress",!sample(7000,birth).count);
+   advance(map->app,60,16667);map->app.pid=0;
+   check("LS missing game entry rejected",!sample(8000,birth).count);
+   reader.reset();UnmapViewOfFile(map);CloseHandle(handle);
+  }
+#endif
   auto zero=multi;
   zero.displayedFps=0;
   zero.displayedFps1=0;

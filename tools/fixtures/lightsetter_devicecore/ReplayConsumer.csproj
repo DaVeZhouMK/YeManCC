@@ -7,6 +7,13 @@
     <AssemblyName>LightSetterDeviceCoreConsumerReplay</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../../FanLab/LightSetter/AyaneoOemLightingRestore.cs" Link="AyaneoOemLightingRestore.cs" />
+    <Compile Include="../../../FanLab/LightSetter/AyaneoOemRestoreWindowsPorts.cs" Link="AyaneoOemRestoreWindowsPorts.cs" />
+    <Reference Include="LibreHardwareMonitorLib">
+      <HintPath>../../../deps/ymcc-shared-runtime/bin/LibreHardwareMonitorLib.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Compile Include="../../../native/BatteryHost/SuperXCheckedEcWriter.cs" Link="CheckedLpcTransport.cs" />
     <Compile Include="../../../FanLab/LightSetter/Program.cs" Link="Program.cs" />
     <Compile Include="../../../FanLab/LightSetter/Oxp3LightingWriter.cs" Link="Oxp3LightingWriter.cs" />
     <Compile Include="../../../FanLab/LightSetter/Oxp3OwnerLease.cs" Link="Oxp3OwnerLease.cs" Condition="'$(ReplayOwnerSource)' == ''" />

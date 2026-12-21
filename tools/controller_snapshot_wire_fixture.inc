@@ -47,7 +47,14 @@ struct UiCostIpcScope{explicit UiCostIpcScope(const char* ev){if(observing)scope
  }
  return ::MultiByteToWideChar(cp,flags,bytes,length,wide,capacity);
 }
+static unsigned textMain=0, textChild=0;
 struct ICoreWebView2{
+ HRESULT PostWebMessageAsString(const wchar_t* wire){
+  constexpr std::wstring_view prefix=L"YMCC.controller.v1:";
+  if(!std::wstring_view(wire).starts_with(prefix))throw std::runtime_error("text prefix");
+  ++(id==0?textMain:textChild);
+  return PostWebMessageAsJson(wire+prefix.size());
+ }
  int id;HRESULT result=S_OK;
  HRESULT PostWebMessageAsJson(const wchar_t* wire){
   ++postCalls;if(static_cast<int>(postCalls)==throwAtPost)throw std::runtime_error("post-boundary");

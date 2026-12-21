@@ -23,7 +23,7 @@
 
 | 环节 | 实际发生的事 | 下次在哪拦截 |
 | --- | --- | --- |
-| 路径 | 第一次托管准备把风扇夹具证据路径绑定开发机 `G:`；Windows runner 在 `D:`（run `48308273570`）。 | 本地至少跑一次非 `G:` 的新工作根及证据目录；再用真实 runner 验证 `RUNNER_TEMP`。 |
+| 路径 | 第一次托管准备把风扇夹具证据路径绑定开发机 `G:`；Windows runner 在 `D:`（run `48308273570`）。 | 本地使用 G 盘工作区内独立的隔离检出和证据目录；再用真实 runner 验证 `RUNNER_TEMP`。 |
 | 快照 | 第二次遗漏 12 个实际构建输入，包括 `CustomSteamLibrary/package-manifest.json` 和索引文件（run `48309217581`）。 | 冻结时按清单审查排除项；干净检出先验清单和文件，再还原依赖。 |
 | 编译 | 第三次才在托管 Native 编译发现七处旧陀螺仪函数名（run `48312187136`）。旧本地模拟只有前检，没有完整 Native 编译或组包。 | 托管前对同一 SHA 跑本地完整 `FastRelease`，实际编译 Native 和子组件。 |
 | 正常作业 | 成功的托管完整准备为 **18 分 04 秒**，正式作业 **18 分 34 秒**；这两项是整个作业时长，不是纯编译。 | 本地抢先拦构建失败；只对本地整包通过的候选跑完整托管准备，正式仍需独立实跑。 |
@@ -41,8 +41,14 @@
 $mainline = (Resolve-Path 'Mainline/YeManCC-source/YeManCC').Path
 . 'Environment/Bootstrap/Enter-YmccReleaseEnvironment.ps1' -ProjectRoot $mainline | Out-Null
 $id = [guid]::NewGuid().ToString('N').Substring(0,8)
-$freeze = "D:\YMF-$id"
-$scratch = "D:\YMC-$id"
+$freeze = "G:\YeManCC-Work\Isolated\YMF-$id"
+$scratch = "G:\YeManCC-Work\Isolated\YMC-$id"
+$env:TEMP = $env:TMP = $env:TMPDIR = (New-Item -ItemType Directory -Path "G:\YeManCC-Work\Isolated\YMT-$id").FullName
+$env:pnpm_config_store_dir = 'G:\YeManCC-Work\Environment\Dependency-Caches\pnpm-store-v11'
+$env:pnpm_config_cache_dir = $env:npm_config_cache = Join-Path $env:TEMP 'cache'
+$env:DOTNET_CLI_HOME = Join-Path $env:TEMP 'dotnet'
+$env:NUGET_PACKAGES = 'G:\YeManCC-Work\Environment\Dependency-Caches\nuget-hc-candidate-global-packages'
+$env:NUGET_HTTP_CACHE_PATH = Join-Path $env:TEMP 'http'
 $excludeArgs = @() # 仅填本轮已审查的 --exclude=... 参数
 & node (Join-Path $mainline 'tools/new-local-release-candidate.mjs') $targetVersion $freeze @excludeArgs
 if ($LASTEXITCODE) { throw "冻结失败，检查 $freeze\freeze.log" }
@@ -72,7 +78,7 @@ $logPath = Join-Path $freeze 'local-ci.log'
 | 完整本地模拟 | 本地入口加 `-FullPackage`。在前检后从该检出调用正式 `tools/publish.ps1 -FastRelease`，编译 Native 和子组件、打包，再核对实际 ZIP 哈希、内外版本/EXE 版本及 Fan Host V2。成功时 `PASS_LOCAL_FULL_PACKAGE`。 | 不是 GitHub Actions 通过，不是完整产品夹具、真实硬件或安装验收。 |
 | 托管完整准备 | 仅在范围含 GitHub 时推隔离准备分支；同一 SHA 的 `release-prepare.yml` 手动启用 `build_packages=true`，实际下载并核完准备附件，才记托管准备通过。 | 不是正式发布，不证明发版 token 写权限、公开下载或 `main` 回写成功。 |
 
-在专用 PowerShell 7 会话准备与冻结候选工作流一致的 Node、pnpm、.NET 和 VS 2022/MSVC x64；以候选的工作流及 `global.json` 为准。本机可用工作区的 `Environment/Bootstrap/Enter-YmccReleaseEnvironment.ps1 -ProjectRoot <候选目录>` 配置工具，无需改系统 PATH。新建**仓库外、非目录链接**的短工作路径，至少一轮用非 `G:` 盘或与开发机布局不同的 Windows 临时根；真实 runner 差异由下一节实测。不要用已有 `node_modules`、Build 或 Release 续作。脚本使用冻结提交中的构建脚本，不用主线工作树的后续文件覆盖。在已安装 YeManCC 的机器上，仍须警惕旧包装脚本的本机依赖回退；要确认没有借到开发机已安装文件，使用无产品安装的隔离 Windows 环境或真实 runner。
+在专用 PowerShell 7 会话准备与冻结候选工作流一致的 Node、pnpm、.NET 和 VS 2022/MSVC x64；以候选的工作流及 `global.json` 为准。本机可用工作区的 `Environment/Bootstrap/Enter-YmccReleaseEnvironment.ps1 -ProjectRoot <候选目录>` 配置工具，无需改系统 PATH。新建**仓库外、非目录链接**的短工作路径，本地演练仅使用 G 盘工作区 Isolated 下的独立临时根；真实 runner 差异由下一节实测。不要用已有 `node_modules`、Build 或 Release 续作。脚本使用冻结提交中的构建脚本，不用主线工作树的后续文件覆盖。在已安装 YeManCC 的机器上，仍须警惕旧包装脚本的本机依赖回退；要确认没有借到开发机已安装文件，使用无产品安装的隔离 Windows 环境或真实 runner。
 
 ```powershell
 # 变量由本轮冻结步骤给出：$mainline、$candidateRepo、$sha、$scratch、$logPath。
@@ -96,3 +102,9 @@ $logPath = Join-Path $freeze 'local-ci.log'
 
 - **模拟**：可用已核验的本轮托管准备 ZIP 和同一份清单演练后续消费；没有托管时只能标明使用本地模拟包。只在隔离副本演练版本同步，不写主线版本或正式 `CURRENT-QUICK-EXPORT-BASELINE.json`。从同 SHA 的 `installer/build.ps1` 显式传入 ZIP、清单及仓库外的隔离 `-BuildRoot`；脚本要求的其他安装器输入先核准，不借旧安装器替代。核对程序版本、安装器修订和 EXE 文件版本，只运行 `--validate <新隔离目录>`，核对析出 `program.zip` 的 SHA-256 与输入 ZIP 一致。不安装、不部署、不中途启动产品或改设备配置，也不上传模拟安装器。
 - **正式**：需要单独放行，且同一冻结 SHA 已完成本地整包和托管准备回读。按 [GitHub 正式发布](github-release-preflight.md) 核对远端和发版权限后发布；先从公开 GitHub Release 下载并核验原始 ZIP/清单/校验表，再同步本地快速导出版本与正式基线（保护并行编辑），最后只用这份公开 ZIP 构建、验证并发布安装器。交付时同时给 `YeManCC.zip` 和 `安装野蛮控制台YeManCC-<程序版>-<安装器修订>.exe`，不拿模拟或快速导出的 ZIP 替代公开原件。
+
+### 本机发布后回下载
+
+在本次冻结源码目录运行 `pwsh -File tools/receive-release-attachments.ps1 -WorkspaceRoot <本轮工作区> -DownloadRoot <本轮新目录> -Tag v<版本>`。本机默认从 GitHub 读两次发布记录，程序和源码 ZIP 使用与安装包共用的加速下载器，清单及校验表从官方获取。核对发布 ID、附件 ID、大小、全量 SHA-256 后再同步快导和制作安装器。托管和模拟继续使用各自传入的传输方式。模拟发布另用两个实际 ZIP 测试加速入口和错误附件拒绝。
+
+安装包仍由发布脚本在后台下载，目标为 `Deliverables/YeManCC完整安装包exe`。核对下载日志和落盘摘要后才记录完成。已存在且校验通过时直接复用。遇到高峰波动，分别记录每次切线时的偏移量、整包总耗时和最终摘要。短区间测速只能说明当次区间表现。

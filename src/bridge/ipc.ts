@@ -80,6 +80,8 @@ export function setLogSink(fn: ((e: LogInput) => void) | null): void {
 function emitLog(entry: LogInput): void {
   try {
     if (!logSink) return;
+    // Pairing stays native. Keep private diagnostic conversations out of IPC traces.
+    if (entry.cmd.startsWith('debugSession.')) return;
     const args = entry.args as { path?: unknown; program?: unknown; headers?: unknown; token?: unknown } | undefined;
     const tokenFile = typeof args?.path === 'string' && /(?:^|[\\/])YeManFanHost\.session$/i.test(args.path);
     const fanProgram = typeof args?.program === 'string' && /(?:^|[\\/])YeManFanHost\.exe$/i.test(args.program);
@@ -133,6 +135,8 @@ function publishGyroTelemetryInterest(): void {
   emitNativeEvent('gyro.telemetry.interest', {
     ...gyroTelemetryContext,
     interested: gyroTelemetryConsumers.size > 0,
+    gamepadStateTextV1: true,
+    hostFrameStateV1: true,
   });
 }
 
@@ -155,10 +159,27 @@ export function rejectAllPending(reason = 'WebView2 is recovering'): void {
   }
 }
 
+// Only gamepad snapshots have a negotiated text form. A tagged message
+// must never resolve an RPC, retire pending work or dispatch another event.
+const gamepadTextPrefix = 'YMCC.controller.v1:';
+function readGamepadText(text: string): IpcMessage | null {
+  if (!text.startsWith(gamepadTextPrefix)) return null;
+  try {
+    const value = JSON.parse(text.slice(gamepadTextPrefix.length));
+    if (!value || value.event !== 'gamepad.state' || !value.data ||
+        typeof value.data !== 'object' || Array.isArray(value.data) ||
+        Object.keys(value).length !== 2 || !Object.prototype.hasOwnProperty.call(value, 'event') || !Object.prototype.hasOwnProperty.call(value, 'data')) return null;
+    return { event: 'gamepad.state', data: value.data };
+  } catch {
+    return null;
+  }
+}
+
 let lastWebViewRecoveryGeneration = 0;
 if (hasWebView) {
   webview.addEventListener('message', (e: MessageEvent<unknown>) => {
-    const msg = e.data as IpcMessage | null;
+    const payload = e.data;
+    const msg = typeof payload === 'string' ? readGamepadText(payload) : payload as IpcMessage | null;
     if (!msg || typeof msg !== 'object') return;
     if (msg.event === 'webview.recovering') {
       const detail = msg.data as { reason?: unknown; generation?: unknown } | null;

@@ -1,8 +1,21 @@
 param([string]$OutputDirectory, [string]$CompilerEnvironment='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat', [switch]$ReceiptStormOnly, [switch]$ReadObservationOnly, [switch]$PrepareOnly, [string]$CaseFilter="read-observation")
 $ErrorActionPreference='Stop'
+$batch = $CaseFilter -eq 'all-directed'
+if ($batch) {
+ if (!$ReadObservationOnly -or $PrepareOnly) {throw 'all-directed requires ReadObservationOnly execution'}
+ $CaseFilter='read-observation'
+}
 if($CaseFilter -notin @('read-observation','read-probe-owner-control','reconcile-identity','reconcile-after-get','reconcile-target-after-get','apply-identity','apply-post-set-control','apply-offline-guards','apply-target-control','apply-final-value-control','enqueue-identity','enqueue-stale-control','power-boundaries')){throw 'Unknown or empty native mouse case filter'}
 if($CaseFilter -ne 'read-observation' -and -not $ReadObservationOnly){throw 'Reconcile selection requires original ReadObservationOnly scope'}
 $root=Split-Path $PSScriptRoot
+if ($batch) {
+ $batchFiles=@($PSCommandPath,"$root/native/main.cpp","$root/native/steam_session_observer.h",
+     "$root/deps/json/json.hpp","$root/native/steamdeck_mouse_vdf.h",
+     "$PSScriptRoot/fixtures/steamdeck-mouse/receipt_harness.cpp",
+     "$PSScriptRoot/fixtures/steamdeck-mouse/read_observation_ports.inc")
+ $batchFiles+=(Get-ChildItem -LiteralPath "$PSScriptRoot/fixtures/steamdeck-mouse" -File -Filter '*_cases.inc').FullName
+ $frozenBatch=Get-FileHash -LiteralPath $batchFiles
+}
 $main=[IO.File]::ReadAllText((Join-Path $root 'native\main.cpp'))
 $identitySource=[IO.File]::ReadAllText((Join-Path $root 'native\steam_session_observer.h'))
 $identityStart=$identitySource.IndexOf('struct Session {');$identityEnd=$identitySource.IndexOf('using IdentityPublished',$identityStart)
@@ -37,16 +50,26 @@ if($ReadObservationOnly){
  if($CaseFilter -eq 'power-boundaries'){$cases=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\power_boundaries_cases.inc'))}
  if($CaseFilter -in @('enqueue-identity','enqueue-stale-control')){$cases=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\enqueue_identity_cases.inc'));if($CaseFilter -eq 'enqueue-stale-control'){$cases='#define YMCC_SDM_ENQUEUE_STALE_ONLY 1'+"`n"+$cases}}
  $fixture='#define YMCC_SDM_READ_OBSERVATION_ONLY 1'+"`n"+[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\receipt_harness.cpp')).Replace('//__PRODUCTION_RUNTIME__',$sdmGate+$main.Substring($start,$end-$start)).Replace('//__READ_OBSERVATION_PORTS__',$ports).Replace('//__READ_OBSERVATION_CASES__',$cases)
+ if ($batch) {
+  $groups=[ordered]@{'read-observation'='read_observation';'reconcile-identity'='reconcile_identity';'apply-identity'='apply_identity';'apply-offline-guards'='apply_offline';'enqueue-identity'='enqueue_identity';'power-boundaries'='power_boundaries'}
+  $branches=foreach ($group in $groups.Keys) {
+   $body=[IO.File]::ReadAllText((Join-Path $PSScriptRoot "fixtures/steamdeck-mouse/$($groups[$group])_cases.inc"))
+   'if(argc==2 && std::string(argv[1])=="'+$group+'"){'+[Environment]::NewLine+$body+[Environment]::NewLine+'} else '
+  }
+  if (!$fixture.Contains('int main(){try{') -or !$fixture.Contains($cases)) {throw 'Missing mouse case selector'}
+  $fixture=$fixture.Replace('int main(){try{','int main(int argc,char** argv){try{').Replace($cases,($branches -join '')+'throw std::runtime_error("invalid group");')
+ }
 }elseif($ReceiptStormOnly){
  $fixture=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures\steamdeck-mouse\receipt_harness.cpp')).Replace('//__PRODUCTION_RUNTIME__',$sdmGate+$main.Substring($start,$end-$start)).Replace('//__RECEIPT_STORM__',$storm)
 }else{
 $fixture=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'steamdeck_mouse_native_fixture.cpp')).Replace('//__PRODUCTION_RUNTIME__',$main.Substring($start,$end-$start).Replace('static json steamDeckMouseSet(', 'static json fixtureMouseEnqueue('))
 $overlayStart=$main.IndexOf('static std::atomic<bool> g_sofQueued{false};')
-$overlayEnd=$main.IndexOf('// SteamDeck desktop right-stick sensitivity.',$overlayStart)
+$overlayEnd=$main.IndexOf('static bool mouseModeSteamDeckBlocked();',$overlayStart)
 if($overlayStart -lt 0 -or $overlayEnd -lt $overlayStart){throw 'Production Steam overlay runtime block not found'}
 $fixture=$fixture.Replace('//__PRODUCTION_OVERLAY_RUNTIME__',$main.Substring($overlayStart,$overlayEnd-$overlayStart).Replace('static void steamOverlayFixKick(', 'static void fixtureOverlayEnqueue('))
-$liveStart=$main.IndexOf('static json steamLiveRequest(DWORD account, json request) {')
-$liveEnd=$main.IndexOf('static std::atomic<bool> g_sofQueued{false};',$liveStart)
+$liveStart=$main.IndexOf('static json steamLiveRequest(DWORD account, json request, ')
+if($liveStart -lt 0){throw 'Missing current Steam request definition'}
+$liveEnd=$main.IndexOf('static bool steamLightGamepadUiProbeCanIdle(',$liveStart)
 if($liveStart -lt 0 -or $liveEnd -lt $liveStart){throw 'Production Steam live preflight block not found'}
 $fixture=$fixture.Replace('//__PRODUCTION_LIVE_PREFLIGHT__',$main.Substring($liveStart,$liveEnd-$liveStart))
 $transport=[IO.File]::ReadAllText((Join-Path $root 'native\steam_live_cdp.h'))
@@ -55,28 +78,40 @@ $policyEnd=$transport.LastIndexOf('}')
 if($policyStart -lt 0 -or $policyEnd -lt $policyStart){throw 'Production Steam live deferral policy not found'}
 $fixture=$fixture.Replace('//__PRODUCTION_DEFER_POLICY__',$transport.Substring($policyStart,$policyEnd-$policyStart))
 $observerStart=$main.IndexOf('static void steamSettingsObserverStart() {')
-$observerEnd=$main.IndexOf('static bool sofApplyValueToConfigText(const std::string& in, int target, std::string* out) {',$observerStart)
-$fixture=$fixture.Replace('//__PRODUCTION_OBSERVER__',$main.Substring($observerStart,$observerEnd-$observerStart))
+$callback=$main.IndexOf('g_steamObserverConsumers.attach([](bool sessionChanged)',$observerStart)
+$queueAt=$main.IndexOf('if (sessionChanged || g_sdmEventPending.load()',$callback)
+$queueEnd=$main.IndexOf('if (sessionChanged) {',$queueAt)
+$retryAt=$main.IndexOf('[] { return g_sdmEventPending.load() || g_steamClientPending.load(); }',$queueEnd)
+if($retryAt -lt 0 -or $retryAt-$callback -gt 3000){throw 'Missing current Steam observer retry callback'}
+$queueBody=$main.Substring($queueAt,$queueEnd-$queueAt)
+$retryBody=$main.Substring($retryAt,$main.IndexOf('},',$retryAt)-$retryAt+1)
+$fixture=$fixture.Replace('//__PRODUCTION_OBSERVER__',"static void steamSettingsObserverStart(){if(g_aiFanMockSession.isolated)return;g_steamSettingsObserver.start([](bool sessionChanged){$queueBody},$retryBody);}")
+$localConfig=[regex]::Matches($main,'(?ms)^static bool steamSettingsObservedLocalConfig\([^\r\n]+\{.*?^\}')
+if($localConfig.Count -ne 1){throw 'Expected one observed local config definition'}
+$fixture=$fixture.Replace('//__TARGET_GATE__',$sdmGate+$localConfig[0].Value)
 
  $fixture=$fixture.Replace('//__RECEIPT_STORM__',$storm)
 }
 
 $fixture=$fixture.Replace('//__PUBLIC_IDENTITY_TYPES__',$identityTypes).Replace('//__PUBLIC_IDENTITY_CURRENT__',$identityCurrent)
 if($fixture.Contains('//__PUBLIC_IDENTITY_')){throw 'Public identity fixture source was not paired'}
-if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-    $workspace = 'G:\YeManCC-Work\Testing\YMCC\Workspace'
-    $OutputDirectory = Join-Path $workspace ('SteamDeckMouseNative-' + [guid]::NewGuid().ToString('N'))
+$temporary = [string]::IsNullOrWhiteSpace($OutputDirectory)
+if ($temporary) {
+    if ($PrepareOnly) { throw 'PrepareOnly requires a fresh output directory in Sim\Runs' }
+    $OutputDirectory = Join-Path 'G:\YeManCC-Work\Testing\YMCC\Evidence\Build\Sim\Runs' ('SteamDeckMouse-' + [guid]::NewGuid().ToString('N'))
 }
 $OutputDirectory = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($OutputDirectory))
-New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
-function Assert-FixtureDirectory {
+. "$PSScriptRoot/steamdeck_pad_fixture_storage.ps1"
+Invoke-SteamDeckFixtureEvidence $OutputDirectory {
+function Assert-MouseOutputDirectory {
     for ($directory = Get-Item -LiteralPath $OutputDirectory; $null -ne $directory; $directory = $directory.Parent) {
         if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Redirected fixture directory: $($directory.FullName)"
         }
     }
 }
-Assert-FixtureDirectory
+Assert-MouseOutputDirectory
+try {
 $source = Join-Path $OutputDirectory 'native-selftest.cpp'
 foreach ($name in 'native-selftest.cpp', 'compile.bat', 'native-selftest.obj', 'native-selftest.exe') {
     if (Test-Path -LiteralPath (Join-Path $OutputDirectory $name)) { throw "Native mouse fixture output already exists: $name" }
@@ -88,6 +123,13 @@ try {
 } finally { $sourceStream.Dispose() }
 if ($PrepareOnly) { Write-Output $source; return }
 $bat=Join-Path $OutputDirectory 'compile.bat'
+$execute='"'+$OutputDirectory+'\native-selftest.exe" "'+$root+'\tools\fixtures\steamdeck-mouse\configset_controller_neptune.vdf" "'+$root+'\tools\fixtures\steamdeck-mouse\controller_neptune-100.vdf" "'+$root+'\tools\fixtures\steamdeck-mouse\controller_neptune-137.vdf"'
+if ($batch) {
+ $execute=($groups.Keys | ForEach-Object { "echo GROUP $_`r`n`"$OutputDirectory\native-selftest.exe`" $_`r`nif errorlevel 1 exit /b 1" }) -join "`r`n"
+}
+$sdk=Join-Path (Get-FixtureNativeToolchain).selected 'sdk'
+$inc=Join-Path $sdk 'Include\10.0.26100.0'
+$lib=Join-Path $sdk 'Lib\10.0.26100.0'
 @"
 @echo off
 setlocal
@@ -96,17 +138,33 @@ set "TMP=$OutputDirectory"
 set "TMPDIR=$OutputDirectory"
 call "$CompilerEnvironment" >nul
 if errorlevel 1 exit /b 1
+set "INCLUDE=$inc\ucrt;$inc\shared;$inc\um;$inc\winrt;$inc\cppwinrt;%INCLUDE%"
+set "LIB=$lib\ucrt\x64;$lib\um\x64;%LIB%"
+set "CL="
+set "_CL_="
+set "LINK="
+set "_LINK_="
 cl /nologo /std:c++20 /utf-8 /EHsc /MT /I"$root\deps\json" /I"$root\native" "$source" /Fo"$OutputDirectory\native-selftest.obj" /Fe"$OutputDirectory\native-selftest.exe"
 if errorlevel 1 exit /b 1
-"$OutputDirectory\native-selftest.exe" "$root\tools\fixtures\steamdeck-mouse\configset_controller_neptune.vdf" "$root\tools\fixtures\steamdeck-mouse\controller_neptune-100.vdf" "$root\tools\fixtures\steamdeck-mouse\controller_neptune-137.vdf"
+$execute
 "@ | Set-Content -LiteralPath $bat -Encoding ascii
 & $bat
 if($LASTEXITCODE -ne 0){throw "SteamDeck native selftest failed: $LASTEXITCODE"}
+if ($batch) {
+ foreach($entry in $frozenBatch){
+  if((Get-FileHash -LiteralPath $entry.Path).Hash -ne $entry.Hash){throw "Batch source changed: $($entry.Path)"}
+ }
+ Write-Output "STEAMDECK_MOUSE_BATCH_OK groups=$($groups.Count) inputs=$($frozenBatch.Count)"
+}
 
-Assert-FixtureDirectory
+} finally {
+Assert-MouseOutputDirectory
 $reclaimedBytes = 0L
-foreach ($name in 'native-selftest.obj', 'native-selftest.exe') {
+$ownedNames = if ($temporary) { 'native-selftest.obj', 'native-selftest.exe', 'native-selftest.cpp', 'compile.bat' }
+              elseif (!$PrepareOnly -and $LASTEXITCODE -eq 0) { 'native-selftest.obj', 'native-selftest.exe' }
+foreach ($name in $ownedNames) {
     $path = Join-Path $OutputDirectory $name
+    if (!(Test-Path -LiteralPath $path)) { continue }
     $file = Get-Item -LiteralPath $path
     if ($file.PSIsContainer -or $file.DirectoryName -ne $OutputDirectory -or
         ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -115,5 +173,7 @@ foreach ($name in 'native-selftest.obj', 'native-selftest.exe') {
     $reclaimedBytes += $file.Length
     Remove-Item -LiteralPath $path
 }
-Write-Output "STEAMDECK_MOUSE_RECLAIMED_BYTES $reclaimedBytes"
-Write-Output "STEAMDECK_MOUSE_OUTPUT $OutputDirectory"
+if (!$PrepareOnly) { Write-Output "STEAMDECK_MOUSE_RECLAIMED_BYTES $reclaimedBytes" }
+}
+if (!$temporary) { Write-Output "STEAMDECK_MOUSE_OUTPUT $OutputDirectory" }
+}

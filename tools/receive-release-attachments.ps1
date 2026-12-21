@@ -4,8 +4,12 @@ param(
     [Parameter(Mandatory)][string]$WorkspaceRoot,
     [Parameter(Mandatory)][string]$DownloadRoot,
     [Parameter(Mandatory)][ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+\z')][string]$Tag,
-    [Parameter(Mandatory)][scriptblock]$ReadRelease,
-    [Parameter(Mandatory)][scriptblock]$Fetch,
+    [scriptblock]$ReadRelease = {
+        try {
+            Invoke-RestMethod -Uri "https://api.github.com/repos/DaVeZhouMK/YeManCC/releases/tags/$Tag" -MaximumRedirection 0 -TimeoutSec 20
+        } catch { return $null }
+    },
+    [scriptblock]$Fetch,
     [scriptblock]$Wait = { param($seconds) Start-Sleep -Seconds $seconds }
 )
 $ErrorActionPreference = 'Stop'
@@ -62,7 +66,26 @@ foreach ($name in $names) {
         # Each attempt has an empty directory. A failed CLI can leave a partial file.
         $dir = Join-Path $stage "$name-$attempt"
         $null = New-Item -ItemType Directory -Path $dir
-        $ok = & $Fetch $name $dir
+        if ($Fetch) {
+            # Hosted CI and offline simulations supply their own transport.
+            $ok = & $Fetch $name $dir
+        } elseif ($name.EndsWith('.zip')) {
+            $kind = if ($name -ceq 'YeManCC.zip') { 'program' } else { 'source' }
+            $worker = Join-Path $PSScriptRoot 'release-zip-download.mjs'
+            $header = Join-Path $PSScriptRoot '../native/update_download_routes.h'
+            $digest = 'sha256:' + $file.sha256.ToLowerInvariant()
+            $ok = & {
+                $PSNativeCommandUseErrorActionPreference = $false
+                & node --use-system-ca $worker $manifest.version $kind $dir $dir $header $releaseId $file.id $file.size $digest | Out-Host
+                return ($LASTEXITCODE -eq 0)
+            }
+        } else {
+            # Only official GitHub may supply the manifest and checksum list.
+            try {
+                Invoke-WebRequest -Uri "https://github.com/DaVeZhouMK/YeManCC/releases/download/$Tag/$name" -OutFile (Join-Path $dir $name) -TimeoutSec 45
+                $ok = $true
+            } catch { $ok = $false }
+        }
         $path = Join-Path $dir $name
         if ($ok -is [bool] -and $ok -and (Test-Path -LiteralPath $path -PathType Leaf)) {
             $received = Get-Item -LiteralPath $path

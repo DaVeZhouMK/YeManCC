@@ -1,5 +1,6 @@
 // EXE/PID-bound live speed intent. Delegate to the existing OpenSpeedy owner;
 // no speed profile, settings write, injection implementation or independent lock.
+import { gameSpeedUnchanged, gameSpeedValue } from './gameSpeedPresentation';
 import { gameMirrorIdentity } from './deckyGameActions';
 import type { DetectedGame } from './gamedetect';
 import type { PowerLifecycleState } from './api';
@@ -45,8 +46,10 @@ export function createSpeedMirrorActions(deps: {
       await confirmPower();
       const state = deps.state();
       if (JSON.stringify(state) !== admittedSource) throw Error('SPEED_MIRROR_SOURCE_CHANGED');
-      const own = state?.pid === target.pid && state.processCreated === target.processCreated;
-      if (!state?.cleanupPending && factor === (own && state?.enabled ? state.factor : 1)) return { saved:false, applied:false, notice:'游戏变速倍率未改变' };
+      const current = gameSpeedValue(target, state);
+      if (gameSpeedUnchanged(current, factor)) {
+        return { saved:false, applied:false, notice:current === 'off' ? '未启用加速' : '游戏变速倍率未改变' };
+      }
       // The original owner rechecks the native valve and PID creation identity.
       const admission:SpeedOperationAdmission={generation,notificationSequence,suspendSerial,publicationRevision,nativePeer:context.nativePeer,checkpoint:async()=>{
         await confirmPower();
@@ -66,6 +69,9 @@ export function createSpeedMirrorActions(deps: {
       }
       if (!result.ok || result.safeFallback || result.skipped) {
         return { saved:false, applied:false, pending:result.reason==='unconfirmed', notice:result.msgs.join('；') || '变速结果待确认，不自动重放' };
+      }
+      if (gameSpeedValue(target, deps.state()) !== factor) {
+        return { saved:false, applied:false, pending:true, notice:'游戏变速结果与请求不一致，状态待确认，不自动重放' };
       }
       return {saved:false,applied:true,notice:factor === 1 ? '已恢复 1× 游戏变速' : `已应用 ${factor}× 游戏变速`};
     } finally { release(); }

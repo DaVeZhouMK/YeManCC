@@ -18,8 +18,14 @@ struct FixtureHistorySnapshot {
 };
 static std::atomic<const FixtureHistorySnapshot*> g_gameValveObservation{nullptr};
 static std::string W2U(const std::wstring&){return {};}
+namespace ymcc::manualdebug { static void cancelPrompt() noexcept {} }
+static void sgBluetoothWake(bool) noexcept {}
+static void sgBluetoothSuspend(ULONGLONG,ULONGLONG) noexcept {}
 namespace sleepBatteryHistory {
-static void observe(int,ULONGLONG,std::nullptr_t,ULONGLONG,ULONGLONG) noexcept {}
+static void observe(int,ULONGLONG,std::nullptr_t,ULONGLONG,ULONGLONG,ULONGLONG) noexcept {}
+static void confirmedRepeat(ULONGLONG,ULONGLONG,ULONGLONG) noexcept {}
+static void noteReturn(ULONGLONG,ULONGLONG,ULONGLONG,ULONGLONG) noexcept {}
+static void retry(ULONGLONG,const char*,bool,ULONGLONG=0,ULONGLONG=0) noexcept {}
 static void bindGame(ULONGLONG,const nlohmann::json&) noexcept {}
 static void outcome(const char*,ULONGLONG) noexcept {}
 }
@@ -187,6 +193,7 @@ static std::deque<SgWorkItem> g_sgWorkQ;
 static bool g_sgWorkStop=false;
 static unsigned long long g_sgWorkWakeRevision=0;
 static bool sgOrdinaryPauseCurrent(const SgWorkItem&);
+static ULONGLONG sgPublishedPauseIdentity() noexcept {return 0;}
 static bool sgReturnedPauseCurrent(const SgWorkItem&){throw std::runtime_error("unexpected returned-pause entry in wake-only native queue selection");}
 static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){visit("ordinary-capture");}
 '''
@@ -208,7 +215,7 @@ static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){visit(
     if p.count(notify_stub)!=1:raise RuntimeError('exact work notification port')
     p=p.replace(notify_stub,'static void sgNotifyWork();')
     ready=source[source.index('static bool powerLifecycleMatches('):source.index('static void postPowerResumeReady(')]
-    f+='\n'+ready+'\n'+retained_helpers+'\n'+queue+'\n'+c['function']('sgNotifyWork')+'\n'
+    f+='\n'+ready+'\n'+retained_helpers+'\n'+c['function']('sgContinuingSleepWake',noexcept=True)+'\n'+queue+'\n'+c['function']('sgNotifyWork')+'\n'
 
     with (c['out']/'native-queue-bindings.json').open('x',encoding='utf-8') as output:
         json.dump({'originalQueue':originalQueue,'sha256':hashlib.sha256(originalQueue.encode()).hexdigest(),'onlyDefinitionNameRebound':True,'originalWorkItem':workItem,'actualQueueMutexDequeAndConditionVariable':True,'workerNotStarted':True,'steamCaptureTerminal':'counted observer','returnedPausePortRejects':True,'retainedDeliveryHelpers':retained_helpers,'retainedDeliveryHelpersSha256':hashlib.sha256(retained_helpers.encode()).hexdigest()},output,indent=2)
@@ -243,7 +250,7 @@ static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){visit(
 #include "sensor_thread_mailbox.h"
 #include <memory>
 using SensorThreadRequest=ymcc::sensors::ThreadRequest;
-struct {YmccFamily family=YmccFamily::Unknown;std::string deviceClass;} g_machineIdentity;
+struct {YmccFamily family=YmccFamily::Unknown;std::string deviceClass,processor;} g_machineIdentity;
 // The sleep broadcast fixture does not own FanHost activity or write permits.
 [[maybe_unused]] static bool fanActivityIntentPresent() noexcept {return false;}
 [[maybe_unused]] static bool fanHostPowerMayWrite() noexcept {return false;}
@@ -923,6 +930,185 @@ int main(int argc,char** argv){
    broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);
    check(g_powerLifecycle==PowerLifecycle::Ready&&!frozen&&requestCount==requestsBefore,
          "generic wake still reaches Ready without a sleep request");
+   if(selected=="suspend-unknown-query"){
+    // Win5 021745: two bare cycles, opposite PBT orders. No 107 is
+    // available to the window after a later kernel entry vetoes it.
+    platformAoAc=true;keepInput=true;
+    for(bool second:{false,true}){
+     at(nowTick+20000);
+     const auto prior=currentPowerGeneration();
+     broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+     check(currentPowerGeneration()==prior+1&&g_powerLifecycle==PowerLifecycle::Suspended,
+           "fresh generic suspend after an interactive wake");
+     at(nowTick+19593);
+     ymcc::sleeppower::Dispatch::Receipt delayed[2]{};
+     const auto entered=currentPowerGeneration();
+     const auto old107=nowFile-129320000ULL;
+     if(second){
+      const auto entry=nowFile-2020000ULL;
+      g_sgKernelCycles.record(506,{entry,entered,20});
+      g_sgLatestSleepEntryFileTime=entry;
+      for(unsigned n=0;n<2;++n){
+       check(g_sleepPowerDispatch.callback(n?PBT_APMRESUMEAUTOMATIC:PBT_APMRESUMESUSPEND,
+              nowTick,[&](const auto& r){delayed[n]=r;return true;},nowFile),
+              "callback wake posted before window delivery");
+      }
+     }
+     broadcast(g_hwnd,WM_POWERBROADCAST,second?PBT_APMRESUMESUSPEND:PBT_APMRESUMEAUTOMATIC,0);
+     broadcast(g_hwnd,WM_POWERBROADCAST,second?PBT_APMRESUMEAUTOMATIC:PBT_APMRESUMESUSPEND,0);
+     if(second){
+      const auto resumed=visits["common-resuming"];
+      const auto oldAccepted=g_sgAcceptedS4WakeFileTime;
+      for(const auto& r:delayed)broadcast(g_hwnd,kSleepPowerForwardMessage,r.type,static_cast<LPARAM>(r.sequence));
+      handleS4(entered,static_cast<LPARAM>(old107));
+      check(!g_sleepPowerDispatch.hasPending()&&visits["common-resuming"]==resumed&&
+            g_sgAcceptedS4WakeFileTime==oldAccepted,"late callback and superseded 107 cannot restart recovery");
+     }
+     check(currentPowerGeneration()==prior+1&&g_powerLifecycle==PowerLifecycle::Ready&&
+           g_sgModernWakeClassified&&!g_sleepPowerDispatch.pendingSuspend()&&!requestCount,
+           "Win5 paired PBT returns recover the current generation once without a 107");
+     if(second){
+      at(nowTick+20000);
+      const auto resumed=visits["common-resuming"];
+      broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+      const auto next=currentPowerGeneration();
+      check(next==entered+1&&g_powerLifecycle==PowerLifecycle::Suspended,"next S4 owns a new generation");
+      for(const auto& r:delayed)broadcast(g_hwnd,kSleepPowerForwardMessage,r.type,static_cast<LPARAM>(r.sequence));
+      handleS4(entered,static_cast<LPARAM>(old107));
+      check(g_powerLifecycle==PowerLifecycle::Suspended&&!hardwareWriteAllowed()&&
+            visits["common-resuming"]==resumed,"old callbacks and old 107 must leave the new suspend closed");
+      at(nowTick+20000);
+      fixtureUseNativeQueue=true;
+      handleS4(next,static_cast<LPARAM>(nowFile));
+      SgWorkItem item{};
+      check(g_powerLifecycle==PowerLifecycle::Resuming&&sgTakeWorkDeliveryLocked(item)&&
+            item.kind==SgWork::WakeHibernate&&item.generation==next&&item.wakeOriginal107==nowFile,
+            "only the fresh 107 queues S4 work for the successor");
+      uint64_t wakeTicket=0;
+      const auto sgApplyLongSleepResumeGrace=[](ULONGLONG){};
+      const auto publishPowerResumeReady=[&](ULONGLONG g,PowerResumeBoundary boundary,PowerResumeReadyReceipt::Origin origin){
+       wakeTicket=recordPowerResumeReady(g,boundary,true,origin);
+      };
+      do{__S4_SUCCESSOR_WORKER__}while(false);
+      const auto proof=readPowerResumeReady(next,wakeTicket);
+      unsigned long long feedback=0;
+      check(wakeTicket&&proof.worker&&proof.boundary.originalWakeFileTime==nowFile&&
+            commitPowerResumeGate(proof,g_sleepPowerDispatch.observedSequence(),false,false,feedback)&&
+            hardwareWriteAllowed(),"only the fresh S4 worker proof commits the public gate");
+      check(currentPowerGeneration()==next&&g_sgAcceptedS4WakeFileTime==nowFile&&
+            visits["common-resuming"]==resumed+1&&g_powerLifecycle==PowerLifecycle::Ready,
+            "fresh original 107 alone recovers the next S4 after stale delivery");
+      // Legion Go 7852, 14783/14785: original 107 has already committed
+      // before the two PBT resumes and the late 506/20 arrive.
+      const auto committed107=nowFile;
+      at(nowTick+578);
+      broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMESUSPEND,0);
+      at(nowTick+16);
+      broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMEAUTOMATIC,0);
+      at(nowTick+422);
+      g_sgKernelCycles.record(506,{committed107+10000ULL,next,20});
+      g_sgLatestSleepEntryFileTime=committed107+10000ULL;
+      check(currentPowerGeneration()==next&&g_powerLifecycle==PowerLifecycle::Ready&&
+            hardwareWriteAllowed()&&!requestCount&&g_sgAcceptedS4WakeFileTime==committed107,
+            "Legion Go: late resume pair and hibernate tail must preserve committed 107");
+      // Historical 7468 and 8796: interactive return precedes late publication
+      // of the already elapsed 506/20. Its original time still follows 107.
+      // I = interactive, A = automatic, C = synthetic critical-only control.
+      // with worker delivery delayed. Simulate older 107 before Native
+      // suspend as well as kernel 506 arriving before or after 107 delivery.
+      enum class HistoryTiming { Late506, Early506, LateSuspend, BeforeCommit };
+      for(auto timing:{HistoryTiming::Late506,HistoryTiming::Early506,HistoryTiming::LateSuspend,HistoryTiming::BeforeCommit})
+      for(const auto order:{"I","IA","AI","IAIA","AIAI","IAI","IIAA","C","repeat-tail","repeat-revoked"}){
+       const bool revoked=std::string_view(order)=="repeat-revoked";
+       const bool repeat=revoked||std::string_view(order)=="repeat-tail";
+       if(repeat&&timing!=HistoryTiming::BeforeCommit&&timing!=HistoryTiming::Late506)continue;
+       at(nowTick+20000);
+       const auto beforeCycle=currentPowerGeneration();
+       broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+       check(g_powerLifecycle==PowerLifecycle::Suspended&&currentPowerGeneration()==beforeCycle+1,
+             "history replay owns new suspend");
+       const auto g=currentPowerGeneration();
+       const auto original=timing==HistoryTiming::LateSuspend ? nowFile-10000ULL : nowFile+58820000ULL;
+       at(nowTick+7368000);
+       // 2026-10-16 X2 Mini Pro order only. The late 506 falls 4ms after
+       // the first receipt and 246ms before the second.
+       const auto entry=repeat?nowFile+40000ULL:nowFile-(std::string_view(order)=="I"?3180000ULL:320000ULL);
+       ULONGLONG repeatAt=0;
+       const auto observeEntry=[&]{
+        g_sgKernelCycles.record(506,{entry,g,20});
+        g_sgLatestSleepEntryFileTime=entry;
+       };
+       if(timing==HistoryTiming::Early506)observeEntry();
+       if(repeat){
+        handleS4(g,static_cast<LPARAM>(original));
+        broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMESUSPEND,0);
+        const auto first=g_sgLastQueuedGameWake;
+        at(nowTick+250);repeatAt=nowFile;
+        broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMESUSPEND,0);
+        at(nowTick+4);broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMEAUTOMATIC,0);
+        const auto& refresh=g_sgRetainedWorkDelivery.back();
+        check(refresh.order&&refresh.item.repeatInteractiveReady&&refresh.item.wakeGameReadyOnly&&
+              refresh.item.wakeGameClassifiedAt==repeatAt&&first.wakeGameClassifiedAt<entry&&
+              g_sgLastQueuedGameWake.wakeGameClassifiedAt==first.wakeGameClassifiedAt&&
+              g_sgLastQueuedGameWake.wakeManualPauseFence==first.wakeManualPauseFence,
+              "repeat interactive preserves first game receipt and pause fence");
+       }else for(char action:std::string_view(order))
+        broadcast(g_hwnd,WM_POWERBROADCAST,action=='I'?PBT_APMRESUMESUSPEND:action=='C'?PBT_APMRESUMECRITICAL:PBT_APMRESUMEAUTOMATIC,0);
+       if(!repeat)handleS4(g,static_cast<LPARAM>(original));
+       check((g_sgAcceptedS4WakeFileTime==original)==(timing==HistoryTiming::Late506||timing==HistoryTiming::BeforeCommit)&&
+             g_powerLifecycle==PowerLifecycle::Resuming,"only the original 107 with no newer boundary is accepted");
+       at(nowTick+371);
+       if(timing==HistoryTiming::Late506||timing==HistoryTiming::LateSuspend)observeEntry();
+       wakeTicket=0;
+       unsigned drained=0;
+       while(sgTakeWorkDeliveryLocked(item)){
+        check(++drained<=8&&item.generation==g,"bounded wake work for current generation");
+        if(item.kind==SgWork::WakeHibernate){__S4_SUCCESSOR_WORKER__}
+        else if(item.kind==SgWork::WakeSuspend){__INTERACTIVE_WORKER__}
+        else if(item.kind==SgWork::WakeAutomatic){__AUTOMATIC_WORKER__}
+        else check(false,"bare S4 unexpected task");
+       }
+       if(timing==HistoryTiming::BeforeCommit)observeEntry();
+       const auto ready=readPowerResumeReady(g,wakeTicket);
+       if(repeat)check(ready.boundary.interactiveWakeCutoff==repeatAt&&!g_sgRetainedWorkDelivery.back().order,
+                       "late 506 must keep the later interactive receipt only");
+       if(revoked){
+        if(timing==HistoryTiming::Late506){
+         g_sgKernelCycles.record(506,{repeatAt+1,g,1});
+         g_sgLatestSleepEntryFileTime=repeatAt+1;
+        }else{
+         at(nowTick+20000);
+         broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+         check(currentPowerGeneration()!=g,"new suspend did not own the successor");
+        }
+        check(!commitPowerResumeGate(ready,g_sleepPowerDispatch.observedSequence(),false,false,feedback)&&
+              !hardwareWriteAllowed(),"a later 506 or Native suspend must revoke the repeat receipt");
+        continue;
+       }
+       check(wakeTicket&&ready.worker&&!ready.boundary.originalWakeFileTime&&
+             commitPowerResumeGate(ready,g_sleepPowerDispatch.observedSequence(),false,false,feedback)&&
+             hardwareWriteAllowed(),"late 506 retires old 107 but preserves a newer PBT return");
+      }
+     }
+    }
+   }
+   if(selected=="suspend-unknown-bare"){
+    // An S0 entry can still be waiting for classification when S4 starts.
+    // A new suspend must own its own return, even with no S4 kernel message.
+    at(nowTick+20000);
+    platformAoAc=true;keepInput=false;
+    const auto prior=currentPowerGeneration();
+    g_sgModernStandbyActive=true;g_sgModernStandbyGeneration=prior;
+    g_sgModernWakeClassified=false;
+    suspendConfiguredMode=SgSleepMode::S4;
+    broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+    check(currentPowerGeneration()==prior+1&&g_powerLifecycle==PowerLifecycle::Suspended,
+          "S4 starts after prior S0 observation");
+    at(nowTick+19593);
+    broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMESUSPEND,0);
+    check(g_powerLifecycle==PowerLifecycle::Ready&&currentPowerGeneration()==prior+1&&
+          !g_sgModernStandbyActive&&!requestCount,"old S0 cannot hold the new S4 interactive return");
+   }
   }else if(selected=="suspend-public-consumer-handoff"){
    const auto before=currentPowerGeneration();
    const auto publication=g_sharedPowerPublicationRevision.load();
@@ -1184,6 +1370,14 @@ int main(int argc,char** argv){
  }catch(const std::exception& e){std::cout<<json{{"scenario",selected},{"assertions",assertions},{"failed",e.what()},{"faultHit",faultHit},{"suspendQueued",suspendQueued},{"sensorCancels",fixtureSensorCancels},{"sensorPosts",fixtureSensorPosts},{"sensorBindings",fixtureSensorBindings},{"sensorResets",fixtureSensorResets},{"recordCalls",fixtureActualRecordCalls},{"monitorArmed",g_monitorEntryFailureTimerArmed},{"classificationGeneration",g_sgResumeClassification.generation.load()},{"queueCalls",fixtureWakeQueueCalls},{"queueGeneration",fixtureWakeQueueGeneration},{"lifecycle",static_cast<int>(g_powerLifecycle.load())},{"frozen",frozen},{"nativeQueueSize",g_sgWorkQ.size()},{"nativeWakeRevision",g_sgWorkWakeRevision},{"explicitWakeGeneration",g_sgLastQueuedGameWake.generation},{"pauseFence",g_sgLastQueuedGameWake.wakeManualPauseFence},{"visits",visits},{"power",g_sleepPowerDispatch.snapshot()}}.dump()<<'\n';return 1;}
 }
 '''
+    start=source.index('            } else if (item.kind == SgWork::WakeHibernate) {')
+    opening=source.index('{',start)
+    worker=source[opening+1:c['braced'](opening,mask)-1]
+    checks=checks.replace('__S4_SUCCESSOR_WORKER__',worker)
+    for tag,kind in [('INTERACTIVE','WakeSuspend'),('AUTOMATIC','WakeAutomatic')]:
+        at=source.index('            } else if (item.kind == SgWork::'+kind+') {')
+        opening=source.index('{',at)
+        checks=checks.replace('__'+tag+'_WORKER__',source[opening+1:c['braced'](opening,mask)-1])
     with (c['out']/'broadcast-consumer-bindings.json').open('x',encoding='utf-8') as output:
         json.dump({'actualBroadcast':body,'sha256':hashlib.sha256(body.encode()).hexdigest(),'completeOriginalCase':True,'primaryPredicatesUnchanged':True,'leafScope':'inert OS/device/observer; original scalar common owner and classifier; not actual Steam or Win5'},output,indent=2)
     if (c['args'].broadcast_consumer_case or '').startswith('gate-query-'):
@@ -1209,7 +1403,13 @@ def bind_write_gate(c,p,f,h,checks):
     gate_observations=[line for line in source.splitlines() if re.fullmatch(r'static std::atomic<ULONGLONG> g_focusLightSuspendProofAfter\{0\};',line)]
     if len(gate_observations)!=1:raise RuntimeError('gate focus suspend cutoff identity')
     inc=(root/'sleep_static_wake_schedule_native.inc').read_text(encoding='utf-8-sig')
-    scan=function('sgStaticScanInvalidate',inc)+'\n'+function('sgStaticScanCancel',inc)
+    # Cancellation now owns its revision and reason in one critical section.
+    scan_names=('g_sgStaticScanCancelMutex','g_sgStaticScanPowerCancelRevision',
+                'kStaticWakeCancelCoordinator','kStaticWakeCancelKernelEntry','kStaticWakeCancelSettingOff')
+    scan_declarations=[line for line in inc.splitlines() if line.startswith('static ') and
+                       any(re.search(r'\b'+name+r'\b',line) for name in scan_names)]
+    if len(scan_declarations)!=len(scan_names):raise RuntimeError('gate static scan cancellation declarations')
+    scan='\n'.join(scan_declarations+[function('sgStaticScanCancel',inc)])
     battery=(root/'battery_charge_client.h').read_text(encoding='utf-8-sig')
     managed=(root/'battery_managed_runtime.h').read_text(encoding='utf-8-sig')
     managed_parts='\n'.join(function(n,managed,True) for n in ['publishSystemPowerNotification','notifySystemPower','sealSystemPowerNotifications'])

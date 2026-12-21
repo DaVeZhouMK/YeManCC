@@ -126,21 +126,23 @@ export function hasFrameTimeCurve(times: Array<number | null>): boolean {
   }
   return false;
 }
-export function frameTimeCurve(times: Array<number | null>): string[] {
+export function frameTimeCurve(times: Array<number | null>, classic=false): string[] {
   const start = Math.max(0, times.length - 120), count = times.length - start;
-  let max = 16.7;
-  for (let i=start;i<times.length;++i) if (validFrameTime(times[i])) max = Math.max(max, times[i]!);
+  // YeManOBS-W-1: fixed 1–80 ms axis, including spikes above the ceiling.
+  const min=classic?1:0;
+  let max = classic?80:16.7;
+  if(!classic) for (let i=start;i<times.length;++i) if (validFrameTime(times[i])) max = Math.max(max, times[i]!);
   const paths: string[] = []; let segment: string[] = [];
   const flush = () => { if (segment.length >= 2) paths.push(segment.join(' ')); segment = []; };
   for (let i=0;i<count;++i) {
     const value=times[start+i]; if (!validFrameTime(value)) { flush(); continue; }
-    segment.push(`${i * 240 / Math.max(1,count-1)},${38-Math.min(36,value/max*36)}`);
+    segment.push(`${i * 240 / Math.max(1,count-1)},${38-Math.min(36,Math.max(0,value-min)/(max-min)*36)}`);
   }
   flush(); return paths;
 }
 // One cache per renderer, bounded to the 120 points actually drawn. Only our
 // immutable arrays can skip comparisons; external/mutable arrays are reread.
-export function createFrameTimeCurveCache() {
+export function createFrameTimeCurveCache(classic=false) {
   let previous: Array<number | null> | null = null, paths: readonly string[] = [];
   let previousOwned: Array<number | null> | null = null;
   return (times: Array<number | null>): readonly string[] => {
@@ -151,7 +153,7 @@ export function createFrameTimeCurveCache() {
     let same = previous !== null && previous.length === count;
     for (let i=0;same && i<count;++i) if (!Object.is(previous![i], times[start+i])) same = false;
     if (same) return paths;
-    previous = times.slice(start); paths = Object.freeze(frameTimeCurve(previous));
+    previous = times.slice(start); paths = Object.freeze(frameTimeCurve(previous,classic));
     return paths;
   };
 }

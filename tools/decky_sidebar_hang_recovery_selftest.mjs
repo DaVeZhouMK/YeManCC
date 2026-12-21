@@ -48,6 +48,43 @@ function fixture(options={}){
  return{client,sockets,timers,snap,publish,connect,advance,late,setBootstrap:value=>{bootstrap=value;},bootstrap:()=>bootstrap};
 }
 async function check(name,fn){await fn();cases.push(name);}
+await check('Decky 4 hidden opening cannot cancel the only silent socket recovery on probe expiry',async()=>{
+ for(const mode of ['silent','timely-push','retired','revoked']){
+  const f=fixture();
+  try{
+   f.client.setPassiveDemand('connection',true);
+   const old=f.sockets[0];old.emit('open');
+   const id=old.sent[0].probeId;assert(id);
+   const timeout=f.timers.get(f.client.probe.timer);
+   f.advance(14999);
+   if(mode==='timely-push')f.publish(old);
+   if(mode==='revoked')f.setBootstrap({...f.bootstrap(),revoked:true});
+   if(mode==='retired')f.client.dispose();
+   // Browsers drain the opening's promise continuations before the next
+   // timeout, even when both deadlines expire at the same clock tick.
+   const other=[...f.timers].filter(([k])=>k!==f.client.probe?.timer);
+   for(const [k] of other)f.timers.delete(k);
+   f.advance(1);await Promise.resolve();await Promise.resolve();
+   for(const [,t] of other)t.action();
+   if(mode==='timely-push'){
+    assert(!old.closed);assert(!f.client.connectionVerified('session1'));continue;
+   }
+   assert(old.closed,mode);
+   if(mode!=='silent'){f.advance(30000);assert.equal(f.sockets.length,1);continue;}
+   f.advance(249);assert.equal(f.sockets.length,1);f.advance(1);
+   assert.equal(f.sockets.length,2);
+   const next=f.sockets[1];next.emit('open');
+   const probeId=next.sent[0].probeId;assert(probeId&&id!==probeId);
+   timeout.action();
+   old.emit('message',{type:'snapshot',runId:'session1',probeId,snapshot:f.snap()});
+   assert(!f.client.connectionVerified('session1'));
+   next.emit('message',{type:'snapshot',runId:'session1',probeId,snapshot:f.snap(2)});
+   await Promise.resolve();await Promise.resolve();
+   assert(f.client.connectionVerified('session1'));assert.equal(f.timers.size,0);
+   assert([...old.sent,...next.sent].every(m=>m.command==='snapshot'));
+  }finally{f.client.dispose();}
+ }
+});
 await check('an OPEN HUD socket with a silent business backend times out its requested snapshot and reconnects',()=>{
  const f=fixture();f.client.setPassiveVisible(true);f.client.setVisible(true);const old=f.sockets[0];old.emit('open');assert.equal(f.client.snapshot().connected,true);
  f.advance(15000);assert.equal(old.closed,true);assert.equal(f.client.snapshot().connected,false);f.advance(250);assert.equal(f.sockets.length,2);f.sockets[1].emit('open');f.publish();assert.equal(f.client.snapshot().snapshot.ready,true);assert.equal(f.timers.size,0);f.client.dispose();
@@ -339,6 +376,90 @@ await check('a native QAM check follows a silently replaced binding before the s
   assert.equal(f.timers.size,0);
  }finally{f.client.dispose();}
 });
+await check('v4 repeated openings notice a closing transport before its delayed close event',async()=>{
+ for(const state of [2,3])for(const visible of [false,true])for(const response of ['none','deferred']){
+  const f=fixture();
+  try{
+   f.client.setPassiveDemand('connection',true);
+   const runId=f.bootstrap().runId,old=f.sockets[0];old.emit('open');
+   const retired=old.sent[0].probeId;assert(retired);
+   if(visible)f.client.setVisible(true);
+   if(response==='deferred')old.emit('message',{type:'snapshot',runId,probeId:retired,
+     snapshot:{...f.snap(),ready:false,provenance:{kind:'unconfirmed'}}});
+   const requests=old.sent.length,callbacks=[...f.timers.values()];
+   // Neither the delayed close nor an old reply can be relied on for progress.
+   old.readyState=state;
+   await f.client.checkConnectionOnOpen();
+   assert(old.closed,'closing probe still owns the next opening');
+   assert.equal(old.sent.length,requests);
+   const [retry]=f.timers.keys();
+   for(let j=0;j<100;j++)await f.client.checkConnectionOnOpen();
+   assert.equal(f.timers.size,1);assert.equal(f.timers.get(retry)?.due,250);
+   f.advance(249);assert.equal(f.sockets.length,1);
+   f.advance(1);assert.equal(f.sockets.length,2);
+   const next=f.sockets[1];next.emit('open');
+   assert.equal(next.sent.length,1);
+   const probeId=next.sent[0].probeId;
+   assert(probeId&&probeId!==retired);
+   for(const cb of callbacks)cb.action();
+   old.emit('close');old.emit('error');
+   old.emit('message',{type:'snapshot',runId,probeId,snapshot:f.snap(99)});
+   assert(!f.client.connectionVerified(runId));
+   next.emit('message',{type:'snapshot',runId,probeId,snapshot:f.snap(2)});
+   await Promise.resolve();await Promise.resolve();
+   assert.equal(f.timers.size,0);
+   assert(f.client.connectionVerified(runId));
+   assert.equal(f.client.snapshot().snapshot?.revision,visible?2:undefined);
+   assert([...old.sent,...next.sent].every(m=>m.command==='snapshot'));
+  }finally{f.client.dispose();}
+ }
+});
+await check('v4 repeated closing probes keep capped backoff and stop immediately on native OFF',async()=>{
+ const f=fixture();
+ try{
+  f.client.setPassiveDemand('connection',true);
+  for(const delay of [250,1000,3000,10000,30000,30000]){
+   const old=f.sockets.at(-1),count=f.sockets.length;
+   old.emit('open');assert.equal(old.sent.length,1);assert(old.sent[0].probeId);
+   old.readyState=2;
+   for(let i=0;i<100;i++)await f.client.checkConnectionOnOpen();
+   assert.equal(f.timers.size,1);assert.equal([...f.timers.values()][0].delay,delay);
+   f.advance(delay-1);assert.equal(f.sockets.length,count);
+   f.advance(1);assert.equal(f.sockets.length,count+1);
+   old.emit('close');old.emit('error');
+  }
+  const last=f.sockets.at(-1);last.emit('open');last.readyState=3;
+  await f.client.checkConnectionOnOpen();
+  const queued=[...f.timers.values()][0];assert.equal(queued.delay,30000);
+  f.setBootstrap({...f.bootstrap(),revoked:true});
+  await f.client.checkConnectionOnOpen();
+  queued.action();f.advance(60000);
+  assert.equal(f.sockets.length,7);assert.equal(f.timers.size,0);
+  assert(f.sockets.every(s=>s.closed&&s.sent.length===1&&s.sent[0].command==='snapshot'));
+ }finally{f.client.dispose();}
+});
+await check('closing during a probe and a sent setting keeps the original acknowledgement window',async()=>{
+ for(const reply of [false,true]){
+  const f=fixture();
+  try{
+   f.connect();f.client.setPassiveDemand('connection',true);
+   const old=f.sockets[0],opening=f.client.checkConnectionOnOpen();
+   const write=f.client.mutate('fan.setPreset',{preset:'soft'}).then(result=>result,()=>null);
+   const sent=old.sent.find(m=>m.command==='fan.setPreset');assert(sent);
+   old.readyState=2;
+   for(let i=0;i<100;i++)await f.client.checkConnectionOnOpen();
+   assert(!old.closed);assert(f.client.snapshot().busy);
+   if(reply)old.emit('message',{type:'reply',id:sent.id,runId:'session1',ok:true,result:{applied:true}});
+   old.emit('close');await opening;
+   assert.equal((await write)?.applied,reply?true:undefined);
+   f.advance(250);assert.equal(f.sockets.length,2);
+   const next=f.sockets[1];next.emit('open');
+   old.emit('message',{type:'reply',id:sent.id,runId:'session1',ok:true,result:{applied:true}});
+   assert.equal(f.sockets.flatMap(s=>s.sent).filter(m=>m.command==='fan.setPreset').length,1);
+   assert(next.sent.every(m=>m.command==='snapshot'));
+  }finally{f.client.dispose();}
+ }
+});
 await check('QAM checks during remote-close backoff share the successor probe, not the retired reply',async()=>{
  const f=fixture();try{
   f.client.setPassiveDemand('connection',true);
@@ -412,6 +533,126 @@ function platformClient(clock){
   require:loadClientImport});
  return isolated.exports.MirrorClient;
 }
+await check('wake before queued deadlines renews only stale reads and ignores retired callbacks',async()=>{
+ for(const mode of ['late-tag','silent','connecting','push','deferred','withdrawn','rebound','wall-only']){
+  const clock={elapsed:0,wall:1700000000000},f=fixture({Client:platformClient(clock),platformClock:true});
+  const {client,sockets,timers}=f,runId=f.bootstrap().runId;
+  try{
+   client.setPassiveDemand('connection',true);
+   const old=sockets[0];
+   if(mode==='connecting')void client.checkConnectionOnOpen();else old.emit('open');
+   const id=client.probe.id,oldCallbacks=[...timers.values()];
+   const reply=(socket,probeId,generation)=>socket.emit('message',{type:'snapshot',runId,probeId,
+     snapshot:{...f.snap(generation),generation}});
+   if(mode==='push')f.publish(old);
+   if(mode==='deferred')old.emit('message',{type:'snapshot',runId,probeId:id,
+     snapshot:{...f.snap(),ready:false,provenance:{kind:'unconfirmed'}}});
+   // Neither the browser's task queue nor its monotonic clock needs to
+   // progress with the wall clock. Exercise both orders without firing timers.
+   clock.wall+=12*3600000;
+   clock.elapsed=mode==='wall-only'?14999:mode==='connecting'?10000:mode==='silent'?15000:12*3600000;
+   if(mode==='withdrawn')f.setBootstrap({...f.bootstrap(),revoked:true});
+   if(mode==='rebound')f.setBootstrap({...f.bootstrap(),token:'new-fixture-binding'});
+   if(mode==='late-tag')reply(old,id,1);
+   else for(let i=0;i<100;i++)void client.checkConnectionOnOpen();
+   await Promise.resolve();await Promise.resolve();
+   if(mode==='withdrawn'){
+    for(const cb of oldCallbacks)cb.action();
+    assert(old.closed);assert.equal(timers.size,0);assert.equal(sockets.length,1);continue;
+   }
+   const retain=['wall-only','push','deferred','late-tag'].includes(mode);
+   assert.equal(old.closed,!retain,mode);
+   if(!retain){
+    if(mode!=='rebound'){
+     assert.deepEqual([...timers.values()].map(t=>t.delay),[250],mode);
+     f.advance(250);
+    }
+    assert.equal(sockets.length,2);sockets[1].emit('open');
+   }
+   const next=sockets.at(-1),nonce=next.sent.at(-1).probeId;
+   assert(nonce);assert.equal(nonce===id,mode==='wall-only');
+   if(mode!=='wall-only'){
+    for(const cb of oldCallbacks)cb.action();
+    reply(old,id,99);
+    assert(!client.connectionVerified(runId));assert.equal(client.probe.id,nonce);
+   }
+   assert.equal(sockets.flatMap(s=>s.sent).filter(m=>m.probeId).length,
+     mode==='wall-only'||mode==='connecting'?1:2,mode);
+   reply(next,nonce,2);await Promise.resolve();await Promise.resolve();
+   assert(client.connectionVerified(runId));assert.equal(timers.size,0);
+   assert(sockets.every(s=>s.sent.every(m=>m.command==='snapshot')));
+  }finally{client.dispose();assert.equal(timers.size,0);}
+ }
+});
+await check('a second overdue echo cannot start an endless chain of hidden reads',async()=>{
+ const clock={elapsed:0,wall:0},f=fixture({Client:platformClient(clock),platformClock:true});
+ try{
+  f.client.setPassiveDemand('connection',true);
+  const old=f.sockets[0];old.emit('open');
+  for(let i=0;i<2;i++){
+   const probeId=f.client.probe.id;
+   clock.elapsed+=15000;
+   old.emit('message',{type:'snapshot',runId:'session1',probeId,snapshot:f.snap()});
+   await Promise.resolve();await Promise.resolve();
+   assert.equal(f.client.connectionVerified('session1'),false);
+   assert.equal(old.closed,i===1);assert.equal(old.sent.length,2);
+  }
+  assert.deepEqual([...f.timers.values()].map(t=>t.delay),[250]);
+  f.client.dispose();f.advance(30000);assert.equal(f.sockets.length,1);
+ }finally{f.client.dispose();assert.equal(f.timers.size,0);}
+});
+await check('wake opening claims one overdue transport retry without bypassing capped backoff',async()=>{
+ const clock={elapsed:0,wall:0},f=fixture({Client:platformClient(clock),platformClock:true});
+ try{
+  f.client.setPassiveDemand('connection',true);
+  for(const delay of [250,1000,3000,10000,30000,30000]){
+   const size=f.sockets.length,old=f.sockets.at(-1);
+   old.emit('close');
+   const [timer]=f.timers.values();assert.equal(timer.delay,delay);
+   clock.wall+=12*3600000;clock.elapsed+=delay-1;
+   for(let i=0;i<100;i++)void f.client.checkConnectionOnOpen();
+   assert.equal(f.sockets.length,size);assert.equal(f.timers.size,1);
+   clock.elapsed++;
+   void f.client.checkConnectionOnOpen();
+   assert.equal(f.sockets.length,size+1,'an overdue retry still waits for the browser task queue');
+   timer.action();assert.equal(f.sockets.length,size+1);assert.equal(f.timers.size,1);
+  }
+  await completeHiddenOpen(f,f.sockets.at(-1));
+  assert(f.client.connectionVerified('session1'));
+  const count=f.sockets.length;
+  f.sockets.at(-1).close();
+  const [cb]=f.timers.values();clock.elapsed+=3600000;
+  f.setBootstrap({...f.bootstrap(),revoked:true});
+  void f.client.checkConnectionOnOpen();cb.action();
+  assert.equal(f.sockets.length,count);assert.equal(f.timers.size,0);
+ }finally{f.client.dispose();assert.equal(f.timers.size,0);}
+});
+await check('wake drains a queued write timeout once without shortening or replaying the setting',async()=>{
+ for(const elapsed of [3999,4000,12*3600000]){
+  const clock={elapsed:0,wall:1700000000000},f=fixture({Client:platformClient(clock),platformClock:true});
+  const {client,sockets,timers}=f,runId=f.bootstrap().runId;
+  try{
+   client.setPassiveDemand('connection',true);
+   const socket=sockets[0];socket.emit('open');client.setVisible(true);f.publish(socket);
+   const write=client.mutate('fan.setPreset',{preset:'soft'}).then(result=>result,()=>null);
+   const sent=socket.sent.at(-1);assert.equal(sent.command,'fan.setPreset');
+   const timeout=timers.get(client.pending.timer);
+   clock.wall+=12*3600000;clock.elapsed=elapsed;
+   for(let i=0;i<100;i++)void client.checkConnectionOnOpen();
+   await Promise.resolve();
+   assert.equal(client.snapshot().busy,elapsed<4000);
+   socket.emit('message',{type:'reply',id:sent.id,runId,ok:true,result:{applied:true}});
+   assert.equal((await write)?.applied,elapsed<4000?true:undefined);
+   timeout.action();
+   const probeId=client.probe?.id;assert(probeId);
+   socket.emit('message',{type:'snapshot',runId,probeId,snapshot:{...f.snap(2),generation:2}});
+   await Promise.resolve();await Promise.resolve();
+   assert(client.connectionVerified(runId));assert.equal(client.snapshot().snapshot.generation,2);
+   assert.equal(socket.sent.filter(m=>m.command!=='snapshot').length,1);
+   assert.equal(sockets.length,1);assert.equal(timers.size,0);
+  }finally{client.dispose();assert.equal(timers.size,0);}
+ }
+});
 for(const stableMs of [1000,30000])for(const wallJumpMs of [3600000,-3600000])await check('platform monotonic connection health survives '+wallJumpMs+'ms wall jump after '+stableMs+'ms',()=>{
  const clock={elapsed:0,wall:1700000000000},f=fixture({Client:platformClient(clock),platformClock:true});
  try{

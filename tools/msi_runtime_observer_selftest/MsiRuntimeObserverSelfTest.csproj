@@ -10,5 +10,7 @@
     <Compile Include="../../InputHost/MsiCostWindowDiagnostics.cs" Link="MsiCostWindowDiagnostics.cs" />
     <Compile Include="../../InputHost/HostCpuCostWindow.cs" Link="HostCpuCostWindow.cs" />
     <Compile Include="../../InputHost/MsiCostWindowDispatcher.cs" Link="MsiCostWindowDispatcher.cs" />
+    <Compile Include="../../InputHost/HostCostLog.cs" Link="HostCostLog.cs" />
+    <Compile Include="../../InputHost/HostCostArchive.cs" Link="HostCostArchive.cs" />
   </ItemGroup>
 </Project>

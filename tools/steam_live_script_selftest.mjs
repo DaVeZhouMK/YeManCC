@@ -168,7 +168,19 @@ if (caseFilter === 'api-descriptors') {
   await test("retired proven receiver refuses before navigation",async()=>{const f=routeFixture({retired:true});assert.throws(()=>f.run(),/window-changed/);assert.equal(f.calls.length,0);});
   for(const [name,options] of Object.entries({throw:{throwNavigation:true},async:{asyncNavigation:true},unconfirmed:{unchangedRoute:true}}))
     await test("uncertain navigation "+name+" remains mutated without replay",async()=>{const f=routeFixture(options);assert.throws(()=>f.run());assert.equal(f.calls.length,1);assert.equal(f.consumer.state().mutated,true);});
-  await test("return helper is wired only after inspect exits and before original button",async()=>{const branch=source.slice(source.indexOf("    if ([\u0027menu.button\u0027"),source.indexOf("    if (request.operation === \u0027settings.get\u0027"));const inspect=branch.indexOf("if (request.operation === \u0027menu.inspect\u0027)"),call=branch.indexOf("returnMenuGameToRunning(receiver,menuTarget)"),button=branch.indexOf("const dispatched=strictGame?Reflect.apply(button,w,[]):w[handler]()");assert(inspect>=0&&call>inspect&&button>call);assert(branch.slice(call-100,call).includes("request.operation===\u0027menu.button\u0027&&request.menu===\u0027quick-access\u0027"));assert.equal(source.split("returnMenuGameToRunning(receiver,menuTarget)").length,2);});
+  await test("return helper is wired only after inspect exits and before original button",async()=>{
+    const begin=source.indexOf("    if (['menu.button', 'menu.toggle', 'menu.inspect'].includes(request.operation))");
+    const end=source.indexOf("    if (request.operation === 'settings.get'",begin);
+    assert(begin>=0&&end>begin);
+    const branch=source.slice(begin,end);
+    const inspect=branch.indexOf("if (request.operation === 'menu.inspect')");
+    const call=branch.indexOf("returnMenuGameToRunning(receiver,menuTarget)");
+    const button=branch.indexOf("const dispatched=heldRoute?Reflect.apply(button,w,[]):w[handler]()");
+    assert(branch.includes("const heldRoute=strictGame||strictMain;"));
+    assert(inspect>=0&&call>inspect&&button>call);
+    assert(branch.slice(call-100,call).includes("request.operation==='menu.button'&&request.menu==='quick-access'"));
+    assert.equal(source.split("returnMenuGameToRunning(receiver,menuTarget)").length,2);
+  });
   directedEvidence={caseFilter,defaultGroupExecuted:false,productionExecution:"exact production return helper; surrounding call site checked",sourcePath,sourceSha256:createHash("sha256").update(sourceBytes).digest("hex"),facts,navigationTerminal:"inert",realSteamMutated:false,wholeNativeOrVisualAcceptance:false};
 } else if (caseFilter === 'light-gamepad-lease') {
   const started = performance.now(), owner = 'a'.repeat(32), otherOwner = 'b'.repeat(32);
@@ -928,10 +940,13 @@ await test('a contact request becoming Running cannot drop exact GameID or proof
   const r=await f.fn(request);assert(!r.ok&&!r.mutated);assert.equal(r.reason,'steam-contact-proof-rejected');assert.equal(f.stats.scopeRuns,0);
  }
 });
-await test('naturally Running contact may rescope once with its exact identity and positive readback',async()=>{
+await test('contact can rescope Launching, but only a Running readback confirms recovery',async()=>{
  for(const status of [1,4]){
   const f=fixture();installSteamScope(f,[{appid:2399932135,gameid:'10307630032478011392',app_type:0x40000000,local_per_client_data:{display_status:status}}],[]);
-  const r=await f.fn(contactRequest());assert(r.ok&&r.mutated&&r.contactRecovery.accepted);assert.equal(f.stats.scopeRuns,1);
+  const r=await f.fn(contactRequest());
+  assert(r.mutated&&r.after.overviews[0].inRunningList);assert.equal(f.stats.scopeRuns,1);
+  assert.equal(r.ok,status===4);assert.equal(r.runtimeAccepted,status===4);assert.equal(r.contactRecovery.accepted,status===4);
+  if(status===1)assert.equal(r.reason,'steam-contact-rescope-not-confirmed');
  }
 });
 await test('contact identity changing after Scope remains mutated but unconfirmed',async()=>{
@@ -960,7 +975,7 @@ await test('script never directly writes running membership or backend status; r
   const block=sleepOperationSource();
   assert(!/m_runningAppIDs\.(?:push|splice|add|delete|clear)\(/.test(block));assert(!/display_status\s*=/.test(block));
   assert.equal((block.match(/await bounded\(ui\.ScopeRunningApps\(\)\)/g)||[]).length,1);
-  for(const forbidden of ['LaunchApp','RunGame','Restart','RELEASE_TARGET','PREPARE_TARGET','fan'])assert(!block.includes(forbidden));
+  for(const forbidden of ['LaunchApp','RunGame','SetShortcutExe','SetShortcutLaunchOptions','SetShortcutStartDir','Restart','RELEASE_TARGET','PREPARE_TARGET','fan'])assert(!block.includes(forbidden));
 });
 
 
@@ -1391,6 +1406,44 @@ await test('sleep account capture supports uint32 upper bound and remains serial
  const f=fixture();f.settings.m_CMInterface.steamid.GetAccountID=()=>0xffffffff;const r=await f.fn({operation:'sleep.session.inspect'});assert(r.ok&&!r.mutated&&r.observedAccount===0xffffffff);
  f.window.__ymccSteamLiveBusy='other-owner';const busy=await f.fn({operation:'sleep.session.inspect'});assert(!busy.ok&&!busy.mutated&&busy.reason==='live-busy');assert.equal(f.stats.loads,0);
 });
+await test('Decky interrupted v4 import is scoped to the owned document and rechecked before final cleanup',async()=>{
+ const key='http://localhost:1337/frontend/index.js?v=v4.0.0',build='a'.repeat(64),runId='b'.repeat(32);
+ for(const variant of ['interrupted','late-loader','late-boot','late-bridge','late-account','fresh','no-history','success','foreign','revoked','bad-version','backend','not-cleanup','changed-build']){
+  let calls=0,now=6200;
+  const timers=[];
+  const entry={name:key,initiatorType:'script',responseStatus:0,responseEnd:1000};
+  const f=fixture({globals:{performance:{now:()=>now,getEntriesByName:(name,kind)=>name===key&&kind==='resource'&&variant!=='no-history'?[entry]:[]},
+    setTimeout:(cb,n)=>{if(n===0)timers.push(cb);return 1},clearTimeout:()=>{},console:{info(){}}}});
+  const w=f.window;w.top=w;w.location={origin:'https://steamloopback.host'};w.deckyHasLoaded=true;
+  const bridge=w.__YMCC_DECKY_MIRROR__={runId,frontendBuildId:build,loaderVersion:'v4.0.0',recoverFrontend:true};
+  const boot=w.__YMCC_DECKY_FRONTEND_BOOT__={stamp:runId+':'+build,dispatched:false,phase:'waiting-loader'};
+  f.steamClient.UI={GetUIMode:async()=>4};f.steamClient.Browser={RestartJSContext:()=>{calls++}};
+  if(variant==='fresh')now=5999;
+  if(variant==='success')entry.responseStatus=200;
+  if(variant==='foreign')boot.stamp='different';
+  if(variant==='revoked')bridge.revoked=true;
+  if(variant==='bad-version')bridge.loaderVersion='v3.3.1';
+  if(variant==='backend')w.DeckyBackend={};
+  const mode=await f.fn({operation:'ui.mode.get'});
+  const allow=['interrupted','not-cleanup','changed-build'].includes(variant)||variant.startsWith('late-');
+  assert.equal(mode.deckyInterruptedBuild,allow?build:undefined,variant);
+  assert.equal(mode.deckyFrontendLoaded,true);assert.equal(mode.deckyBackendProbeGap,'loader-not-present');
+  const request={operation:'decky.cleanupConnection',expectedFrontendBuild:null,installedFrontendBuild:build,loaderVersion:'v4.0.0',
+    expectedAccount:42,expectedModeEpoch:'doc:1',cleanupAuthorized:true,interruptedDeckyImport:true};
+  assert.equal(w.__YMCC_DECKY_ACCOUNT_WATCH__.read(42),true);
+  w.__ymccSteamUiModeWatch={mode:'bigpicture',lastRaw:4,id:'doc',entries:1};
+  if(variant==='not-cleanup')request.operation='decky.repairConnection';
+  if(variant==='changed-build')request.installedFrontendBuild='c'.repeat(64);
+  const dispatch=await f.fn(request);
+  assert.equal(dispatch.ok,variant==='interrupted'||variant.startsWith('late-'),variant);
+  if(variant==='late-loader')w.DeckyPluginLoader={};
+  if(variant==='late-boot')w.__YMCC_DECKY_FRONTEND_BOOT__={...boot};
+  if(variant==='late-bridge')w.__YMCC_DECKY_MIRROR__={...bridge};
+  if(variant==='late-account')f.settings.m_CMInterface.steamid.GetAccountID=()=>43;
+  for(const cb of timers){cb();cb();}
+  assert.equal(calls,variant==='interrupted'?1:0,variant);
+ }
+});
 await test('Decky official backend state is diagnostic only and reuses one socket property read',async()=>{
  const header=fs.readFileSync('native/steam_live_script.h','utf8');
  const scripts={source};
@@ -1484,6 +1537,22 @@ await test('Decky connection read rejects an open native peer with a disconnecte
   const probe=await f.fn({operation:'ui.mode.get'});
   assert.equal(probe.deckyBackendConnected,current==='v4.0.1'?undefined:true);
   assert.equal(probe.deckyHooksInstalled,current==='v4.0.1'?undefined:true);
+  p.connectionReady=p.connectionVerified=true;
+  p.homeMountMissing=true;
+  const orphan=await f.fn({operation:'ui.mode.get'});
+  assert.equal(orphan.deckyHooksInstalled,current==='v4.0.0'?false:probe.deckyHooksInstalled);
+  if(current==='v4.0.0'){
+   assert.equal(orphan.deckyClientVerified,true);
+   assert.equal(orphan.deckyBackendConnected,true);
+   Object.defineProperty(p,'homeMountMissing',{get(){throw Error('retired popup')},configurable:true});
+   assert.equal((await f.fn({operation:'ui.mode.get'})).deckyHooksInstalled,true);
+   delete p.homeMountMissing;
+   p.qamReady=false;
+   assert.equal((await f.fn({operation:'ui.mode.get'})).deckyHooksInstalled,false);
+   p.qamReady=true;
+   assert.equal((await f.fn({operation:'ui.mode.get'})).deckyHooksInstalled,true);
+  }
+  delete p.homeMountMissing;delete p.connectionVerified;p.connectionReady=false;
  }
  f.window.DeckyPluginLoader.deckyState={publicState:()=>({versionInfo:{current:'v4.0.0'}})};
  v4Tabs.length=0;

@@ -9,6 +9,11 @@ def result_block(s):
  f=source_function(s,'static json inputHostSubmitPad(')
  a=f.index('    json frameProof = json::object();');b=f.index('    return result;',a)+len('    return result;')
  return f[a:b]
+def receipt_fields(s):
+ if 'fields->acquire()' not in result_block(s):return ''
+ a=s.index('class InputHostReceiptFields {')
+ b=match_brace(s,s.index('{',a))+2
+ return s[a:b]
 def candidate(s):
  a=s.index('    result["leftStick"] = json::object(');b=s.index('    return result;',a)
  code='''    // Each diagnostic child owns its values once; avoid initializer-list arrays/copies.
@@ -65,6 +70,8 @@ def main():
  (run/'candidate.patch').write_text(''.join(difflib.unified_diff(old.splitlines(True),new.splitlines(True),fromfile='result.before',tofile='result.candidate')),encoding='utf-8')
  a=bs.index('struct MotionContribution {');b=match_brace(bs,bs.index('{',a))+2;motion=bs[a:b]
  bindings='''
+ const bool telemetryDetailDue=v.telemetryDetailDue;
+ const bool fault=v.fault;
  const auto g_inputHostSampleSequence=v.sampleSequence;
  const auto& frameSubmission=v.frameSubmission;
  const bool accepted=v.accepted,hostActive=v.hostActive,firstFrame=v.firstFrame,targetLeft=v.targetLeft;
@@ -77,6 +84,7 @@ def main():
  json commonFrameReceipt=v.receipt;
 '''
  header=motion+'\n'+'''struct Input {
+ bool telemetryDetailDue=true,fault=false;
  unsigned long long sampleSequence=17;
  struct {bool rejected=false,sourceNeutralized=false;ymcc::input::frameSubmission::Verdict reason=ymcc::input::frameSubmission::Verdict::Allowed;} frameSubmission;
  bool accepted=true,hostActive=true,firstFrame=false,targetLeft=false,semanticNeutral=false,useMotion=true,analogAdmitted=true,effUseMotion=true;
@@ -91,8 +99,17 @@ static unsigned personaCalls=0,proofCalls=0,g_commonFrameEvidenceFailures=0;
 static const char* inputHostPersona(){++personaCalls;return context->persona.c_str();}
 static const char* inputCaptureMotionProofId(bool on){++proofCalls;return on?"hc-pair-current":"no-pair-safe-zero";}
 '''
+ storage=receipt_fields(cs)
+ if storage:
+  header+='\n#define YMCC_TEST_RECEIPT_FIELDS 1\n'+storage+'\n'
  for name,body in [('baseline',old),('candidate',new)]:
-  header+='\nstatic NOINLINE json '+name+'(const Input& v){context=&v;personaCalls=proofCalls=g_commonFrameEvidenceFailures=0;\n'+bindings+body+'\n}\n'
+  extra=', InputHostReceiptFields* fields=nullptr' if storage else ''
+  builder=name+'WithFields' if storage else name
+  header+='\nstatic NOINLINE json '+builder+'(const Input& v'+extra+'){context=&v;personaCalls=proofCalls=g_commonFrameEvidenceFailures=0;\n'+bindings+body+'\n}\n'
+  if storage:
+   header+='\nstatic NOINLINE json '+name+'(const Input& v){return '+builder+'(v,nullptr);}\n'
+ if 'telemetryDetailDue ||' in bound:
+  header='#define YMCC_TEST_INTERMEDIATE_RECEIPT 1\n'+header
  (run/'generated.hpp').write_text(header,encoding='utf-8')
  deps=['deps/json/json.hpp','native/input_frame_submission.h','native/virtual_output_status.h']
  for rel in deps:(run/Path(rel).name).write_bytes((REPO/rel).read_bytes())
@@ -110,7 +127,7 @@ static const char* inputCaptureMotionProofId(bool on){++proofCalls;return on?"hc
   p=subprocess.run([str(d/'fixture.exe')],cwd=d,capture_output=True,timeout=150,env=child_env);(d/'result.json').write_bytes(p.stdout);(d/'stderr.log').write_bytes(p.stderr)
   if p.returncode:raise RuntimeError('Fixture failed '+str(d))
   result[profile]=json.loads(p.stdout);print(profile,json.dumps({k:v for k,v in result[profile].items() if k!='batches'}),flush=True)
- after=source_path.read_bytes().decode('utf-8');stable=result_block(after)==bound
+ after=source_path.read_bytes().decode('utf-8');stable=result_block(after)==bound and receipt_fields(after)==storage
  j={'run':str(run),'passed':all(v['passed'] for v in result.values()) and stable,'profiles':result,'testedRegionStable':stable,'wholeSourceChanged':sha(source_path.read_bytes())!=sha(current),'hardwareAcceptance':False,'productionFilesWritten':[]}
  (run/'RESULT.json').write_text(json.dumps(j,indent=2)+'\n',encoding='utf-8');(args.out/'LATEST.json').write_text(json.dumps(j,indent=2)+'\n',encoding='utf-8')
  if not j['passed']:raise SystemExit(1)

@@ -20,6 +20,7 @@ def run(args,repo):
         'resolver':rb'^static ComPtr<ICoreWebView2> ipc_view_for_child\(int childId\) \{',
         'generated':rb'^static void ipc_broadcast_controller_snapshot_generated\(',
         'broadcast':rb'^static void ipc_broadcast_controller_snapshot\(',
+        'text-main':rb'^static HRESULT ipc_post_main_gamepad_state\(',
         'owned':rb'^static void ipc_emit_owned_gamepad_state\(json data\) \{',
         'wide':rb'^static std::string W2U\(const wchar_t\* w, int len = -1\) \{',
         'wide-overload':rb'^static std::string W2U\(const std::wstring& w\) \{',
@@ -27,7 +28,7 @@ def run(args,repo):
         'formatter':rb'^static json inputHostStartProtectionJson\(',
     }
     parts={name:extract(raw,pattern) for name,pattern in patterns.items()}
-    versioned=rb'^static void ipc_emit_versioned_gamepad_state\(json data, const json& output, std::uint64_t version\) \{'
+    versioned=rb'^static void ipc_emit_versioned_gamepad_state\((?:json|const json&) data, const json& output, std::uint64_t version\) \{'
     versioned_emitter=extract(raw,versioned)
     if versioned_emitter!=extract(live,versioned):
         raise ValueError('Versioned gamepad emitter drift')
@@ -78,6 +79,10 @@ static std::chrono::system_clock::time_point fixtureWallNow(){return std::chrono
     ports=ports_path.read_bytes().decode('utf-8');wide=parts['wide']+'\n'+parts['wide-overload']
     if ports.count('@@YMCC_W2U@@')!=1:raise ValueError('W2U port placeholder drift')
     ports=ports.replace('@@YMCC_W2U@@',wide)
+    ports+="""
+static std::atomic<unsigned long long> g_webviewGeneration{1};
+static std::uint64_t g_gyroTelemetryDocument=0,g_gamepadTextGeneration=0,g_gamepadTextDocument=0;
+"""+parts['text-main']+"\n"
     wire=(repo/'tools/controller_snapshot_wire_fixture.inc').read_bytes().decode('utf-8')
     emitter='\n'.join(('template<class MakeUtf8>\r\n' if name=='generated' else '')+parts[name] for name in ['resolver','generated','broadcast','owned'])
     resolver='static ComPtr<ICoreWebView2> ipc_view_for_child(int childId) {'
@@ -90,7 +95,7 @@ static std::chrono::system_clock::time_point fixtureWallNow(){return std::chrono
             ('const auto outputVersion = g_virtualOutputSnapshotVersion.value();', 'constexpr std::uint64_t outputVersion = 0;'),
             ('if (outputVersion) state["virtualOutput"] = nullptr;', ''),
             ('else state["virtualOutput"] = virtualOutput;', 'state["virtualOutput"] = virtualOutput;'),
-            ('if (outputVersion) ipc_emit_versioned_gamepad_state(std::move(state), virtualOutput, outputVersion);', ''),
+            ('if (outputVersion) ipc_emit_versioned_gamepad_state(state, virtualOutput, outputVersion);', ''),
             ('else ipc_emit_owned_gamepad_state(std::move(state));', 'ipc_emit_owned_gamepad_state(std::move(state));')]:
             if reference.count(current)!=1:raise ValueError('Full-encoding reference drift: '+current)
             reference=reference.replace(current,original)

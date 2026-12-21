@@ -112,3 +112,11 @@
 正向仍为已核验旧产品准入、先持久事务、官方卸载、真实重启、核残留、原HIDM续装，再核产品/UDE/后端/owner并归档；反向仍拒绝同boot重复、非零或超时后的并发安装、未知启动/坏记录/外来记录、残留与部分安装假完成。系统卸载等待超时只停止后续链，不强杀系统事务。当前只读产品/客户端均0.9.8.1，UDE/filter Running且无删除标记；磁盘身份不是内核已加载映像或游戏消费证明。
 
 当前核收及模拟夹具交接在 `G:/YeManCC-Work/Testing/YMCC/Evidence/USBIP-MainlineCloseout-20261031-01a146ff/reconciliation-20261115/`。没有新测试ID、默认发布门、驱动操作、整包构建或部署；下次自然整包仍须同源构建HIDMaestroSetup与YeManInputHost。真实断电、永久内核IO挂起、任意非协作writer的OS级CAS和完整输入/睡眠验收继续单列，不能以本节保证所有环境必然成功。
+
+## 2026-12-21 随包升级与历史残留回归
+
+正式来源仍是审核过的 YMCC 发布包；不新增独立在线驱动源，不让旧配置指定可执行文件、目标版本或散列。完整本地发布模拟在长编译前运行 driver-upgrade-rehearsal。独立运行时先加载工作区发布环境，使用 pwsh -NoProfile -File tools/test-local-driver-upgrade.ps1 -EvidenceDir <G盘工作区下全新仓外目录>。这是软件回放，不是设备操作或正式放行。另用 tools/usbip_upgrade_selftest.mjs 的 pending-file-transition 和 tools/usbip_upgrade_status_selftest.mjs 验证重启状态与 UI。
+
+- 当前清单和脚本通过校验后由维护锁内脚本隔离坏回执与正式命名的旧暂存项，完成后重新检查实际文件、受管回执和清单。未识别为暂存项的私人目录不参与。仅回执坏且所有字节已匹配时无需再下载。缺失新包、篡改、重定向或文件被占用不能冒认为成功。
+- USB/IP 目标来自批准 SDK。换 SDK 时复核 Core SHA/MVID、程序集接口、安装资源、架构和 UDE；把已审核的上一代 UDE 字节身份留在历史表。0.9.8.1 的 x64、arm64 已登记，只有严格更新的配套才会走旧版判定。旧启动尝试不能跨已证实的 Windows 重启永久否决；同次开机、未知重启、活动 pending 和驱动残留仍受保护。超限的旧附加字段只留在原文备份，不能挤占新事务。
+- HIDM 换版：同步 SDK 元数据、嵌入清单、INF 日期和四段版本、暂存目录、InputHost 观察器及所有发布锁定值。保留已审核的历史日期和版本对。HidHide 分别更新产品版本和驱动下限，并一起审核安装器、打包与卸载规则、签名和散列。不能靠修改配置放行新驱动。模拟版本并非正式依赖。

@@ -17,7 +17,7 @@ let fanControlSwitchProtectionDeadline = 0;
 </script>
 
 <script setup lang="ts">
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackControlChange, captureKeyFeedbackPower, feedbackOnChange, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackControlChange, captureKeyFeedbackPower, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { DEFAULT_FAN_PRESET_CURVES } from '@/bridge/fanPresetDefaults';
 import { isGamepadActivation } from '@/gamepad/activationEvidence';
 import { EDIT_LARGE_STEP, heldEditSteps } from '@/gamepad/sliderRepeat';
@@ -26,7 +26,9 @@ import { isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@
 // 切页/隐藏→不代表关闭；重新进页不代表一次新的开启。睡眠/唤醒沿当前有效意图恢复，旧请求不能推翻用户关闭。
 // 等待、握手成功、设置保存与已受控分别呈现；具体如何接管/交还读 bridge/fanHost.ts 与 Host实现。
 import IntegratedPage from '@/components/IntegratedPage.vue';
+import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
+import FanCpuAlerts from '@/components/FanCpuAlerts.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import Toggle from '@/components/Toggle.vue';
 import { topMonitorData } from '@/bridge/topmon';
@@ -63,11 +65,12 @@ const PRESET_OPTIONS = [
   { value: 'aggressive', label: '暴力转速' },
 ] as const;
 const AXIS_TICKS = [0, 20, 40, 60, 80, 100] as const;
-const GRAPH_LEFT = 54;
-const GRAPH_TOP = 70;
-const GRAPH_BOTTOM = 320;
-const GRAPH_X_SCALE = 5.82;
-const GRAPH_Y_SCALE = 2.5;
+const GRAPH_WIDTH = 420;
+const GRAPH_HEIGHT = 206;
+const GRAPH_LEFT = 36;
+const GRAPH_BOTTOM = 174;
+const GRAPH_X_SCALE = 3.61;
+const GRAPH_Y_SCALE = 1.58;
 
 const settings = getFanFeatureSettings();
 const graphSelectedNode = ref(0);
@@ -139,7 +142,7 @@ const START_STAGE_TEXT: Record<string, string> = {
 };
 
 function startBusyTicker(): void {
-  if (busyTicker !== null) return;
+  if (busyTicker !== null || !isUiVisible()) return;
   busyElapsedMs.value = 0;
   observedStartStage.value = fanHostLifecycle.startStage;
   const startedAt = Date.now();
@@ -240,6 +243,9 @@ let telemetryTimer: ReturnType<typeof window.setInterval> | null = null;
 let viewActive = false;
 let curveFeedbackEpoch = 0;
 let viewVisible = !document.hidden;
+// WebView2 can remain document-visible after the native window is hidden.
+// This subscription owns only the page timers, never the Host lease or writes.
+let stopFanPresentationVisibility: (() => void) | undefined;
 /** 视图代：失活/卸载/停轮询时递增；迟到的 in-flight 结果按代丢弃，不写回已停页面。 */
 let telemetryGeneration = 0;
 /** 本代是否有 GET 在途（实现"最多一个在途"）：键是代，换代后旧请求不再阻塞新请求。 */
@@ -280,6 +286,32 @@ const expectedDuty = computed(() => {
   if (!controlActive.value || temperature.value === null) return 0;
   return Math.round(interpolate(nodes.value, temperature.value));
 });
+// Reuse the existing temperature and curve; this is commanded duty, not an RPM sensor.
+const curveMarker = computed(() => {
+  const temp = temperature.value;
+  if (!controlEstablished.value || temp === null) return null;
+  const x = graphX(Math.max(0, Math.min(100, temp)));
+  const y = graphY(expectedDuty.value);
+  const point = { x, y, temp: Math.round(temp) };
+  // Keep the 130 × 28 badge inside the plot, clear of the four numbered handles.
+  let label = { x: 106, y: 25 };
+  let best = Infinity;
+  for (const dy of [-53, 53, -82, 82, -113, 113]) {
+    const cy = y + dy;
+    if (cy < 17 || cy > GRAPH_BOTTOM - 16 || Math.abs(dy) >= best) continue;
+    for (const dx of [0, -38, 38, -65, 65, -136, 136, -222, 222]) {
+      const cost = Math.abs(dx) + Math.abs(dy) + (dy > 0 ? 10 : 0);
+      if (cost >= best) break;
+      const cx = Math.max(GRAPH_LEFT + 70, Math.min(graphX(100) - 68, x + dx));
+      if (nodes.value.some(n => Math.abs(graphX(n.tempC) - cx) < 79 &&
+          Math.abs(graphY(n.dutyPercent) - cy) < 29)) continue;
+      label = { x: cx, y: cy };
+      best = cost;
+    }
+  }
+  return { ...point, label };
+});
+
 const statusText = computed(() => {
   // UX-1：启用/关闭在途时先说清"正在做什么"，不要沿用上一次的结论文字。
   if (closing.value) return '关闭中';
@@ -355,7 +387,7 @@ function hostHasLiveControl(state: Awaited<ReturnType<typeof fanHostLifecycle.ge
 }
 const chartPoints = computed(() => nodes.value
   .map((node) => `${graphX(node.tempC)},${graphY(node.dutyPercent)}`)
-  .join(' '));
+  .join(' ') + ' 397,' + graphY(nodes.value[nodes.value.length - 1].dutyPercent));
 
 function interpolate(points: readonly FanNode[], temp: number): number {
   if (temp <= points[0].tempC) return points[0].dutyPercent;
@@ -389,8 +421,8 @@ function nodeOptions(index: number, field: 'tempC' | 'dutyPercent'): number[] {
 
 // Curve-only display data: temperature/status renders reuse the same option arrays.
 const nodeDropdownOptions = computed(() => nodes.value.map((_, index) => ({
-  tempC: nodeOptions(index, 'tempC').map(value => ({ value, label: `${value} °C` })),
-  dutyPercent: nodeOptions(index, 'dutyPercent').map(value => ({ value, label: `${value} %` })),
+  tempC: nodeOptions(index, 'tempC').map(value => ({ value, label: `${value}°` })),
+  dutyPercent: nodeOptions(index, 'dutyPercent').map(value => ({ value, label: `${value}%` })),
 })));
 
 function normalizeEditedNodes(index: number, field: 'tempC' | 'dutyPercent', value: number, source: readonly FanNode[] = nodes.value): FanNode[] {
@@ -419,8 +451,8 @@ async function updateNodeValue(index: number, field: 'tempC' | 'dutyPercent', ra
 
 function nodePointStyle(node: FanNode): Record<string, string> {
   return {
-    left: `${(graphX(node.tempC) / 650) * 100}%`,
-    top: `${(graphY(node.dutyPercent) / 370) * 100}%`,
+    left: `${(graphX(node.tempC) / GRAPH_WIDTH) * 100}%`,
+    top: `${(graphY(node.dutyPercent) / GRAPH_HEIGHT) * 100}%`,
   };
 }
 
@@ -467,8 +499,8 @@ function updateGraphNode(index: number, event: PointerEvent, drag: CurveDrag): v
   const rect = chart.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return;
   // Preserve the grab offset so an off-center tap does not change the curve.
-  const x = graphX(drag.before[index].tempC) + (event.clientX - drag.x) * 650 / rect.width;
-  const y = graphY(drag.before[index].dutyPercent) + (event.clientY - drag.y) * 370 / rect.height;
+  const x = graphX(drag.before[index].tempC) + (event.clientX - drag.x) * GRAPH_WIDTH / rect.width;
+  const y = graphY(drag.before[index].dutyPercent) + (event.clientY - drag.y) * GRAPH_HEIGHT / rect.height;
   const temp = index === 0 ? 0 : Math.round(Math.max(0, Math.min(100, (x - GRAPH_LEFT) / GRAPH_X_SCALE)));
   const duty = Math.round(Math.max(0, Math.min(100, (GRAPH_BOTTOM - y) / GRAPH_Y_SCALE)));
   const next = normalizeEditedNodes(index, 'tempC', temp);
@@ -776,6 +808,7 @@ function startTelemetry(refreshImmediately = true): void {
   // FAN-931 P1.4：失去「激活且可见」后，异步 enable/adopt/guard-state 的返回**不得复活**
   // 已停的页面定时器——这是旧实现"隐藏页仍每 5 s 取数"的来源之一。
   if (!viewActive || !viewVisible) return;
+  if (!isUiVisible()) return;
   if (telemetryTimer !== null) return;
   // FAN-929（2026-09-27 用户裁决）：运行期自证回读从 1 Hz 降到 0.2 Hz。
   // 1 Hz 是"侧边栏常驻 + 控制已开启"时唯一恒定的渲染侧周期成本；降频后
@@ -900,7 +933,7 @@ function onFanGuardState(event: Event): void {
     setFanControlActive(false);
     setFanNavigationDuty(0);
     startTelemetry();
-    if (viewActive && viewVisible) void refreshTelemetry();
+    if (viewActive && viewVisible && isUiVisible()) void refreshTelemetry();
     statusMessage.value = '正在确认恢复后的风扇控制';
     return;
   }
@@ -1204,6 +1237,7 @@ async function commitControlCurve(epoch: number, cancellation: number): Promise<
       }
     }
     if (FAN_FORCE_PREVIEW) {
+      recovering.value = false;
       controlActive.value = true;
       setFanControlActive(true);
       setFanNavigationDuty(expectedDuty.value);
@@ -1502,6 +1536,16 @@ onMounted(() => {
   viewActive = true;
   viewVisible = !document.hidden;
   document.addEventListener('visibilitychange', onDocumentVisibilityChange);
+  stopFanPresentationVisibility = onUiVisibilityChange(({ visible }, source) => {
+    if (source === 'initial' || !viewActive) return;
+    if (!visible) {
+      stopTelemetry();
+      stopBusyTicker();
+    } else if (viewVisible && !document.hidden && !FAN_FORCE_PREVIEW) {
+      if (hasCurrentControlCommit()) startBusyTicker();
+      if (controlActive.value) startTelemetry();
+    }
+  });
   stopFanWakeAdmission = fanHostLifecycle.onWakeAdmitted(onFanPowerWake);
   let sharedPowerKey = '';
   let suspendSerial: number | undefined;
@@ -1616,6 +1660,8 @@ onUnmounted(() => {
   stopControlSwitchLockTimer();
   viewActive = false;
   emitNativeEvent('gamepad.fan-node-edit', { active: false });
+  stopFanPresentationVisibility?.();
+  stopFanPresentationVisibility = undefined;
   document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
   stopSharedFanPower?.(); stopSharedFanPower = null;
   stopFanWakeAdmission?.(); stopFanWakeAdmission = null;
@@ -1650,7 +1696,7 @@ const stopFanMirrorDisplay = onFanMirrorDisplay((value) => {
   hostState.value = fanHostLifecycle.state;
   statusMessage.value = value.notice;
   setFanNavigationDuty(0);
-  if (value.active) { startTelemetry(); if (viewActive && viewVisible) void refreshTelemetry(); }
+  if (value.active) { startTelemetry(); if (viewActive && viewVisible && isUiVisible()) void refreshTelemetry(); }
   else { stopTelemetry(); }
 });
 onUnmounted(() => { stopFanMirrorBlocker(); stopFanMirrorDisplay(); });
@@ -1661,33 +1707,58 @@ onUnmounted(() => { stopFanMirrorBlocker(); stopFanMirrorDisplay(); });
     <template #status>
       <div class="fan-status-banner" :class="{ supported }" role="status" :title="statusText"><strong>{{ statusLabel }}</strong></div>
     </template>
-  <section class="fan-page">
+  <section class="fan-page redesign">
     <section class="fan-card controls-card" aria-label="风扇控制状态">
-      <div class="control-line" data-gp-row="0"><button class="control-state control-button fan-toggle" :class="{ 'fan-toggle-active': controlEstablished, 'fan-toggle-pending': controlStartPending || controlRecoveryPending }" data-gp-row="0" data-gp-col="0" type="button" :aria-pressed="controlEstablished" :aria-busy="controlStartPending || controlRecoveryPending || busy || closing" :disabled="controlSwitchLocked" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !controlEstablished, () => controlEstablished, toggleControl)">{{ controlText }}</button><button class="control-state control-button" data-gp-row="0" data-gp-col="1" type="button" :disabled="!supported || !controlReady" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !motionEnabled, () => motionEnabled, toggleMotion)">{{ motionEnabled ? '风扇图标 转动' : '风扇图标 静止' }}</button><span class="control-state temperature-state">温度 {{ temperatureText }}</span></div>
-      <div class="control-line" data-gp-row="1"><Dropdown class="control-dropdown" popup-class="fan-control-popup" :model-value="selectedPreset" :options="PRESET_OPTIONS" :disabled="!supported || !controlReady || busy" aria-label="转速预设" gp-row="1" gp-col="0" :commit="choosePreset" /><button class="control-state control-button" data-gp-row="1" data-gp-col="1" type="button" :disabled="!supported || !controlReady || busy" data-key-feedback-own-cue @click="resetCurve">重置转速</button><span class="control-state">期望转速 {{ controlActive && temperature === null ? '无数据' : expectedDuty + '%' }}</span></div>
-      <Toggle :model-value="fanBootAutoStart" label="开机/休眠唤醒启动风扇" description="根据适配机型自动启动风扇" color="accent" :gp-row="2" :gp-col="0" :commit="onFanBootAutoStartToggle" />
+      <div class="stats">
+        <div><small>CPU 温度</small><b v-if="temperature!==null">{{Math.round(temperature)}}<em> °C</em></b><b v-else class="missing">{{temperatureText}}</b></div>
+        <div title="当前温度对应的风扇曲线设定值，并非实测转速。"><small>当前转速</small><b v-if="controlEstablished && temperature!==null">{{expectedDuty}}<em> %</em></b><b v-else>—</b></div>
+        <Toggle class="fan-toggle" compact :model-value="controlEstablished" label="风扇控制" :title="controlText"
+          :mixed="controlStartPending || controlRecoveryPending || closing" :disabled="controlSwitchLocked"
+          gp-row="0" gp-col="0" :commit="async (value,ok)=>{ await toggleControl(); if (controlEstablished===value) ok() }"/>
+      </div>
+      <div class="prefs">
+        <Toggle compact :model-value="fanBootAutoStart" label="开机和唤醒启动" gp-row="1" gp-col="0" :commit="onFanBootAutoStartToggle"/>
+        <Toggle compact :model-value="motionEnabled" label="侧栏显示风扇档位" gp-row="1" gp-col="1"
+          :disabled="!supported || !controlReady" :commit="async (value,ok)=>{ await toggleMotion(); if (motionEnabled===value) ok() }"/>
+      </div>
     </section>
     <section class="fan-card chart-card" aria-label="四节点风扇曲线">
-      <div class="chart-title"><strong>风扇曲线</strong></div>
+      <div class="bar">
+        <strong>风扇曲线</strong>
+        <Dropdown popup-class="fan-control-popup" :model-value="selectedPreset" :options="PRESET_OPTIONS" :disabled="!supported || !controlReady || busy" aria-label="转速预设" gp-row="2" gp-col="0" :commit="choosePreset"/>
+        <button type="button" data-gp-row="2" data-gp-col="1" aria-label="重置转速" :disabled="!supported || !controlReady || busy" data-key-feedback-own-cue @click="resetCurve">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg>重置
+        </button>
+      </div>
       <div ref="chartWrap" class="chart-wrap">
-        <svg class="fan-chart" viewBox="0 0 650 370" role="img" aria-label="四节点风扇曲线">
-          <g class="grid-lines">
-            <line v-for="i in 6" :key="`h${i}`" :x1="GRAPH_LEFT" :y1="GRAPH_TOP + (i - 1) * 50" x2="636" :y2="GRAPH_TOP + (i - 1) * 50" />
-            <line v-for="i in 11" :key="`v${i}`" :x1="graphX((i - 1) * 10)" :y1="GRAPH_TOP" :x2="graphX((i - 1) * 10)" :y2="GRAPH_BOTTOM" />
+        <svg class="chart fan-chart" :viewBox="`0 0 ${GRAPH_WIDTH} ${GRAPH_HEIGHT}`" role="img" aria-label="四节点风扇曲线">
+          <defs><linearGradient id="fan-shade" x2="0" y2="1"><stop stop-color="var(--accent)" stop-opacity=".32"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".025"/></linearGradient></defs>
+          <g v-for="v in [0,25,50,75,100]" :key="v">
+            <path :d="'M36 '+graphY(v)+'H397'" stroke="#8799b539"/>
+            <text x="21" :y="graphY(v)+4" text-anchor="end">{{v}}</text>
           </g>
-          <g class="axis-ticks" aria-hidden="true">
-            <text v-for="value in AXIS_TICKS" :key="`x-tick-${value}`" :x="graphX(value)" y="346" text-anchor="middle">{{ value }}</text>
-            <text v-for="value in AXIS_TICKS" :key="`y-tick-${value}`" x="46" :y="graphY(value) + 5" text-anchor="end">{{ value }}</text>
+          <text v-for="v in AXIS_TICKS" :key="'t'+v" :x="graphX(v)" y="199" text-anchor="middle">{{v}}°</text>
+          <polygon :points="chartPoints+' 397,174 36,174'" fill="url(#fan-shade)"/>
+          <polyline :points="chartPoints" fill="none" stroke="var(--accent)" stroke-width="2.6" stroke-linejoin="round"/>
+          <g v-if="curveMarker" pointer-events="none" class="live-mark">
+            <line :x1="curveMarker.x" :x2="curveMarker.x" :y1="curveMarker.y" :y2="GRAPH_BOTTOM" stroke="#5df5de" stroke-width="1.7" stroke-dasharray="4 3"/>
+            <path :d="'M'+(curveMarker.x-5)+' '+GRAPH_BOTTOM+'h10'" stroke="#67ffe1" stroke-width="3" stroke-linecap="round"/>
+            <line :x1="curveMarker.x" :x2="curveMarker.label.x" :y1="curveMarker.y" :y2="curveMarker.label.y" stroke="#6bffe1" stroke-width="1.6"/>
+            <g :transform="'translate('+curveMarker.x+' '+curveMarker.y+')'">
+              <circle r="15" fill="#47ffda" fill-opacity=".18"/>
+              <circle r="12" fill="none" stroke="#66ffe1" stroke-width="1.7"/>
+              <circle r="7" fill="#61ffdf" stroke="#071f28" stroke-width="2"/>
+              <circle r="3" fill="white"/>
+            </g>
+            <g :transform="'translate('+curveMarker.label.x+' '+curveMarker.label.y+')'">
+              <rect x="-65" y="-14" width="130" height="28" rx="9" fill="#68f4dc" stroke="#acfff1"/>
+              <text y="4.5" text-anchor="middle" style="fill:#06282f;font-size:12.5px;font-weight:600"><tspan>当前</tspan>　{{curveMarker.temp}}°C · {{expectedDuty}}%</text>
+            </g>
           </g>
-          <polyline class="curve" :points="chartPoints" />
-          <g v-for="(node, index) in nodes" :key="index" class="chart-node">
-            <circle :cx="graphX(node.tempC)" :cy="graphY(node.dutyPercent)" r="14" class="node-halo" />
-            <circle :cx="graphX(node.tempC)" :cy="graphY(node.dutyPercent)" r="7" :class="['node-point', { active: graphSelectedNode === index }]" />
-            <text class="node-title" :x="graphX(node.tempC)" :y="Math.max(28, graphY(node.dutyPercent) - 50)" :text-anchor="index === 0 ? 'start' : index === nodes.length - 1 ? 'end' : 'middle'">节点 {{ index + 1 }}</text>
-            <text class="node-value" :x="graphX(node.tempC)" :y="Math.max(46, graphY(node.dutyPercent) - 24)" :text-anchor="index === 0 ? 'start' : index === nodes.length - 1 ? 'end' : 'middle'">{{ node.tempC }}°C · {{ node.dutyPercent }}%</text>
+          <g v-for="(node,index) in nodes" :key="'node'+index" :transform="'translate('+graphX(node.tempC)+' '+graphY(node.dutyPercent)+')'">
+            <circle r="9" fill="#11283b" stroke="var(--accent)" stroke-width="2"/>
+            <text text-anchor="middle" y="4" class="number">{{index+1}}</text>
           </g>
-          <text x="325" y="366" text-anchor="middle" class="axis-label">温度 (°C)</text>
-          <text x="14" y="195" text-anchor="middle" class="axis-label" transform="rotate(-90 14 195)">风扇转速 (%)</text>
         </svg>
         <div class="chart-node-hit-layer" aria-label="曲线节点">
           <button v-for="(node, index) in nodes" :key="`hit-${index}`" class="chart-node-hit" :class="{ active: graphSelectedNode === index, 'edit-armed': graphDragArmed === index }" :style="nodePointStyles[index]" type="button"
@@ -1696,28 +1767,52 @@ onUnmounted(() => { stopFanMirrorBlocker(); stopFanMirrorDisplay(); });
             @pointerdown="onGraphNodePointerDown(index, $event)" @pointermove="onGraphNodePointerMove(index, $event)" @pointerup="onGraphNodePointerUp(index, $event)" @pointercancel="onGraphNodePointerUp(index, $event)" @lostpointercapture="onGraphNodeLostCapture(index, $event)"><span>节点 {{ index + 1 }}</span></button>
         </div>
       </div>
-      <div class="node-grid" aria-label="节点配置"><article v-for="(node, index) in nodes" :key="index" class="node-card" :class="{ active: configSelectedNode === index }" @click="selectNode(index)" @focusin="selectNode(index)"><strong>节点 {{ index + 1 }}</strong><label>温度<Dropdown :model-value="node.tempC" :options="nodeDropdownOptions[index].tempC" :disabled="!supported || busy" :aria-label="`节点 ${index + 1} 温度`" :gp-row="4" :gp-col="index" :commit="(value, accepted) => updateNodeValue(index, 'tempC', value, accepted)" /></label><label>转速<Dropdown :model-value="node.dutyPercent" :options="nodeDropdownOptions[index].dutyPercent" :disabled="!supported || busy" :aria-label="`节点 ${index + 1} 转速`" :gp-row="5" :gp-col="index" :commit="(value, accepted) => updateNodeValue(index, 'dutyPercent', value, accepted)" /></label></article></div>
+      <div class="node-grid" aria-label="节点配置">
+        <div class="node-labels"><span>温度</span><span>转速</span></div>
+        <article v-for="(node, index) in nodes" :key="index" class="node-card" :class="{ active: configSelectedNode === index }" @click="selectNode(index)" @focusin="selectNode(index)">
+          <label><Dropdown :model-value="node.tempC" :options="nodeDropdownOptions[index].tempC" :disabled="index===0 || !supported || busy" :aria-label="`节点 ${index + 1} 温度`" :gp-row="4" :gp-col="index" :commit="(value, accepted) => updateNodeValue(index, 'tempC', value, accepted)" /></label>
+          <label><Dropdown :model-value="node.dutyPercent" :options="nodeDropdownOptions[index].dutyPercent" :disabled="!supported || busy" :aria-label="`节点 ${index + 1} 转速`" :gp-row="5" :gp-col="index" :commit="(value, accepted) => updateNodeValue(index, 'dutyPercent', value, accepted)" /></label>
+        </article>
+      </div>
     </section>
+    <FanCpuAlerts/>
   </section>
-
   </IntegratedPage>
 </template>
 
 <style scoped>
-.fan-page { height: 100%; width: 100%; min-width: 0; box-sizing: border-box; overflow: auto; padding: 14px 14px 28px; }.fan-header { display:flex;align-items:center;justify-content:space-between;margin-bottom:10px }.fan-kicker{color:var(--accent);font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}h1{margin:3px 0 0;font-size:21px}.fan-status-banner,.fan-card{border-radius:var(--radius);background:var(--bg-panel)}.fan-status-banner{display:grid;gap:4px;padding:10px 12px;margin-bottom:9px;color:var(--text-dim);font-size:11px}.fan-status-banner strong{color:var(--text);font-size:13px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.fan-status-banner.supported strong{color:var(--accent)}.fan-card{box-sizing:border-box;padding:11px 12px;margin-bottom:9px}.controls-card{display:grid;gap:8px}.control-line{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-rows:35px;gap:8px;width:100%}.control-state{min-width:0;min-height:35px;height:35px;box-sizing:border-box;border:1px solid #29384a;border-radius:var(--radius-ctrl);background:var(--bg-input);color:var(--text-dim);font:inherit;font-size:11px;font-weight:700;text-align:center}.control-state{display:flex;align-items:center;justify-content:center;padding:0 6px}.control-dropdown{min-width:0;height:35px}.control-dropdown :deep(.dd-trigger){height:35px;justify-content:center;text-align:center;position:relative}.control-dropdown :deep(.dd-value){justify-content:center;text-align:center;padding:0 18px 0 4px}.control-dropdown :deep(.dd-caret){position:absolute;right:10px}.control-dropdown :deep(.dd-menu){min-width:100%}.control-dropdown :deep(.dd-option){position:relative;justify-content:center;text-align:center}.control-dropdown :deep(.dd-opt-label){text-align:center}.control-dropdown :deep(.dd-check){position:absolute;right:10px}.control-button:not(:disabled){cursor:pointer;color:var(--text)}.control-button:not(:disabled):hover{border-color:var(--accent);background:#162434}.fan-toggle-active:not(:disabled){background:#1269a3;border-color:#2ea6ff;color:#fff;box-shadow:0 0 0 1px rgba(46,166,255,.32),0 0 12px rgba(46,166,255,.2)}.fan-toggle-active:not(:disabled):hover{background:#197dbb;border-color:#65c1ff}.fan-toggle-active.focused:not(:disabled),.fan-toggle-active:focus-visible:not(:disabled){box-shadow:inset 0 0 0 2px #fff,var(--focus-ring)}.chart-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;color:var(--text-dim);font-size:10px}.chart-title strong{color:var(--text);font-size:13px}.chart-wrap{position:relative;width:100%;aspect-ratio:650 / 370;overflow:visible}.fan-chart{display:block;width:100%;height:100%;overflow:visible}.chart-node-hit-layer{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.chart-node-hit{position:absolute;transform:translate(-50%,-50%);width:32px;height:32px;padding:0;border:2px solid transparent;border-radius:50%;background:transparent;color:transparent;font-size:0;line-height:1;pointer-events:auto;cursor:pointer}.chart-node-hit::after{content:'';position:absolute;inset:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--bg-panel)}.chart-node-hit:hover,.chart-node-hit:focus-visible,.chart-node-hit.focused{border-color:#fff;outline:none;box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent)}.chart-node-hit.active::after{box-shadow:0 0 0 2px #fff,0 0 10px color-mix(in srgb,var(--accent) 55%,transparent)}.grid-lines line{stroke:color-mix(in srgb,var(--text-dim) 18%,transparent);stroke-width:1}.curve{fill:none;stroke:var(--accent);stroke-width:3;stroke-linejoin:round;stroke-linecap:round}.node-halo{fill:color-mix(in srgb,var(--accent) 14%,transparent)}.node-point{fill:var(--accent);stroke:var(--bg-panel);stroke-width:2}.node-point.active{stroke:#fff;stroke-width:2.5}.chart-node text{fill:var(--text);font-size:10px;pointer-events:none}.chart-node text+text{fill:var(--text-dim);font-size:9px}.axis-label{fill:var(--text-dim);font-size:10px}.node-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-rows:auto;gap:7px;margin-top:8px;width:100%}.node-card{display:grid;gap:5px;padding:8px;border:1px solid #29384a;border-radius:var(--radius-ctrl);background:var(--bg-input);cursor:pointer;min-width:0}.node-card.active{border-color:color-mix(in srgb,var(--accent) 55%,transparent)}.node-card strong{color:var(--text);font-size:11px;text-align:center}.node-card label{display:grid;gap:3px;color:var(--text-dim);font-size:10px;text-align:center}.node-card :deep(.dd-trigger){min-height:27px;padding:4px 7px;font-size:10px}.node-card :deep(.dd-value){justify-content:center}.node-card :deep(.dd-caret){width:12px;height:12px}.node-card :deep(.dd-menu){--dd-popup-font-size:12px;--dd-popup-option-py:7px;--dd-popup-option-px:8px}
+.fan-status-banner strong{color:var(--text);font-size:13px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chart-node-hit-layer{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.chart-node-hit{position:absolute;transform:translate(-50%,-50%);width:32px;height:32px;padding:0;border:2px solid transparent;border-radius:50%;background:transparent;color:transparent;font-size:0;line-height:1;pointer-events:auto;cursor:pointer}
+.chart-node-hit:hover,.chart-node-hit:focus-visible,.chart-node-hit.focused{border-color:#fff;outline:none;box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent)}
 .chart-node-hit { touch-action: none; }
 .chart-node-hit.edit-armed { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb,var(--accent) 40%,transparent); }
 :global(.fan-control-popup) .dd-option { justify-content: center; text-align: center; position: relative; }
 :global(.fan-control-popup) .dd-opt-label { text-align: center; flex: 1 1 auto; }
 :global(.fan-control-popup) .dd-check { position: absolute; right: 10px; }
-/* Pending is an observable operation, distinct from both OFF and verified ON. */
-.fan-toggle-pending,.fan-toggle-pending:disabled,.fan-toggle-active:disabled { background:#1269a3;border-color:#2ea6ff;color:#fff;opacity:1;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 35%,transparent); }
-.axis-label { font-size: 20px; }
-.chart-node text { font-size: 20px; font-weight: 700; paint-order: stroke; stroke: var(--bg-panel); stroke-width: 3px; stroke-linejoin: round; }
-.chart-node .node-value { fill: var(--text-dim); font-size: 18px; }
-.axis-ticks text { fill: var(--text-dim); font-size: 16px; font-weight: 600; pointer-events: none; }
-/* The connection receipt shares the title row and never becomes a focus stop. */
-.fan-control-page :deep(.console-heading) { min-width: 0; }
-.fan-control-page :deep(.console-heading h1) { flex: 0 0 auto; white-space: nowrap; }
-.fan-status-banner { flex: 0 1 auto; min-width: 0; max-width: min(60%, 14em); margin: 0 0 0 auto; padding: 6px 10px; font-size: 12px; line-height: 1.4; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fan-control-page :deep(.console-heading){min-width:0}
+.fan-status-banner{min-width:0;max-width:60%;margin-left:auto;display:grid;color:var(--text-dim)}
+.fan-status-banner.supported strong{color:var(--accent)}
+.stats,.bar{display:grid;align-items:center;gap:10px}
+.stats{grid-template-columns:1fr 1fr auto;padding-bottom:10px;margin-bottom:5px;border-bottom:1px solid var(--console-line)}
+.stats small{font-size:13px;color:var(--text-dim)}
+.stats b{display:block;font-size:25px;line-height:1.15;font-variant-numeric:tabular-nums}
+.stats b.missing{font-size:16px;line-height:29px}
+.stats em{font-size:15px;font-style:normal;color:var(--accent)}
+.prefs{display:grid;grid-template-columns:1fr 1fr;gap:22px}
+.prefs :deep(.toggle-row),.stats :deep(.toggle-row){gap:10px;white-space:nowrap}
+.bar{grid-template-columns:1fr 133px auto}
+.bar strong{font-size:16px}
+.bar button{display:flex;align-items:center;gap:6px;background:var(--bg-input);color:var(--text);border:1px solid var(--console-line);padding:0 10px;height:38px;border-radius:8px;cursor:pointer}
+.bar button:disabled{opacity:.5}
+.bar svg{height:17px;width:17px;stroke:var(--accent);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.chart-wrap{position:relative;width:100%;aspect-ratio:420/206;margin:4px 0 10px}
+.chart{display:block;width:100%;height:100%}
+.chart text{fill:var(--text-dim);font-size:11px}
+.chart .number{fill:white;font-weight:700}
+.node-grid{display:grid;grid-template-columns:34px repeat(4,minmax(0,1fr));gap:6px;color:var(--text-dim);font-size:14px}
+.node-labels,.node-grid .node-card{display:grid;align-items:center;grid-template-rows:38px 38px;gap:6px;background:transparent}
+.node-grid label{min-width:0}
+.node-card.active:focus-within{color:var(--accent)}
+.redesign :deep(.dd-trigger){height:38px;min-height:34px;padding:0 8px;font-size:14px;gap:2px}
 </style>

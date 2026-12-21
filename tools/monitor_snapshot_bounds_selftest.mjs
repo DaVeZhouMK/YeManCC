@@ -19,14 +19,14 @@ check('combined-cap-and-power-fence-precede-unified-cache-commit',
   combinedAt>=0&&combinedAt<discardAt&&discardAt<lockAt&&lockAt<fenceAt&&fenceAt<fpsCommitAt);
 check('completed-file-content-is-checked-at-commit-before-writing',commit.indexOf('monitorsnapshot::topFits(content)')<commit.indexOf('sgWriteMonitorSnapshotDurable(')&&commit.indexOf('monitorsnapshot::fpsFits(content)')<commit.indexOf('sgWriteMonitorSnapshotTransient('));
 const topBuildAt=worker.indexOf('nativeMonitorTopPayloadText(');
-const topOutputAt=worker.indexOf('&monitorTopText);',topBuildAt);
+const topOutputAt=worker.indexOf('&monitorTopText, original.is_null()?nullptr:&original);',topBuildAt);
 const topWriteAt=worker.indexOf('monitorWriteSnapshotGuarded(MONITOR_TOP_JSON');
 check('top-construction-is-not-gated-by-empty-unconstructed-text',
   !worker.includes('topFits(monitorTopText)')&&topBuildAt>=0&&topBuildAt<topOutputAt&&topOutputAt<topWriteAt);
 const fpsTextWrites=worker.match(/frameOutput\.writePacketText\(nowMs,monitorFpsText\);/g);
 check('fps-text-is-serialized-once-and-moved-without-an-extra-copy',
   fpsTextWrites?.length===1&&!/monitorFpsText\s*=/.test(worker)&&
-  /monitorSnapshotPublish\(iterGeneration,[\s\S]*?monitorTopText, monitorFpsText, collectionPower\);/.test(worker)&&fpsCommitAt>=0);
+  /monitorSnapshotPublish\(iterGeneration,[\s\S]*?monitorTopText, monitorFpsText, collectionPower, fpsGap\);/.test(worker)&&fpsCommitAt>=0);
 check('oversized-buffers-are-released-instead-of-cleared',header.includes('std::string{}.swap(text)')&&header.includes('text.capacity() > maxBytes'));
 check('diagnostic-snapshots-use-only-high-frequency-stream',detail.includes('{"lane","high-frequency"}')&&!cut('static bool nativeLifecycleEventIsBase(const char* event) {','static void flushNativeLifecycleLogs(bool closeDetail) {').includes('monitor-data-snapshot'));
 check('bounded-diagnostic-queue-and-file-caps-remain',detail.includes('recordBytes=32*1024')&&detail.includes('queueBytes=256*1024')&&detail.includes('fileBytes=2*1024*1024'));

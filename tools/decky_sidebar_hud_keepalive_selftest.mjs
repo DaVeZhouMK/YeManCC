@@ -16,7 +16,8 @@ function load(file,dependencies={}){
 }
 const context=load('decky-plugin/src/steamRunningContext.ts');
 const mirrorFile=process.argv.includes('--baseline')?path.join(validation,'preimage/decky-plugin/src/mirrorClient.ts'):'decky-plugin/src/mirrorClient.ts';
-const {MirrorClient}=load(mirrorFile,{'./steamRunningContext':context,'./performanceModel':performanceModelModule});
+const {MirrorClient}=load(mirrorFile,{'./steamRunningContext':context,'./performanceModel':performanceModelModule,
+  '../../src/bridge/gameSteamContextModel':load('src/bridge/gameSteamContextModel.ts')});
 const b=await build({entryPoints:[path.join(root,'decky-plugin/src/steamHudNativeCarrier.ts')],bundle:true,write:false,platform:'node',format:'cjs'});
 const nativePath=path.join(task,'Build/hud-owned-child-under-test.cjs');fs.writeFileSync(nativePath,b.outputFiles[0].contents);
 const {ownNativeChild}=require(nativePath);
@@ -73,11 +74,15 @@ await check('A connection that never opens still times out, then remains eligibl
 await check('Adding HUD demand joins existing sidebar recovery without duplicating its timer',()=>{
   const f=fixture();try{f.client.setVisible(true);for(const delay of [250,1000,3000]){f.sockets.at(-1).close();f.fire(delay);}f.sockets.at(-1).close();assert.equal(f.timers.size,1);f.client.setPassiveVisible(true);assert.equal(f.sockets.length,4);assert.equal(f.timers.size,1);f.fire(10000);assert.equal(f.sockets.length,5);f.open();assert.equal(f.client.sendHud('hud.status',{}),true);}finally{f.client.dispose();}
 });
-await check('Opening the sidebar during background recovery consumes the old retry timer once',()=>{
-  const f=fixture();try{f.client.setPassiveVisible(true);f.open();f.sockets[0].close();const old=[...f.timers.values()][0].action;f.client.setVisible(true);f.open();f.snap();assert.equal(f.timers.size,0);const count=f.sockets.length;old();assert.equal(f.sockets.length,count);assert.equal(f.client.snapshot().connected,true);}finally{f.client.dispose();}
+await check('Opening the sidebar preserves the queued retry once without restarting backoff',()=>{
+  const f=fixture();try{f.client.setPassiveVisible(true);f.open();f.sockets[0].close();const old=[...f.timers.values()][0].action;f.client.setVisible(true);
+  assert.equal(f.sockets.length,1);assert.equal(f.onlyDelay(),250);assert.equal([...f.timers.values()][0].action,old);
+  f.fire(250);f.open();f.snap();assert.equal(f.timers.size,0);const count=f.sockets.length;old();assert.equal(f.sockets.length,count);assert.equal(f.client.snapshot().connected,true);}finally{f.client.dispose();}
 });
 await check('A stale retry callback cannot erase the handle of a newer queued recovery',()=>{
-  const f=fixture();try{f.client.setPassiveVisible(true);f.sockets[0].close();const old=[...f.timers.values()][0].action;f.client.setVisible(true);f.sockets[1].close();assert.equal(f.timers.size,1);old();assert.equal(f.timers.size,1);f.client.dispose();assert.equal(f.timers.size,0);}finally{f.client.dispose();}
+  const f=fixture();try{f.client.setPassiveVisible(true);f.sockets[0].close();const old=[...f.timers.values()][0].action;f.client.setVisible(true);
+  assert.equal(f.sockets.length,1);f.fire(250);f.sockets[1].close();assert.equal(f.onlyDelay(),1000);
+  const next=[...f.timers.values()][0].action;old();assert.equal(f.onlyDelay(),1000);assert.equal([...f.timers.values()][0].action,next);f.client.dispose();assert.equal(f.timers.size,0);}finally{f.client.dispose();}
 });
 await check('A stale connection deadline cannot erase the handle of a replacement socket deadline',()=>{
   const f=fixture();try{f.client.setPassiveVisible(true);const old=[...f.timers.values()][0].action;f.boot.token='REPLACEMENT-TEST-ONLY';f.client.bootstrapChanged();assert.equal(f.sockets.length,2);assert.equal(f.timers.size,1);old();assert.equal(f.sockets[1].closed,false);f.client.dispose();assert.equal(f.timers.size,0);}finally{f.client.dispose();}
@@ -145,7 +150,11 @@ await check('Ordinary sidebar and older HUD transport also recover after long ou
   for(const protocol of [0,1]){const f=fixture({protocol});try{if(protocol===0)f.client.setPassiveVisible(true);f.client.setVisible(true);for(const delay of [250,1000,3000,10000,30000]){f.sockets.at(-1).close();f.fire(delay);}f.open();f.snap();assert.equal(f.sockets.length,6);assert.equal(f.client.snapshot().connected,true);assert.equal(f.timers.size,0);}finally{f.client.dispose();}}
 });
 await check('Invalid packets stop the current session rather than being accepted by the keepalive path',()=>{
-  const f=fixture();try{f.client.setPassiveVisible(true);f.open();f.sockets[0].emit('message',{type:'hud',runId:'wrong-run'});assert.equal(f.sockets[0].closed,true);assert.equal(f.client.snapshot().connected,false);assert.equal(f.timers.size,0);}finally{f.client.dispose();}
+  const f=fixture();try{f.client.setPassiveVisible(true);f.open();const accepted=[];f.client.subscribeExtra(m=>accepted.push(m));
+  f.sockets[0].emit('message',{type:'hud',runId:'wrong-run'});assert.equal(f.sockets[0].closed,true);assert.equal(f.client.snapshot().connected,false);
+  assert.equal(f.onlyDelay(),250);f.fire(250);f.open();
+  f.sockets[0].emit('message',{type:'hud',runId:f.boot.runId});
+  assert.deepEqual(accepted,[]);assert.deepEqual(f.sockets[1].sent,[]);assert.equal(f.timers.size,0);}finally{f.client.dispose();}
 });
 function eventTarget(){const events=new Map();return {events,addEventListener:(name,fn)=>{if(!events.has(name))events.set(name,new Set());events.get(name).add(fn);},removeEventListener:(name,fn)=>events.get(name)?.delete(fn),emit:name=>{for(const fn of [...events.get(name)??[]])fn();}};}
 function childFixture(){

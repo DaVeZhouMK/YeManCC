@@ -16,7 +16,8 @@ if __name__ == '__main__':
 from ai_log_reader import (EXPORT_MANIFEST_NAME, ZIP_READ_ERRORS, _reader_manifest_export_operation,
                            evidence_json_loads, export_operation_record)
 from compare_display_field_snapshots import capture_time, compare as compare_display_snapshots, read_snapshot
-from log_lane_audit import NATIVE_DETAIL_ROOT_MEMBER, NATIVE_LOW_ROOT_MEMBER
+from log_lane_audit import (NATIVE_DETAIL_ROOT_MEMBER, NATIVE_LOW_ROOT_MEMBER, NATIVE_BUILD_MARKER,
+                            RUNNING_NATIVE_SCOPE, running_native_record)
 from measure_log_zip_delta import (FIELD_NATIVE_EVENTS, FOREGROUND_EVENTS, HOST_COST_EVENTS, STEAM_SLEEP_FACT_MEMBERS,
                                    TDP_RESUME_MEMBERS,
                                    VIRTUAL_LOCAL_STAMP, VIRTUAL_PERIODIC_EVENTS, VerifiedZipChanged,
@@ -556,8 +557,6 @@ def read_native_digest(lines):
 
 
 RUNNING_NATIVE_AVAILABILITY = 'log-export-availability.json'
-RUNNING_NATIVE_SCOPE = 'executing-main-compiled-marker-at-export;not-disk-identity-or-historical-writers'
-NATIVE_BUILD_MARKER = 'YMCC-NATIVE-BUILD:v1:'
 
 
 def running_native_observation(archive, operation, expected_marker):
@@ -577,26 +576,7 @@ def running_native_observation(archive, operation, expected_marker):
     except (ValueError, RecursionError, NotImplementedError, *ZIP_READ_ERRORS):
         return dict(result, state='availability-unreadable')
     result['source'] = dict(member=member.filename, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
-    avail_op = export_operation_record(data)
-    if avail_op['state'] != 'reported-process-operation' or avail_op['reported'] != operation:
-        return dict(result, state='availability-export-operation-unqualified-or-conflict')
-    report = data.get('runningNativeBuild')
-    if not isinstance(report, dict):
-        return dict(result, state='running-build-report-missing-or-invalid')
-    if type(report.get('schemaVersion')) is not int or report['schemaVersion'] != 1 or (
-            report.get('evidenceScope') != RUNNING_NATIVE_SCOPE):
-        return dict(result, state='running-build-report-unsupported')
-    if type(report.get('writerPid')) is not int or any(report.get(k) != operation[k] for k in (
-            'writerPid', 'writerProcessCreation100ns')):
-        return dict(result, state='running-build-writer-conflict')
-    if report.get('markerKnown') is not True:
-        return dict(result, state='running-marker-unknown')
-    marker = report.get('compiledMarker')
-    if not isinstance(marker, str) or not re.fullmatch(re.escape(NATIVE_BUILD_MARKER) + '[0-9a-f]{64}', marker):
-        return dict(result, state='running-marker-invalid')
-    state = ('same-writer-executing-marker-reported' if expected_marker is None else
-             'matching-same-writer-executing-marker' if marker == expected_marker else 'running-marker-mismatch')
-    return dict(result, state=state, reportedCompiledMarker=marker)
+    return dict(result, **running_native_record(data, operation, expected_marker))
 
 
 def unreadable_archive_byte_evidence(stream):

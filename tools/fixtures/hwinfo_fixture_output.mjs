@@ -64,7 +64,7 @@ function standaloneLimits(temp,profile) {
     const query = childProcess.spawnSync(powershell, [
         '-NoLogo','-NoProfile','-NonInteractive','-Command',
         "$ErrorActionPreference='Stop'\n. ./tools/ymcc_sim/optimization/fixture-storage.ps1\nGet-FixtureStorageStatus -CheckWriters"+
-        (['committed-delivery','boot','browser','monitor-native','hud-module','standalone-output','native-scratch'].includes(profile)?' -ScratchProfile '+profile:'')+
+        (['committed-delivery','boot','browser','monitor-native','monitor-report','hud-module','standalone-output','native-scratch'].includes(profile)?' -ScratchProfile '+profile:'')+
         ' | ConvertTo-Json -Compress -Depth 4',
     ], {
         cwd: mainline, windowsHide: true, timeout: 15000, maxBuffer: 65536, encoding: 'utf8',
@@ -147,6 +147,30 @@ export function resolveHwinfoInput(source) {
     checkDirectory(path.dirname(baseline));
     checkEntry(baseline, false);
     return baseline;
+}
+
+// Parse the same bytes that passed verification. No second open of a mutable path.
+export function readPinnedMonitorJson(source, size, digest) {
+    const file = resolveHwinfoInput(source);
+    if (!Number.isSafeInteger(size) || size <= 0 || size > 1024 * 1024 ||
+        fs.statSync(file).size !== size) throw Error('MONITOR_INPUT_SIZE: ' + file);
+    const bytes = Buffer.alloc(size + 1);
+    const fd = fs.openSync(file, 'r');
+    try {
+        let used = 0;
+        while (used < bytes.length) {
+            const count = fs.readSync(fd, bytes, used, bytes.length - used, null);
+            if (!count) break;
+            used += count;
+        }
+        if (used !== size) throw Error('MONITOR_INPUT_SIZE: ' + file);
+    } finally {
+        fs.closeSync(fd);
+    }
+    const data = bytes.subarray(0, size);
+    if (crypto.createHash('sha256').update(data).digest('hex') !== digest)
+        throw Error('MONITOR_INPUT_SHA256: ' + file);
+    return JSON.parse(data.toString('utf8'));
 }
 
 export function resolveHwinfoBaseline(source, expectedSha256) {
@@ -302,16 +326,40 @@ export function importMonitorBundle(result, name) {
 
 // For write:false builds with in-memory imports only. Never allocate a scratch
 // directory or silently recreate a deleted managed run for a read-only check.
+let modelRunning=false;
+// One fresh directory and one size-checked JSON report. Existing directories
+// can hold other evidence and retain the normal standalone accounting.
+const singleReportModels=new Set([
+    'monitor-templates','read-metadata','fast-gate','global-adapter','read-stop-race','read-session-retirement',
+    'read-source-reuse','owned-arrays','immutable-packets','invalid-payload-cache',
+    'feed-subscription-identity','parse-reuse-consumer','memory-sparse-consumer',
+]);
 export async function withMonitorModelOutput(explicit,prefix,run) {
-    if(explicit)return withHwinfoFixtureOutput(explicit,prefix,run);
-    const dir=monitorMemoryTemp();
-    const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
-    const old=keys.map(key=>process.env[key]);
+    // The esbuild service inherits process.env on startup, including when
+    // the caller explicitly keeps a report. Do not race environment restores.
+    if(modelRunning)throw Error('FIXTURE_STORAGE_BUSY: monitor model');
+    const execute=async (out,...args)=>{
+        const dir=out?path.resolve(out):monitorMemoryTemp();
+        const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+        const old=keys.map(key=>process.env[key]);
+        try {
+            for(const key of keys)process.env[key]=dir;
+            return await run(out,...args);
+        } finally {
+            keys.forEach((key,i)=>{if(old[i]===undefined)delete process.env[key];else process.env[key]=old[i]});
+        }
+    };
+    modelRunning=true;
     try {
-        for(const key of keys)process.env[key]=dir;
-        return await run(null);
+        if(!explicit)return await execute(null);
+        const target=resolveHwinfoOutput(explicit);
+        if(!fs.existsSync(target)){
+            checkDirectory(path.dirname(target));
+            return await freshOutput(target,execute,singleReportModels.has(prefix)?'monitor-report':'standalone-output');
+        }
+        return await withHwinfoFixtureOutput(target,prefix,execute);
     } finally {
-        keys.forEach((key,i)=>{if(old[i]===undefined)delete process.env[key];else process.env[key]=old[i]});
+        modelRunning=false;
     }
 }
 
@@ -323,13 +371,19 @@ export function monitorMemoryTemp() {
     return process.env.YMCC_SIM_MANAGED_RUN ? fixtureScratchParent() : displayOwnerDirectory(storage);
 }
 
+const compactMonitorNative=new Set(['top-string','top-payload','detail-backpressure','parse-reuse-after','parse-reuse-before','amd-csv-after','amd-csv-before','amd-d3d-used','text-routing-bounds','gpu-active-copy','gpu-active-slots','fold-length','fold-search','sensor-classification','gpu-family-routing','cpu-unit-gates']);
+
+export function retireMonitorScratch(scratch,measure){
+    return withFinalCheck(()=>measure(scratch.root),()=>scratch.remove());
+}
+
 export function withHwinfoFixtureOutput(explicit, prefix, run, { logCleanup = console.log, retainScratch } = {}) {
     if (path.relative(mainline, process.cwd()) !== '') throw new Error('Run the HWiNFO fixture from the sole workspace mainline');
     checkDirectory(mainline);
     if (explicit) {
         const output = resolveHwinfoOutput(explicit);
         if (!process.env.YMCC_SIM_MANAGED_RUN) {
-            const profile=['hud-host','hud-carrier'].includes(prefix)?'hud-module':'standalone-output';
+            const profile=compactMonitorNative.has(prefix)?'monitor-native':['hud-host','hud-carrier'].includes(prefix)?'hud-module':'standalone-output';
             return reserveStandaloneWriter((limits,writer) => runFixture(output,prefix,run,logCleanup,limits,writer),profile);
         }
         return runFixture(output,prefix,run,logCleanup);
@@ -339,11 +393,36 @@ export function withHwinfoFixtureOutput(explicit, prefix, run, { logCleanup = co
     // lock or let a deferred callback reuse an already released reservation.
     const owner = standaloneScope.getStore();
     const scratch = (limits,writer) => runFixture(null,prefix,run,logCleanup,limits,writer,retainScratch);
-    const profile=['game-lifetime','hud-continuity-native','fps1-bound','fps1-proof','fps-publisher','session-cleanup','detail-bounds','process-exclusions','snapshot-envelope','sleep-api'].includes(prefix)?'monitor-native':prefix;
+    const profile=compactMonitorNative.has(prefix)||['game-lifetime','hud-continuity-native','fps1-bound','fps1-proof','fps-publisher','session-cleanup','detail-bounds','process-exclusions','snapshot-envelope','sleep-api'].includes(prefix)?'monitor-native':prefix;
     return owner?.active ? scratch(owner.limits) : reserveStandaloneWriter(scratch,profile);
 }
 
+function protectEmptyReport(output,action){
+    const created=fs.lstatSync(output,{bigint:true});
+    const failed=error=>{
+        try {
+            checkDirectory(output);
+            const current=fs.lstatSync(output,{bigint:true});
+            if(current.dev!==created.dev||current.ino!==created.ino||current.birthtimeNs!==created.birthtimeNs)
+                throw Error('Refusing to retire replaced report directory');
+            // Only this call's empty leaf. Never remove partial evidence or parent paths.
+            if(!fs.readdirSync(output).length)fs.rmdirSync(output);
+        } catch(cleanup) {
+            throw new AggregateError([error,cleanup],'Report run and cleanup failed: '+error.message,{cause:error});
+        }
+        throw error;
+    };
+    let result;
+    try { result=action(); }
+    catch(error){return failed(error);}
+    return result&&typeof result.then==='function'?Promise.resolve(result).catch(failed):result;
+}
+
 export function withFreshFixtureOutput(explicit,run,{boundedOutput=false}={}) {
+    return freshOutput(explicit,run,boundedOutput?'standalone-output':'default');
+}
+
+function freshOutput(explicit,run,profile) {
     const output=resolveHwinfoOutput(explicit);
     const start=(limits,writer)=>{
         checkDirectory(mainline);
@@ -351,15 +430,34 @@ export function withFreshFixtureOutput(explicit,run,{boundedOutput=false}={}) {
         fs.mkdirSync(path.dirname(output),{recursive:true});
         checkDirectory(path.dirname(output));
         fs.mkdirSync(output);
-        return runFixture(output,null,run,null,limits,writer);
+        return protectEmptyReport(output,()=>runFixture(output,null,run,null,limits,writer));
     };
     if (process.env.YMCC_SIM_MANAGED_RUN) return start();
-    return boundedOutput ? withStandaloneOutputWriter(start) : withStandaloneWriter(start);
+    return reserveStandaloneWriter(start,profile);
+}
+
+export function withFrameOutput(output,run,leaf='frame') {
+    if (!['frame','pipe','power','msi-read','motion'].includes(leaf)) throw Error('Unknown controller output');
+    const dir=resolveHwinfoOutput(output);
+    if (fs.existsSync(dir)) throw Error('FIXTURE_STORAGE_FRESH_FRAME_REQUIRED');
+    if (!process.env.YMCC_SIM_MANAGED_RUN && path.basename(dir)===leaf && inheritedWriter()) {
+        // The controller consumer owns this reservation and measures the tree.
+        checkDirectory(path.dirname(dir));
+        fs.mkdirSync(dir);
+        return protectEmptyReport(dir,()=>runFixture(dir,leaf,run));
+    }
+    return withFreshFixtureOutput(dir,run,{boundedOutput:true});
 }
 
 export function withPerformanceOutput(output,run) {
     const dir=resolveHwinfoOutput(output);
-    if (!process.env.YMCC_SIM_MANAGED_RUN && path.basename(dir)==='performance-preferences-owner') {
+    if (!process.env.YMCC_SIM_MANAGED_RUN && path.basename(dir)==='performance-preferences-owner' && inheritedWriter()) {
+        return runFixture(dir,'performance',run);
+    }
+    return withHwinfoFixtureOutput(output,'performance',run);
+}
+
+function inheritedWriter() {
         const lock=fs.lstatSync(path.join(storage,'.monitor-writer.lock'),{bigint:true,throwIfNoEntry:false});
         if (lock) {
             const input=fs.fstatSync(0,{bigint:true});
@@ -370,10 +468,9 @@ export function withPerformanceOutput(output,run) {
             finally { fs.closeSync(reference); }
             if (!lock.isFile() || !input.isFile() || !input.ino || input.ino!==lock.ino || input.dev!==volume ||
                 input.birthtimeNs!==lock.birthtimeNs) throw Error('FIXTURE_STORAGE_BUSY: unrelated writer');
-            return runFixture(dir,'performance',run);
+            return true;
         }
-    }
-    return withHwinfoFixtureOutput(output,'performance',run);
+        return false;
 }
 
 function runFixture(explicit,prefix,run,logCleanup,limits,writer,retainScratch) {
@@ -385,6 +482,9 @@ function runFixture(explicit,prefix,run,logCleanup,limits,writer,retainScratch) 
             fs.mkdirSync(output);
         }
         checkDirectory(output);
+        if (compactMonitorNative.has(prefix) && fs.readdirSync(output).length) {
+            throw Error('FIXTURE_STORAGE_NONEMPTY_OUTPUT: '+output);
+        }
         checkContents(output, limits);
     } else {
         if (!/^[a-z0-9_.-]+$/i.test(prefix)) throw new Error('Invalid HWiNFO scratch prefix');
@@ -421,7 +521,7 @@ function runFixture(explicit,prefix,run,logCleanup,limits,writer,retainScratch) 
     return withFinalCheck(() => run(output.split(path.sep).join('/'), childEnv, measure,writer), finish);
 }
 
-function withFinalCheck(action, finish) {
+export function withFinalCheck(action, finish) {
     const failed = error => {
         try { finish(); }
         catch (finalError) {

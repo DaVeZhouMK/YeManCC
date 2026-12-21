@@ -38,7 +38,9 @@ Run.ps1 -SnapshotSources 按单个目录和一个 16 MiB 以内的 ZIP 预留 2 
 
 启动手柄压缩模式在场景执行中捕获异常且已有完成项时，将已完成场景的元数据和设置写入 startup-controller.incomplete.json.gz（status=INCOMPLETE，pass=false），原错误仍记入回放报告。该文件不能作为完整通过证据。强制终止进程可能来不及写入。
 
-启动手柄选择回放默认将 28 份设置写入 startup-controller.jsonl.gz。EXPLICIT-STARTUP-NATIVE-WIRES.json 中的 archive 是压缩包路径，line 是从 1 开始的行号。需要原有 file 字段和逐份 JSON 时使用 --keep-startup-wires；--ordinary-preferences-native-files 自动保留逐份文件。用 boot_modes_output_directory_selftest.mjs --startup-wire-storage 对照两种格式。
+启动手柄选择回放默认将 28 份设置写入 startup-controller.jsonl.gz。EXPLICIT-STARTUP-NATIVE-WIRES.json 中的 archive 是同目录压缩包文件名，line 从 1 开始。boot_modes_fixture/startupWires.mjs 兼容旧版同目录绝对路径。需要原有 file 字段和逐份 JSON 时使用 --keep-startup-wires。--ordinary-preferences-native-files 自动保留逐份文件。用 boot_modes_output_directory_selftest.mjs --startup-wire-storage 对照两种格式。
+
+启动模式全模块原生设置测试默认将每次写入的主文件和备份内容保存在 persisted.jsonl.gz。fileEvidence.archive 指向压缩包，line 从 1 开始。每行 JSON 的 main 和 backup 保存原文件文本。需要逐份文件时加 --keep-all-module-copies。运行 node tools/boot_modes_output_directory_selftest.mjs --all-module-storage 可以核对两种格式。
 
 共享浏览器入口在测试失败时也复核目录身份，独立运行时同时检查容量和磁盘余量。空的临时目录自动回收。独立断言失败按上文归档。显式留证和会话未关闭时保留原件；强制结束进程可能跳过清理。
 

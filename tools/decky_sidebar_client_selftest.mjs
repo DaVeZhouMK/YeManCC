@@ -1439,11 +1439,12 @@ async function verifyClientDiagnostic(){
   assert(panelReady?.initializer,'Use the actual Content readiness expression');
   const panelEffect=content.body.statements.filter(ts.isExpressionStatement).map(n=>n.expression).find(n=>ts.isCallExpression(n)&&n.expression.getText(tree)==='React.useLayoutEffect'&&n.arguments[0]?.getText(tree).includes('committedQamPanels.set'));
   assert(panelEffect,'The actual Content layout effect must publish observed commits');
-  const committedQamPanels=new Map(),panelScope={client:f.client,window:f.nativeWindow,dismounted:false,directConsoleInstalled:false,placement:{active:true},committedQamPanels,__YMCC_DECKY_BUILD_ID__:'a'.repeat(64)};
-  const exposure=vm.runInNewContext('({receipt:('+receipt.initializer.getText(tree)+'),retire:()=>{dismounted=true}})',panelScope);
+  const committedQamPanels=new Map(),panelScope={qamCommitSerial:0,client:f.client,window:f.nativeWindow,dismounted:false,directConsoleInstalled:false,placement:{active:true},committedQamPanels,__YMCC_DECKY_BUILD_ID__:'a'.repeat(64)};
+  const receiptSource=transformSync('globalThis.receipt='+receipt.initializer.getText(tree),{loader:'ts'}).code;
+  const exposure=vm.runInNewContext(receiptSource+';({receipt:globalThis.receipt,retire:()=>{dismounted=true}})',panelScope);
   const compiled=transformSync(panelEffect.arguments[0].getText(tree),{loader:'ts'}).code;
   const mount=(visible,isConnected,runId,nativeReady,rootNode={isConnected})=>vm.runInNewContext(compiled,{
-    ...panelScope,visible,sidebarRoot:{current:rootNode},panelRun:runId,panelReadyReceipt:nativeReady?f.client.snapshot().qamReadyReceipt:undefined,visibilityOwner:{current:{}}
+    ...panelScope,get qamCommitSerial(){return panelScope.qamCommitSerial},set qamCommitSerial(v){panelScope.qamCommitSerial=v},visible,sidebarRoot:{current:rootNode},panelRun:runId,panelReadyReceipt:nativeReady?f.client.snapshot().qamReadyReceipt:undefined,visibilityOwner:{current:{}}
   })();
   assert.equal(exposure.receipt.connectionReady,true);assert.equal(exposure.receipt.connectionState,'connected');
   assert.equal(f.client.connectionVerified('run-1'),false,'Bare TCP and an uncorrelated snapshot cannot suppress UI recovery');
@@ -1471,9 +1472,13 @@ async function verifyClientDiagnostic(){
   assert.equal(exposure.receipt.qamPanelState,'unobserved');
   assert.equal(mount(false,true,'run-1',true),undefined);
   assert.equal(mount(true,false,'run-1',true),undefined);
+  const priorPress=exposure.receipt.qamCommitSerial;
   const waiting=mount(true,true,'run-1',false);assert.equal(exposure.receipt.qamPanelState,'committed');
+  assert.equal(exposure.receipt.qamCommitAfter(priorPress),'committed');
+  assert.equal(exposure.receipt.qamCommitAfter(exposure.receipt.qamCommitSerial),'unobserved');
   const oldReady=mount(true,true,'run-2',true);assert.equal(exposure.receipt.qamPanelState,'committed');
   const ready=mount(true,true,'run-1',true);assert.equal(exposure.receipt.qamPanelState,'native-ready-commit');
+  assert.equal(exposure.receipt.qamCommitAfter(priorPress),'unobserved','ambiguous surface');
   ready();assert.equal(exposure.receipt.qamPanelState,'committed','Removing one popup cannot erase another commit');
   const detachedNode={isConnected:true};
   const detachedCleanup=mount(true,true,'run-1',true,detachedNode);
@@ -1495,11 +1500,16 @@ async function verifyClientDiagnostic(){
   assert.equal(exposure.receipt.connectionVerified,true);
   const clientDeclaration=declarations.find(n=>n.name.getText(tree)==='client'),options=clientDeclaration.initializer.arguments[0];
   const completion=options.properties.find(n=>n.name?.getText(tree)==='connectionCheckCompleted');assert(completion,'Actual plugin constructor wires the existing result event');
-  const delivered=[],eventWindow={dispatchEvent:e=>{delivered.push(e.type);}},eventScope={window:eventWindow,dismounted:false,Event:class{constructor(type){this.type=type;}}};
+  const delivered=[],eventWindow={__YMCC_DECKY_FRONTEND__:exposure.receipt,dispatchEvent:e=>{delivered.push(e.type);}};
+  const eventScope={window:eventWindow,frontendReceipt:exposure.receipt,dismounted:false,Event:class{constructor(type){this.type=type;}}};
   const completed=vm.runInNewContext('('+completion.initializer.getText(tree)+')',eventScope);
   const qamDeclaration=declarations.find(n=>n.name.getText(tree)==='qamConnectionListener');
-  const qam=vm.runInNewContext('('+qamDeclaration.initializer.getText(tree)+')',{...eventScope,client:{checkConnectionOnOpen:async()=>{completed();return true;}}});
+  let observedOpens=0;
+  const qam=vm.runInNewContext(ts.transpile('('+qamDeclaration.initializer.getText(tree)+')',{target:ts.ScriptTarget.ES2020}),{...eventScope,placement:{opened(){observedOpens++;}},client:{checkConnectionOnOpen:async()=>{completed();return true;}}});
   qam();for(let n=0;n<20;n++)await Promise.resolve();assert.deepEqual(delivered,['ymcc-decky-connection-result'],'One actual QAM completion emits one existing result event');
+  assert.equal(observedOpens,1,'The existing opening signal arms one panel check');
+  qam({ymccMainMenu:false});assert.equal(observedOpens,1,'Overlay probes cannot arm main panel checks');
+  assert.equal(delivered.length,2,'Overlay keeps the regular transport check');
   f.client.setPassiveDemand('connection',true);f.client.setVisible(false);
   assert.equal(f.client.connectionVerified('run-1'),true,'Hiding a healthy sidebar does not discard same-transport native proof');
   f.client.setVisible(true);
@@ -1609,11 +1619,13 @@ async function verifyClientDiagnostic(){
 }
 
 async function verifyOpeningDeadlineObservation(){
+ for(const pushed of [false,true]){
  const f=fixture();let now=100;f.client.deps.now=()=>now;
  try{
   const socket=f.connect();socket.readyState=1;f.client.setPassiveDemand('connection',true);f.client.setVisible(false);
   const opening=f.client.checkConnectionOnOpen();assert(f.client.probe);const timer=f.client.probe.timer;
   const deadline=f.timers.get(timer);assert.equal(deadline.delay,15000);
+  if(pushed)socket.emit('message',{type:'snapshot',runId:'run-1',snapshot:f.snapshot(1)});
   const sent=structuredClone(socket.sent),timers=f.timers.size;
   now=15099;assert.equal(f.client.connectionChecking('run-1'),true);assert.equal(f.client.connectionReady('run-1'),true);
   now=15100;
@@ -1627,14 +1639,18 @@ async function verifyOpeningDeadlineObservation(){
   // A late reply to this expired request is not a fresh connection proof.
   const probeId=f.client.probe.id;const snapshot={...f.snapshot(2),provenance:{kind:'ymcc-native',pid:1234}};
   socket.emit('message',{type:'snapshot',runId:'run-1',probeId,snapshot});assert.equal(await opening,true);
-  assert.equal(f.client.connectionReady('run-1'),false);assert.equal(f.client.connectionChecking('run-1'),false);
+  assert.equal(f.client.connectionReady('run-1'),false);assert.equal(f.client.connectionChecking('run-1'),!pushed);
+  assert.equal(f.client.connectionVerified('run-1'),false);
   const freshOpening=f.client.checkConnectionOnOpen(),freshProbe=f.client.probe.id;
   assert.notEqual(freshProbe,probeId);
-  socket.emit('message',{type:'snapshot',runId:'run-1',probeId:freshProbe,snapshot});assert.equal(await freshOpening,true);
+  assert.equal(f.sockets.length,1);assert(!socket.closed);
+  assert.equal(socket.sent.filter(x=>x.probeId===freshProbe).length,1);
+  socket.emit('message',{type:'snapshot',runId:'run-1',probeId:freshProbe,snapshot});assert.equal(await freshOpening,pushed);
   assert.equal(f.client.connectionReady('run-1'),true);assert.equal(f.client.connectionChecking('run-1'),false);
   assert.equal(socket.sent.filter(x=>x.command!=='snapshot').length,0);
   f.client.setPassiveDemand('connection',false);assert.equal(f.timers.size,0);
  }finally{f.client.dispose();}
+ }
  const slow=fixture();let tick=100;slow.client.deps.now=()=>tick;
  try{
   const socket=slow.connect();socket.readyState=1;const setVisible=slow.client.setVisible.bind(slow.client);
@@ -3184,12 +3200,34 @@ await check('QAM opening during a write is coalesced until settlement and never 
   if(outcome==='timeout')f.fireDelay(4000);
   if(outcome==='close')s.close();
   await pending;
+  // A QAM opening already owns the refresh. Its correlated read also has
+  // to be the only business read after a write timeout.
+  const afterWrite=s.sent.slice(s.sent.findIndex(m=>m.id===id)+1);
+  assert.deepEqual(afterWrite.map(m=>m.requestSource),outcome==='close'?[]:['connection-probe'],outcome);
   const probes=s.sent.filter(m=>m.probeId);
   assert.equal(probes.length,outcome==='close'?0:1);
   assert.equal(s.sent.filter(m=>m.command==='fan.setEnabled').length,1);
   if(probes.length)s.emit('message',{type:'snapshot',runId:'run-1',probeId:probes[0].probeId,snapshot:{...f.snapshot(2),provenance:{kind:'ymcc-native',pid:123}}});
   await Promise.resolve();f.client.dispose();assert.equal(f.timers.size,0);
  }
+});
+await check('a deferred opening stalled before send retains the expired write readback',async()=>{
+ let now=0;
+ const f=fixture({now:()=>now}),s=f.connect();s.readyState=1;
+ try{
+  const write=f.client.mutate('fan.setEnabled',{enabled:false}).catch(error=>error);
+  const start=s.sent.length;
+  let observations=0;
+  f.client.deps.steam=()=>{if(++observations===1)now+=15000;return {availability:'unavailable'};};
+  now=4000;
+  await f.client.checkConnectionOnOpen();
+  assert.match((await write).message,/未确认/);
+  assert.deepEqual(s.sent.slice(start).map(m=>m.requestSource),['operation-timeout']);
+  assert.equal(f.timers.size,1);
+  s.emit('message',{type:'snapshot',runId:'run-1',snapshot:{...f.snapshot(2),provenance:{kind:'ymcc-native',pid:123}}});
+  assert.equal(f.client.snapshot().snapshot?.revision,2);
+  assert.equal(f.timers.size,0);
+ }finally{f.client.dispose();}
 });
 await check('a closing QAM stream can settle its dispatched write without publishing stale controls',async()=>{
  const f=fixture(),s=f.connect();s.readyState=1;
@@ -3616,6 +3654,43 @@ await check('passive senders reject a replaced same-run binding without arming a
   assert.notEqual(successor,socket);assert.equal(successor.sent.length,0,'No queued passive message is replayed');
   assert.equal(f.client.sendHud('hud.status',{}),true);
  }finally{f.client.dispose();assert.equal(f.timers.size,0);}
+});
+await check('Decky settings controls retire stale replies and never replay writes',()=>{
+ const f=fixture();f.bootstrap.controlsProtocol=1;
+ const seen=[];f.client.subscribeExtra(message=>seen.push(message.seq));
+ f.client.setPassiveDemand('controls',true);
+ const old=f.sockets[0];old.emit('open');
+ const reply=(socket,seq)=>socket.emit('message',{type:'ymcc-controls',runId:f.bootstrap.runId,seq});
+ try{
+  assert.equal(f.client.sendControls({op:'level',seq:1}),true);
+  reply(old,1);assert.deepEqual(seen,[1]);
+  f.nativeWindow.__YMCC_DECKY_MIRROR__={...f.bootstrap,token:'TEST-NEXT'};
+  assert.equal(f.client.sendControls({op:'power',seq:2}),false);
+  f.client.bootstrapChanged();const next=f.sockets.at(-1);assert.notEqual(next,old);
+  next.emit('open');assert.equal(next.sent.length,0);
+  reply(old,2);reply(next,3);assert.deepEqual(seen,[1,3]);
+  f.client.setPassiveDemand('controls',false);
+  assert.equal(f.client.sendControls({op:'level',seq:4}),false);
+ }finally{f.client.dispose();}
+});
+await check('display-only link recovers once without replay or retiring the gear',()=>{
+ const f=fixture();f.bootstrap.controlsProtocol=1;
+ const seen=[];f.client.subscribeExtra(m=>seen.push(m.seq));
+ const reply=(socket,seq,kind)=>socket.emit('message',{type:'ymcc-controls',runId:f.bootstrap.runId,seq,kind});
+ try{
+  f.client.setPassiveDemand('display',true);
+  const first=f.sockets[0];first.emit('open');
+  assert.equal(f.client.sendControls({kind:'display',op:'choose',seq:1}),true);
+  assert.equal(f.client.sendControls({kind:'volume',op:'level',seq:2}),false);
+  first.close();assert.equal(f.timers.size,1);f.fireDelay(250);
+  const next=f.sockets.at(-1);assert.notEqual(next,first);next.emit('open');
+  assert.equal(next.sent.length,0);
+  reply(first,1,'display');reply(next,2);reply(next,3,'display');assert.deepEqual(seen,[3]);
+  f.client.setPassiveDemand('controls',true);f.client.setPassiveDemand('display',false);
+  assert.equal(f.client.sendControls({kind:'display',op:'choose',seq:4}),false);
+  reply(next,4,'display');reply(next,5);assert.deepEqual(seen,[3,5]);
+  f.client.setPassiveDemand('controls',false);assert.equal(f.timers.size,0);
+ }finally{f.client.dispose();}
 });
 await check('passive notifications belong to the currently published binding',()=>{
  const f=fixture();Object.assign(f.bootstrap,{hudProtocol:1,wallpaperProtocol:1,updaterProtocol:1});

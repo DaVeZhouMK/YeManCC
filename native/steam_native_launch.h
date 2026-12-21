@@ -139,26 +139,7 @@ Result runWithReceipt(Ports& io, Receipt& receipt, Origin origin, const std::fun
         return result;
     }
     result.ok=true;result.dispatched=true;result.reason="steam-launch-dispatched";
-    // A linked program button preserves its original plain launch and does not launch other links.
-    if(advanced||origin==Origin::BootSelected||!selectedExecutable.empty())return result;
-    try {
-        if(!isCurrent())return result; // An issued Steam remains a dispatch.
-        const auto addons=io.addons();
-        if(!addons.empty()) {
-            const auto linkedPresence=io.snapshot(addons);
-            if(!isCurrent())return result;
-            if(linkedPresence.steam<0){result.addonsFailed=static_cast<unsigned>(addons.size());return result;}
-            for(const auto& addon:addons) {
-                if(!isCurrent())return result;
-                if(linkedPresence.active.count(addon)||linkedPresence.uncertain.count(addon))continue;
-                if(io.spawn(addon,L"",false))++result.addonsStarted;else ++result.addonsFailed;
-            }
-        }
-    } catch(...) {
-        // Linked work cannot turn an already issued Steam into an apparent
-        // non-dispatch and invite another launch of the same explicit action.
-        ++result.addonsFailed;
-    }
+    // Common startup is dispatched once by the Windows boot owner.
     return result;
 }
 } // namespace detail

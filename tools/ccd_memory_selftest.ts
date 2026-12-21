@@ -13,6 +13,7 @@ async function main() {
   let refuseSave = false, refusal: string | undefined, allowWrites = true, publication = 1, leaseOffset = 0, topologyAvailable = true;
   let startupTopologyFailure: string | undefined;
   let topologyReads = 0;
+  let topologyFault: unknown, receiptFault: unknown;
   let settingsReadFault: 'metadata-read-failed' | 'content-read-failed' | undefined;
   let mainSettingsReads = 0;
   let settingsWriteAttempts = 0;
@@ -78,6 +79,7 @@ async function main() {
         return { ok: true, content, stamp: String(++revision) };
       }
       if (cmd === 'cpu.topology') topologyReads++;
+      if (cmd === 'cpu.topology' && topologyFault !== undefined && process.argv[3] === 'probe-null') return null;
       const missingProof = startupTopologyFailure === 'core_architecture_unknown' || startupTopologyFailure === 'cpuid_sampling_unavailable';
       if (cmd === 'cpu.topology' && startupTopologyFailure && !missingProof) return {
         supported: false, available: false, reason: 'fewer_than_two_domains',
@@ -90,7 +92,7 @@ async function main() {
         mechanism: 'fixture', effectScope: 'fixture', physicalCcdPowerOff: false, topologySource: 'fixture',
         l3Domains: 2, logical: 16, physical: 8, ccdMasks: ['ff', 'ff00'],
         domains: [{ index: 1, mask: 'ff', logical: 8 }, { index: 2, mask: 'ff00', logical: 8 }],
-        lease: { owner: 'fixture', active: activeMode !== null, mode: activeMode ?? 0, generation: currentGeneration() },
+        lease: topologyFault !== undefined ? topologyFault : { owner: 'fixture', active: activeMode !== null, mode: activeMode ?? 0, generation: currentGeneration() },
       };
       if (cmd === 'cpu.setCcdMode') {
         assert.deepEqual(args.powerScope, [1, 0, 0]);
@@ -101,6 +103,7 @@ async function main() {
         activeMode = args.mode;
         if (refusal === 'lost-ack') return { ok: true };
         return {
+          ...(receiptFault === undefined ? {} : { lease: receiptFault }),
           ok: true, accepted: true, requestId: `fixture-${modes.length}`, generation: modes.length + leaseOffset,
           mode: args.mode, operation: 'process_affinity', mechanism: 'fixture', effectScope: 'fixture',
           physicalCcdPowerOff: false, targetMask: 'ff', applicationState: refusal ?? 'applied', applied: !refusal,
@@ -117,7 +120,64 @@ async function main() {
   const existing = Number(process.argv[2]);
   if (Number.isInteger(existing)) { content = JSON.stringify({ ...original, cpu: { ...original.cpu, ccdMode: existing } }); revision++; }
   const scenario = process.argv[3];
-  if (scenario === 'transient-probe-after-restore') {
+  if (scenario?.startsWith('probe-')) {
+    const drain = () => new Promise<void>(resolve => setImmediate(resolve));
+    const good = { owner: 'fixture', active: true, mode: 1, generation: 1 };
+    const faults: Record<string, unknown> = {
+      'probe-no-lease': null,
+      'probe-recovered-active': null,
+      'probe-recovered-all': null,
+      'probe-still-invalid': null,
+      'probe-inactive-generation': { ...good, active: false, mode: 0 },
+      'probe-inactive-mode': { ...good, active: false },
+      'probe-invalid-generation': { ...good, generation: 0 },
+      'probe-unknown-domain': { ...good, mode: 3 },
+      'probe-null': null,
+    };
+    assert.ok(Object.hasOwn(faults,scenario));
+    topologyFault = faults[scenario];
+    const unwatch = watchRememberedCcdStartup(() => true);
+    try {
+      await drain();
+      assert.equal(ccdState.savedMode, 2);
+      assert.deepEqual(modes, [], 'an inconsistent topology must not authorize a write');
+      assert.equal(ccdState.capability?.available, false);
+      if (scenario !== 'probe-still-invalid') topologyFault = undefined;
+      if (scenario === 'probe-recovered-active') activeMode = 1;
+      if (scenario === 'probe-recovered-all') activeMode = 0;
+      const expected = activeMode === null && topologyFault === undefined ? [2] : [];
+      await refreshCcdRuntime();
+      await drain();
+      assert.deepEqual(modes, expected, 'restore only after recovery and without replacing a live selection');
+      assert.deepEqual(origins, expected.map(() => 'startup-restore'));
+      await refreshCcdRuntime();
+      await drain();
+      assert.deepEqual(modes, expected);
+      assert.equal(JSON.parse(content).cpu.ccdMode,2);
+      assert.deepEqual(saved, []);
+    } finally { unwatch(); }
+  } else if (scenario === 'receipt-confirmed') {
+    await refreshCcdRuntime();
+    for (const [i, mode] of [1, 0].entries()) {
+      receiptFault = { owner: 'native.ccd', active: true, mode, generation: i+1 };
+      assert.equal(await selectCcdMode(mode),true);
+      await refreshCcdRuntime();
+      assert.equal(ccdState.receipt?.lease?.mode,mode);
+      assert.equal(ccdState.savedMode,mode);
+      assert.equal(retryCurrentCcd.value,false);
+    }
+    assert.deepEqual(saved,[1,0]);
+  } else if (['receipt-wrong-mode','receipt-wrong-generation','receipt-inactive'].includes(scenario)) {
+    await refreshCcdRuntime();
+    const lease = { owner: 'fixture', active: true, mode: 1, generation: 1 };
+    receiptFault = scenario === 'receipt-wrong-mode' ? {...lease,mode:2} :
+      scenario === 'receipt-wrong-generation' ? {...lease,generation:2} : {...lease,active:false};
+    assert.equal(await selectCcdMode(1),false);
+    assert.deepEqual(modes,[1]);
+    assert.equal(settingsWriteAttempts,0);
+    assert.equal(JSON.parse(content).cpu.ccdMode,2);
+    assert.equal(ccdState.receipt,null);
+  } else if (scenario === 'transient-probe-after-restore') {
     await restoreRememberedCcdMode(() => true);
     assert.equal(ccdState.mode, 2);
     const receipt = ccdState.receipt;

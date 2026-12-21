@@ -1,10 +1,22 @@
 // Actual frozen/current native parser + publisher, using original archived
 // HWiNFO rows and synthetic boundaries only. No mappings, app, or hardware IO.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';
-const root=process.cwd(),task=path.resolve(process.env.YMCC_AMD_USED_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/amd-d3d-used-source-20261016'),out=task+'/native';fs.mkdirSync(out,{recursive:true});
-const pins=Object.fromEntries(['native/monitor_gpu_selection.h','native/monitor_memory_network.h','native/monitor_gpu_memory_evidence.h'].map(f=>[f,crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex')]));
-fs.mkdirSync(task+'/native-after',{recursive:true});
-const generation=spawnSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs'],{encoding:'utf8',env:{...process.env,YMCC_MONITOR_MEMORY_OUT:task+'/native-after'}});assert.equal(generation.status,0,generation.stderr);
+import {resolveHwinfoBaseline,resolveHwinfoInput,withHwinfoFixtureOutput,retireMonitorScratch,withFinalCheck,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
+import {createFixtureCaseScratch} from './boot_modes_fixture/harness.mjs';
+const root=process.cwd(),currentOnly=process.argv[2]==='--current-only';
+assert(process.argv.length===(currentOnly?3:2),'Use [--current-only]');
+const input=path.resolve(process.env.YMCC_AMD_USED_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/amd-d3d-used-source-20261016');
+const rowsHash='7fff6c426af3db0a29185afb32bfade7c1b7484839d4ce20b818b51bdb3a9ba4';
+const rows=resolveHwinfoBaseline(process.env.YMCC_AMD_USED_INPUT?path.join(input,'LOCAL-ORIGINAL-ROWS.json'):'tools/fixtures/monitor_label_rows_20261016.json',rowsHash);
+const baseline=currentOnly?null:resolveHwinfoInput(path.join(input,'native-before/memory-publication.cpp'));
+const generator='tools/monitor_memory_publication_selftest.mjs';
+const explicit=process.env.YMCC_AMD_USED_OUT;
+const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
+await withHwinfoFixtureOutput(explicit,'amd-d3d-used',async(task,_env,measure)=>{
+const pins=Object.fromEntries(['native/main.cpp',generator,'native/monitor_gpu_selection.h','native/monitor_memory_network.h','native/monitor_gpu_memory_evidence.h'].map(f=>[f,sha(fs.readFileSync(f))]));
+const generation=spawnSync(process.execPath,[generator,'--emit-source'],{encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:4194304});
+assert.equal(generation.status,0,generation.stderr);
 const harness=String.raw`
 #include <cstdlib>
 #include <new>
@@ -71,17 +83,47 @@ int main(int argc,char**argv){assert(argc==3);const bool modern=MODERN!=0;json l
 }
 `;
 const results={};
-for(const side of ['before','uncached','after']){
- let prefix=fs.readFileSync(task+(side==='before'?'/native-before':'/native-after')+'/memory-publication.cpp','utf8');prefix=prefix.slice(0,prefix.indexOf('int main(int argc,char**argv)'));
+for(const side of currentOnly?['uncached','after']:['before','uncached','after']){
+ const scratch=createFixtureCaseScratch(task);
+ withFinalCheck(()=>{
+ const out=scratch.root;
+ const {vc,env}=monitorWorkspaceMsvc(out);
+ const source=side==='before'?fs.readFileSync(baseline,'utf8'):generation.stdout;
+ const entry='int main(int argc,char**argv)';
+ assert.equal(source.split(entry).length,2,'Expected one memory publication entry');
+ let prefix=source.slice(0,source.indexOf(entry));
  if(side==='uncached'){
   const header=fs.readFileSync('native/monitor_gpu_selection.h','utf8'),mark='if(cached&&cachedCount==count_&&std::memcmp';assert.equal(header.split(mark).length,2);
   fs.writeFileSync(out+'/uncached-monitor-gpu.h',header.replace(mark,'if(false&&cached&&cachedCount==count_&&std::memcmp'));
   prefix=prefix.replace(root.replaceAll('\\','/')+'/native/monitor_gpu_selection.h',out.replaceAll('\\','/')+'/uncached-monitor-gpu.h');
  }
  const file=out+'/'+side;fs.writeFileSync(file+'.cpp',prefix+'\n#define MODERN '+(side==='before'?0:1)+'\n#define CACHE_ENABLED '+(side==='uncached'?0:1)+'\n'+harness);
- fs.writeFileSync(file+'.cmd',`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /I"${root}/native" "${file}.cpp" /Fo"${file}.obj" /Fe"${file}.exe"\r\nif errorlevel 1 exit /b 1\r\n"${file}.exe" "${file}.json" "${task}/LOCAL-ORIGINAL-ROWS.json"\r\nexit /b %errorlevel%\r\n`);
- const run=spawnSync('cmd.exe',['/d','/c',file+'.cmd'],{encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:4e6});fs.writeFileSync(file+'.log',(run.stdout||'')+(run.stderr||''));console.log(side,((run.stdout||'')+(run.stderr||'')).slice(-3500));assert.equal(run.status,0,'native '+side+' failed');results[side]=JSON.parse(fs.readFileSync(file+'.json','utf8'));assert(results[side].ok);
+ const run=(cmd,args,timeout)=>{
+   const r=spawnSync(cmd,args,{cwd:out,env,encoding:'utf8',windowsHide:true,timeout,maxBuffer:4194304});
+   assert.ifError(r.error);
+   assert.equal(r.status,0,side+' '+(r.stdout+r.stderr).slice(-2200));
+ };
+ run(vc,['/nologo','/std:c++20','/utf-8','/EHsc','/W4','/I'+path.join(root,'native'),file+'.cpp','/Fo'+file+'.obj','/Fe'+file+'.exe'],45000);
+ run(file+'.exe',[file+'.json',rows],15000);
+ results[side]=JSON.parse(fs.readFileSync(file+'.json','utf8'));
+ assert(results[side].ok);
+ },()=>retireMonitorScratch(scratch,measure));
 }
-assert.deepEqual(results.after.cases,results.uncached.cases,'cache must never change the corrected values');assert.equal(results.before.cases['local-AMD-original-rows'].gpuMemoryUsedMb,100);assert.equal(results.after.cases['local-AMD-original-rows'].gpuMemoryUsedMb,14.734375);
+assert.deepEqual(results.after.cases,results.uncached.cases,'cache must never change the corrected values');if(!currentOnly)assert.equal(results.before.cases['local-AMD-original-rows'].gpuMemoryUsedMb,100);assert.equal(results.after.cases['local-AMD-original-rows'].gpuMemoryUsedMb,14.734375);
 const work=Object.fromEntries(Object.entries(results).map(([name,r])=>[name,r.twoHundredParserPayloadAllocations]));for(const [f,pin]of Object.entries(pins))assert.equal(crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex'),pin,'changed tested header '+f);
-const result={ok:true,nativeChecks:Object.fromEntries(Object.entries(results).map(([k,r])=>[k,r.checks.length])),work,sourcePins:pins,localAMD:{before:100,after:14.734375,unit:'MiB',scope:'reencoded archived original readings, not a new live sample'},vramPercentageFixed:false};fs.writeFileSync(task+'/NATIVE-RESULT.json',JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
+const result={ok:true,nativeChecks:Object.fromEntries(Object.entries(results).map(([k,r])=>[k,r.checks.length])),work,sourcePins:pins,historicalComparison:!currentOnly,rowsHash,localAMD:{before:currentOnly?null:100,after:14.734375,unit:'MiB',scope:'reencoded archived original readings, not a new live sample'},vramPercentageFixed:false};
+if(currentOnly){
+ const {checkAmdHud}=await import('./monitor_amd_d3d_consumer_selftest.mjs');
+ const {withMonitorModelOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
+ const hud=await withMonitorModelOutput(undefined,'amd-d3d-consumer',()=>checkAmdHud(results.after));
+ result.hud={checks:hud.checks,archiveReplay:hud.archiveReplay};
+ if(explicit)fs.writeFileSync(path.join(task,'CONSUMER-RESULT.json'),monitorReportJson(hud),{flag:'wx'});
+}
+resolveHwinfoBaseline(rows,rowsHash);
+if(explicit){
+ fs.mkdirSync(path.join(task,'native'));
+ for(const [side,data] of Object.entries(results))fs.writeFileSync(path.join(task,'native',side+'.json'),monitorReportJson(data),{flag:'wx'});
+ fs.writeFileSync(path.join(task,'NATIVE-RESULT.json'),monitorReportJson(result),{flag:'wx'});
+}
+console.log(JSON.stringify(result,null,2));
+});

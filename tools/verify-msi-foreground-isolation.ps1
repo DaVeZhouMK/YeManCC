@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param([string]$OutputRoot,[switch]$CompileProduction,[ValidateSet('All','Priority','NativeOff','NativeVisibility','NativeHandoff','DesktopMouse')][string]$CaseFilter='All',
-    [ValidateSet('Optimized','Unoptimized')][string]$BuildProfile='Optimized',[string[]]$PreHostWriterSelection=@('all'),[long]$DeadlineEpochMs=0)
+    [ValidateSet('Optimized','Unoptimized')][string]$BuildProfile='Optimized',[string[]]$PreHostWriterSelection=@('all'),[long]$DeadlineEpochMs=0,[switch]$KeepSnapshotCopies)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $preHostWriter=$PSBoundParameters.ContainsKey('PreHostWriterSelection')
@@ -23,9 +23,40 @@ if($preHostWriter){
     if($DeadlineEpochMs -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()+10000){throw 'No PreHostWriter preparation and cleanup budget'}
     if($OutputRoot -and (Test-Path -LiteralPath $OutputRoot)){throw 'PreHostWriter requires a fresh OutputRoot'}
 }
+$desktopProbe=$CaseFilter -eq 'DesktopMouse' -and !$CompileProduction
+if($desktopProbe -and (![IO.Path]::IsPathFullyQualified([string]$OutputRoot) -or $OutputRoot -match '[*?%&|<>"]')){
+    throw 'DesktopMouse needs an absolute fresh OutputRoot directly under Sim/Temp'
+}
 if([string]::IsNullOrWhiteSpace($OutputRoot)){$OutputRoot=Join-Path $root '..\..\Build\Validation\msi-foreground-isolation-20261011\native-entry'}
 $OutputRoot=[IO.Path]::GetFullPath($OutputRoot)
-New-Item -ItemType Directory -Path $OutputRoot -Force|Out-Null
+$compactDesktop=$desktopProbe -and !$KeepSnapshotCopies
+if($desktopProbe){
+    if([IO.Path]::GetDirectoryName($OutputRoot) -ine 'G:\YeManCC-Work\Testing\YMCC\Evidence\Build\Sim\Temp'){
+        throw 'DesktopMouse needs an absolute fresh OutputRoot directly under Sim/Temp'
+    }
+    for($parent=[IO.Path]::GetDirectoryName($OutputRoot);$parent;$parent=[IO.Path]::GetDirectoryName($parent)){
+        $entry=Get-Item -LiteralPath $parent -Force -ErrorAction Stop
+        if(!$entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid DesktopMouse output parent'}
+    }
+    if(Test-Path -LiteralPath $OutputRoot){throw 'DesktopMouse requires a fresh directory'}
+    . (Join-Path $PSScriptRoot 'fixtures/desktop_mouse_snapshot.ps1')
+}
+$desktopTemp=@{}
+$desktopLease=$null
+try{
+if($desktopProbe){
+    . (Join-Path $PSScriptRoot 'ymcc_sim/optimization/fixture-storage.ps1')
+    $desktopLease=Enter-DesktopMouseWriter
+    $desktopPlan=Get-DesktopMouseSourcePlan $root
+    New-Item -ItemType Directory -Path $OutputRoot -ErrorAction Stop|Out-Null
+}
+else{New-Item -ItemType Directory -Path $OutputRoot -Force|Out-Null}
+if($desktopProbe){
+    foreach($key in 'TEMP','TMP','TMPDIR'){
+        $desktopTemp[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
+        [Environment]::SetEnvironmentVariable($key,$OutputRoot,'Process')
+    }
+}
 $snapshot=Join-Path $OutputRoot 'source-snapshot'
 $nativeSnapshot=Join-Path $snapshot 'native'
 New-Item -ItemType Directory -Path $nativeSnapshot,"$snapshot\tools","$snapshot\deps\json" -Force|Out-Null
@@ -108,6 +139,10 @@ $env:LIB="$sdkRoot\Lib\$($sdkVersion.Name)\ucrt\x64;$sdkRoot\Lib\$($sdkVersion.N
 $env:PATH="$env:SystemRoot\System32;$sdkRoot\bin\$($sdkVersion.Name)\x64;$env:PATH"
 $winrt=Join-Path $env:WindowsSdkDir "Include\$($env:WindowsSDKVersion.TrimEnd('\'))\cppwinrt"
 $winapp=Join-Path $env:WindowsSdkDir "Lib\$($env:WindowsSDKVersion.TrimEnd('\'))\um\x64\WindowsApp.lib"
+if($desktopProbe){
+    Copy-DesktopMouseSourcePlan $desktopPlan $snapshot
+    Assert-DesktopMousePlanCurrent $desktopPlan
+}else{
 Copy-Item -LiteralPath "$root\native\main.cpp" -Destination "$nativeSnapshot\main.cpp"
 Copy-Item -LiteralPath "$root\native\dsu_server.cpp" -Destination "$nativeSnapshot\dsu_server.cpp"
 Copy-Item -LiteralPath "$root\tools\msi_foreground_isolation_native_regression.cpp" -Destination "$snapshot\tools\msi_foreground_isolation_native_regression.cpp"
@@ -123,7 +158,9 @@ Copy-Item -LiteralPath "$root\tools\gpd_native_handoff_cycle_legacy.h" -Destinat
 Copy-Item -LiteralPath "$root\tools\gpd_native_handoff_cycle_partial_before.h" -Destination "$snapshot\tools\gpd_native_handoff_cycle_partial_before.h"
 Copy-Item -LiteralPath "$root\deps\json\json.hpp" -Destination "$snapshot\deps\json\json.hpp"
 Copy-Item -LiteralPath "$root\capabilities" -Destination "$snapshot\capabilities" -Recurse
+}
 Get-ChildItem -LiteralPath $snapshot -File -Recurse|ForEach-Object{Get-FileHash -LiteralPath $_.FullName}|Select-Object Path,Hash|ConvertTo-Json|Set-Content -LiteralPath "$OutputRoot\compiled-snapshot-hashes.json" -Encoding utf8
+if($desktopProbe){Assert-DesktopMouseCompiledPins $desktopPlan $snapshot (Join-Path $OutputRoot 'compiled-snapshot-hashes.json')}
 $optimization=if($BuildProfile -eq 'Unoptimized'){'/Od'}else{'/O2'}
 $common=@('/nologo','/std:c++20','/utf-8','/EHsc','/MT',$optimization,'/bigobj','/DNDEBUG','/DUNICODE','/D_UNICODE','/DYMCC_SCREEN_NATIVE_INPUT_CANDIDATE=1')
 $include=@("/I$root\deps\webview2\build\native\include","/I$snapshot\deps\json","/I$winrt","/I$nativeSnapshot","/I$snapshot\tools")
@@ -263,6 +300,7 @@ if($preHostWriter){
     & $compilerCommand @regressionLinkArguments
 }
 if($LASTEXITCODE -ne 0){throw 'MSI foreground regression link failed'}
+if($compactDesktop){$desktopObjects=@(Get-DesktopMouseObjectPins $OutputRoot)}
 $caseArguments=@()
 if($CaseFilter -eq 'Priority'){$caseArguments=@('--shield-priority-probes')}
 if($CaseFilter -eq 'NativeOff'){$caseArguments=@('--shield-native-off-probes')}
@@ -299,5 +337,19 @@ foreach($copied in Get-ChildItem -LiteralPath $snapshot -File -Recurse){
     $sourcePath=Join-Path $root ([IO.Path]::GetRelativePath($snapshot,$copied.FullName))
     if(!(Test-Path -LiteralPath $sourcePath) -or (Get-FileHash -LiteralPath $sourcePath).Hash -ne (Get-FileHash -LiteralPath $copied.FullName).Hash){$changedSourceFiles+=$sourcePath}
 }
-[ordered]@{passed=$true;actualProductionTu=$true;buildProfile=$BuildProfile;caseFilter=$CaseFilter;preHostWriter=$preHostWriter;testIoOnly=$true;realHardwareAccess=$false;productionCompiled=[bool]$CompileProduction;productionArtifact=$productionExe;productLaunched=$false;installedFilesModified=$false;sourceSnapshot=$snapshot;compiledSourceMatchesCurrent=($changedSourceFiles.Count -eq 0);changedSourceFiles=$changedSourceFiles} | ConvertTo-Json|Set-Content -LiteralPath "$OutputRoot\verification-summary.json" -Encoding utf8
+if($desktopProbe){Assert-DesktopMousePlanCurrent $desktopPlan}
+$summary=[ordered]@{passed=$true;actualProductionTu=$true;buildProfile=$BuildProfile;caseFilter=$CaseFilter;preHostWriter=$preHostWriter;testIoOnly=$true;realHardwareAccess=$false;productionCompiled=[bool]$CompileProduction;productionArtifact=$productionExe;productLaunched=$false;installedFilesModified=$false;sourceSnapshot=$snapshot;compiledSourceMatchesCurrent=($changedSourceFiles.Count -eq 0);changedSourceFiles=$changedSourceFiles}
+if($CaseFilter -eq 'DesktopMouse'){$summary['keepSnapshotCopies']=!$compactDesktop}
+if($compactDesktop -and !$changedSourceFiles.Count){
+    $summary['desktopLinkObjects']=$desktopObjects
+}
+$summary | ConvertTo-Json|Set-Content -LiteralPath "$OutputRoot\verification-summary.json" -Encoding utf8
+if($compactDesktop -and !$changedSourceFiles.Count){Compress-DesktopMouseSnapshot $OutputRoot -ExpectedObjects $desktopObjects}
 Write-Output "MSI_FOREGROUND_NATIVE_REGRESSION_OK $OutputRoot"
+
+}finally{
+    if($null -ne $desktopLease){$desktopLease.Dispose()}
+    foreach($key in $desktopTemp.Keys){
+        [Environment]::SetEnvironmentVariable($key,$desktopTemp[$key],'Process')
+    }
+}

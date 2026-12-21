@@ -80,6 +80,7 @@ export interface TopMonData {
   fileSystemTs?: number;
   fileSystemSource?: 'windows-filesystem-disk-activity' | 'unavailable';
   thermalThrottleFound: boolean; // 两种过热降频传感器至少存在一个
+  thermalThrottleNow?: number;
   thermalThrottleMax: number; // HWiNFO Yes/No 最大值（0=否，1=是）
   virtualMemoryCommittedFound: boolean; // Virtual Memory Committed 可读
   virtualMemoryCommittedMb: number; // 已提交虚拟内存 MB

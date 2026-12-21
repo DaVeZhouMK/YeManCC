@@ -144,8 +144,9 @@ function validMode(mode: unknown): mode is number {
   return typeof mode === 'number' && Number.isInteger(mode) && mode >= 0 && mode <= 64;
 }
 
-function transientTopologyFailure(capability: CcdProbe | null) {
+export function transientTopologyFailure(capability: CcdProbe | null) {
   return capability?.reason === 'power-transition' || capability?.reason === 'probe_failed' ||
+    capability?.reason === 'invalid_lease' ||
     capability?.performanceReason === 'cache_size_query_failed' || capability?.performanceReason === 'cache_read_failed';
 }
 

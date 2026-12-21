@@ -25,7 +25,7 @@ function setup(power=ready){
   const calls=[],applied=[],events=[];
   let pick;
   const target={isConnected:true,getClientRects:()=>[1]};
-  const c={power:{...power},settingsActive:ref(true),settingsSection:ref('appearance'),settingsFeedbackEpoch:1,
+  const c={power:{...power},settingsActive:ref(true),settingsSection:ref('wallpaper'),wallMode:ref('image'),customMedia:ref(updated),settingsFeedbackEpoch:1,
     backgroundSelector:'old',backgroundReadRevision:0,backgroundSelectionReadPending:false,backgroundNeedsReconcile:false,bgBusy:ref(false),bgEnabled:ref(true),errMsg:ref(''),cues:0,
     document:{},topGamepadModal:()=>null,isUiVisible:()=>true,getComputedStyle:()=>({visibility:'visible'}),captureKeyFeedbackPopupActivation:()=>({}),
     sendKeyFeedback:()=>++c.cues,applyBackgroundSelection:state=>{applied.push(state);c.backgroundSelector=state.selector;},

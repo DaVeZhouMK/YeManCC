@@ -30,21 +30,6 @@ endlocal
 
 :: Steam 启动与 Windows 全屏主页独立；不强制终止 Xbox
 
-:: 联动启动：依次读取 YeManSteam 文件夹内的全部 .txt（内容为 exe 路径）并直接启动
-:: 已在运行的进程自动跳过，避免重复开启（按 exe 文件名匹配进程）
-for %%f in ("C:\SOFT\YeMan\PowerControl\YeManSteam\*.txt") do (
-    for /f "usebackq delims=" %%l in ("%%f") do (
-        if exist "%%l" (
-            tasklist /FI "IMAGENAME eq %%~nxl" 2>nul | find /I "%%~nxl" >nul
-            if errorlevel 1 (
-                start "" "%%l"
-            ) else (
-                echo [跳过] %%~nxl 已在运行
-            )
-        )
-    )
-)
-
 :: ===== 检查 Steam 是否已在运行 =====
 tasklist /FI "IMAGENAME eq Steam.exe" | find /I "Steam.exe" >nul
 if %errorlevel%==0 (

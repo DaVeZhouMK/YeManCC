@@ -51,7 +51,7 @@ function runColdCases({output,execute,selection,directory,receipt,finish,stateRo
     const cases=[...(positive.stdout??'').matchAll(/^CASE (.+)$/gm)].map(match=>match[1].trim());
     assert.deepEqual(cases,['empty-schema2-host-live','durable-parent-alive','durable-unhide-fail','durable-returned','boot-owned-root','boot-root-already-unhidden','boot-unhide-not-proven','boot-virtual-on','manual-off','boot-record-before-enumeration','boot-interrupted-after-root','boot-empty-marked-tail','boot-continuation-same-intent','boot-continuation-new-intent','family-msi-excluded','family-rog-excluded','family-onex-excluded','family-aya-excluded']);
     const summary=/RESULT selectedCases=(\d+) checks=(\d+) failed=0/.exec(positive.stdout??'');
-    assert(summary);assert.equal(Number(summary[1]),cases.length);assert.equal(Number(summary[2]),36);
+    assert(summary);assert.equal(Number(summary[1]),cases.length);assert.equal(Number(summary[2]),44);
     const negative=execute('cold-false-pending-negative',path.join(directory,'Fixture.exe'),['baseline-hostlive',path.join(stateRoot,'s1')],directory,30000);
     assert.equal(negative.status,23,'Original false-pending counterexample must fail semantically');
     assert.deepEqual([...(negative.stdout??'').matchAll(/^FAIL (.+)$/gm)].map(match=>match[1].trim()),['empty-schema2-host-live-must-not-create-pending']);

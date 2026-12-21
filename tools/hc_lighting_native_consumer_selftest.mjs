@@ -195,18 +195,52 @@ using json=nlohmann::json;using BYTE=unsigned char;using DWORD=std::uint32_t;usi
 constexpr HANDLE INVALID_HANDLE_VALUE=-1;constexpr int FALSE=0;constexpr int TRUE=1;constexpr int WAIT_OBJECT_0=0;
 enum class YmccFamily {Unknown,OneXPlayer,MsiClaw,AsusRogAllyX,AsusRogAlly,AsusRogAllyClassic,AsusRogAllyXClassic,Ayanero};
 struct {std::string deviceClass;YmccFamily family=YmccFamily::Unknown;}g_machineIdentity;
-struct {HANDLE auraControl=-1;ULONG auraFeatureLen=64;}g_rog;
+using USHORT=std::uint16_t;
+struct {
+    HANDLE auraControl=-1;
+    ULONG auraFeatureLen=64;
+    USHORT auraOutputLen=64,auraProductId=0x1b4c,auraUsagePage=0xff31,auraUsage=121;
+    bool auraNeedsReopen=false;
+    std::wstring auraPath=L"bound-aura";
+}g_rog;
+static DWORD GetLastError();
+constexpr DWORD GENERIC_READ=1,GENERIC_WRITE=2,FILE_SHARE_READ=4,FILE_SHARE_WRITE=8,OPEN_EXISTING=3;
+constexpr int HIDP_STATUS_SUCCESS=1;
+struct HIDD_ATTRIBUTES {DWORD Size=0;USHORT VendorID=0x0b05,ProductID=0x1b4c;};
+using PHIDP_PREPARSED_DATA=int*;
+struct HIDP_CAPS {USHORT UsagePage=0xff31,Usage=121,FeatureReportByteLength=64,OutputReportByteLength=64;};
+static HIDD_ATTRIBUTES auraIdentity;
+static HIDP_CAPS auraCaps;
+static bool staleAura=false,denyAuraOpen=false,denyAuraProbe=false,revokeAuraProbe=false,denyBrightness=false;
+static int auraOpens=0,auraProbes=0,auraPreps=0,failOutputAt=0;
+static std::vector<HANDLE> auraCloses,auraWrites;
+static HANDLE CreateFileW(const wchar_t* path,DWORD access,DWORD share,void*,DWORD creation,DWORD flags,void*){
+    if(g_rog.auraPath!=path||access!=3||share!=12||creation!=OPEN_EXISTING||flags!=0)throw std::runtime_error("unexpected Aura path or flags");
+    ++auraOpens;return denyAuraOpen?INVALID_HANDLE_VALUE:18;
+}
+static bool HidD_GetAttributes(HANDLE h,HIDD_ATTRIBUTES* a){*a=auraIdentity;return h==18;}
+static bool HidD_GetPreparsedData(HANDLE h,PHIDP_PREPARSED_DATA* p){++auraPreps;*p=&auraPreps;return h==18;}
+static int HidP_GetCaps(PHIDP_PREPARSED_DATA p,HIDP_CAPS* caps){*caps=auraCaps;return p==&auraPreps?HIDP_STATUS_SUCCESS:0;}
+static void HidD_FreePreparsedData(PHIDP_PREPARSED_DATA){--auraPreps;}
+static bool HidD_GetFeature(HANDLE h,BYTE* p,ULONG len){
+    ++auraProbes;
+    if(p[0]!=0x5d||len!=g_rog.auraFeatureLen)throw std::runtime_error("invalid Aura probe");
+    if(h==18&&revokeAuraProbe)++publicationRevision;
+    return h==17?!staleAura:h==18&&!denyAuraProbe;
+}
 static std::mutex g_rogAuraMx;static constexpr BYTE kRogAuraReportId=0x5d;
 static std::vector<std::vector<BYTE>> rogPackets,rogFeatures,msiPackets;static std::vector<json> logs;
 static bool powerAllowed=true,writeOk=true,shortWrite=false,openOk=true;static int helperCalls=0,msiOpens=0,msiCloses=0,retiredCloses=0;
 static bool replacePublicationOnPacket=false;
-static bool WriteFile(HANDLE,const void*data,DWORD size,DWORD*written,void*){const auto*p=static_cast<const BYTE*>(data);rogPackets.emplace_back(p,p+size);if(replacePublicationOnPacket)++publicationRevision;*written=writeOk?(shortWrite?size/2:size):0;return writeOk;}
-static bool HidD_SetFeature(HANDLE,void*data,ULONG size){const auto*p=static_cast<BYTE*>(data);rogFeatures.emplace_back(p,p+size);return writeOk&&!shortWrite;}
+static bool WriteFile(HANDLE h,const void*data,DWORD size,DWORD*written,void*){
+    auraWrites.push_back(h);
+    if(static_cast<int>(auraWrites.size())==failOutputAt){*written=0;return false;}const auto*p=static_cast<const BYTE*>(data);rogPackets.emplace_back(p,p+size);if(replacePublicationOnPacket)++publicationRevision;*written=writeOk?(shortWrite?size/2:size):0;return writeOk;}
+static bool HidD_SetFeature(HANDLE h,void*data,ULONG size){auraWrites.push_back(h);if(denyBrightness)return false;const auto*p=static_cast<BYTE*>(data);rogFeatures.emplace_back(p,p+size);return writeOk&&!shortWrite;}
 struct MsiClawHidDiag {bool deviceFound=false;int devicesScanned=0,vendorMatches=0,openFailures=0;DWORD lastError=0;ULONG firmware=0x230;};
 struct MsiClawWriteResult {bool ok=false;DWORD written=0,lastError=0;};
 static HANDLE msiClawOpenCommandHid(MsiClawHidDiag& d){++msiOpens;d.deviceFound=true;return openOk?55:INVALID_HANDLE_VALUE;}
 static MsiClawWriteResult msiClawWriteFrame(HANDLE,const BYTE*data,DWORD size){msiPackets.emplace_back(data,data+size);if(replacePublicationOnPacket)++publicationRevision;return {writeOk&&!shortWrite,writeOk?(shortWrite?size/2:size):0,writeOk?0u:5u};}
-static void CloseHandle(HANDLE handle){if(handle==88)++retiredCloses;if(handle==55){++msiCloses;return;}if(handle!=77&&handle!=88)throw std::runtime_error("unexpected close");}
+static void CloseHandle(HANDLE handle){if(handle==17||handle==18){auraCloses.push_back(handle);return;}if(handle==88)++retiredCloses;if(handle==55){++msiCloses;return;}if(handle!=77&&handle!=88)throw std::runtime_error("unexpected close");}
 static void appendNativeLifecycleLog(const char*name,const json& row){logs.push_back({{"event",name},{"body",row}});}
 static const char* ymccFamilyName(YmccFamily family){return family==YmccFamily::Ayanero?"ayanero":"memory-identity";}
 static bool hardwareWriteAllowed(){return powerAllowed;}
@@ -245,17 +279,24 @@ static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&) noexce
  'static const std::vector<std::string>& ymccDeviceClassLightingSet()',
  'static bool ymccDeviceClassSupportsLighting(',
  'static std::vector<BYTE> rogAuraMessage(',
- 'static bool rogAuraWriteLocked(',
+ 'static bool rogIsAllyPid(',
+ 'static std::pair<bool, int> rogAuraSnapshot()',
+ 'struct RogAuraOperation {',
  'static RogAuraSpeed rogAuraSpeedFromPercent(',
  'static bool rogAuraApplyColor(',
  'static bool rogAuraApplyAmbilight(',
  'static bool rogAuraSetBrightness(',
+ 'static json rogAuraApplyRequest(',
  'static bool parseRgbHex('
-].map(block).join('\n')+'\n'+main.slice(msiStart,msiEnd)+'\n'+block('static json msiClawApplyLed(')+String.raw`
+].map(signature=>block(signature)+(signature.startsWith('struct ')?';':'')).join('\n')+'\n'+main.slice(msiStart,msiEnd)+'\n'+block('static json msiClawApplyLed(')+String.raw`
 static json execute(const json& a){auto ipc_on=[](const char*,auto handler){return handler;};auto callback=
 `+handler+String.raw`
 ;return callback(a);}
-static void reset(){rogPackets.clear();rogFeatures.clear();msiPackets.clear();logs.clear();helperCalls=0;msiOpens=0;msiCloses=0;powerAllowed=writeOk=openOk=true;shortWrite=false;}
+static void reset(){
+    auraIdentity={};auraCaps={};g_rog.auraNeedsReopen=false;
+    staleAura=denyAuraOpen=denyAuraProbe=revokeAuraProbe=denyBrightness=false;
+    auraOpens=auraProbes=failOutputAt=0;auraCloses.clear();auraWrites.clear();
+    rogPackets.clear();rogFeatures.clear();msiPackets.clear();logs.clear();helperCalls=0;msiOpens=0;msiCloses=0;powerAllowed=writeOk=openOk=true;shortWrite=false;}
 int main(int argc,char**argv){std::ifstream f(argv[1]);json c;f>>c;int checks=0,models=0;std::vector<std::string>failures;
 auto check=[&](bool ok,const std::string&id){++checks;if(!ok)failures.push_back(id);};
 auto quiet=[&]{return rogPackets.empty()&&rogFeatures.empty()&&msiPackets.empty()&&helperCalls==0&&msiOpens==0;};
@@ -364,6 +405,55 @@ check(superseded.at("ok")==false&&rogPackets.size()+msiPackets.size()==1&&rogFea
 reset();card["powerPublicationRevision"]=publicationRevision;
 check(execute(card).at("ok")==true&&(ymcc::lighting::usesRogAura(cls)?rogPackets.size()==3&&rogFeatures.size()==1:msiPackets.size()==4&&msiCloses==1),cls+":card-current-ticket-completes");
 }
+// Same supported path after a port refresh. Only pre-write recovery is allowed.
+for(const auto& [cls,family]:std::map<std::string,YmccFamily>{
+    {"ROGAlly",YmccFamily::AsusRogAllyClassic},{"ROGAllyX",YmccFamily::AsusRogAllyXClassic},
+    {"XboxROGAlly",YmccFamily::AsusRogAlly},{"XboxROGAllyX",YmccFamily::AsusRogAllyX}}) {
+    g_machineIdentity={"HandheldCompanion.Devices."+cls,family};
+    for(const std::string mode:{"solid","breathing","ambilight","rainbow","wheel","off"}) {
+        reset();g_rog.auraControl=17;staleAura=true;
+        auraIdentity.ProductID=g_rog.auraProductId=cls.starts_with("Xbox")?0x1b4c:0x1abe;
+        auto r=execute({{"mode",mode=="off"?"breathing":mode},{"enabled",mode!="off"},{"brightness",65},{"speed",55}});
+        const auto& proof=r.at("auraReceipt");
+        check(r.at("ok")==true&&r.at("physicalEffectVerified")==false&&proof.at("reopened")==true&&proof.at("probeError")==5,cls+":"+mode+":stale-recovered");
+        check(auraOpens==1&&auraProbes==2&&auraPreps==0&&auraCloses==std::vector<HANDLE>{17}&&g_rog.auraControl==18,cls+":"+mode+":replace-only-stale-Aura");
+        check(auraWrites==std::vector<HANDLE>(mode=="ambilight"?5:4,18)&&rogFeatures[0][4]==(mode=="off"?0:2)&&rogPackets[0][3]==(mode=="breathing"?1:mode=="rainbow"?3:mode=="wheel"?2:0),cls+":"+mode+":same-handle-frames");
+        check(logs.back().at("body").at("auraReceipt")==proof,cls+":"+mode+":exported-receipt");
+    }
+}
+for(int fault=0;fault<8;++fault){
+    reset();g_rog.auraControl=17;staleAura=true;
+    if(fault==0)denyAuraOpen=true;
+    if(fault==1)auraIdentity.VendorID=1;
+    if(fault==2)auraIdentity.ProductID=0x1abe;
+    if(fault==3)auraCaps.Usage=118;
+    if(fault==4)auraCaps.OutputReportByteLength=0;
+    if(fault==5)auraCaps.FeatureReportByteLength=5;
+    if(fault==6)denyAuraProbe=true;
+    if(fault==7)revokeAuraProbe=true;
+    auto r=execute({{"mode","breathing"},{"requestSource","feedback-card"},{"powerScope",json::array({7,9,1})},{"powerPublicationRevision",publicationRevision}});
+    check(r.at("ok")==false&&r.at("reason")==(fault==0?"aura-reopen-failed":fault==6?"aura-probe-failed":fault==7?"power-transition":"aura-interface-mismatch"),"reopen-diagnostic-"+std::to_string(fault));
+    check(quiet()&&auraWrites.empty()&&auraOpens==1&&auraPreps==0&&g_rog.auraControl==17&&auraCloses==(fault==0?std::vector<HANDLE>{}:std::vector<HANDLE>{18}),"reopen-denied-no-write-"+std::to_string(fault));
+}
+for(int step=1;step<=4;++step){
+    reset();g_rog.auraControl=17;failOutputAt=step;
+    auto r=execute({{"mode",step==4?"ambilight":"solid"}});
+    const auto& proof=r.at("auraReceipt");
+    check(r.at("ok")==false&&r.at("reason")=="aura-output-failed"&&proof.at("win32Error")==5&&proof.at("framesCompleted")==step-1&&proof.at("failedStage")==(step==1?"color":step==2?"apply":step==3?"set":"zone"),"fail-at-frame-"+std::to_string(step));
+    check(auraWrites==std::vector<HANDLE>(step,17)&&auraOpens==0&&rogFeatures.empty(),"no-replay-or-follow-on-"+std::to_string(step));
+    failOutputAt=0;
+    check(execute({{"mode","solid"}}).at("ok")==true&&auraOpens==1&&g_rog.auraControl==18,"next-request-reopens-"+std::to_string(step));
+}
+reset();g_rog.auraControl=17;shortWrite=true;
+auto shortAura=execute({{"mode","solid"}});
+check(shortAura.at("reason")=="aura-short-write"&&shortAura.at("auraReceipt").at("lastOutputBytes")==32&&auraWrites.size()==1,"short-write-is-terminal");
+reset();g_rog.auraControl=17;denyBrightness=true;
+auto dim=execute({{"mode","solid"}});
+check(dim.at("reason")=="aura-brightness-failed"&&dim.at("effectApplied")==true&&dim.at("brightnessApplied")==false&&auraWrites.size()==4,"partial-brightness-unchanged");
+reset();g_rog.auraControl=17;denyBrightness=true;
+check(execute({{"enabled",false}}).at("reason")=="aura-brightness-failed"&&auraWrites.size()==1&&rogPackets.empty(),"off-does-not-write-after-failure");
+reset();g_rog.auraControl=-1;
+check(execute({{"mode","solid"}}).at("reason")=="aura-device-unavailable"&&auraProbes==0&&auraOpens==0&&quiet(),"missing-binding-no-io");
 reset();g_machineIdentity.deviceClass="Unreviewed.Vendor.ROGAlly";g_machineIdentity.family=YmccFamily::AsusRogAlly;g_rog.auraControl=17;check(execute({{"mode","solid"}}).at("ok")==false&&quiet(),"unregistered-model-with-cached-Aura-zero-io");
 }catch(const std::exception&e){failures.push_back(e.what());}
 json result={{"status",failures.empty()?"PASS":"FAIL"},{"checks",checks},{"models",models},{"failures",failures},{"actualRogAndMsiPacketConsumers",true},{"hardwareIo",false}};std::cout<<result.dump();return failures.empty()?0:1;}
@@ -787,6 +877,7 @@ int main(){
 }
 `;
 const ownerParentBlocks=[
+ 'static bool legacyLightSetterDebtClass(', 'static bool legacyLightSetterReapReturned()', 'static bool legacyLightSetterHasDebt()', 'static bool legacyLightSetterRetain(',
  'static bool oneXRearRemapRequested()', 'static bool oneXOwnerRemapSettled(', 'static bool onexX2OwnerWriteAllowed()','static bool onexX2OwnerBindAllowed(',
  'static std::wstring oxp3OwnerEventNameFor(','static bool oxp3OwnerEnsureHandoff()',
  'static void oxp3OwnerPublishHandoff(','static void oxp3OwnerPublishLeaseState(',
@@ -848,12 +939,16 @@ const parentFullCpp=String.raw`#include <windows.h>
 #include <thread>
 #include <vector>
 #include "json.hpp"
-`+isolatedFullOwnerHeader()+include('native/superjoy_lighting_owner.h')+include('native/oem_lighting_operations.h')+include('native/lighting_device_core_binding.h')+include('native/onex_x2_protocol.h')+String.raw`
+`+isolatedFullOwnerHeader()+include('capabilities/HcOemInputCapabilityBinding.h')+include('native/superjoy_lighting_owner.h')+include('native/oem_lighting_operations.h')+include('native/lighting_device_core_binding.h')+include('native/onex_x2_protocol.h')+String.raw`
 #include <dbt.h>
 #include <setupapi.h>
 #include <hidsdi.h>
 
 using json=nlohmann::json;
+static std::mutex g_legacyLightSetterDebtMx;
+static HANDLE g_legacyLightSetterRetiredProcess=nullptr;
+static void appendNativeLifecycleLog(const char*,const json&){}
+static bool captureSharedPowerLifecycle(){return true;}
 static std::wstring kLightSetterExe,kLightSetterHcRuntimeRoot,POWER_CONTROL_DIR;
 static constexpr DWORD kLightSetterReadBudgetMs=5000;
 static constexpr size_t kLightSetterMaxOutputBytes=64*1024;
@@ -868,7 +963,7 @@ enum class Phase{Detached,Requested,Live};
 struct Snapshot{Phase phase;std::uint64_t generation;bool writePending;Model requested=Model::OneXPlayer3,bound=Model::OneXPlayer3;bool initialized=true;std::size_t initIndex=0;};
 class WindowsTransport{public:Snapshot state{Phase::Live,7,false};bool has=true;bool clearPending=true;int pendingTicks=0;std::wstring path=L"path";
  Snapshot snapshot()const{return state;}bool hasDevice()const{return has;}const std::wstring& devicePath()const{return path;}
- void tick(std::uint64_t,bool(*)(),bool(*)(const std::wstring&)){if(clearPending)state.writePending=false;else if(pendingTicks>0&&--pendingTicks==0)state.writePending=false;}};
+ template<class Capture> void tick(std::uint64_t,bool(*)(),bool(*)(const std::wstring&),Capture){if(clearPending)state.writePending=false;else if(pendingTicks>0&&--pendingTicks==0)state.writePending=false;}};
 }}
 static ymcc::onex_x2::WindowsTransport g_onexX2Transport;static std::mutex g_onexX2OwnerMx;static std::atomic<std::uint64_t> g_onexX2DeviceEpoch{9};
 static bool hardwareWriteAllowed(){return true;}
@@ -1075,7 +1170,7 @@ int main(int argc,char**argv){
 // Compile the original managed owner fixture once; only its explicit software child is launched.
 const managedArtifacts=path.join(out,'managed-build'),managedIsolation=path.join(out,'managed-isolation.targets');
 fs.writeFileSync(managedIsolation,'<Project><Target Name="ExcludeWorkspaceOutputs" BeforeTargets="CoreCompile"><ItemGroup><Compile Remove="$(MSBuildProjectDirectory)/bin/**/*.cs"/><Compile Remove="$(MSBuildProjectDirectory)/obj/**/*.cs"/></ItemGroup></Target></Project>');
-run('C:/Program Files/dotnet/dotnet.exe',['build',path.join(repo,'tools/LightSetterSelfTest/LightSetterSelfTest.csproj'),'-c','Release','--artifacts-path',managedArtifacts,'-p:StartupObject=SuperJoyOwnerLeaseTests','-p:CustomAfterMicrosoftCommonTargets='+managedIsolation,'--nologo','-v:q'],'managed-fixture-build.log');
+run('dotnet.exe',['build',path.join(repo,'tools/LightSetterSelfTest/LightSetterSelfTest.csproj'),'-c','Release','--artifacts-path',managedArtifacts,'-p:StartupObject=SuperJoyOwnerLeaseTests','-p:CustomAfterMicrosoftCommonTargets='+managedIsolation,'--nologo','-v:q'],'managed-fixture-build.log');
 const managedFixture=path.join(managedArtifacts,'bin/LightSetterSelfTest/release/LightSetterSelfTest.exe');
 if(!fs.existsSync(managedFixture))throw Error('Missing original managed owner fixture apphost');
 const powerControl=process.env.YEMAN_POWER_CONTROL_DIR||'C:\\SOFT\\YeMan\\PowerControl';

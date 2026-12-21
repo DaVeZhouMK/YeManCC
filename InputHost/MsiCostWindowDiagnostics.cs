@@ -323,18 +323,88 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
         };
     }
 
+    // Only the diagnostic worker samples its own x64 host. No context records,
+    // process clone, target handles or virtual-controller work are requested.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SnapshotThread
+    {
+        public uint ExitStatus;
+        public nint Teb;
+        public uint ProcessId, ThreadId;
+        public nuint Affinity;
+        public int Priority, BasePriority;
+        public nint LastArgument;
+        public ushort LastCall;
+        public NativeFileTime Creation, Exit, Kernel, User;
+        public nint Start;
+        public NativeFileTime Captured;
+        public uint Flags;
+        public ushort Suspends, ContextSize;
+        public nint Context;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint PssCaptureSnapshot(nint process, uint flags, uint context, out nint snapshot);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint PssWalkMarkerCreate(nint allocator, out nint marker);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint PssWalkSnapshot(nint snapshot, int kind, nint marker,
+        out SnapshotThread entry, uint size);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint PssWalkMarkerFree(nint marker);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint PssFreeSnapshot(nint process, nint snapshot);
+
+    private static bool TryReadOwnThreads(List<ThreadCpu> threads, uint observerId)
+    {
+        const uint captureThreads = 0x80, noMoreItems = 259;
+        const int walkThreads = 3;
+        nint self = -1; // GetCurrentProcess pseudo-handle
+        if (IntPtr.Size != 8 || PssCaptureSnapshot(self, captureThreads, 0, out var snapshot) != 0)
+            return false;
+        try
+        {
+            if (PssWalkMarkerCreate(0, out var marker) != 0) return false;
+            try
+            {
+                var size = (uint)Marshal.SizeOf<SnapshotThread>();
+                bool foundObserver = false;
+                for (;;)
+                {
+                    var code = PssWalkSnapshot(snapshot, walkThreads, marker, out var entry, size);
+                    if (code == noMoreItems) return foundObserver;
+                    if (code != 0 || entry.ProcessId != Environment.ProcessId || entry.ThreadId == 0)
+                        return false;
+                    if ((entry.Flags & 1) != 0 || entry.Exit.Value != 0) continue;
+                    if (entry.ThreadId == observerId) foundObserver = true;
+                    threads.Add(new((int)entry.ThreadId, (entry.Kernel.Value + entry.User.Value) / 10000.0));
+                }
+            }
+            finally { PssWalkMarkerFree(marker); }
+        }
+        finally { PssFreeSnapshot(self, snapshot); }
+    }
+
     private static RuntimeSample ReadRuntime()
     {
         // This is the executing sampler, not a command/SDK role captured earlier.
         var observerThreadId = GetCurrentThreadId();
         using var process = Process.GetCurrentProcess();
         var threads = new List<ThreadCpu>();
-        foreach (ProcessThread thread in process.Threads)
+        bool complete = false;
+        try { complete = TryReadOwnThreads(threads, observerThreadId); }
+        catch (EntryPointNotFoundException) { /* Use the existing managed reader. */ }
+        if (!complete)
         {
-            using (thread)
+            // Discard partial walks before the original fresh enumeration.
+            threads.Clear();
+            foreach (ProcessThread thread in process.Threads)
             {
-                try { threads.Add(new(thread.Id, thread.TotalProcessorTime.TotalMilliseconds)); }
-                catch { /* A vanished thread is unavailable, not zero CPU. */ }
+                using (thread)
+                {
+                    try { threads.Add(new(thread.Id, thread.TotalProcessorTime.TotalMilliseconds)); }
+                    catch { /* A vanished thread is unavailable, not zero CPU. */ }
+                }
             }
         }
         string? writerBirth = null;

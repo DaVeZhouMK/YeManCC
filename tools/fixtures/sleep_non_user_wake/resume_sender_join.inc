@@ -6420,6 +6420,104 @@ static void joinWin5RelightAfterSleepSplit(){
  passed("win5-162101-relight-after-sleep-split");
 }
 static void joinWin5ManualWithoutResidency(){
+ // The 507 can finish inside the 506 journal before the window advances
+ // its generation. A negative receipt cannot follow a new generation.
+ {
+  baseCycle(false,false,false);g_powerLifecycle=PowerLifecycle::Ready;
+  g_sgModernStandbyActive=false;
+  const auto entry=nowFile,prior=currentPowerGeneration();
+  joinKernelXml=timeoutXml(506,1,entry);
+  joinKernelXml.insert(joinKernelXml.find("</EventData>"),
+   "<Data Name='BootId'>1</Data><Data Name='ScenarioInstanceIdV2'>1</Data>");
+  sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  joinCleanupFactEvent="user-initiated-sleep";joinCleanupFactSource.clear();joinCleanupFactFired=false;
+  joinCleanupFactHook=[]{
+   at(nowTick+2039);
+   joinKernelXml=timeoutXml(507,1,nowFile);
+   joinKernelXml.insert(joinKernelXml.find("</EventData>"),
+    "<Data Name='BootId'>1</Data><Data Name='ScenarioInstanceIdV2'>1</Data>"
+    "<Data Name='IsCsSessionInProgressOnExit'>false</Data><Data Name='SleepEntered'>false</Data>"
+    "<Data Name='SleepDurationInUs'>0</Data><Data Name='ScreenOffDurationInUs'>2038954</Data>"
+    "<Data Name='DurationInUs'>2039464</Data>");
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  };
+  handle506(1,entry);
+  check(joinCleanupFactFired&&!joinCleanupFactHook&&g_sgKernelCycles.finalNoSleepDuration(nowFile,prior,1),
+        "9288: early 507 did not arrive during original 506");
+  check(currentPowerGeneration()==prior&&!g_sgModernStandbyActive&&g_powerLifecycle==PowerLifecycle::Ready,
+        "9288: 506 acquired a new suspension after final no-sleep 507");
+  handle507Native(1,nowFile);
+  check(!g_sgOriginalPowerButtonWakeFileTime.load()&&!requestCount&&!abortCount,
+        "9288: early negative 507 manufactured a wake or cancellation");
+ }
+ // Cross the generation during real 507 callback ingress, then fail
+ // the original post and feed the retained receipt back to the window.
+ {
+  baseCycle(false,false,false);g_powerLifecycle=PowerLifecycle::Ready;
+  g_sgModernStandbyActive=false;g_sgFailedS4Delivery={};
+  const auto entry=nowFile,prior=currentPowerGeneration();
+  const std::string ids="<Data Name='BootId'>1</Data><Data Name='ScenarioInstanceIdV2'>1</Data>";
+  joinKernelXml=timeoutXml(506,1,entry);
+  joinKernelXml.insert(joinKernelXml.find("</EventData>"),ids);
+  sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  at(nowTick+2039);
+  joinKernelXml=timeoutXml(507,1,nowFile);
+  joinKernelXml.insert(joinKernelXml.find("</EventData>"),ids+
+   "<Data Name='IsCsSessionInProgressOnExit'>false</Data><Data Name='SleepEntered'>false</Data>"
+   "<Data Name='SleepDurationInUs'>0</Data><Data Name='ScreenOffDurationInUs'>2038954</Data>"
+   "<Data Name='DurationInUs'>2039464</Data>");
+  joinKernelAfterIngress=[entry]{handle506(1,entry);};
+  joinFailNextButtonPost=true;joinReplayedButtons=0;
+  sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  check(!joinKernelAfterIngress&&!joinFailNextButtonPost&&currentPowerGeneration()==prior+1&&
+        g_sgFailedS4Delivery.modern.generation==prior,"9288: failed 507 did not retain callback generation");
+  joinDrainButton(g_hwnd);joinDrainButton(g_hwnd);
+  check(joinReplayedButtons==1&&abortCount==1&&!requestCount&&!g_sgOriginalPowerButtonWakeFileTime.load()&&
+        g_powerLifecycle==PowerLifecycle::Ready,"9288: retained 507 did not reach cancellation exactly once");
+ }
+ // Win5 20261219-211912, writer 9288. The 506 alone acquired this generation.
+ for(int variant=0;variant<13;++variant){
+  baseCycle(false,false,false);
+  g_powerLifecycle=PowerLifecycle::Ready;
+  g_sgModernStandbyActive=false;
+  const auto start=nowTick,entry=nowFile,exit=entry+20387325ULL,prior=currentPowerGeneration();
+  const auto emit=[](int id,ULONGLONG stamp,std::string fields){
+   joinKernelXml=timeoutXml(id,1,stamp);
+   joinKernelXml.insert(joinKernelXml.find("</EventData>"),fields);
+   sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(0xb01));
+  };
+  const std::string ids="<Data Name='BootId'>1</Data><Data Name='ScenarioInstanceIdV2'>1</Data>";
+  emit(506,entry,ids);handle506(1,entry);
+  check(currentPowerGeneration()==prior+1&&g_sgModernStandbyActive,"9288: 506 did not start intent");
+  at(start+2800);
+  if(variant>=11){
+   // Callback sampled the prior generation immediately before fetch_add.
+   ymcc::sleeppower::KernelCycleSample receipt{exit,prior,1,2039464,false,true,0,
+    {1,variant==11?1ULL:2ULL,3}};
+   g_sgKernelCycles.recognizeIdleDisplayExit(receipt,true,0,0);
+   receipt.sessionUs=0;g_sgKernelCycles.record(507,receipt);
+  }else emit(507,exit,(variant==1?"<Data Name='BootId'>2</Data><Data Name='ScenarioInstanceIdV2'>1</Data>":
+    variant==2?"<Data Name='BootId'>1</Data><Data Name='ScenarioInstanceIdV2'>2</Data>":ids)+
+    "<Data Name='IsCsSessionInProgressOnExit'>false</Data><Data Name='SleepEntered'>false</Data>"
+    "<Data Name='SleepDurationInUs'>0</Data><Data Name='ScreenOffDurationInUs'>2038954</Data>"
+    "<Data Name='DurationInUs'>2039464</Data>");
+  if(variant==3)emit(506,exit+1,ids);
+  if(variant==4)handleSuspendAdmission();
+  if(variant==5)g_sgSleepQueryGeneration=currentPowerGeneration();
+  if(variant==6)g_sgKernelSystemWake=entry+1;
+  if(variant==7)g_sgTask.retryAttempt=1;
+  if(variant==8)g_sgKernelCycles.record(507,{exit,currentPowerGeneration(),20});
+  if(variant==9)g_sgTask.standaloneEntry=0;
+  if(variant==10)++g_sharedPowerSuspendSerial;
+  const auto before=abortCount;
+  handle507Native(1,exit);
+  if(variant>=11)check(!std::any_of(facts.begin(),facts.end(),[](const auto& row){
+    return row.first=="s0-user-wake-accepted";}),"9288: early negative receipt became a user wake");
+  check(abortCount==before+(variant==0||variant==11)&&!requestCount&&!g_sgOriginalPowerButtonWakeFileTime.load(),
+        "9288: wrong cancellation or fabricated wake");
+  if(!variant)check(g_powerLifecycle.load()==PowerLifecycle::Ready,"9288: retained suspended phase");
+ }
+
  const auto deliver=[](int id,int reason,ULONGLONG stamp){
   joinKernelXml=timeoutXml(id,reason,stamp);
   if(id==507)joinKernelXml.insert(joinKernelXml.find("</EventData>"),

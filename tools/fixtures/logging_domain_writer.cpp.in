@@ -51,6 +51,7 @@ static void writeLog(const std::string&,const std::string&){++otherSinks;}
 // ACTUAL_PATH
 // ACTUAL_INDEX
 // ACTUAL_FLUSH
+// ACTUAL_DOMAIN_RECORD
 // ACTUAL_APPEND
 static json checks=json::array();
 static void check(bool ok,const char* name){checks.push_back({{"name",name},{"pass",ok}});}
@@ -190,6 +191,32 @@ int wmain(int argc,wchar_t** argv){try{
         const auto stats=g_domainLogStreams[index].evidenceSnapshot();
         check(stats.appendCalls>0 && stats.batch4096Calls==stats.appendCalls,
               index==1?"all virtual event calls bounded":"all virtual sample calls bounded");
+    }
+    // The two completed windows relinquish their trees only in the direct writer.
+    for(const char* name:{"input-capture-tick-cost","input-capture-ui-cost"}){
+        json window={{"payload",{{"samples",json::array({1,2,3})}}},{"writerPid",9}};
+        const json originalWindow=window;
+        g_domainLogEnabled[1]=false;
+        const auto priorTime=timeQueries;
+        appendDomainLogRecord("virtual",name,std::move(window));
+        check(window==originalWindow && timeQueries==priorTime,"disabled window remains untouched");
+        g_domainLogEnabled[1]=true;
+        appendDomainLogRecord("virtual",name,std::move(window));
+        flushDomainLogs(false);
+        const auto direct=read(L"virtual-gamepad-samples.log").back();
+        check(window.is_null()&&direct.at("event")==name&&direct.at("producerWriterPid")==9&&direct.at("payload")==originalWindow.at("payload"),
+              "direct cost window transfers once and keeps writer metadata");
+        window=originalWindow;
+        {ymcc::inputHost::diagnostics::Scope critical;appendDomainLogRecord("virtual",name,std::move(window));}
+        const auto producerTime=timeQueries;
+        const bool preserved=window==originalWindow;
+        window.clear();
+        pump();flushDomainLogs(false);
+        auto replay=read(L"virtual-gamepad-samples.log").back();
+        check(preserved&&timeQueries==producerTime&&replay.at("time")=="producer-time-"+std::to_string(producerTime),
+              "queued cost window retains producer time and owns its copy");
+        replay["time"]=direct.at("time");
+        check(replay==direct,"replayed and direct cost-window detail and writer identity agree");
     }
     inputHostCriticalDiagnosticsClose();pump();const auto finalQueue=inputHostCriticalDiagnosticsEvidence();auto* owner=inputHostCriticalDiagnostics::queue.exchange(nullptr);delete owner;
     check(finalQueue["pendingRows"]==0&&!finalQueue["sinkActive"].get<bool>()&&fixturePosted.empty(),"original diagnostic owner closes with pending callbacks and fixture owner returned");

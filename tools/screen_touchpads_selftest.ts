@@ -1,3 +1,4 @@
+import { resolveScreenTouchpadPreset } from '../src/bridge/screenTouchpadDefaults';
 import assert from 'node:assert/strict';
 import { SCREEN_TOUCHPAD_DEFAULT, SCREEN_AUTO_HIDE_OPTIONS, screenSummonPositions, normalizeScreenTouchpadSummon, STANDALONE_SPECIAL_MODES, TOUCH_FEEDBACK_MODES, LEFT_TOUCHPAD_MODES, RIGHT_TOUCHPAD_MODES, validateScreenTouchpadPatch, SCREEN_TOUCHPAD_LAYOUTS, SINGLE_TOUCHPAD_MODES, screenTouchpadDefaults, screenTouchpadProfile } from '../src/bridge/screenTouchpads';
 assert.equal(SCREEN_TOUCHPAD_DEFAULT.enabled, false);
@@ -56,10 +57,17 @@ assert.equal(screenTouchpadProfile('dualshock4'),'disabled');
 assert.equal(screenTouchpadProfile('xbox360'),'disabled');
 
 assert.deepEqual(STANDALONE_SPECIAL_MODES.map(mode=>mode.label),['关闭','开启Steam全部','开启PS5全部']);
-assert.equal(SCREEN_TOUCHPAD_DEFAULT.standaloneSpecialMode,'off');
+assert.equal(SCREEN_TOUCHPAD_DEFAULT.standaloneSpecialMode,'steamdeck');
 for(const {value} of STANDALONE_SPECIAL_MODES)assert.ok(validateScreenTouchpadPatch({standaloneSpecialMode:value}));
 for(const value of ['elite','dualsense-edge','all',3,null,true])assert.equal(validateScreenTouchpadPatch({standaloneSpecialMode:value} as any),false);
-for(const profile of ['disabled','steamdeck','dualsense-edge','elite'] as const)assert.equal(screenTouchpadDefaults(profile).standaloneSpecialMode,'off');
+for(const profile of ['disabled','steamdeck','dualsense-edge','elite'] as const){
+ assert.equal(screenTouchpadDefaults(profile).standaloneSpecialMode,'steamdeck');
+ assert.equal(resolveScreenTouchpadPreset(profile,{}).standaloneSpecialMode,'steamdeck');
+ for(const saved of [{specialMask:0},{specialEnabled:false},{standaloneSpecialMode:'off' as const}]){
+  assert.equal(resolveScreenTouchpadPreset(profile,Object.freeze(saved)).standaloneSpecialMode,'off');
+ }
+ assert.equal(resolveScreenTouchpadPreset(profile,{specialMask:0,standaloneSpecialMode:'ps5'}).standaloneSpecialMode,'ps5');
+}
 console.log('STANDALONE_SPECIAL_FRONTEND_OK: exact three options, default off, strict validation');
 
 assert.equal(SCREEN_TOUCHPAD_DEFAULT.masterEnabled,true);

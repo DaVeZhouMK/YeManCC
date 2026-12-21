@@ -1948,6 +1948,31 @@ try{
   check(r.mode==='dynamic'&&r.dynamicPressed==='true'&&r.video&&r.choice===null&&r.entry.wallpaperMode==='dynamic'&&r.selected.wallpaperMode==='dynamic','failed mode left an unsaved temporary preview selected');
   check(r.requests.length===1&&!r.busy&&r.notices.some(x=>x.includes('owned mode save denied'))&&r.entry.bindingRevision===r.base.bindingRevision,'mode rejection hid its reason, changed storage or replayed the save');
  });
+ await run('wallpaper mode navigation retains dynamic selection on first controller accept',async()=>{
+  const result=await page.evaluate(async()=>{
+   selectedActionGame.gameMedia.modeExplicit=true;
+   const preview=document.querySelector('#artwork-wallpaper-preview');
+   const button=editArtworkFocusTarget('ArrowDown',preview,editModalFocusItems());
+   const before=reverseIO.calls.filter(x=>x.command==='mediaEdit').length;
+   await selectSharedWallpaperMode(button);
+   return {mode:button?.dataset.sharedWallpaperMode,extra:reverseIO.calls.filter(x=>x.command==='mediaEdit').length-before};
+  });
+  check(result.mode==='dynamic'&&result.extra===0,'controller default action switched an existing video to static');
+ });
+ await run('wallpaper mode retry replaces failed preview without changing the binding',async()=>{
+  const result=await page.evaluate(async()=>{
+   selectedActionGame.gameMedia.modeExplicit=true;
+   const preview=document.querySelector('#artwork-wallpaper-preview'),old=preview.querySelector('video');
+   const before=reverseIO.calls.filter(x=>x.command==='mediaEdit').length;
+   old.dispatchEvent(new Event('error'));
+   const hint=preview.textContent.includes('重试');
+   await selectSharedWallpaperMode(document.querySelector('[data-shared-wallpaper-mode="dynamic"]'));
+   const next=preview.querySelector('video');
+   old.dispatchEvent(new Event('error'));
+   return {hint,replaced:!!next&&next!==old&&!old.isConnected,extra:reverseIO.calls.filter(x=>x.command==='mediaEdit').length-before};
+  });
+  check(result.hint&&result.replaced&&result.extra===0,'failed preview could not be retried in place');
+ });
  await run('successful wallpaper mode button retires only its temporary choice',async()=>{
   await beginWallpaperModeReceiptProbe();await startWallpaperModeButton();await page.evaluate(async()=>wallpaperModeReceiptProbe.requests[0].finish());await settle();const r=await wallpaperModeReceiptResult();progressMetrics.push({case:'mode-success-preview-settlement',r});
   check(r.choice===null&&r.mode==='static'&&r.staticPressed==='true'&&r.entry.wallpaperMode==='static'&&r.entry.bindingRevision===r.base.bindingRevision+1,'successful mode retained a temporary choice above the accepted record');

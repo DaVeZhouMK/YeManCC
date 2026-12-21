@@ -66,10 +66,11 @@ inline RECT place(const char* id,const RECT& monitor,RECT r){
     const LONG y=std::clamp(monitor.top+(LONG)std::lround((*p)["y"].get<double>()*(monitor.bottom-monitor.top)),monitor.top,std::max(monitor.top,monitor.bottom-height));
     return {x,y,x+width,y+height};
 }
-struct Pad {WORD buttons=0;short lx=0,ly=0,rx=0,ry=0;BYTE lt=0,rt=0;};
-inline bool active(const Pad& p){return p.buttons||p.lx||p.ly||p.rx||p.ry||p.lt||p.rt;}
+struct Pad {WORD buttons=0;short lx=0,ly=0,rx=0,ry=0;BYTE lt=0,rt=0;bool guide=false;};
+inline bool active(const Pad& p){return p.guide||p.buttons||p.lx||p.ly||p.rx||p.ry||p.lt||p.rt;}
 template<class Frame> inline void merge(Frame& frame,const Pad& p){
     const auto axis=[](short physical,short touch){return std::abs((int)touch)>std::abs((int)physical)?touch:physical;};
+    if(p.guide)frame.screenButtons|=1u; // Held Guide shares the existing Xbox/Steam/PS system button.
     frame.buttons|=p.buttons;frame.lxShort=axis(frame.lxShort,p.lx);frame.lyShort=axis(frame.lyShort,p.ly);frame.rxShort=axis(frame.rxShort,p.rx);frame.ryShort=axis(frame.ryShort,p.ry);
     frame.rawLtByte=std::max(frame.rawLtByte,static_cast<decltype(frame.rawLtByte)>(p.lt));frame.rawRtByte=std::max(frame.rawRtByte,static_cast<decltype(frame.rawRtByte)>(p.rt));
     frame.ltRaw=std::max(frame.ltRaw,p.lt/255.f);frame.rtRaw=std::max(frame.rtRaw,p.rt/255.f);frame.lt=std::max(frame.lt,p.lt/255.f);frame.rt=std::max(frame.rt,p.rt/255.f);

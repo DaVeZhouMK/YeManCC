@@ -27,6 +27,7 @@ const sleepTimeoutReconcileOnly = process.argv.includes('--sleep-timeout-reconci
 const sleepButtonReconcileOnly = process.argv.includes('--sleep-button-reconcile-only');
 const hibernateReconcileOnly = process.argv.includes('--hibernate-reconcile-only');
 const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
+const commonStartupOnly = process.argv.includes('--common-startup-only');
 const startupToolsOnly = process.argv.includes('--startup-tools-only');
 const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
 const receiptLayerOnly = process.argv.includes('--receipt-layer-only');
@@ -63,17 +64,18 @@ const attr = (node, name, value) => node.type === 1 && node.props.some(p => p.ty
 const settingsTemplate = settingsSource.template.ast;
 const update = find(settingsTemplate, n => attr(n, 'class', 'update-background-option')).loc.source;
 const floating = find(settingsTemplate, n => n.tag === 'Toggle' && attr(n, 'data-floating-summon-toggle')).loc.source;
-const personalVideo = find(settingsTemplate, n => n.tag === 'Toggle' && attr(n, 'label', '离电暂停视频')).loc.source;
+const personalVideo = find(settingsTemplate, n => n.tag === 'SwitchControl' && attr(n, 'label', '离电暂停视频')).loc.source;
 const steamSource = parse(fs.readFileSync(path.join(root, 'src/views/SteamView.vue'), 'utf8')).descriptor;
-const steamScript = ts.createSourceFile('steam.ts', steamSource.scriptSetup.content, ts.ScriptTarget.Latest, true);
+const startupAppsSource = parse(fs.readFileSync(path.join(root, 'src/components/CommonStartupApps.vue'), 'utf8')).descriptor;
+const steamScript = ts.createSourceFile('steam.ts', steamSource.scriptSetup.content+'\n'+startupAppsSource.scriptSetup.content, ts.ScriptTarget.Latest, true);
 const steamNames = new Set(['changeWallpaper','changeWallpaperDownloads','changeWallpaperPauseOnBattery','canUseWallpaperDownloadPreferences','reconcileWallpaperDownloadPreferences',
-  'changeControllerCursorHide','changeMenuGameIdRepair','changeSteamIntegrationPreference','reconcileSteamIntegrationPreferences','setDeckyEnabled','recoverAddonConfig','runAddonEdit','onAddon','onCustomAddon']);
+  'changeControllerCursorHide','changeMenuGameIdRepair','changeOptiClientLink','changeSteamIntegrationPreference','reconcileSteamIntegrationPreferences','setDeckyEnabled','recoverAddonConfig','runAddonEdit','onAddon','onCustomAddon']);
 const steamHandlers = steamScript.statements.filter(n => ts.isFunctionDeclaration(n) && steamNames.has(n.name?.text));
 assert.equal(steamHandlers.length,steamNames.size);
 const steamRows = [n=>n.tag==='SteamWallpaperPlaybackToggle', ...['pause-on-battery','download'].map(key=>n=>attr(n,'data-steam-wallpaper-setting',key)),
-  ...['controller-cursor-hide','menu-game-id-repair'].map(key=>n=>attr(n,'data-steam-setting',key)),
+  ...['controller-cursor-hide','menu-game-id-repair','opti-client-link'].map(key=>n=>attr(n,'data-steam-setting',key)),
   n=>n.tag==='Toggle'&&attr(n,'label','Steam 插件商店'), n=>n.tag==='Toggle'&&n.props.some(p=>p.exp?.content==='addonConfig?.fixed[l.key].enabled ?? false'),
-  n=>n.tag==='Toggle'&&n.props.some(p=>p.exp?.content==='addon.enabled')].map(test=>find(steamSource.template.ast,test).loc.source);
+  n=>n.tag==='Toggle'&&n.props.some(p=>p.exp?.content==='addon.enabled')].map((test,i)=>find((i<7?steamSource:startupAppsSource).template.ast,test).loc.source);
 // Use the production static-wake request and receipt checks with a memory-only IPC port.
 const yemanSource=fs.readFileSync(path.join(root,'src/bridge/yeman.ts'),'utf8');
 const staticWakeBridge=yemanSource.slice(yemanSource.indexOf('export interface StaticWakeOperation'),yemanSource.indexOf('export interface SleepPowerPlanOptimizationResult'));
@@ -101,6 +103,8 @@ const mocks = {
     const settingsFeedbackEpoch=0; // This slice has no section navigation.
     const updateCacheState={busy:false}, errMsg=ref(''), floatingSummonBusy=ref(false), floatingSummonEnabled=ref(false);
     const settingsActive=ref(true), settingsSection=ref('appearance'), isUiVisible=()=>window.fixture.visible;
+    import SwitchControl from '@/components/SwitchControl.vue';
+    const wallMode='video';
     const videoBatteryPause=ref(false), videoBatteryPauseBusy=ref(false);
     const scopedUiSwitches={floatingSummonEnabled:{busy:floatingSummonBusy,value:floatingSummonEnabled,needsReadback:false,reading:false,section:'appearance',label:'悬浮呼出'},videoBatteryPause:{busy:videoBatteryPauseBusy,value:videoBatteryPause,needsReadback:false,reading:false,section:'appearance',label:'离电暂停视频'}};
     async function setUiScopedSwitch(key,next){await setUiSettings({[key]:next});return getUiSetting(key);}
@@ -119,8 +123,9 @@ const mocks = {
     const wallpaperError=ref(''),wallpaperBatteryError=ref(''),wallpaperDownloadSettingError=ref('');
     const controllerCursorHide=ref(false),controllerCursorBusy=ref(false),controllerCursorError=ref('');
     const menuGameIdRepair=ref(false),menuGameIdBusy=ref(false),menuGameIdError=ref('');
-    let steamSettingsSection='integration';const steamActive=true,isUiVisible=()=>true;
-    const steamIntegrationPreferences={steamControllerCursorHide:{value:controllerCursorHide,busy:controllerCursorBusy,error:controllerCursorError,pending:false},steamMenuGameIdRepair:{value:menuGameIdRepair,busy:menuGameIdBusy,error:menuGameIdError,pending:false}};
+    const optiClientLink=ref(false),optiLinkBusy=ref(false),optiLinkError=ref('');
+    let steamSettingsSection='library';const steamActive=true,isUiVisible=()=>true;
+    const steamIntegrationPreferences={steamOptiClientLink:{value:optiClientLink,busy:optiLinkBusy,error:optiLinkError,pending:false},steamControllerCursorHide:{value:controllerCursorHide,busy:controllerCursorBusy,error:controllerCursorError,pending:false},steamMenuGameIdRepair:{value:menuGameIdRepair,busy:menuGameIdBusy,error:menuGameIdError,pending:false}};
     const captureSharedPowerPublicationPermit=()=>({operationKey:'fixture-power',wire:{powerScope:[1,0,0],powerPublicationRevision:1},current:()=>true});
     async function setWallpaperBatteryPreference(next){await setUiSettings({steamWallpaperPauseOnBattery:next});return getUiSetting('steamWallpaperPauseOnBattery');}
     async function setUiScopedSwitch(key,next){await setUiSettings({[key]:next});return getUiSetting(key);}
@@ -130,7 +135,7 @@ const mocks = {
     const addonConfig=shallowRef({fixed:{steamscale:{enabled:false,token:'fixed-0'}},custom:[{id:'custom',name:'联动自选项',enabled:false,token:'custom-0'}]});
     const customAddons=computed(()=>addonConfig.value.custom),addon=computed(()=>customAddons.value[0]);
     const addonList=ref({}),addonConfirmed=ref(true),addonConfigError=ref(''),addonControlsReady=ref(true),addonLaunchBusy=ref(false),addonEditBusy=ref(false);
-    let steamSectionFeedbackEpoch=0,addonViewEpoch=0,addonRecoveryPending=false;
+    let steamSectionFeedbackEpoch=0,presentationEpoch=0,addonViewEpoch=0,addonRecoveryPending=false,addonSubmitted=null,addonUncertainRequest=null,addonRefreshPending=false;
     const getSharedPowerLifecycle=()=>({}),linkedPowerKey=()=>'fixture-power',sharedPowerWriteScope=()=>[1,0,0];
     const ownsSteamButtonPresentation=()=>true,retireAddonRead=()=>{},flushAddonRefresh=()=>{};
     async function editSteamLinkedConfig(config,edit,powerScope,signal,requestId,publication){
@@ -149,9 +154,9 @@ const mocks = {
     async function setUiSettings(patch){await f.effect(Object.keys(patch)[0]);if(!f.mismatch)Object.assign(f.settings,patch);}
     const setSteamWallpaperEnabled=enabled=>setUiScopedSwitch('steamDynamicWallpaperEnabled',enabled);
     const wallpaperDownloadReadback=new Set(),downloadCpuBusy=ref(false),downloadCpuThreshold=ref(15);
-    const failure=computed(()=>[errMsg.value, ...errors.value,wallpaperError.value,wallpaperBatteryError.value,wallpaperDownloadSettingError.value,controllerCursorError.value,menuGameIdError.value,addonConfigError.value].filter(Boolean).join(' '));
+    const failure=computed(()=>[errMsg.value, ...errors.value,wallpaperError.value,wallpaperBatteryError.value,wallpaperDownloadSettingError.value,controllerCursorError.value,menuGameIdError.value,optiLinkError.value,addonConfigError.value].filter(Boolean).join(' '));
     ${steamHandlers.map(n=>n.getText(steamScript)).join('\n')}
-    </script><template><div @click.capture="steamSettingsSection=$event.target.closest('[data-steam-wallpaper-setting]') ? 'wallpaper' : 'integration'"><p role="status">{{failure}}</p>${steamRows.join('')}</div></template>`,
+    </script><template><div @click.capture="steamSettingsSection=$event.target.closest('[data-steam-wallpaper-setting]') ? 'integration' : 'library'"><p role="status">{{failure}}</p>${steamRows.join('')}</div></template>`,
   '@/bridge/ipc': `export const isNativeRuntime=false;export function emitNativeEvent(name,data){if(name==='keyFeedback.sound')window.fixture.sounds.push(data);if(name==='keyFeedback.settings')window.fixture.policies.push(data);}
     export async function invoke(cmd){if(cmd!=='window.gestureSummonStatus')throw Error('Unplanned IPC '+cmd);return {enabled:false,available:true};}
     export const on=()=>()=>{};`,
@@ -167,6 +172,10 @@ const mocks = {
     export const FAN_FORCE_PREVIEW=new URLSearchParams(location.search).has('fanReset'),getFanPresetCurve=()=>structuredClone(curve),getFanFeatureSettings=()=>({configured:true,preset:'balanced',nodes:getFanPresetCurve(),presetCurves:{balanced:getFanPresetCurve()},motionEnabled:false});
     export const recordFanHandshake=async()=>{},saveFanCurve=async()=>window.fixture.effect('curve'),saveFanPresetSelection=async()=>{await window.fixture.effect('preset');return curve.map(n=>({...n,dutyPercent:Math.max(15,n.dutyPercent)}));},setFanDiagnosticLoggingEnabled=()=>{},setFanControlActive=()=>{},setFanNavigationDuty=()=>{},setFanMotionEnabled=async()=>{};`,
   '@/bridge/powerLifecycleState': `export const gyroTelemetryReceiptCurrent=()=>false;
+    export const requestSharedPowerLifecycleScopedReadback=()=>{};
+    export const gamepadUiActionPowerCurrent=(origin,p)=>p?.ready===true &&
+      origin?.inputPowerScope?.join(':')===sharedPowerOperationKey(p) &&
+      origin.inputPowerPublicationRevision===p.publicationRevision;
     export function onSharedPowerLifecycle(callback,options){
       if(['wallpaper','rtss','sleep-guard'].includes(new URLSearchParams(location.search).get('page'))){
         const listener=()=>callback(getSharedPowerLifecycle());
@@ -533,7 +542,7 @@ let uiSeq=0;
 f.startGamepad=()=>startGamepad({router:{currentRoute:{value:{path:Page===SleepGuardPage?'/sleep':Page===Power?'/power':Page===Rtss?'/rtss':'/fan'}},push:f.routePush}});
 f.nativeAction=async(action,overlay,power=[f.power.gen,f.power.serial,f.power.sequence])=>{
   window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++uiSeq,repeat:false,
-    provenance:{session:'fan-engine-fixture',keyFeedbackPower:power,...(overlay?{overlaySession:overlay}:{})}}}));
+    provenance:{session:'fan-engine-fixture',keyFeedbackPower:power,inputPowerScope:power,inputPowerPublicationRevision:f.power.publicationRevision,...(overlay?{overlaySession:overlay}:{})}}}));
   while(gamepadSerialPending()) await new Promise(requestAnimationFrame);
 };
 f.holdGamepad=async()=>{let signal; const started=new Promise(resolve=>signal=resolve);enqueueGamepadTaskDetached(()=>new Promise(resolve=>{f.releaseGamepad=resolve;signal();}));await started;};
@@ -557,9 +566,11 @@ function compile(source, file) {
 }
 const bundle = await build({ stdin: { contents: entry, resolveDir: root, loader: 'ts' }, write: false, bundle: true,
   alias: { '@': path.join(root, 'src') }, platform: 'browser', format: 'iife', define: { 'process.env.NODE_ENV': '"production"' },
-  loader: { '.svg': 'dataurl', '.png': 'dataurl' },
+  loader: { '.svg': 'dataurl', '.png': 'dataurl', '.jpg': 'dataurl' },
   plugins: [{ name: 'feedback-switch-boundaries', setup(b) {
     b.onResolve({ filter: /.*/ }, a => {
+      if (commonStartupOnly && a.importer === '<stdin>' && /^\.\/src\/(views|components)\/.*\.vue$/.test(a.path))
+        return { path: 'unused-page', namespace:'fixture' };
       if (a.importer.endsWith('GestureSummonSettings.vue') && a.path==='@/bridge/uiSettings') return { path: 'gesture-settings', namespace:'fixture' };
       if (a.importer.endsWith('SleepGuardView.vue') && a.path==='@/bridge/yeman') return { path:'sleep-settings',namespace:'fixture' };
       if (a.importer.endsWith('SleepGuardView.vue') && a.path==='@/bridge/api') return { path:'sleep-api',namespace:'fixture' };
@@ -593,6 +604,7 @@ try {
   const button = name => page.getByRole('switch', { name, exact:true });
   const sounds = () => page.evaluate(() => window.fixture.sounds);
   async function check(name, pageName, run) {
+    if (commonStartupOnly && !/^联动(固定|自选)项/.test(name)) return;
     if (startupToolsOnly && !name.startsWith('Startup tools direction and receipt feedback')) return;
     if (sleepProtectionOnly && !pageName.startsWith('sleep-guard&protectionFeedback=1')) return;
     if (sleepButtonS4Only && !pageName.startsWith('sleep-guard&s4Button=')) return;
@@ -2659,9 +2671,9 @@ try {
       assert.deepEqual(await sounds(),[]);
     });
   }
-  const steamControls = [['动态壁纸播放','steamDynamicWallpaperEnabled'],['离电关闭','steamWallpaperPauseOnBattery'],
+  const steamControls = [['动态壁纸播放','steamDynamicWallpaperEnabled'],['离电暂停','steamWallpaperPauseOnBattery'],
     ['后台下载','steamWallpaperBackgroundDownload'],['手柄模式隐藏鼠标','steamControllerCursorHide'],
-    ['自动补全游戏 ID','steamMenuGameIdRepair'],['Steam 插件商店','decky'],['联动固定项','fixed'],['联动自选项','custom']];
+    ['自动补全游戏 ID','steamMenuGameIdRepair'],['OPT 客户端联动','steamOptiClientLink'],['Steam 插件商店','decky'],['联动固定项','fixed'],['联动自选项','custom']];
   for (const [label,port] of steamControls) {
     await check(label+' waits for acknowledged ON and confirms OFF with gamepad in overlay','steam',async()=>{
       const control=button(label); await set({hold:port}); await control.click(); await waitHeld();
@@ -2674,7 +2686,7 @@ try {
     });
     await check(label+' rejects failed write silently','steam',async()=>{
       const control=button(label); await set({fail:port}); await control.click();
-      await page.waitForFunction(linked=>document.querySelector('[role=status]')?.textContent.includes(linked?'联动配置修改未确认':'fixture rejected'),port==='fixed'||port==='custom');
+      await page.waitForFunction(linked=>document.querySelector('[role=status]')?.textContent.includes(linked?'开机启动配置修改未确认':'fixture rejected'),port==='fixed'||port==='custom');
       assert.equal(await control.getAttribute('aria-checked'),'false'); assert.deepEqual(await sounds(),[]);
     });
   }

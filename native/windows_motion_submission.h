@@ -56,10 +56,16 @@ inline bool sameInput(const Stamp& a,const Stamp& b) noexcept {
     return a.bindingGeneration==b.bindingGeneration&&sameOwner(a.activeBinding,b.activeBinding)&&
         a.choiceGeneration==b.choiceGeneration&&sameOwner(a.choiceBinding,b.choiceBinding)&&sameOwner(a.captureLease,b.captureLease);
 }
+inline void attachProcessing(Stamp& raw,const std::shared_ptr<const std::atomic<bool>>& lease) noexcept {
+    if(!lease||!current(raw)||(raw.processingLease&&!sameOwner(raw.processingLease,lease))){
+        raw={};
+        return;
+    }
+    if(!raw.processingLease)raw.processingLease=lease;
+}
 inline Stamp forProcessing(Stamp raw,const std::shared_ptr<const std::atomic<bool>>& lease) noexcept {
-    if(!lease||!current(raw))return {};
-    if(raw.processingLease)return sameOwner(raw.processingLease,lease)?raw:Stamp{};
-    raw.processingLease=lease;return raw;
+    attachProcessing(raw,lease);
+    return raw;
 }
 // Publication is independent of sampling/CPU/calibration identity. Pending fences
 // are permanently closed; commitment mints a different fence for fresh frames.

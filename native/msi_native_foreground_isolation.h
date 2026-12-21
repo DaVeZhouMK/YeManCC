@@ -28,6 +28,7 @@ inline bool nativeForegroundRootCandidate(const std::string& root) {
 struct NativeForegroundXusbInterface {
     bool activeInterface=false,ancestorMatched=false,virtualDevice=false;
     std::string instanceId,ancestorRoot;
+    std::wstring interfacePath{}; // active PnP interface, not the USB container ID
 };
 struct NativeForegroundXusbInventory {
     bool complete=false;

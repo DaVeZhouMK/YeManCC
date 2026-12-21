@@ -118,18 +118,234 @@ try{
     };
     const open=async(retained=false)=>{await activate(button(retained?'继续编辑':'编辑配置'));await editor.waitFor();};
     const selected=()=>editor.locator('[data-preview-mode][aria-pressed="true"]').getAttribute('data-preview-mode');
-    const minimize=async()=>{await activate(button('收回'));await editor.waitFor({state:'hidden'});};
-    const audio=editor.locator('[data-boot-module="audioOptimization"]');
-    const toggle=audio.getByRole('switch'),scope=name=>audio.getByRole('button',{name,exact:true});
-    const chooseAudio=async()=>{await activate(editor.locator('[data-boot-category="optimization"]'));await audio.waitFor();};
+    const minimize=async()=>{await activate(button('收起'));await editor.waitFor({state:'hidden'});};
+    const audio=page.locator('[data-boot-module="softwareLaunch"]');
+    const toggle=editor.locator('[data-field="steamWallpaper.enabled"] [role=switch]');
+    const scope=name=>editor.locator('[data-boot-module="steamWallpaper"]').getByRole('button',{name,exact:true});
+    const chooseWallpaper=async()=>{await activate(editor.locator('[data-boot-category="steam"]'));await toggle.waitFor();};
     const state=()=>page.evaluate(()=>window.__bootMemory.document);
+    await test('device restrictions affect only the active application and never erase a portable preset',height,async()=>{
+     const {boot,ports}=runtime;
+     const checks=[];
+     for(const [deck,persona,preset,applied,gyro] of [
+      [true,'disabled','steam','disabled',false],
+      [true,'steamdeck','steam','disabled',false],
+      [false,'disabled','fps','disabled',false],
+      [false,'elite','steam','elite',false],
+      [false,'elite','fps','elite',true],
+      [false,'dualsense-edge','steam','dualsense-edge',true],
+      [false,'steamdeck','steam','steamdeck',true],
+     ]){
+      ports.reset();const stop=await ports.startAppPowerWatch();
+      try{
+       ports.state.bootPadSnapshot={virtualTargetPolicy:{steamDeckSelfOutputBlocked:deck}};
+       const doc=(await boot.loadBootModes({editorOnly:true})).document;
+       doc.boot='xbox';doc.bootEnabled=true;
+       Object.assign(doc.scenes.xbox.overrides,{
+        input:{persona,mouse:persona==='steamdeck'?'steamdeck':'off'},
+        gyro:{motion:{...doc.global.gyro.motion,preset,activePreset:preset,enabled:true}},
+        charge:{enabled:true,limit:60}
+       });
+       ports.settings.extensions.bootModes=structuredClone(doc);
+       const result=await boot.applyBootMode('xbox',doc,{startup:true});
+       const saved=result.document;
+       assert.equal(saved.scenes.xbox.overrides.input.persona,persona);
+       assert.equal(saved.scenes.xbox.overrides.gyro.motion.enabled,true);
+       assert.equal(saved.activeSnapshot.input.persona,applied);
+       assert.equal(saved.activeSnapshot.gyro.motion.enabled,gyro);
+       assert.equal(ports.settings.input.outputTarget.persona,applied);
+       assert.equal(ports.settings.input.outputTarget.gyroEnabled,gyro);
+       assert.equal(ports.settings.input.gyroMotion.enabled,gyro);
+       assert.equal(result.receipt.modules.charge.state,'unchanged');
+       checks.push({deck,persona,preset,applied,gyro});
+      }finally{boot.cancelBootModeDeferredMouse();boot.cancelBootModeLaunches();stop()}
+     }
+     return checks;
+    });
+    await test('compact configuration owner: global reset protects live records and rejects a concurrent edit',height,async()=>{
+     const {boot,ports}=runtime;ports.reset();
+     const stop=await ports.startAppPowerWatch();
+     try{
+      const doc=(await boot.loadBootModes({editorOnly:true})).document;
+      doc.current='steam';doc.boot='xbox';doc.bootEnabled=true;
+      doc.scenes.xbox.overrides.output={volume:62};
+      doc.scenes.steam.rememberedOverrides={input:{persona:'elite'}};
+      doc.presets.steam={'Test':{name:'Test',overrides:{softwareLaunch:{paths:[]}}}};
+      ports.settings.extensions.bootModes=structuredClone(doc);
+      const first=await boot.loadBootModes({editorOnly:true});
+      ports.settings.extensions.bootModes.scenes.xbox.overrides.output.volume=48;
+      await assert.rejects(boot.resetBootModeBanks(first),/变化/);
+      assert.equal(ports.settings.extensions.bootModes.scenes.xbox.overrides.output.volume,48);
+      const second=await boot.loadBootModes({editorOnly:true});
+      const quick=structuredClone(ports.settings.quickApps),motion=structuredClone(second.document.activeSnapshot);
+      const result=await boot.resetBootModeBanks(second);
+      assert.deepEqual([result.current,result.boot,result.bootEnabled],['steam','global',false]);
+      assert.deepEqual(result.activeSnapshot,motion);assert.deepEqual(ports.settings.quickApps,quick);
+      const read=(await boot.loadBootModes({editorOnly:true})).document;
+      assert.equal(read.scenes.xbox.overrides.output,undefined);assert.deepEqual(read.presets,{});
+      assert.equal(read.scenes.steam.rememberedOverrides?.input,undefined);
+      assert.equal(read.global.output.volume,null);
+     }finally{boot.cancelBootModeDeferredMouse();boot.cancelBootModeLaunches();stop()}
+    });
+    for(const desired of [null,false,true])await test('application of optional volume and radios: '+desired,height,async()=>{
+     const {boot,ports}=runtime;ports.reset();const stop=await ports.startAppPowerWatch();
+     try{
+      const d=(await boot.loadBootModes({editorOnly:true})).document;
+      const input={volume:71,wifi:false,bt:true};
+      ports.state.compactDevices={...input};
+      const volume=desired===null?null:desired?100:0;
+      d.boot='xbox';d.bootEnabled=true;
+      Object.assign(d.scenes.xbox.overrides,{output:{volume},wireless:{wifi:desired,bluetooth:desired===null?null:!desired}});
+      ports.settings.extensions.bootModes=d;
+      const result=await boot.applyBootMode('xbox',d,{startup:true});
+      assert.deepEqual(ports.state.compactDevices,desired===null?input:{volume,wifi:desired,bt:!desired});
+      if(desired===null)assert.equal(ports.calls.filter(c=>/^ipc\.game\.menu/.test(c.op)).length,0);
+      else assert.equal(result.document.activeSnapshot.output.volume,volume);
+     }finally{boot.cancelBootModeDeferredMouse();boot.cancelBootModeLaunches();stop()}
+    });
+    await test('SMT reads saved global policy across modes and follows newer performance changes',height,async()=>{
+     await page.goto(origin+'/');await page.waitForSelector('.boot-mode-cards');
+     await page.evaluate(()=>window.__bootMemory.setSmtFixture('off'));
+     const before=await state();
+     await activate(button('编辑配置'));await editor.waitFor();
+     await activate(editor.locator('[data-boot-category="performance"]'));
+     const smt=editor.locator('.shared-quick button').filter({hasText:'超线程'});
+     await page.waitForFunction(()=>document.querySelector('.shared-quick button')?.disabled===false);
+     await page.waitForFunction(()=>document.querySelector('.shared-quick button')?.getAttribute('aria-pressed')==='false');
+     for(const id of modes){
+      await activate(editor.locator('[data-preview-mode="'+id+'"]'));
+      await page.waitForFunction(()=>document.querySelector('.shared-quick button')?.getAttribute('aria-pressed')==='false');
+      assert.match(await smt.innerText(),/关闭/);
+      await page.evaluate(()=>window.__bootMemory.setSmtFixture('default'));
+      await page.waitForFunction(()=>document.querySelector('.shared-quick button')?.getAttribute('aria-pressed')==='true');
+      await page.evaluate(()=>window.__bootMemory.setSmtFixture('off'));
+     }
+     await activate(editor.locator('[data-boot-category="sound"]'));
+     await page.evaluate(()=>window.__bootMemory.holdSmtRead=true);
+     await activate(editor.locator('[data-boot-category="performance"]'));
+     await page.waitForFunction(()=>!!window.__bootMemory.releaseSmtRead);
+     await page.evaluate(()=>{window.__bootMemory.setSmtFixture('default');window.__bootMemory.releaseSmtRead()});
+     await page.waitForFunction(()=>!window.__bootMemory.releaseSmtRead);
+     assert.equal(await smt.getAttribute('aria-pressed'),'true','late read replaced the newer global SMT policy');
+     assert.equal(await button('保存配置').isDisabled(),true);
+     assert.deepEqual(await state(),before);
+    });
+    await test('incomplete shared startup needs explicit timing and independent FxSound confirmation',height,async()=>{
+     await page.goto(origin+'/');await page.waitForSelector('.boot-mode-cards');
+     await page.evaluate(()=>{window.__bootMemory.setIncompleteCommon();window.__bootRemountPower()});
+     await audio.locator('.add:enabled').waitFor();
+     const timing=audio.locator('[aria-label="启动时机"]');
+     assert.equal((await timing.innerText()).trim(),'请选择启动时机');
+     const fx=audio.locator('[data-app-module="audioOptimization"]');
+     assert.equal(await fx.locator('[aria-pressed=true]').count(),0);
+     await activate(fx.getByRole('button',{name:'不启动',exact:true}));
+     await audio.locator('.add:enabled').waitFor();
+     assert.deepEqual((await state()).unresolvedGlobal,['softwareLaunch','display']);
+     assert.equal((await state()).global.audioOptimization.enabled,false);
+     await activate(audio.locator('.add'));
+     await activate(audio.getByText('＋ Fixture application',{exact:true}));
+     await audio.locator('.add:enabled').waitFor();
+     assert.deepEqual((await state()).unresolvedGlobal,['softwareLaunch','display']);
+     await selectOption(page,timing,'开机时');
+     await audio.locator('.add:enabled').waitFor();
+     const doc=await state();
+     assert.deepEqual(doc.unresolvedGlobal,['display']);
+     assert.deepEqual(doc.global.softwareLaunch,{timing:'scene',paths:[],listed:['C:/fixture/app.exe'],delay:7});
+     await page.evaluate(()=>window.__bootRemountPower());
+     await audio.locator('.add:enabled').waitFor();
+     assert.equal((await timing.innerText()).trim(),'开机时');
+     assert.equal(await fx.locator('[aria-pressed=true]').innerText(),'不启动');
+     assert.deepEqual(await state(),doc);
+    });
+    await test('inline shared startup list, remove, restore, manual timing and legacy migration',height,async()=>{
+     await page.goto(origin+'/');await page.waitForSelector('.boot-mode-cards');
+     await select('xbox');
+     const app=key=>audio.locator('[data-app-module="'+key+'"]');
+     const press=async control=>{await activate(control);await audio.locator('.add:enabled').waitFor();};
+     assert.equal(await audio.locator('[data-app-module]').count(),3);
+     assert.equal(await page.locator('.common-button,.common-overlay,.boot-scope').count(),0);
+     await press(app('audioOptimization').getByRole('button',{name:'启动',exact:true}));
+     await press(app('frameGeneration').locator('.play'));
+     assert.equal(await app('frameGeneration').locator('[aria-pressed=true]').innerText(),'不启动');
+     await press(app('frameGeneration').getByRole('button',{name:'启动',exact:true}));
+     assert.equal(await app('frameGeneration').locator('[aria-pressed=true]').innerText(),'启动');
+     await press(app('frameGeneration').getByRole('button',{name:'移除小黄鸭'}));
+     assert.equal(await app('frameGeneration').count(),0);
+     const add=audio.locator('.add');
+     await activate(add);await press(audio.getByText('＋ 小黄鸭',{exact:true}));
+     assert.equal(await app('frameGeneration').locator('[aria-pressed=true]').innerText(),'不启动');
+     await activate(add);await press(audio.getByText('＋ Fixture application',{exact:true}));
+     assert.equal(await app('softwareLaunch').count(),1);
+     assert.equal(await app('softwareLaunch').locator('[aria-pressed=true]').innerText(),'不启动');
+     await selectOption(page,audio.locator('[aria-label="启动时机"]'),'仅手动');
+     await audio.locator('.add:enabled').waitFor();
+     const doc=await state(),bank=doc.global;
+     assert.equal(bank.audioOptimization.enabled,true);assert.equal(bank.frameGeneration.enabled,false);
+     assert.deepEqual(bank.softwareLaunch.paths,[]);assert.deepEqual(bank.softwareLaunch.listed,['C:/fixture/app.exe']);
+     assert.equal(bank.softwareLaunch.timing,'manual');
+     const {boot,ports}=runtime;ports.reset();const stop=await ports.startAppPowerWatch();
+     try{
+      delete doc.editorVersion;doc.boot='xbox';doc.bootEnabled=true;
+      bank.softwareLaunch.paths=['C:/Steam/steam.exe','C:/fixture/app.exe'];
+      doc.scenes.steam.rememberedOverrides={input:{persona:'elite',mouse:'steamdeck'},audioOptimization:{enabled:false}};
+      doc.scenes.xbox.overrides.softwareLaunch={paths:['C:/old.exe'],timing:'scene'};
+      delete doc.global.wireless;delete doc.global.output;
+      ports.settings.extensions.bootModes=doc;
+      const reopened=await boot.loadBootModes({editorOnly:true});
+      assert.equal(reopened.document.editorVersion,3);
+      assert.deepEqual(reopened.document.global.softwareLaunch.paths,['C:/fixture/app.exe']);
+      assert.equal(reopened.document.scenes.xbox.overrides.softwareLaunch,undefined);
+      assert.equal(reopened.document.scenes.steam.rememberedOverrides.audioOptimization,undefined);
+      assert.equal(reopened.document.scenes.steam.rememberedOverrides.input.mouse,'off');
+      assert.deepEqual(reopened.document.global.wireless,{wifi:null,bluetooth:null});
+      assert.equal(reopened.document.global.output.volume,null);
+      const result=await boot.applyBootMode('xbox',reopened.document,{startup:true});
+      for(const key of ['softwareLaunch','audioOptimization'])assert.equal(result.receipt.modules[key].state,'saved');
+      assert.equal(ports.calls.filter(c=>c.op==='app.launch').length,0);
+      const next=await boot.loadBootModes({editorOnly:true});
+      assert.equal(next.document.editorVersion,3);assert.equal(next.document.global.softwareLaunch.timing,'manual');
+     }finally{boot.cancelBootModeDeferredMouse();boot.cancelBootModeLaunches();stop();}
+    });
+    for(const physical of [false,true])await test('compact input: Deck policy, Steam direct and returning to Xbox '+physical,height,async()=>{
+     await page.goto(origin+'/');await page.waitForSelector('.boot-mode-cards');
+     await page.evaluate(flag=>window.__bootDeck=flag,physical);
+     await select('steam');await open();
+     const category=id=>editor.locator('[data-boot-category="'+id+'"]');
+     await activate(category('input'));
+     const pad=key=>editor.locator('[data-persona="'+key+'"]');
+     assert.equal(await pad('steamdeck').isDisabled(),physical);
+     assert.equal(await editor.locator('.input-panel').getByText('编辑配置').count(),0);
+     if(physical){
+      assert.equal(await editor.locator('[data-policy]:enabled').count(),0);
+      await activate(category('gyro'));
+      await selectOption(page,editor.locator('[aria-label="使用预设"]'),'Steam');
+      assert.equal(await editor.locator('.boot-support').count(),0);
+      await activate(category('input'));
+     }else{
+      await activate(pad('steamdeck'));
+      assert.equal(await editor.locator('[data-policy]:enabled').count(),0);
+      assert.equal(await editor.locator('[data-backend=steamdeck]').getAttribute('aria-pressed'),'true');
+     }
+     await activate(pad('elite'));
+     assert.equal(await editor.locator('[data-policy]:enabled').count(),3);
+     if(!physical)assert.equal(await editor.locator('[data-policy=off]').getAttribute('aria-pressed'),'true');
+     await activate(editor.locator('[data-policy=auto]'));
+     await activate(editor.locator('[data-backend=ymcc]'));
+     await selectOption(page,editor.locator('[aria-label="模拟鼠标配置"]'),'自定义 2');
+     const before=await state();
+     await activate(button('保存配置'));await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,before.revision);
+     const doc=await state(),input=doc.scenes.steam.overrides.input;
+     assert.deepEqual([input.persona,input.mouse,input.mouseBackend,input.desktopMousePreset],['elite','auto','ymcc',3]);
+     assert.deepEqual(doc.global,before.global);
+     await activate(category('gyro'));assert.equal(await editor.locator('.boot-support').count(),physical?1:0);
+    });
     await test('failed preparation write rereads the committed choice without redispatch',height,async()=>{
      await page.goto(origin+'/');await page.waitForSelector('.boot-mode-cards');
      await select('steam');
      await page.evaluate(()=>window.__bootMemory.failPreparationWrite=true);
      const choose=button('设为开机模式');
      await choose.click();await button('重新读取').waitFor();
-     await page.waitForFunction(()=>document.querySelector('.boot-current').innerText.includes('开机：Windows + Steam'));
+     await page.waitForFunction(()=>document.querySelector('.boot-current span:last-child b')?.innerText==='Steam 大屏');
      const saved=await state();
      assert.equal(saved.boot,'steam');assert.equal(saved.current,'global');
      assert.equal(await page.evaluate(()=>window.__bootMemory.calls.filter(c=>c.op==='choose').length),1);
@@ -152,8 +368,8 @@ try{
       await select('xbox');await choose.click();
       await page.waitForFunction(()=>window.__bootMemory.document.boot==='xbox');
      }else{
-      await page.evaluate(()=>window.__bootMemory.setGlobalAudio(true));
-      await open();await chooseAudio();assert.equal(await toggle.getAttribute('aria-checked'),'true');
+      await page.evaluate(()=>window.__bootMemory.setWallpaper(false));
+      await open();await chooseWallpaper();assert.equal(await toggle.getAttribute('aria-checked'),'false');
       await activate(editor.locator('[data-boot-close]'));await editor.waitFor({state:'detached'});
      }
      const reads=await page.evaluate(()=>window.__bootMemory.overviewReads);
@@ -164,7 +380,7 @@ try{
      if(!fail){
       await select('xbox');await choose.click();
       await page.waitForFunction(()=>window.__bootMemory.document.boot==='xbox');
-      assert.equal((await state()).global.audioOptimization.enabled,true);
+      assert.equal((await state()).global.steamWallpaper.enabled,false);
      }
      assert.equal(await page.evaluate(()=>window.__bootMemory.calls.filter(c=>c.op==='choose').length),1);
      return {fail,boot:'xbox'};
@@ -190,8 +406,8 @@ try{
     });
     for(const fail of [false,true])await test('dispatched save across route change: '+(fail?'retry':'success'),height,async()=>{
      await page.goto(origin+'/');await page.waitForSelector('.boot-mode-cards');
-     await select('global');await open();await chooseAudio();await activate(toggle);
-     const before=await state(),save=button('保存预设');
+     await select('global');await open();await chooseWallpaper();await activate(toggle);
+     const before=await state(),save=button('保存配置');
      await page.evaluate(fail=>{
       const m=window.__bootMemory;
       m.holdNextSave=true;m.failNextSave=fail;
@@ -202,13 +418,13 @@ try{
      await page.evaluate(()=>window.__bootMemory.releaseSave());
      await page.waitForFunction(()=>!window.__bootMemory.releaseSave);
      await page.evaluate(()=>window.__bootShowPower(true));await editor.waitFor();
-     assert.equal(await toggle.getAttribute('aria-checked'),'true');
+     assert.equal(await toggle.getAttribute('aria-checked'),'false');
      if(fail){
       assert.deepEqual(await state(),before);
       await editor.getByRole('alert').waitFor();await activate(save);
      }
      await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,before.revision);
-     assert.equal((await state()).global.audioOptimization.enabled,true);
+     assert.equal((await state()).global.steamWallpaper.enabled,false);
      assert.equal(await save.isDisabled(),true);
      return {fail,revisionDelta:1};
     });
@@ -332,18 +548,18 @@ try{
      await incompatible(true);await activate(edit);await retry.waitFor();
      assert(await edit.isDisabled()&&await choose.isDisabled());
      assert.match(await retry.getAttribute('aria-description'),/版本不兼容/);
-     assert.equal((await page.locator('.boot-current').innerText()).trim(),'');
+     assert.equal(await page.locator('.boot-current').count(),0);
      await assertOverviewQuiet(page);
      await incompatible(false);await activate(retry);await retry.waitFor({state:'hidden'});
-     await select('global');await open();await chooseAudio();await activate(toggle);
-     await incompatible(true);await activate(button('保存预设'));
+     await select('global');await open();await chooseWallpaper();await activate(toggle);
+     await incompatible(true);await activate(button('保存配置'));
      await editor.getByRole('alert').waitFor();
-     assert.deepEqual(await state(),before);assert.equal(await toggle.getAttribute('aria-checked'),'true');
-     await incompatible(false);await activate(button('保存预设'));
+     assert.deepEqual(await state(),before);assert.equal(await toggle.getAttribute('aria-checked'),'false');
+     await incompatible(false);await activate(button('保存配置'));
      await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,before.revision);
      await activate(editor.locator('[data-boot-close]'));await editor.waitFor({state:'detached'});
      assert(await edit.isEnabled()&&await choose.isEnabled());assert.equal(await retry.count(),0);
-     assert.equal((await state()).global.audioOptimization.enabled,true);
+     assert.equal((await state()).global.steamWallpaper.enabled,false);
      return {staleActionsBlocked:true,recoveredDraft:true};
     });
     await test('a clean minimized editor opens the newly selected overview mode',height,async()=>{
@@ -356,28 +572,25 @@ try{
      assert.deepEqual(await state(),before);
      return rows;
     });
-    await test('FxSound follows global by default and its independent draft survives minimize and reopen',height,async()=>{
+    await test('all four modes share the same inline FxSound choice and Y menu updates',height,async()=>{
      await page.goto(origin+'/');await page.waitForSelector('.boot-mode-cards');
-     const before=await state(),checked=()=>toggle.getAttribute('aria-checked');
-     await select('steam');await open();await chooseAudio();
-     assert.equal(await checked(),'false');assert(await toggle.isDisabled());
-     await activate(scope('模式单独设置'));await activate(toggle);
-     assert.equal(await checked(),'true');await minimize();
-     await select('xbox');await open(true);
-     assert.equal(await selected(),'steam');assert.equal(await checked(),'true');
-     await activate(scope('跟随全局'));assert.equal(await checked(),'false');assert(await toggle.isDisabled());
-     assert.deepEqual(await state(),before,'the unsaved draft changed storage');
-     await activate(button('保存预设'));await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,before.revision);
+     const before=await state(),fx=audio.locator('[data-app-module="audioOptimization"] button[aria-pressed]').last();
+     await select('steam');await activate(fx);await audio.locator('.add:enabled').waitFor();
+     for (const mode of modes) {
+      await select(mode);assert.equal(await fx.getAttribute('aria-pressed'),'true');
+      await open();assert.equal(await editor.locator('[data-boot-category="optimization"]').count(),0);
+      await activate(editor.locator('[data-boot-close]'));await editor.waitFor({state:'detached'});
+     }
+     await page.evaluate(()=>{
+      window.__bootMemory.setCommonApps({ok:true,fixed:{steamscale:{enabled:true,token:'new-y'},steamcheat:{enabled:false,token:'off'}},custom:[]});
+      window.dispatchEvent(new CustomEvent('ipc:steam.links.config.editCompleted',{detail:{requestId:'from-y'}}));
+     });
+     await audio.locator('[data-app-module="frameGeneration"] button[aria-pressed=true]').filter({hasText:/^启动$/}).waitFor();
      const saved=await state();
-     assert.deepEqual(saved.global,before.global);
-     assert.deepEqual(saved.scenes.xbox,before.scenes.xbox);
-     assert.equal(saved.scenes.steam.overrides.audioOptimization,undefined);
-     assert.equal(saved.scenes.steam.rememberedOverrides.audioOptimization.enabled,true);
-     await activate(editor.locator('[data-boot-close]'));await editor.waitFor({state:'detached'});
-     await select('steam');await open();await chooseAudio();
-     assert.equal(await checked(),'false');await activate(scope('模式单独设置'));assert.equal(await checked(),'true');
-     assert.deepEqual(await state(),saved);assert.deepEqual(await page.evaluate(()=>window.__bootMemory.applyAttempts),[]);
-     return {global:false,remembered:true,revision:saved.revision};
+     assert.equal(saved.global.audioOptimization.enabled,true);
+     assert.deepEqual(saved.scenes,before.scenes);
+     assert.deepEqual(await page.evaluate(()=>window.__bootMemory.applyAttempts),[]);
+     return {shared:true,revision:saved.revision};
     });
     await test('switching monitor templates restores the destination appearance and keeps shared timing in every mode',height,async()=>{
      const rows=[],banks={A:{position:1,scale:.75},B:{position:3,scale:1.25}};
@@ -389,14 +602,14 @@ try{
        ymcc:{...banks[from],visibility:timing,dragLocked:true},ymccTemplates:banks,
       });
       const before=await state();
-      await select(mode);await open();await activate(editor.locator('[data-boot-category="display"]'));
+      await select(mode);await open();await activate(editor.locator('[data-boot-category="monitor"]'));
       const panel=editor.locator('[data-boot-module="monitor"]');
-      if(mode!=='global')await activate(panel.getByRole('button',{name:'模式单独设置',exact:true}));
-      const trigger=panel.locator('[data-field="monitor.preferences.ymccTemplate"] button');
-      assert.equal((await trigger.innerText()).trim(),from+' 模板');
-      await selectOption(page,trigger,to+' 模板');
+      if(mode!=='global')await activate(panel.getByRole('button',{name:'单独设置',exact:true}));
+      const tabs=panel.locator('[data-field="monitor.preferences.ymccTemplate"]');
+      assert.equal((await tabs.locator('button[aria-pressed=true]').innerText()).trim(),from+' 模板');
+      await activate(tabs.getByRole('button',{name:to+' 模板',exact:true}));
       assert.deepEqual(await state(),before);
-      await activate(button('保存预设'));await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,before.revision);
+      await activate(button('保存配置'));await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,before.revision);
       const saved=await state(),prefs=(mode==='global'?saved.global:saved.scenes[mode].overrides).monitor.preferences;
       const appearance=({position,scale})=>({position,scale});
       assert.equal(prefs.ymccTemplate,to);
@@ -437,27 +650,27 @@ try{
     });
     for(const otherChange of [false,true])await test(otherChange?'a different external preference keeps the minimized draft protected':'an identical external save clears the minimized draft even at a new revision',height,async()=>{
      await page.goto(origin+'/');await page.waitForSelector('.boot-mode-cards');
-     await select('global');await open();await chooseAudio();await activate(toggle);
-     assert.equal(await toggle.getAttribute('aria-checked'),'true');await minimize();
+     await select('global');await open();await chooseWallpaper();await activate(toggle);
+     assert.equal(await toggle.getAttribute('aria-checked'),'false');await minimize();
      await page.evaluate(other=>{
       const memory=window.__bootMemory;
-      memory.setGlobalAudio(true);
+      memory.setWallpaper(false);
       if(other)memory.replaceInputAtSameRevision();
       memory.completeStartup('xbox');
      },otherChange);
-     await page.locator('.boot-current').getByText(/当前：.*Xbox/).waitFor();
+     await page.locator('.boot-current').getByText(/正在使用.*Xbox/).waitFor();
      const saved=await state();
      await select('steam');
      if(otherChange){
       await open(true);assert.equal(await selected(),'global');
-      assert.equal(await toggle.getAttribute('aria-checked'),'true');
-      await activate(button('保存预设'));
+      assert.equal(await toggle.getAttribute('aria-checked'),'false');
+      await activate(button('保存配置'));
       await editor.getByRole('alert').filter({hasText:'fixture revision conflict'}).waitFor();
      }else{
       assert.equal(await button('继续编辑').count(),0,'the whole editable draft already matches the saved preferences');
-      await open();assert.equal(await selected(),'steam');await chooseAudio();
-      assert.equal(await toggle.getAttribute('aria-checked'),'true');assert(await toggle.isDisabled());
-      assert(await button('保存预设').isDisabled());
+      await open();assert.equal(await selected(),'steam');await chooseWallpaper();
+      assert.equal(await toggle.getAttribute('aria-checked'),'false');assert(await toggle.isEnabled());assert.equal(await scope('跟随全局').getAttribute('aria-pressed'),'true');
+      assert(await button('保存配置').isDisabled());
      }
      assert.deepEqual(await state(),saved);
      return {otherChange,revision:saved.revision};
@@ -520,13 +733,13 @@ try{
      await page.locator('[data-preview-mode="'+mode+'"]').click();
      await page.locator('[data-boot-category="performance"]').click();
      const panel=page.locator('[data-boot-module="performance"]');
-     await panel.getByRole('button',{name:'模式单独设置',exact:true}).click();
+     await panel.getByRole('button',{name:'单独设置',exact:true}).click();
      const fps=panel.locator('[data-field="performance.frames.ac.fps"] input');
      await fps.fill('72');await fps.dispatchEvent('change');
      await panel.getByRole('button',{name:'跟随全局',exact:true}).click();
-     await panel.getByRole('button',{name:'模式单独设置',exact:true}).click();
+     await panel.getByRole('button',{name:'单独设置',exact:true}).click();
      assert.equal(await fps.inputValue(),'72');
-     await page.locator('.boot-workbench-top').getByRole('button',{name:'保存预设',exact:true}).click();
+     await page.locator('.boot-workbench footer').getByRole('button',{name:'保存配置',exact:true}).click();
      await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,initial.revision);
      const saved=await state(),own=saved.scenes[mode].overrides.performance;
      assert.deepEqual(Object.keys(own),['frames']);
@@ -571,7 +784,7 @@ try{
       await page.locator('[data-boot-category="performance"]').click();
      };
      const save=async revision=>{
-      await page.locator('.boot-workbench-top').getByRole('button',{name:'保存预设',exact:true}).click();
+      await page.locator('.boot-workbench footer').getByRole('button',{name:'保存配置',exact:true}).click();
       await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,revision);
       return state();
      };
@@ -632,7 +845,7 @@ try{
      const range=key=>page.locator('[data-field="performance.'+key+'"] input');
      assert.equal(await range('frames.ac.fps').inputValue(),'75');
      await range('controls.ac.tdp').fill('23');await range('controls.ac.tdp').dispatchEvent('change');
-     await page.locator('.boot-workbench-top').getByRole('button',{name:'保存预设',exact:true}).click();
+     await page.locator('.boot-workbench footer').getByRole('button',{name:'保存配置',exact:true}).click();
      await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,original.revision);
      const saved=await state();
      assert.deepEqual(saved.scenes[mode].overrides.performance.frames,{ac:{fps:75}});
@@ -663,7 +876,7 @@ try{
      const panel=page.locator('[data-boot-module="performance"]');
      if(mode!=='global'){
       await panel.getByRole('button',{name:'跟随全局',exact:true}).click();
-      await panel.getByRole('button',{name:'模式单独设置',exact:true}).click();
+      await panel.getByRole('button',{name:'单独设置',exact:true}).click();
      }
      const change=async(key,value)=>{
       await panel.getByRole('button',{name:side==='ac'?'交流电 AC':'电池 DC',exact:true}).click();
@@ -673,7 +886,7 @@ try{
      const states=[],{boot,ports}=runtime;
      const check=async(expected,key)=>{
       const revision=(await read()).revision;
-      await page.locator('.boot-workbench-top').getByRole('button',{name:'保存预设',exact:true}).click();
+      await page.locator('.boot-workbench footer').getByRole('button',{name:'保存配置',exact:true}).click();
       await page.waitForFunction(rev=>window.__bootMemory.document.revision===rev+1,revision);
       const doc=await read(),saved=(mode==='global'?doc.global:doc.scenes[mode].overrides).performance;
       if(mode!=='global')assert.deepEqual(doc.global.performance,seed);
@@ -725,9 +938,10 @@ try{
      await bank.getByRole('button',{name:'电池 DC',exact:true}).click();
      const dc=Number(await range('controls.dc.tdp').inputValue());
      const fps=range('frames.dc.fps');
+     await selectOption(page,bank.locator('[aria-label="帧率上限"]'),'90 FPS');
      await fps.fill('73');await fps.dispatchEvent('change');
      const before=await page.evaluate(()=>window.__bootMemory.document);
-     await page.locator('.boot-workbench-top').getByRole('button',{name:'保存预设',exact:true}).click();
+     await page.locator('.boot-workbench footer').getByRole('button',{name:'保存配置',exact:true}).click();
      await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,before.revision);
      const current=()=>page.evaluate(()=>window.__bootMemory.document);
      const first=await current(),saved=first.global.performance;
@@ -740,7 +954,7 @@ try{
      assert.equal(saved.powerSchemes,undefined,'unrelated FPS edit created new power schemes');
      await bank.getByRole('button',{name:'交流电 AC',exact:true}).click();
      await bank.getByRole('button',{name:'平滑',exact:true}).click();
-     await page.locator('.boot-workbench-top').getByRole('button',{name:'保存预设',exact:true}).click();
+     await page.locator('.boot-workbench footer').getByRole('button',{name:'保存配置',exact:true}).click();
      await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,first.revision);
      const second=await current();
      assert.deepEqual(second.global.performance,{...saved,powerSchemes:{ac:'bal',dc:'besteff'}});
@@ -764,7 +978,7 @@ try{
      }
      await bank.getByRole('button',{name:'电池 DC',exact:true}).click();
      await fps.fill('0');await fps.dispatchEvent('change');
-     await page.locator('.boot-workbench-top').getByRole('button',{name:'保存预设',exact:true}).click();
+     await page.locator('.boot-workbench footer').getByRole('button',{name:'保存配置',exact:true}).click();
      await page.waitForFunction(r=>window.__bootMemory.document.revision===r+1,second.revision);
      const disabled=await current();
      const frames=disabled.global.performance.frames;
@@ -785,8 +999,8 @@ try{
       await chooseMode(mode);
       if(mode!=='global'){
        const module=page.locator('[data-boot-module="performance"]');
-       assert.equal(await range('ac','controls.{side}.tdpCeiling').isDisabled(),true,'Following global is read-only');
-       await module.getByRole('button',{name:'模式单独设置',exact:true}).click();
+       assert.equal(await range('ac','controls.{side}.tdpCeiling').isEnabled(),true,'Editing a followed value creates a per-mode draft');
+       await module.getByRole('button',{name:'单独设置',exact:true}).click();
       }
       expected[mode]={};
       for(const side of ['ac','dc']){
@@ -816,7 +1030,7 @@ try{
      assert.equal(await page.evaluate(()=>window.__bootMemory.calls.filter(c=>c.op==='save').length),0);
      for(const mode of modes){await chooseMode(mode);for(const side of ['ac','dc']){await chooseSide(side);const e=expected[mode][side];assert.equal(Number(await range(side,'controls.{side}.tdpCeiling').inputValue()),e.ceiling);assert.equal(Number(await range(side,'controls.{side}.tdp').inputValue()),e.tdp);}}
      const revision=before.revision;
-     await page.locator('.boot-workbench-top').getByRole('button',{name:'保存预设',exact:true}).click();
+     await page.locator('.boot-workbench footer').getByRole('button',{name:'保存配置',exact:true}).click();
      await page.waitForFunction(r=>window.__bootMemory.document.revision>r,revision);
      const saved=await page.evaluate(()=>structuredClone(window.__bootMemory.document));
      assert.equal(await page.evaluate(()=>window.__bootMemory.calls.filter(c=>c.op==='save').length),1);
@@ -848,7 +1062,7 @@ try{
      const category=page.locator('[data-boot-category="performance"]');await focus(page,category);await command(page,'confirm');
      assert.deepEqual(await page.locator('[data-boot-module]').evaluateAll(nodes=>nodes.map(el=>el.dataset.bootModule)),['performance','charge']);
      assert.equal(await page.locator('.boot-workbench').getByText(/风扇/).count(),0);assert.equal(await page.locator('[data-boot-module="fan"]').count(),0);
-     if(id!=='global')for(const module of ['performance','charge']){const own=page.locator('[data-boot-module="'+module+'"]').getByRole('button',{name:'模式单独设置',exact:true});await focus(page,own);await command(page,'confirm');}
+     if(id!=='global')for(const module of ['performance','charge']){const own=page.locator('[data-boot-module="'+module+'"]').getByRole('button',{name:'单独设置',exact:true});await focus(page,own);await command(page,'confirm');}
      results.push({id,...await auditRows(page,height,'performance',id)});
     }
     await shot(page,height+'-four-modes-no-fan');return {modes:results,removedFanControls:true};
@@ -921,7 +1135,7 @@ try{
      const category=page.locator('[data-boot-category="input"]');await focus(page,category);await command(page,'confirm');
      assert.equal(await page.getByRole('switch',{name:'外置优先',exact:true}).count(),0);
      assert.equal(await page.locator('[data-field="input.ownership.externalControllerPriority"]').count(),0);
-     if(index>0){const own=page.locator('[data-boot-module="input"]').getByRole('button',{name:'模式单独设置',exact:true});await focus(page,own);await command(page,'confirm');}
+     if(index>0){const own=page.locator('[data-boot-module="input"]').getByRole('button',{name:'单独设置',exact:true});await focus(page,own);await command(page,'confirm');}
      const persona=page.locator('[data-field="input.persona"] button').first();assert.equal(await persona.isDisabled(),false);
      await focus(page,persona);await command(page,'confirm');await page.getByRole('listbox').waitFor();await command(page,'back');await page.getByRole('listbox').waitFor({state:'detached'});
      assert.equal(await persona.evaluate(el=>document.activeElement===el),true);
@@ -1035,7 +1249,26 @@ try{
    await page.evaluate(()=>window.__bootMemory.releaseEditorRead());await page.waitForFunction(()=>!document.querySelector('.boot-panel-actions button').disabled);
    assert.equal(await page.evaluate(()=>window.__bootMemory.calls.filter(x=>x.op==='choose').length),0);
    await action.click();await page.waitForFunction(()=>window.__bootMemory.calls.some(x=>x.op==='choose'));
-   assert.equal(await page.evaluate(()=>window.__bootMemory.editorReads),2);return {noPartialWrite:true,explicitCaptureRetried:true};
+   assert.equal(await page.evaluate(()=>window.__bootMemory.editorReads),2);
+   // Saving a complete first document must retire the unsaved overview's
+   // capture flag. A subsequent selection should work even if hardware is busy.
+   await page.goto(origin+'/');await page.waitForFunction(()=>!document.querySelector('.boot-panel-actions button').disabled);
+   await page.evaluate(()=>{window.__bootMemory.requiresCapture=true;});await page.evaluate(()=>window.__bootRemountPower());
+   await page.waitForFunction(()=>!document.querySelector('.boot-panel-actions button').disabled);
+   await page.locator('[data-app-module="audioOptimization"] button[aria-pressed]').last().click();
+   await page.waitForFunction(()=>window.__bootMemory.document.global.audioOptimization.enabled===true);
+   const xbox=page.locator('.boot-mode-cards button').nth(1);
+   await page.evaluate(()=>{document.querySelector('.app-content').scrollTop=55;});
+   await xbox.click();
+   assert.equal(await xbox.getAttribute('aria-pressed'),'true','pointer focus must not scroll the card away before click');
+   assert.equal(await page.evaluate(()=>document.querySelector('.app-content').scrollTop),0);
+   await page.evaluate(()=>{window.__bootMemory.failNextEditorRead=true;});
+   await action.click();
+   await page.waitForFunction(()=>window.__bootMemory.calls.some(x=>x.op==='choose')||!window.__bootMemory.failNextEditorRead);
+   assert.equal(await page.evaluate(()=>window.__bootMemory.editorReads),0);
+   assert.equal(await page.evaluate(()=>window.__bootMemory.calls.filter(x=>x.op==='choose').length),1);
+   assert.equal(await page.evaluate(()=>window.__bootMemory.document.boot),'xbox');
+   return {noPartialWrite:true,explicitCaptureRetried:true,firstCommonSaveRetiresCapture:true,scrolledPointerChoice:true};
   });
   await sidebarStatus();
   await page.goto(origin+'/');await page.waitForFunction(()=>!document.querySelector('.boot-panel-actions button').disabled);
@@ -1051,7 +1284,7 @@ try{
     assert.deepEqual(await page.evaluate(()=>({current:window.__bootMemory.document.current,active:window.__bootMemory.document.activeSnapshot})),previous);
     const edit=page.getByRole('button',{name:'编辑配置',exact:true});await focus(page,edit);await command(page,'confirm');await page.waitForSelector('.boot-workbench');
     await page.locator('[data-boot-category="input"]').click();const dropdown=page.locator('[data-field="input.persona"] button').first();assert.match(await dropdown.innerText(),/关闭虚拟手柄/);assert.equal(await dropdown.isDisabled(),true);assert.equal(await page.locator('[data-boot-module="input"]').getByRole('button',{name:'跟随全局',exact:true}).getAttribute('aria-pressed'),'true');
-    await page.locator('[data-boot-category="touch"]').click();const module=page.locator('[data-boot-module="touch"]');assert.equal(await module.getByRole('button',{name:'模式单独设置',exact:true}).getAttribute('aria-pressed'),'true');
+    await page.locator('[data-boot-category="touch"]').click();const module=page.locator('[data-boot-module="touch"]');assert.equal(await module.getByRole('button',{name:'单独设置',exact:true}).getAttribute('aria-pressed'),'true');
     const profile=await page.evaluate(id=>window.__bootMemory.document.scenes[id].overrides.touch.profiles.disabled,id);
     assert.equal(profile.masterEnabled,true);assert.equal(profile.enabled,false);assert.equal(profile.layout,'off');assert.equal(profile.standaloneSpecialMode,'steamdeck');assert.equal(profile.specialMask,0);
     const master=module.getByRole('switch').first();assert.equal(await master.getAttribute('aria-checked'),'true');const special=module.getByRole('button',{name:'专用按键组合',exact:true});assert.match(await special.innerText(),/开启Steam全部/);await focus(page,special);await command(page,'confirm');await page.locator('[role="listbox"]').waitFor();assert.match(await page.locator('[role="listbox"]').getByRole('option',{selected:true}).innerText(),/开启Steam全部/);await command(page,'back');await page.locator('[role="listbox"]').waitFor({state:'detached'});assert.equal(await special.evaluate(el=>el===document.activeElement),true);
@@ -1220,7 +1453,11 @@ try{
     assert.equal(reads.length,10);
     assert.deepEqual(startup.operations,COMMON_STARTUP_READS);
     assert.deepEqual(reads.filter(c=>c.op==='common.read.settings').map(c=>c.value),['startupDesired']);
-    assert.equal(await common.locator('.settings-section-panel').count(),2);const services=common.locator('[data-boot-startup-group="services"]'),tools=common.locator('[data-boot-startup-group="tools"]');assert.equal(await services.getByRole('switch',{name:'网络加速',exact:true}).getAttribute('aria-checked'),'true');assert.match(await services.innerText(),/硬件加速/);assert.doesNotMatch(await tools.innerText(),/硬件加速/);await focus(page,tools.getByRole('button',{name:'恢复全部任务',exact:true}));const toolsBox=await tools.boundingBox();assert(toolsBox.y>=0&&toolsBox.y+toolsBox.height<=height,'System tools clipped after controller scroll');await shot(page,height+'-system-tools-visible');
+    assert.equal(await common.locator('.settings-section-panel').count(),3);
+    const programs=common.locator('[data-boot-startup-group="programs"]');
+    assert.equal(await programs.getByRole('switch').count(),2);
+    assert.equal(await programs.getByRole('button',{name:/添加程序/}).count(),1);
+    const services=common.locator('[data-boot-startup-group="services"]'),tools=common.locator('[data-boot-startup-group="tools"]');assert.equal(await services.getByRole('switch',{name:'网络加速',exact:true}).getAttribute('aria-checked'),'true');assert.match(await services.innerText(),/硬件加速/);assert.doesNotMatch(await tools.innerText(),/硬件加速/);await focus(page,tools.getByRole('button',{name:'恢复全部任务',exact:true}));const toolsBox=await tools.boundingBox();assert(toolsBox.y>=0&&toolsBox.y+toolsBox.height<=height,'System tools clipped after controller scroll');await shot(page,height+'-system-tools-visible');
     await page.evaluate(()=>window.dispatchEvent(new CustomEvent('boot-mirror-changed-fixture')));
     await page.waitForFunction(()=>window.__bootMemory.nativeCalls.filter(c=>c.op==='common.read.bootMirror').length===2);
     const refreshed=await startupReads(page);
@@ -1331,7 +1568,7 @@ try{
    const edit=page.getByRole('button',{name:'编辑配置',exact:true});await focus(page,edit);await command(page,'confirm');await page.locator('.boot-workbench').waitFor();
    const selectMode=async id=>{const button=page.locator('[data-preview-mode="'+id+'"]');await focus(page,button);await command(page,'confirm');};
    await selectMode('xbox');const performanceCategory=page.locator('[data-boot-category="performance"]');await focus(page,performanceCategory);await command(page,'confirm');
-   const module=page.locator('[data-boot-module="performance"]'),follow=module.getByRole('button',{name:'跟随全局',exact:true}),own=module.getByRole('button',{name:'模式单独设置',exact:true});
+   const module=page.locator('[data-boot-module="performance"]'),follow=module.getByRole('button',{name:'跟随全局',exact:true}),own=module.getByRole('button',{name:'单独设置',exact:true});
    const dropdown=()=>page.locator('[data-field="performance.controls.ac.mode"] button');
    const choose=async label=>{await focus(page,dropdown());await command(page,'confirm');await page.locator('[role="listbox"]').waitFor();const indices=await page.locator('[role="listbox"]').getByRole('option').evaluateAll((nodes,label)=>({current:nodes.findIndex(n=>n===document.activeElement),target:nodes.findIndex(n=>n.textContent.trim()===label)}),label);assert(indices.current>=0&&indices.target>=0);for(let i=0;i<Math.abs(indices.target-indices.current);i++)await command(page,indices.target>indices.current?'nav-down':'nav-up');await command(page,'confirm');await page.locator('[role="listbox"]').waitFor({state:'detached'});};
    assert.equal(await follow.getAttribute('aria-pressed'),'true');assert.equal(await dropdown().isDisabled(),true);
@@ -1383,4 +1620,3 @@ finally{
  if(server)await new Promise(resolve=>server.close(resolve));report.counts={passed:report.assertions.filter(a=>a.pass).length,failed:report.assertions.filter(a=>!a.pass).length};writeBootFixtureFile(out,reportName,JSON.stringify(report,null,2));}
 console.log(JSON.stringify({pass:report.pass,counts:report.counts,report:path.join(out,'boot-modes-browser.json'),failures:report.assertions.filter(a=>!a.pass).map(a=>({height:a.height,name:a.name,error:a.error.split('\n')[0].slice(0,240)}))},null,2));if(!report.pass)process.exitCode=1;
 }
-

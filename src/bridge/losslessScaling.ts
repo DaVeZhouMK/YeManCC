@@ -3,6 +3,7 @@ import { waitForDeckyLosslessAction, deckyLosslessText, type DeckyLosslessDiagno
 import { powerLifecycle } from './api';
 import { losslessToggleValue } from './losslessProgramState';
 import { getLosslessGameState, setLosslessScalingEnabled, onLosslessScalingChanged } from './quickapp';
+import { ySettings } from '../components/yLosslessOptions';
 import { getPolicyGame } from './gamePolicyTarget';
 import { gameMirrorIdentity } from './deckyGameActions';
 import { tryAcquireQuickAction } from './quickActionLock';
@@ -46,7 +47,7 @@ export async function setLosslessFromMirror(args:Record<string,unknown>,context:
   };
   const release=tryAcquireQuickAction('decky-lossless-mirror');if(!release)throw new Error('LOSSLESS_BUSY');
   const outcome=await waitForDeckyLosslessAction(async budgetCheckpoint=>{
-    const checkpoint=Object.assign(budgetCheckpoint,{permit});
+    const checkpoint=Object.assign(budgetCheckpoint,{permit,yOptions:args.value==='on'?ySettings(game.path):undefined});
     try {
       await confirmPower(checkpoint);
       const document=await readLosslessScaling(game.path);checkpoint();

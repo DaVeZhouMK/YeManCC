@@ -20,6 +20,10 @@ static void ipc_on(const char* command,std::function<json(const json&)> handler)
 // Probe behavior is composed separately by hc_windows_candidate_probe_selftest.
 static json inputCaptureWindowsSourceProbeStatus(){return {{"scope","fixture-probe-not-run"}};}
 static json inputCaptureWindowsSourceEligibilityStatus(){return {{"scope","qualification-fixture-not-run"}};}
+// Independent diagnostic providers are not exercised by this cache query.
+static json inputCaptureSensorApiInventoryStatus(){return {{"scope","fixture-inventory-not-run"}};}
+static json inputCaptureWindowsProcessingReceiptSnapshot(){return {{"scope","fixture-processing-not-run"}};}
+static json inputCaptureWindowsSourceSelectionStatus(){return {{"scope","fixture-selection-not-run"}};}
 // @@EXPORT_FUNCTION@@
 static void registerActualIpc(){
 // @@IPC_BLOCK@@
@@ -61,7 +65,10 @@ int main(int argc,char** argv){try{
  prepare();fixtureEnumerate=[](auto,auto,const auto&){fixtureTick+=1500;throw inv::Error{inv::State::TimedOut,-9};return inv::Listing{};};observe();data=inputCaptureWindowsSensorStatus();check(data["observationState"]=="timed-out"&&data["enumerationComplete"]==false&&data["candidateGroupsFromCurrentContext"].is_null(),"query/timeout remains explicit cached outcome");
  prepare();fixtureLogFailures=1;observe();data=inputCaptureWindowsSensorStatus();check(data["recorded"]==true&&data["observationState"]=="complete","query/completed metadata remains readable when domain logging fails");
  prepare();observe();registerActualIpc();const auto queries=fixtureQueries;data=fixtureHandlers.at("gyro.windowsSensors.get")(json::object());check(data["metadataContextCurrent"]==true&&fixtureQueries==queries,"query/actual registered IPC delegates to readonly cached query");
- prepare();observe();const auto beforeExport=fixtureQueries;auto path=exportWindowsSensorEvidence();check(!path.empty()&&fixtureWrites==1&&fixtureLastError==71,"query/actual export writes current snapshot and preserves caller error state");data=json::parse(fixtureFiles.at(path));check(data["exportEntry"]=="logs.exportAll"&&data["readOnly"]==true&&data["nativeEvidenceVersion"]==2&&data["lastObservation"]["kinds"][0]["enumerated"]==2,"query/export contains real cached observation and explicit provenance");check(fixtureQueries==beforeExport,"query/export never performs sensor discovery");
+ prepare();observe();const auto beforeExport=fixtureQueries;auto path=exportWindowsSensorEvidence();check(!path.empty()&&fixtureWrites==1&&fixtureLastError==71,"query/actual export writes current snapshot and preserves caller error state");data=json::parse(fixtureFiles.at(path));check(data["exportEntry"]=="logs.exportAll"&&data["readOnly"]==true&&data["nativeEvidenceVersion"]==3&&
+ data["sensorApiInventory"]["scope"]=="fixture-inventory-not-run"&&
+ data["processorReceipt"]["scope"]=="fixture-processing-not-run"&&
+ data["sourceSelection"]["scope"]=="fixture-selection-not-run"&&data["lastObservation"]["kinds"][0]["enumerated"]==2,"query/export contains real cached observation and explicit provenance");check(fixtureQueries==beforeExport,"query/export never performs sensor discovery");
  json availability={{"files",json::array()}};auto paths=packageActualExport(availability);check(paths.size()==1&&availability["files"].empty(),"query/actual log package adds successfully exported evidence");
  fixtureWriteOk=false;availability["files"]=json::array();paths=packageActualExport(availability);check(paths.empty()&&availability["files"].size()==1&&availability["files"][0]["present"]==false&&fixtureFiles.count(path)==1,"query/failed export never reuses an older evidence file");check(fixtureLastError==71,"query/failed export restores caller error state");
  fixtureMetaHook=[]{fixtureLastError=101;throw std::runtime_error("query boundary failure");};check(exportWindowsSensorEvidence().empty()&&fixtureLastError==71,"query/export catches query failure and preserves caller error");fixtureMetaHook={};

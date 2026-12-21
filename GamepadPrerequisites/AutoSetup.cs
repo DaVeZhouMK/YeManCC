@@ -114,9 +114,10 @@ internal static partial class Program
         public bool Evidence => Present || DriverFile || Cli || Repository || Filters.Length!=0 || Packages.Length!=0 || Products.Length!=0;
         public bool Old => Present && DriverVersion is not null && DriverVersion<MinimumHidHideDriver;
         public bool OldPackage => Packages.Any(IsLegacyHidHidePackage);
-        public bool Current => Present && DriverFile && Cli && DriverVersion>=MinimumHidHideDriver &&
-            Packages.Length!=0 && Packages.All(x=>HidHidePackageVersion(x)>=MinimumHidHideDriver) &&
-            Products.Length==1 && VerifiedHidHideProductVersion(Products[0])>=BundledHidHideProduct;
+        public bool Current => MeetsBundle(MinimumHidHideDriver,BundledHidHideProduct);
+        internal bool MeetsBundle(Version driver,Version product) => Present && DriverFile && Cli && DriverVersion>=driver &&
+            Packages.Length!=0 && Packages.All(x=>HidHidePackageVersion(x)>=driver) &&
+            Products.Length==1 && VerifiedHidHideProductVersion(Products[0])>=product;
     }
     static HidHideFacts ReadHidHideFacts(IReadOnlyList<HidMaestroPackagePreparation.Driver> drivers)
     {
@@ -649,6 +650,32 @@ internal static partial class Program
         Directory.Delete(dir, recursive: false);
         return "REMOVED_OWNED_LEGACY_PAYLOAD";
     }
+
+    // The read-only child emits one reply per launch. Keep the same JSON escaping and field order
+    // without building reflection metadata for the envelope and nested snapshot on every launch.
+    internal static string EncodeUsbipObservation(int ownerPid, string root, string session, UsbipUpgrade.Snapshot value)
+    {
+        var output = new System.Buffers.ArrayBufferWriter<byte>(512);
+        using (var json = new Utf8JsonWriter(output)) {
+            json.WriteStartObject();
+            json.WriteString("batch", "GP-USBIP-OBSERVE-1");
+            json.WriteNumber("ownerPid", ownerPid);
+            json.WriteString("installRoot", root);
+            json.WriteString("session", session);
+            json.WriteStartObject("usbipUpgrade");
+            json.WriteNumber(nameof(value.schemaVersion), value.schemaVersion);
+            json.WriteString(nameof(value.phase), value.phase);
+            json.WriteString(nameof(value.installedVersion), value.installedVersion);
+            json.WriteString(nameof(value.targetVersion), value.targetVersion);
+            json.WriteString(nameof(value.detail), value.detail);
+            json.WriteNumber(nameof(value.sequence), value.sequence);
+            json.WriteBoolean(nameof(value.udeDiskMatchConfirmed), value.udeDiskMatchConfirmed);
+            json.WriteEndObject();
+            json.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(output.WrittenSpan);
+    }
+
     static int Main(string[] args)
     {
         YeManCC.ProcessEfficiency.ApplyCurrentProcessOnce();
@@ -681,8 +708,7 @@ internal static partial class Program
             var observer = new UsbipUpgrade.WindowsRuntime(StartupRoot, "", args[6], observerOwner, false, ValidStartupOwner);
             var observed = UsbipUpgrade.Observe(observer);
             if (!ValidStartupOwner()) return 11;
-            Console.WriteLine(JsonSerializer.Serialize(new { batch = "GP-USBIP-OBSERVE-1", ownerPid = observerOwner,
-                installRoot = StartupRoot, session = args[6], usbipUpgrade = observed }));
+            Console.WriteLine(EncodeUsbipObservation(observerOwner, StartupRoot, args[6], observed));
             return 0;
         }
         if (args.Contains("--selftest") || args.Contains("--selftest-sdk-contract")) {
@@ -856,6 +882,11 @@ internal static partial class Program
         var clean=new HidHideFacts(false,false,false,null,false,false,[],[],[]);
         var current=new HidHideFacts(true,true,true,MinimumHidHideDriver,true,true,["class:UpperFilters"],
             [oldPackage with {RawVersion="11/18/2024 1.4.181.0"}],[oldProduct with { Name="HidHide",Version="1.5.230" }]);
+        Check(!current.MeetsBundle(MinimumHidHideDriver,new Version(1,6,0)) &&
+              !current.MeetsBundle(new Version(1,5,0,0),BundledHidHideProduct),
+              "previous product or driver cannot satisfy a newer HidHide bundle");
+        Check((current with { Products=[oldProduct with {Version="1.6.0"}] }).MeetsBundle(MinimumHidHideDriver,new Version(1,6,0)),
+              "future verified product can reuse a compatible driver");
         Check(SelectHidHideUninstall(oldFacts)==oldProduct,"old service + old official MSI + missing modern CLI enters uninstall");
         Check(SelectInstallerHidHideUninstall(oldFacts)==oldProduct,"setup selects exactly the legacy MSI with matching SYS and INF");
         Check(SelectInstallerHidHideUninstall(oldFacts with {Products=[oldProduct with {Version="1.1.50.0"}]}) is not null,"MSI/display version accepts the zero revision");

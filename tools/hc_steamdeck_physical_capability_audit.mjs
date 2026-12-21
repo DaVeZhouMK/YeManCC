@@ -14,30 +14,62 @@ let workspace=repo;
 while(!fs.existsSync(path.join(workspace,'AGENTS.md'))||!fs.existsSync(path.join(workspace,'Mainline/YeManCC-source/YeManCC'))) {
   const p=path.dirname(workspace);if(p===workspace)throw Error('Workspace root unavailable');workspace=p;
 }
-const evidence=path.join(workspace,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/SteamDeck');
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const options={};
+if(process.argv.length===3&&process.argv[2]==='--current'){
+  const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^YMCC_OEM_/i.test(k)));
+  env.YMCC_OEM_RECORDING_CASES='definitions';
+  const tests=['controller_oem_recording_native','neptune_protocol_pins','neptune_source_runtime'];
+  const files=['native/main.cpp','native/neptune_source_runtime.h','native/neptune_shortcut_source.h',
+    'native/neptune_gamepad.h','native/neptune_input_protocol.h','capabilities/SteamDeckCapability.h',
+    'tools/fixtures/neptune_input_protocol/harness.cpp','tools/fixtures/neptune_input_protocol/raw-logical-packets.json',
+    'tools/fixtures/neptune_source_runtime_fixture.cpp',...tests.map(test=>'tools/'+test+'_selftest.mjs')];
+  const digest=file=>createHash('sha256').update(fs.readFileSync(path.join(repo,file))).digest('hex');
+  const before=Object.fromEntries(files.map(file=>[file,digest(file)]));
+  const reference=spawnSync(process.execPath,[script,'--reference-only'],{cwd:repo,env,windowsHide:true,stdio:'inherit'});
+  if(reference.error||reference.status!==0)throw reference.error||Error('Pinned mapping checks failed');
+  for(const test of tests){
+    const child=spawnSync(process.execPath,[path.join(repo,'tools',test+'_selftest.mjs')],
+      {cwd:repo,env,windowsHide:true,stdio:'inherit'});
+    if(child.error||child.status!==0)throw child.error||Error(test+' failed: '+child.status);
+    for(const file of files)if(digest(file)!==before[file])throw Error(file+' changed during current audit');
+  }
+  console.log(JSON.stringify({pass:true,scope:'current OEM query, synthetic packets and simulated HID',
+    mainSha256:before['native/main.cpp'],sources:before,hardwareVerified:false,historicalAuditRun:false}));
+  process.exit(0);
+}
 for(let i=2;i<process.argv.length;i++) {
   const arg=process.argv[i];
   if(arg==='--selftest-only')options.selftest=true;
+  else if(arg==='--reference-only'&&process.argv.length===3)options.reference=true;
   else if(arg==='--out'&&process.argv[i+1])options.out=process.argv[++i];
   else if(arg==='--allow-query-gap')options.allowQueryGap=true;
   else throw Error(`Unknown or incomplete option: ${arg}`);
 }
 if(options.selftest){console.log(JSON.stringify(runClassificationTests(),null,2));process.exit(0);}
-const out=path.resolve(options.out||path.join(evidence,`run-${new Date().toISOString().replace(/[:.]/g,'-')}`));
-function within(root,p){const rel=path.relative(root,p);return rel!==''&&!path.isAbsolute(rel)&&!rel.startsWith(`..${path.sep}`)&&rel!=='..';}
-if(!within(evidence,out))throw Error('--out must be a new child of the authorized SteamDeck evidence directory');
-// Reject symlink/junction escapes in existing parents before writing.
-for(let p=out;p!==path.dirname(p);p=path.dirname(p))if(fs.existsSync(p)&&fs.lstatSync(p).isSymbolicLink())throw Error(`Symlink output ancestor: ${p}`);
-if(fs.existsSync(out)&&fs.readdirSync(out).length)throw Error('--out must be empty to prevent mixing evidence');
-fs.mkdirSync(out,{recursive:true});
+// The historical absence claim requires the original reviewed definitions.
+// Refuse drift before writing snapshots or compiling either historical harness.
+if(!options.reference){
+  const reviewed=JSON.parse(fs.readFileSync(path.join(fixture,'reviewed-physical-roots.json'),'utf8'));
+  const texts=new Map();
+  for(const root of reviewed.roots){
+    if(!texts.has(root.path))texts.set(root.path,fs.readFileSync(path.join(repo,root.path),'utf8').replace(/^\uFEFF/,''));
+    const fn=definition(texts.get(root.path),root.name,{optional:true});
+    if(!fn||createHash('sha256').update(fn.code).digest('hex')!==root.sha256){
+      console.error('Historical absence audit unavailable. Reviewed source changed: '+root.name+'. Run --current for offline Neptune coverage.');
+      process.exit(2);
+    }
+  }
+}
+await withMotionOutput(workspace,options.out,async (out,retained)=>{
+const childEnv={...process.env,DOTNET_CLI_HOME:out,NUGET_PACKAGES:path.join(out,'packages'),DOTNET_CLI_TELEMETRY_OPTOUT:'1'};
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const save=(name,data)=>fs.writeFileSync(path.join(out,name),typeof data==='string'?data:JSON.stringify(data,null,2)+'\n');
 const inputs=new Map(),bindings=[];
 function read(relative){if(!inputs.has(relative)){const b=fs.readFileSync(path.join(repo,relative));inputs.set(relative,b);}return inputs.get(relative).toString('utf8').replace(/^\uFEFF/,'');}
 function bind(relative,name,{optional=false}={}){const f=definition(read(relative),name,{optional});if(!f)return null;bindings.push({path:relative,name,line:f.line,sha256:sha(f.code),start:f.start,end:f.end,kind:'syntactic-definition',offsetUnit:'UTF-16 in BOM-stripped snapshot text',code:f.code,calls:f.calls});return f;}
 function hc(p){return `deps/handheldcompanion-runtime/source/${p}`;}
-function run(command,args,log,env=process.env){const r=spawnSync(command,args,{cwd:out,encoding:'utf8',windowsHide:true,timeout:55000,maxBuffer:8*1024*1024,env});save(log,(r.stdout||'')+(r.stderr||'')+(r.error?.message||''));if(r.error||r.status!==0)throw Error(`${log}: exit ${r.status}; ${r.error?.message||''}`);return r.stdout;}
+function run(command,args,log,env=childEnv){const r=spawnSync(command,args,{cwd:out,encoding:'utf8',windowsHide:true,timeout:55000,maxBuffer:8*1024*1024,env});save(log,(r.stdout||'')+(r.stderr||'')+(r.error?.message||''));if(r.error||r.status!==0)throw Error(`${log}: exit ${r.status}; ${r.error?.message||''}\n${(r.stdout+r.stderr).slice(0,1500)}`);return r.stdout;}
 function walk(root,accept){if(!fs.existsSync(root))return [];return fs.readdirSync(root,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name)).flatMap(d=>{if(d.isSymbolicLink())throw Error(`Unexpected source symlink ${d.name}`);const p=path.join(root,d.name);return d.isDirectory()?(['bin','obj','.git','node_modules'].includes(d.name)?[]:walk(p,accept)):accept(p)?[p]:[];});}
 function baseline() {
   const lock=JSON.parse(read('tools/fixtures/hc_steamdeck_physical_capability/source-lock.json'));
@@ -71,7 +103,7 @@ function compileMapping() {
   const enums=`public enum NeptuneControllerButton { ${members('NeptuneControllerButton').join(',')} }\npublic enum NeptuneControllerAxis { ${members('NeptuneControllerAxis').join(',')} }\n`;
   const code=read('tools/fixtures/hc_steamdeck_physical_capability/MappingHarness.cs').replace('// @@PRODUCTION_METHODS@@',methods.map(x=>x.code).join('\n'))+'\n'+enums;
   save('Mapping.generated.cs',code);
-  const dotnet=process.env.DOTNET_ROOT||'C:/Program Files/dotnet',sdk=fs.readdirSync(path.join(dotnet,'sdk')).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true})).at(-1);
+  const dotnet=path.join(workspace,'Environment/Toolchains/dotnet-sdk/10.0.400'),sdk=fs.readdirSync(path.join(dotnet,'sdk')).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true})).at(-1);
   const refVersion=fs.readdirSync(path.join(dotnet,'packs/Microsoft.NETCore.App.Ref')).filter(v=>v.startsWith('10.')).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true})).at(-1);
   if(!sdk||!refVersion)throw Error('Offline .NET 10 compiler/ref pack unavailable');
   const refs=path.join(dotnet,'packs/Microsoft.NETCore.App.Ref',refVersion,'ref/net10.0');
@@ -101,7 +133,7 @@ function compileQuery() {
   const vcvars=path.join(installation,'VC/Auxiliary/Build/vcvars64.bat');
   if(!fs.existsSync(vcvars)||/[\r\n"%]/.test(vcvars))throw Error('MSVC path unavailable/unsupported');
   const envFile=path.join(out,'compiler-environment.cmd');
-  fs.writeFileSync(envFile,`@echo off\r\ncall "${vcvars}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\nset\r\n`);
+  fs.writeFileSync(envFile,calibrationToolchainPreamble(vcvars)+'set\r\n');
   const r=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',envFile],{encoding:'utf8',windowsHide:true,timeout:30000});
   if(r.error||r.status!==0)throw Error('MSVC environment unavailable');
   const env={...process.env};for(const line of r.stdout.split(/\r?\n/)){const p=line.indexOf('=');if(p>0)env[line.slice(0,p)]=line.slice(p+1);}
@@ -185,13 +217,19 @@ function makeContract(baselineResult,graph,mapping,query,classificationTests) {
 }
 function report(contract,tests) {
   const rows=contract.capabilities.map(c=>`| ${c.id} | ${c.declared} | ${c.softwareRoutePresent} | ${c.actualConsumer} | ${c.offlineTest.status} | ${c.hardwareVerified} |`).join('\n');
-  return `# SteamDeck 物理控制器能力缺口审计\n\n当前 YMCC 没有物理 Neptune 输入链。两个 Embedded 键目录可保留；应明确 captureImplemented=false、captureRoute=physical-neptune-reader-unimplemented。固定 HC 包装层是参考输入源，InputHost SteamDeck 构造/提交函数是虚拟输出。源码或 consumer 证据不代表验收。\n\n| 能力 | declared (HC) | softwareRoutePresent (YMCC) | actualConsumer (YMCC) | offlineTest | hardwareVerified |\n|---|---|---|---|---|---|\n${rows}\n\n固定基线 ${contract.baseline.baselineId} / ${contract.baseline.version}：${contract.baseline.verifiedFiles} 个文件真实 SHA 通过；index=${contract.baseline.indexSha256}。主文件 SHA 和 baseline、遗漏 index 校验见 contract.json / baseline-files-verified.json。冻结 Git revision 为 UNKNOWN，不替换为候选 checkout。\n\n来源和调用链见 source-graph.json 与 source-bindings.json；全 native/InputHost 扫描及 canonical OEM 位出现位置见 production-source-scan.json。真实生产 oem.keys.get lambda 已离线编译执行，返回和日志合同=${tests.query.pass ? 'PASS' : 'FAIL / missing explicit fields'}；图分类 ${tests.classification.tests} 项反例/正例 PASS；精确 HC Tick/Open/Close/Gone 编译执行 ${tests.mapping.checks} 检查 PASS。详细结果见 tests.json / query-run.log / mapping-run.log。\n\n固定 HC 项目引用 ../steam-hidapi.net，当前该路径缺源码；底层原始 HID packet decoder、feature report、init/read/close 实现为 unknown。本轮只编译包装层及已解码状态 seam，不伪造 packet oracle，也不借 target 字节反推物理输入。SteamDeck.cs 的 Open 是 InpOut 固件/内存通路，不能记为 Neptune HID 初始化。\n\nHC Open 请求 Lizard=false；Close 请求 Lizard=true 后关闭；Gone 仅 EndRead/null，不声称恢复 Lizard。睡眠源链：SystemPending -> ControllerManager.Suspend -> ClearTargetController -> Unplug -> Close；恢复链：SystemReady -> Resume -> PickTargetController/SetTargetController -> Plug/Open。上述是来源图，没有真实睡眠或硬件确认。重复 Open 的假 transport seam 观察：订阅数=${tests.mapping.observations.repeatedOpenSubscriptions}，一次 Close 后=${tests.mapping.observations.remainingAfterOneClose}；这只说明包装层没有自证幂等，不能直接归因为真实依赖故障。\n\n可接线的现成组件：PC 身份识别与两键目录、受选物理设备身份/代际检查、XInput 基础采集、通用 HID usage -> XINPUT_GAMEPAD、OEM canonical 发布接口、现有 motion/虚拟输出下游。仍缺：兼容固定源的原始 Neptune dependency/协议、物理 reader 和字段 publisher、mode ownership/init/release、fresh post-wake/reconnect 状态合同。四背键和双物理触控板不能用现有两位虚拟背键/屏幕触摸板代替。\n\n验收所需：真实 SteamDeck 的目标 Windows 驱动/固件、确认的物理 VID/PID/MI/path 与虚拟设备排除、原始输入和模式回执、Steam 并存/退出及设备移除恢复观测、四背键/双触控板/IMU/睡眠唤醒后新帧实测。本轮没有启动 Steam、DeviceIO/HID/OEM 模式、PBT 或 sleep；无网络、无 production 编辑。\n\n复跑（在源码根目录）：\n\n\`node tools/hc_steamdeck_physical_capability_audit.mjs\`\n\n仅算法反例：\`node tools/hc_steamdeck_physical_capability_audit.mjs --selftest-only\`。默认新建授权 SteamDeck 证据子目录；--out 也只能指向其中的空子目录。旧 query 缺明确字段时可用 --allow-query-gap 保留差异证据，默认检查会失败。\n`;
+  return `# SteamDeck 物理控制器能力缺口审计\n\n此历史模型中的 YMCC 没有物理 Neptune 输入链。两个 Embedded 键目录可保留；应明确 captureImplemented=false、captureRoute=physical-neptune-reader-unimplemented。固定 HC 包装层是参考输入源，InputHost SteamDeck 构造/提交函数是虚拟输出。源码或 consumer 证据不代表验收。\n\n| 能力 | declared (HC) | softwareRoutePresent (YMCC) | actualConsumer (YMCC) | offlineTest | hardwareVerified |\n|---|---|---|---|---|---|\n${rows}\n\n固定基线 ${contract.baseline.baselineId} / ${contract.baseline.version}：${contract.baseline.verifiedFiles} 个文件真实 SHA 通过；index=${contract.baseline.indexSha256}。主文件 SHA 和 baseline、遗漏 index 校验见 contract.json / baseline-files-verified.json。冻结 Git revision 为 UNKNOWN，不替换为候选 checkout。\n\n来源和调用链见 source-graph.json 与 source-bindings.json；全 native/InputHost 扫描及 canonical OEM 位出现位置见 production-source-scan.json。真实生产 oem.keys.get lambda 已离线编译执行，返回和日志合同=${tests.query.pass ? 'PASS' : 'FAIL / missing explicit fields'}；图分类 ${tests.classification.tests} 项反例/正例 PASS；精确 HC Tick/Open/Close/Gone 编译执行 ${tests.mapping.checks} 检查 PASS。详细结果见 tests.json / query-run.log / mapping-run.log。\n\n固定 HC 项目引用 ../steam-hidapi.net，当前该路径缺源码；底层原始 HID packet decoder、feature report、init/read/close 实现为 unknown。本轮只编译包装层及已解码状态 seam，不伪造 packet oracle，也不借 target 字节反推物理输入。SteamDeck.cs 的 Open 是 InpOut 固件/内存通路，不能记为 Neptune HID 初始化。\n\nHC Open 请求 Lizard=false；Close 请求 Lizard=true 后关闭；Gone 仅 EndRead/null，不声称恢复 Lizard。睡眠源链：SystemPending -> ControllerManager.Suspend -> ClearTargetController -> Unplug -> Close；恢复链：SystemReady -> Resume -> PickTargetController/SetTargetController -> Plug/Open。上述是来源图，没有真实睡眠或硬件确认。重复 Open 的假 transport seam 观察：订阅数=${tests.mapping.observations.repeatedOpenSubscriptions}，一次 Close 后=${tests.mapping.observations.remainingAfterOneClose}；这只说明包装层没有自证幂等，不能直接归因为真实依赖故障。\n\n可接线的现成组件：PC 身份识别与两键目录、受选物理设备身份/代际检查、XInput 基础采集、通用 HID usage -> XINPUT_GAMEPAD、OEM canonical 发布接口、现有 motion/虚拟输出下游。仍缺：兼容固定源的原始 Neptune dependency/协议、物理 reader 和字段 publisher、mode ownership/init/release、fresh post-wake/reconnect 状态合同。四背键和双物理触控板不能用现有两位虚拟背键/屏幕触摸板代替。\n\n验收所需：真实 SteamDeck 的目标 Windows 驱动/固件、确认的物理 VID/PID/MI/path 与虚拟设备排除、原始输入和模式回执、Steam 并存/退出及设备移除恢复观测、四背键/双触控板/IMU/睡眠唤醒后新帧实测。本轮没有启动 Steam、DeviceIO/HID/OEM 模式、PBT 或 sleep；无网络、无 production 编辑。\n\n复跑（在源码根目录）：\n\n\`node tools/hc_steamdeck_physical_capability_audit.mjs\`\n\n仅算法反例：\`node tools/hc_steamdeck_physical_capability_audit.mjs --selftest-only\`。默认自动回收，仅显式 --out 保留受管证据。旧 query 缺明确字段时可用 --allow-query-gap 保留差异证据，默认检查会失败。\n`;
 }
 try {
   for(const p of walk(fixture,()=>true))read(path.relative(repo,p).replaceAll('\\','/'));
   const fixed=baseline();save('baseline.json',fixed);
   const classification=runClassificationTests();save('classification-tests.json',classification);
   const mapping=compileMapping();save('mapping-tests.json',mapping);
+  if(options.reference){
+    for(const [file,bytes] of inputs)if(!fs.readFileSync(path.join(repo,file)).equals(bytes))throw Error('Reference drift: '+file);
+    console.log(JSON.stringify({scope:'pinned HC mapping only',verifiedFiles:fixed.verifiedFiles,
+      classificationTests:classification.tests,mappingChecks:mapping.checks,hardwareVerified:false}));
+    return;
+  }
   const query=compileQuery();save('query-tests.json',query);
   const graph=collectSourceGraph();
   const contract=makeContract(fixed,graph,mapping,query,classification);
@@ -205,9 +243,10 @@ try {
   save('source-hashes.json',manifest);
   save('REPORT.md',report(contract,tests));
   const drift=manifest.filter(x=>!x.currentAtFinish);
-  const status={pass:!drift.length&&!graph.unreviewedNeptuneCode.length&&(query.pass||!!options.allowQueryGap),sourceStable:!drift.length,drift,unreviewedNeptuneCode:graph.unreviewedNeptuneCode.length,classificationTests:classification.tests,mappingChecks:mapping.checks,queryContract:query.pass,physicalCapabilitiesImplemented:false,hardwareVerified:false,evidence:out};
+  const status={pass:!drift.length&&!graph.unreviewedNeptuneCode.length&&(query.pass||!!options.allowQueryGap),sourceStable:!drift.length,drift,unreviewedNeptuneCode:graph.unreviewedNeptuneCode.length,classificationTests:classification.tests,mappingChecks:mapping.checks,queryContract:query.pass,physicalCapabilitiesImplemented:false,hardwareVerified:false,scope:'historical-missing-reader',evidence:retained?out:null};
   save('summary.json',status);console.log(JSON.stringify(status,null,2));if(!status.pass)process.exitCode=2;
 } catch(error) {
   save('failure.json',{pass:false,error:error.stack});console.error(error.stack);process.exitCode=1;
 }
+});
 

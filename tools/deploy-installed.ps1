@@ -375,12 +375,16 @@ function Copy-InstalledLockedPowerControlAssets([string]$ProjectRoot, [string]$W
       catch [IO.IOException] { if (!(Test-Path -LiteralPath $destination)) { throw } }
       continue
     }
-    Copy-WithBackup $source $destination $BackupRoot
+    # Games may keep these DLLs mapped while YMCC is stopped.
+    $mappedDllHash = if ($entry.releasePath.Replace('\','/') -in @('OpenSpeedy/speedpatch32.dll','OpenSpeedy/speedpatch64.dll')) {
+      [string]$entry.sha256
+    }
+    Copy-WithBackup $source $destination $BackupRoot -MappedDllHash $mappedDllHash
   }
   return $workspaceAssetsComplete
 }
 
-function Copy-WithBackup([string]$Source, [string]$Destination, [string]$BackupRoot) {
+function Copy-WithBackup([string]$Source, [string]$Destination, [string]$BackupRoot, [string]$MappedDllHash = '') {
   if (Test-Path -LiteralPath $Destination -PathType Leaf) {
     # 203/Fan: keep the path relative to the install parent so same-named files from different
     # directories cannot collide in the backup (leaf-only naming made per-file restore ambiguous).
@@ -395,6 +399,10 @@ function Copy-WithBackup([string]$Source, [string]$Destination, [string]$BackupR
     $backupPath = Join-Path $BackupRoot $rel
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $backupPath) | Out-Null
     Copy-Item -LiteralPath $Destination -Destination $backupPath -Force
+    # The source already passed the asset lock. Only skip an identical DLL
+    # after checking both the backup and the still-installed file.
+    if ($MappedDllHash -and (Get-Sha256 $backupPath) -eq $MappedDllHash -and
+        (Get-Sha256 $Destination) -eq $MappedDllHash) { return }
   }
   Copy-Item -LiteralPath $Source -Destination $Destination -Force
 }

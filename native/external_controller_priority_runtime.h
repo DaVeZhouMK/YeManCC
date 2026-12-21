@@ -379,6 +379,11 @@ static bool externalPriorityReturnPortPresent(const ymcc::externalpad::Visibilit
     const auto locations=msiForegroundIsolationLocations(debt.builtinRoot);
     return !locations.empty() && hidHideUpper(W2U(locations.front()))==hidHideUpper(debt.locationPath);
 }
+// Only Win5 supports lending an external XUSB route. The Claw desktop
+// provider is restricted to the independently verified internal MI_00.
+static bool externalPriorityWin5DesktopMouse(){
+    return g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5" && nativeDesktopMouseSupported();
+}
 static bool externalPriorityRestore(){
     auto& r=g_externalPriority;HidHideVisibilitySnapshot before;
     if(!externalPriorityHasDebt(r.debt))return true;
@@ -391,7 +396,7 @@ static bool externalPriorityRestore(){
         // Win5 may keep the internal port asleep after the external pad leaves.
         // Avoid two CLI snapshots and an unchanged ledger save on each retry.
         // Discovery is only a hint. Always recheck the port before launching.
-        if(nativeDesktopMouseSupported()){
+        if(externalPriorityWin5DesktopMouse()){
             if(r.cycleProcess)return false;
             const bool cachedPort=std::any_of(r.discovered.begin(),r.discovered.end(),[&](const auto& device){
                 return device.source.baseContainerDeviceInstanceId==r.debt.builtinRoot &&
@@ -533,7 +538,7 @@ static void externalPriorityObserveDevices(ExternalPriorityRuntime& r,ULONGLONG 
             }catch(...){}
         }
         if(complete && devices.size()==1 && r.discovered.size()==1 &&
-            r.discovered.front().external && nativeDesktopMouseSupported() &&
+            r.discovered.front().external && externalPriorityWin5DesktopMouse() &&
             r.discovered.front().source.vendorId==0x045e && r.discovered.front().source.productId==0x028e)
             r.singleExternalRoute=U2W(r.discovered.front().source.baseContainerDevicePath);
         // Compare only the ordered log fields. Always keep fresh routes and
@@ -904,7 +909,7 @@ static void externalControllerPriorityMaintenanceImpl(){
                 r.pausedLoan.reset();
                 r.auditReadDeferred=false;
             }
-            if(!currentLoan && preferNativeExternal && nativeDesktopMouseSupported() && selected &&
+            if(!currentLoan && preferNativeExternal && externalPriorityWin5DesktopMouse() && selected &&
                 !decision.selected.root.starts_with("BTHLEDEVICE\\") &&
                 !selected->source.baseContainerDevicePath.empty()){
                 g_externalPriorityDesktopMouseLoan.store(std::make_shared<const ymcc::externalpad::DesktopMouseLoan>(

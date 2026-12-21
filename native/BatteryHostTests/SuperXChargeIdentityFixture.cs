@@ -25,7 +25,7 @@ internal static class SuperXChargeIdentityFixture
         Check(Policy.Resolve(old)?.Identity.DeviceClass=="OneXPlayerApex","old normalized exact rule was changed");
         Check(old.Key==new Identity("one-netbook","ONEXPLAYER APEX","ONEXPLAYER APEX","AMD395","",0,0).Key,"raw observations changed existing normalized persistence key");
         var route=Policy.Resolve(Captured("ONE-NETBOOK","ONEXPLAYER SUPER X"))!;
-        using(var provider=Providers.Open(route,"memory-only"))Check(provider is SuperXChargeProvider,"catalog route did not reach dormant actual factory");
+        using(var provider=Providers.Open(route,"memory-only",Captured("ONE-NETBOOK","ONEXPLAYER SUPER X")))Check(provider is SuperXChargeProvider,"catalog route did not reach dormant actual factory");
         Console.WriteLine($"Super X identity assertions: {count}");return count;
     }
 }

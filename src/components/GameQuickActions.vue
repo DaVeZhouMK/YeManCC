@@ -1,20 +1,27 @@
 <script setup lang="ts">
+import { getUiSetting } from '@/bridge/uiSettings';
+import { getSettingsGeneration } from '@/bridge/settingsRepository';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import OverflowGameName from './OverflowGameName.vue';
 import AppIcon from '@/components/AppIcon.vue';
 import GameTrainerMenu from '@/components/GameTrainerMenu.vue';
+import GameLosslessSettings from './GameLosslessSettings.vue';
+import { captureYSettings, saveYSettings, ySettings } from './yLosslessOptions';
+import type { YLosslessOptions, LosslessPermit } from '@/bridge/quickapp';
 import GameLosslessMenu from '@/components/GameLosslessMenu.vue';
 import losslessAppIcon from '@/assets/apps/lossless-scaling.png';
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
 import { captureTaskBatchPower, executePowerScoped } from '@/bridge/yeman';
 import GameCustomProfilePanel from '@/components/GameCustomProfilePanel.vue';
+import MenuBubble from './MenuBubble.vue';
+import { menuTool,scheduleCapture } from '@/bridge/gameMenuTools';
 import GameRulePanel from '@/components/GameRulePanel.vue';
 import GameMenuLevels from '@/components/GameMenuLevels.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import SwitchControl from '@/components/SwitchControl.vue';
 import {losslessToggleValue,type LosslessProgramState} from '@/bridge/losslessProgramState';
 import {retainLosslessObservation,readLosslessProgram} from '@/bridge/losslessRuntimeState';
-import { focusGamepadElement } from '@/gamepad/focus';
+import { focusGamepadElement, getGamepadViewportSafeArea } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import {
   captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower,
@@ -35,7 +42,8 @@ import {
   OPTISCALER_CLIENT_EXE,
   OPTISCALER_CLIENT_URL,
 } from '@/bridge/quickapp';
-import { SPEED_PRESETS, applyGameSpeed, captureSpeedActionAdmission, clearGameSpeed, getGameSpeedState, isMinecraftTarget } from '@/bridge/speedhack';
+import { gameSpeedLabel, gameSpeedOptions, gameSpeedUnchanged, gameSpeedValue, type GameSpeedValue } from '@/bridge/gameSpeedPresentation';
+import { SPEED_PRESETS, applyGameSpeed, captureSpeedActionAdmission, clearGameSpeed, getGameSpeedState, isMinecraftTarget, onGameSpeedStateChanged } from '@/bridge/speedhack';
 import {
   closeGame,
   hasSuspendedState,
@@ -84,7 +92,7 @@ let losslessReadEpoch = 0;
 let menuStateEpoch = 0;
 let menuStateRefreshPending = false;
 let taskViewSessionEpoch = 0;
-let controlStateRead: { abort: AbortController; scope: string; readyConfirmed: boolean } | null = null;
+let controlStateRead: { abort: AbortController; scope: string; readyConfirmed: boolean; done: Promise<void> } | null = null;
 let resumePreflight: AbortController | null = null;
 let stopWakeGameRecovery: (() => void) | null = null;
 let wakeGameRecoveryRevision = 0;
@@ -97,9 +105,16 @@ let fsrTargetGuard: { target: LockedGameTarget; allowExit: boolean; invalidated:
 let stopLosslessState: (() => void) | null = null;
 let stopLosslessObservation:(()=>void)|null=null;
 const losslessProgram=ref<LosslessProgramState|null>(null);
-const losslessHint=computed(()=>!losslessProgram.value?.known?'LosslessScaling状态待确认':losslessProgram.value.running?'LosslessScaling已运行':'LosslessScaling未运行');
+const gear = ref<HTMLButtonElement|null>(null);
+const settings = ref<{origin:KeyFeedbackScope|null;permit:LosslessPermit;path:string;current:()=>boolean}|null>(null);
+const savedSettings = ref<YLosslessOptions>();
+const losslessHint = computed(()=>{
+  const frame=losslessState.value?.profile?.block.match(/<FrameGeneration>\s*(\w+)\s*<\/FrameGeneration>/)?.[1] ?? savedSettings.value?.frame;
+  const label=frame==='LSFG3'?'LSFG 3.1':frame==='NONE'?'缩放':'LSFG 4.0';
+  return (losslessNext.value==='off'?'停止':'启动')+' · '+label;
+});
 const losslessEntry = ref<HTMLButtonElement | null>(null);
-const losslessMenu = ref<{ target: DetectedGame; origin: KeyFeedbackScope | null; permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>> } | null>(null);
+const losslessMenu = ref<{ target: DetectedGame; current: () => boolean; origin: KeyFeedbackScope | null; permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>> } | null>(null);
 const losslessNext=computed(()=>losslessToggleValue(losslessState.value));
 
 let taskViewActionSequence = 0;
@@ -108,10 +123,61 @@ const paused = ref(false);
 const pauseStateKnown = ref(false);
 const statusMsg = ref('');
 const errMsg = ref('');
-const speedFactor = ref<number|'unknown'>(1);
+const speedFactor = ref<GameSpeedValue>('off');
+const speedLabel = computed(() => gameSpeedLabel(speedFactor.value));
+const recording = ref<boolean|null>(null);
+const captureBusy = ref(false);
+let captureSession = 0;
+let recordingRead: Promise<void> | null = null;
+function refreshRecording() {
+  if (!props.open || disposed || !isUiVisible()) return;
+  if (recordingRead) return recordingRead;
+  const session = captureSession;
+  // Keep the last confirmed appearance while the popover rechecks Game Bar.
+  recordingRead = menuTool('capture','recordState').then(({recording:active}) => {
+    if (session === captureSession) recording.value = typeof active === 'boolean' ? active : null;
+  }).catch(() => {
+    if (session === captureSession) recording.value = null;
+  }).finally(() => {
+    if (session === captureSession) recordingRead = null;
+  });
+  return recordingRead;
+}
+function retireCapture() {
+  ++captureSession;
+  recordingRead = null;
+  recording.value = null;
+  captureBusy.value = false;
+}
+onBeforeUnmount(retireCapture);
+async function captureAction(op:'record'|'shot'|'folder'|'settings',close:()=>void){
+  if (captureBusy.value || !props.open || disposed) return;
+  const power = captureSharedPowerPublicationPermit();
+  if (!power) { status('', '电源状态待确认'); return; }
+  const session = captureSession;
+  const current = () => session === captureSession && !disposed && props.open && power.current();
+  const game = targetGame.value;
+  const expected = recording.value;
+  captureBusy.value = true;
+  close();
+  try {
+    if (op==='folder'||op==='settings') { await menuTool('capture',op); return; }
+    if (op==='record' && recordingRead) await recordingRead;
+    if (!current()) return;
+    if (!game || !isTargetCurrent(game)) throw Error('当前游戏待确认');
+    if (op==='record' && expected!==null && expected!==recording.value)
+      throw Error('录像状态已变化，请重新选择');
+    await scheduleCapture(op,game,recording.value);
+    if (current()) emit('close-request',null);
+  } catch(e) {
+    if (current()) status('',(e as Error).message);
+  } finally {
+    if (session === captureSession) captureBusy.value = false;
+  }
+}
 const speedMenu = ref<InstanceType<typeof Dropdown> | null>(null);
 const rulesOpen = ref(false);
-const speedOptions = SPEED_PRESETS.map((value) => ({ value, label: `${value}×` }));
+const speedOptions = computed(() => gameSpeedOptions(SPEED_PRESETS, speedFactor.value));
 
 const fsrDialogOpen = ref(false);
 const fsrDialogTitle = ref('');
@@ -166,9 +232,18 @@ let stopPolicyGame: (() => void) | null = null;
 let stopTargetReadiness: (() => void) | null = null;
 // The lock is an operation credential, never a second source of game identity.
 const targetGame = computed(() => policyGame.value);
-import { sharedGameMedia } from '@/bridge/sharedGameMedia';
-import { invoke as readMenuArt } from '@/bridge/ipc';
-import menuPoster from './gameMenuPoster.webp';
+
+import { libraryBanner } from '@/bridge/libraryBanner';
+import { steamGrid, fallbackGrid, resolveSteamGrid } from '@/bridge/wallpaperModes';
+import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
+const showArtwork=ref(isUiVisible());
+const stopArtworkVisibility=onUiVisibilityChange(({visible})=>{showArtwork.value=visible;});
+onBeforeUnmount(stopArtworkVisibility);
+watch(() => props.open && showArtwork.value, visible => {
+  if (visible) void refreshRecording();
+  else retireCapture();
+}, { immediate:true, flush:'sync' });
+onMounted(resolveSteamGrid);
 const banner = ref('');
 const artworkRevision=ref(0);
 const refreshMenuArt=()=>{artworkRevision.value++};
@@ -181,25 +256,8 @@ watch([()=>targetGame.value?.path,artworkRevision], async([path],_,cleanup)=>{
   cleanup(()=>{active=false;});
   const power=captureSharedPowerPublicationPermit();
   if(!power)return;
-  const art=await readMenuArt<{bannerSlot:string;image:string}|null>('customSteamLibrary.gameLogo',
-    {executable:path,bannerSlot:'banner',...power.wire},{timeoutMs:10000}).catch(()=>null);
-  for(const slot of ['wide','static','tall']){
-    if(!active||!power.current())return;
-    try{
-      let url:string|undefined;
-      if(slot==='static'){
-        const item=await sharedGameMedia.lookup({executable:path,currentGameWallpaper:true,localWallpaperDelivery:true});
-        url=item?.staticReady?item.staticLocalUrl:undefined;
-        if(!url&&item?.ready&&item.asset?.kind==='image')url=item.localUrl;
-      }else if(art && (slot==='wide' ? ['long','hero'].includes(art.bannerSlot) : art.bannerSlot==='tall'))url=art.image;
-      if(!url||!active||!power.current())continue;
-      const image=new Image();
-      image.src=url;
-      await image.decode();
-      if(active&&power.current())banner.value=url;
-      return;
-    }catch{ /* Missing or unreadable artwork: try the next library slot. */ }
-  }
+  const url=await libraryBanner(path,()=>active&&power.current(),power);
+  if(active&&power.current())banner.value=url||'';
 },{immediate:true});
 const trainerButtonLabel = computed(() => {
   void trainerStateRevision.value;
@@ -331,10 +389,18 @@ function onCloseClick(event: MouseEvent): void {
 
 defineExpose({ refreshGame });
 
+// Decky can finish a speed action while this menu stays open. Repaint only
+// this row from the owner, without refreshing game detection or other controls.
+watch(() => props.open, (open, _, onCleanup) => {
+  if (!open) return;
+  onCleanup(onGameSpeedStateChanged(() => {
+    if (!disposed && !speedBusy.value && isGameStatusCurrent()) void refreshSpeedState(targetGame.value);
+  }));
+}, { immediate: true });
+
 async function refreshSpeedState(target: DetectedGame | null): Promise<void> {
   if (!isTargetCurrent(target)) return;
-  const state = getGameSpeedState();
-  speedFactor.value = target && state && sameTarget(state,target) && state.cleanupPending ? 'unknown' : target && state && sameTarget(state, target) && state.factor > 0 ? state.factor : 1;
+  speedFactor.value = gameSpeedValue(target, getGameSpeedState());
 }
 
 function retireControlStateRead(): void {
@@ -344,20 +410,22 @@ function retireControlStateRead(): void {
   read?.abort.abort();
 }
 
-async function refreshControlState(target: DetectedGame | null, targetReady = isGameStatusCurrent()): Promise<void> {
+async function refreshControlState(target: DetectedGame | null, targetReady = isGameStatusCurrent(), retryUnconfirmed = true): Promise<void> {
   if (!props.open || disposed || (targetReady && !isTargetCurrent(target))) return;
   retireControlStateRead();
   const wakeRevision = wakeGameRecoveryRevision;
   const powerScope = sharedPowerOperationKey(getSharedPowerLifecycle());
   if (!powerScope) return;
-  const read = { abort: new AbortController(), scope: powerScope, readyConfirmed: false };
+  let finish!: () => void;
+  const done = new Promise<void>(resolve => { finish = resolve; });
+  const read = { abort: new AbortController(), scope: powerScope, readyConfirmed: false, done };
   controlStateRead = read;
   try {
     // The menu can recover manual markers even before game recognition is ready.
     const readMarker = () => hasSuspendedState(targetReady ? target?.pid : undefined,
       targetReady ? target?.processCreated : undefined, read.abort.signal, true);
     let state = await readMarker();
-    if (state.unconfirmed && targetReady &&
+    if (retryUnconfirmed && state.unconfirmed && targetReady &&
         controlStateRead === read && props.open && !disposed && isGameStatusCurrent() && isTargetCurrent(target) &&
         wakeRevision === wakeGameRecoveryRevision && sharedPowerOperationKey(getSharedPowerLifecycle()) === powerScope) {
       state = await readMarker();
@@ -377,13 +445,45 @@ async function refreshControlState(target: DetectedGame | null, targetReady = is
       observeQuickPauseRead(targetReady, target, state);
     }
   } catch { /* A retired observation cannot change this target. */ }
-  finally { if (controlStateRead === read) controlStateRead = null; }
+  finally { if (controlStateRead === read) controlStateRead = null; finish(); }
 }
 
 function onSuspendedStateSync(): void {
   // This legacy event has no PID/birth. Reread the current target instead of
   // assigning an old game's suspended bit to the new game's button.
   refreshMenuState();
+}
+
+// Keep observation failures off the button. A click may retry the read, never the mutation.
+let checkingPauseClick = false;
+async function requestPause(): Promise<void> {
+  if (checkingPauseClick || disabledForAction.value || disposed || !props.open) return;
+  if (pauseStateKnown.value) return togglePause();
+  const session = taskViewSessionEpoch;
+  const epoch = targetEpoch;
+  const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  const direction = paused.value;
+  const current = () => props.open && !disposed && session === taskViewSessionEpoch &&
+    epoch === targetEpoch && scope === sharedPowerOperationKey(getSharedPowerLifecycle()) &&
+    !disabledForAction.value && direction === paused.value;
+  checkingPauseClick = true;
+  try {
+    if (menuStateRefreshPending) await nextTick();
+    if (controlStateRead) await controlStateRead.done;
+    if (!current()) return;
+    if (!pauseStateKnown.value) {
+      const ready = isGameStatusCurrent();
+      await refreshControlState(ready ? targetGame.value : null, ready, false);
+      if (!current()) return;
+      if (!pauseStateKnown.value) {
+        status('', '暂停状态待确认');
+        return;
+      }
+    }
+    await togglePause();
+  } finally {
+    checkingPauseClick = false;
+  }
 }
 
 async function togglePause(): Promise<void> {
@@ -650,7 +750,7 @@ function syncCurrentTarget(next: DetectedGame | null): void {
   rulesOpen.value = false;
   pauseStateKnown.value = false;
   paused.value = false;
-  speedFactor.value = 1;
+  speedFactor.value = 'off';
   losslessState.value = null;
   losslessReading.value = false;
   if (fsrResolve) closeDialog(false);
@@ -769,10 +869,42 @@ function onLosslessClick(event: MouseEvent): void {
   const permit = captureSharedPowerPublicationPermit();
   if (!permit) return;
   const origin = captureKeyFeedbackPopupActivation(event);
-  if (losslessNext.value === 'off') losslessMenu.value = { target: { ...targetGame.value }, origin, permit };
-  else void runLosslessScaling('on', origin, permit);
+  void runLosslessScaling(losslessNext.value, origin, permit);
 }
-function closeLosslessMenu(): void { losslessMenu.value = null; }
+function openSettings(event:MouseEvent) {
+  const permit=captureSharedPowerPublicationPermit();
+  if(!permit || disabledForAction.value || !props.open || settings.value) return;
+  const session=taskViewSessionEpoch, epoch=targetEpoch, game=targetGame.value;
+  // The empty storage key is reserved for a confirmed no-game session.
+  if(game && !game.path?.trim()){status('','游戏路径未确认，请稍后重试');return}
+  const path=game?.path || '';
+  // An absent or identical preset can belong to a new settings document.
+  const generation=getSettingsGeneration(), preset=captureYSettings(path);
+  const current=()=>generation===getSettingsGeneration() && !disposed && props.open && isGameStatusCurrent() && session===taskViewSessionEpoch && epoch===targetEpoch &&
+    path===(targetGame.value?.path || '') && isTargetCurrent(game) && preset.current();
+  if(!current()){status('','小黄鸭设置未确认，请重新打开');return}
+  savedSettings.value=preset.value;
+  settings.value={origin:captureKeyFeedbackPopupActivation(event),permit,path,current};
+}
+function closeSettings(value?:YLosslessOptions) {
+  settings.value=null;
+  if(value){savedSettings.value=value;status('已保存，插帧设置仅在新建 EXE 预设时生效')}
+  void nextTick(()=>{
+    const modal=topGamepadModal(document);
+    if(gear.value?.isConnected && (!modal||modal.contains(gear.value)))focusGamepadElement(gear.value);
+  });
+}
+function manageSettings(event:MouseEvent) {
+  const menu=settings.value, game=targetGame.value;
+  if(!menu?.current()||!game||!menu.permit.current())return;
+  settings.value=null;
+  losslessMenu.value={target:{...game},current:menu.current,origin:captureKeyFeedbackPopupActivation(event),permit:menu.permit};
+}
+function closeLosslessMenu(): void { losslessMenu.value = null; settings.value=null; }
+watch([()=>targetGame.value?.path,()=>props.open],([path])=>{
+  savedSettings.value=ySettings(path||'');
+  settings.value=null;
+},{immediate:true});
 async function onLosslessMenuAction(action: 'off' | 'remove', origin: KeyFeedbackScope | null): Promise<void> {
   const menu = losslessMenu.value;
   closeLosslessMenu();
@@ -780,6 +912,9 @@ async function onLosslessMenuAction(action: 'off' | 'remove', origin: KeyFeedbac
   const session = taskViewSessionEpoch;
   const ownsMenu = () => !!menu && menu.permit.current() && props.open && session === taskViewSessionEpoch && isTargetCurrent(menu.target);
   if (!menu || !ownsMenu()) return;
+  // Removal itself changes the preset. Check the opening snapshot before
+  // dispatch, not when returning focus after a successful deletion.
+  if (!menu.current()) { status('', '小黄鸭设置已变化，请重新打开'); return; }
   await runLosslessScaling(action, origin, menu.permit);
   await nextTick();
   if (ownsMenu() && document.activeElement === document.body && ownsLosslessEntry()) {
@@ -796,22 +931,36 @@ async function runLosslessScaling(action: 'on' | 'off' | 'remove', origin: KeyFe
   if (!release) { status('', '已有其它快捷操作正在执行，请稍候'); return; }
   const epoch = targetEpoch;
   const session = taskViewSessionEpoch;
-  const ownsAction = () => props.open && !disposed && epoch === targetEpoch && session === taskViewSessionEpoch && permit.current();
+  const generation = getSettingsGeneration();
+  const ownsAction = () => props.open && !disposed && epoch === targetEpoch && session === taskViewSessionEpoch &&
+    generation === getSettingsGeneration() && permit.current();
   let target: LockedGameTarget | null = null;
   busy.value = true;
   status(remove?'正在删除此游戏的小黄鸭配置…':enabled?'正在开启当前游戏的小黄鸭…':'正在关闭当前游戏的小黄鸭…');
   try {
+    if (!targetGame.value.path?.trim()) throw new Error('游戏路径未确认，请稍后重试');
+    const removal = remove ? captureYSettings(targetGame.value.path) : undefined;
     target = await ensureTarget();
     const captured = target;
+    if (!ownsAction()) return;
+    if (removal && (!captured.path.trim() || !removal.current(captured.path)))
+      throw new Error('小黄鸭设置已变化，请重新确认删除');
+    const preset = enabled ? ySettings(captured.path) : undefined;
     const checkpoint = Object.assign(() => {
       if (!ownsAction()) throw new Error('快捷操作会话已变化，请重新操作');
       assertActionTarget(captured);
-    }, { permit });
+    }, { permit, yOptions: preset });
     checkpoint();
+    if (enabled) savedSettings.value=preset;
     const result = remove
       ? await removeLosslessGameProfile(target.path, checkpoint, target)
       : await setLosslessScalingEnabled(target.path, enabled, checkpoint, target);
     checkpoint();
+    if (remove && result.confirmed && !result.pending) {
+      // The completed removal owns the old game preset, not a peer's newer save.
+      if (removal?.current(target.path)) saveYSettings(target.path,null);
+      savedSettings.value=ySettings(target.path);
+    }
     if (origin && result.confirmed && !result.pending && ownsLosslessEntry()) {
       sendKeyFeedback(remove ? 'DefaultOk' : enabled ? 'ToggleOn' : 'ToggleOff', losslessEntry.value, origin);
     }
@@ -856,6 +1005,21 @@ function positionOptiDialog(): void {
   const placement = getOptiDialogPlacement(trigger, fsrDialogPanelEl.value);
   fsrDialogAbove.value = placement.above;
   fsrDialogStyle.value = placement.style;
+  if(trigger&&fsrDialogMode.value==='backend'){
+    const r=trigger.getBoundingClientRect();
+    const panel=fsrDialogPanelEl.value;
+    if(!panel)return;
+    const safe=getGamepadViewportSafeArea();
+    const drawer=trigger.closest<HTMLElement>('.game-recognition-popover');
+    const zoom=drawer ? getComputedStyle(drawer).zoom : '1';
+    panel.style.setProperty('--y-zoom',zoom);
+    panel.style.width=r.width+'px';
+    const height=panel.scrollHeight+2;
+    const above=r.top-safe.top>=height+7;
+    const top=above?r.top-height-7:Math.max(safe.top,Math.min(r.bottom+7,safe.bottom-height));
+    fsrDialogAbove.value=above;
+    fsrDialogStyle.value={'--y-zoom':zoom,position:'fixed',left:r.left+'px',top:top+'px',width:r.width+'px',maxHeight:(safe.bottom-safe.top)+'px'};
+  }
 }
 
 function resizeOptiDialog(): void {
@@ -867,8 +1031,8 @@ function openBackendDialog(origin: KeyFeedbackScope | null): Promise<OptiBackend
   fsrDialogMode.value = 'backend';
   fsrBackendChoice.value = 'fsr';
   fsrDialogTitle.value = '选择 OptiScaler 方案';
-  fsrDialogDescription.value = 'FSR4 / XeSS 套用本地缓存并登记到 OPT 客户端；反作弊目标须确认风险，不执行绕过。';
-  fsrDialogConfirmLabel.value = '确认方案并继续';
+  fsrDialogDescription.value = 'FSR4 / XeSS 套用本地缓存，按联动设置同步到 OPT 客户端；反作弊目标须确认风险，不执行绕过。';
+  fsrDialogConfirmLabel.value = '确认';
   fsrDialogCancelLabel.value = '取消';
   fsrDialogOpen.value = true;
   positionOptiDialog();
@@ -1038,7 +1202,7 @@ async function runFsr(event?: MouseEvent): Promise<void> {
     }
     assertFsrContext();
     power.check();
-    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged, power });
+    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged, power, linkClient: getUiSetting('steamOptiClientLink') });
     assertFsrContext();
     if (!result.ok) throw new Error(result.msgs?.join('；') || `${action}失败`);
     power.check();
@@ -1066,7 +1230,7 @@ async function runFsr(event?: MouseEvent): Promise<void> {
 
 async function commitSpeed(value: string | number, accepted: () => void): Promise<void> {
   const factor = Number(value);
-  if (!props.open || disabledForAction.value || factor === speedFactor.value) return;
+  if (!props.open || disabledForAction.value || gameSpeedUnchanged(speedFactor.value, factor)) return;
   const epoch = targetEpoch, session = taskViewSessionEpoch;
   let target: LockedGameTarget | null = null;
   const admission = captureSpeedActionAdmission(() => props.open && !disposed && epoch === targetEpoch &&
@@ -1084,8 +1248,7 @@ async function commitSpeed(value: string | number, accepted: () => void): Promis
       : await applyGameSpeed(target.pid, factor, target, 'user-factor', admission);
     if (!admission.current()) return;
     if (!result.ok || result.safeFallback || result.skipped) throw new Error(result.msgs.join('；') || '变速未应用');
-    const state = getGameSpeedState();
-    if (!state || !sameTarget(state, target) || !state.enabled || state.cleanupPending || state.factor !== factor) {
+    if (gameSpeedValue(target, getGameSpeedState()) !== factor) {
       throw new Error('游戏变速结果与请求不一致');
     }
     speedFactor.value = factor;
@@ -1191,7 +1354,8 @@ onBeforeUnmount(() => {
 <template>
   <div class="game-quick-menu integrated-game-menu" data-gp-game-quick-menu>
     <div class="game-quick-header illustrated">
-      <img :src="banner||menuPoster" alt="" @error="banner=''"/>
+      <img :key="banner||steamGrid" :src="banner||steamGrid" alt="" :class="{ambient: !targetGame, playing: !targetGame && showArtwork}"
+           @error="banner ? banner='' : fallbackGrid()"/>
       <div class="game-quick-target">
         <slot name="feedback" />
         <AppIcon name="gamepad" /><OverflowGameName :name="targetName" />
@@ -1207,8 +1371,8 @@ onBeforeUnmount(() => {
       <button type="button" data-gp-row="0" data-gp-col="1" data-gp-game-control="return-desktop" data-key-feedback-own-cue :disabled="disabledForAction" title="Win+D" @click="returnDesktop">
         <AppIcon name="return-desktop" />返回桌面
       </button>
-      <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue :disabled="disabledForAction || !pauseStateKnown || (!paused && !targetGame)" @click="togglePause">
-        <AppIcon :name="paused ? 'play' : 'pause'" />{{ !pauseStateKnown ? '暂停状态待确认' : paused ? '继续游戏' : '暂停游戏' }}
+      <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue :disabled="disabledForAction || (!paused && !targetGame)" @click="requestPause">
+        <AppIcon :name="paused ? 'play' : 'pause'" />{{ paused ? '继续游戏' : '暂停游戏' }}
       </button>
       <button type="button" class="danger" data-gp-row="0" data-gp-col="3" data-key-feedback-own-cue :disabled="disabledForAction || !targetGame" @click="closeCurrentGame">
         <AppIcon name="close" />关闭游戏
@@ -1224,25 +1388,31 @@ onBeforeUnmount(() => {
 
 
     <div class="game-quick-actions" data-gp-group="game-quick-actions">
-      <button type="button" class="quick-action quick-fsr" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="0" data-gp-game-control="fsr-import" data-key-feedback-own-cue :disabled="disabledForAction" @click="runFsr">
-        <AppIcon name="bolt" /><span><strong>FSR4.1.2/XeSS-OPT自动导入</strong><small>FSR4 / XeSS 自动套用 · OPT 客户端</small></span>
+      <button type="button" class="quick-action quick-fsr" :aria-expanded="fsrDialogOpen" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="0" data-gp-game-control="fsr-import" data-key-feedback-own-cue :disabled="disabledForAction" @click="runFsr">
+        <AppIcon name="bolt" /><span><strong>OPT插帧</strong><small>FSR / Xess</small></span>
       </button>
-      <button ref="losslessEntry" type="button" class="quick-action quick-lossless" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="1" data-gp-game-control="lossless-scaling" data-key-feedback-own-cue
-        :disabled="disabledForAction || !targetGame || losslessReading || losslessState?.pending || !losslessState?.controlAvailable" :aria-expanded="!!losslessMenu" :aria-haspopup="losslessNext==='off' ? 'dialog' : undefined" @click="onLosslessClick">
-        <img class="lossless-app-icon" :src="losslessAppIcon" alt="" aria-hidden="true" /><span class="quick-lossless-text"><strong>一键插帧-小黄鸭</strong><small role="status" title="仅表示程序运行状态"><span class="lossless-program-dot" :class="{ running:losslessProgram?.known && losslessProgram.running,unknown:!losslessProgram?.known }" aria-hidden="true"></span>{{ losslessHint }}</small></span>
-      </button>
+      <div class="y-lossless-pair">
+        <button ref="losslessEntry" type="button" class="quick-action quick-lossless" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="1" data-gp-game-control="lossless-scaling" data-key-feedback-own-cue
+          :disabled="disabledForAction || !targetGame || losslessReading || losslessState?.pending || !losslessState?.controlAvailable" @click="onLosslessClick">
+          <img class="lossless-app-icon" :src="losslessAppIcon" alt=""><span class="quick-lossless-text"><strong>小黄鸭插帧</strong><small role="status"><span class="lossless-program-dot" :class="{running:losslessProgram?.known && losslessProgram.running,unknown:!losslessProgram?.known}" aria-hidden="true"></span>{{losslessHint}}</small></span>
+        </button>
+        <button ref="gear" type="button" class="y-lossless-gear" aria-label="小黄鸭设置" aria-haspopup="dialog" :aria-expanded="!!settings" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="2" data-gp-game-control="lossless-settings" data-key-feedback-own-cue :disabled="disabledForAction||losslessState?.pending" @click="openSettings"><AppIcon name="settings"/></button>
+      </div>
+      <GameLosslessSettings v-if="settings" v-bind="settings" :initial="savedSettings" :manage="!!losslessState?.profile" @close="closeSettings()" @saved="closeSettings" @manage="manageSettings"/>
       <GameLosslessMenu v-if="losslessMenu" :origin="losslessMenu.origin" :game-name="targetName" :removable="!!losslessState?.profile" :disabled="disabledForAction || losslessReading || !!losslessState?.pending || !losslessState?.controlAvailable" @close="closeLosslessMenu" @action="onLosslessMenuAction" />
       <button type="button" class="quick-action" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="0" data-gp-game-control="trainer-menu" data-key-feedback-own-cue :disabled="disabledForAction" :aria-expanded="trainerMenuOpen" aria-haspopup="dialog" @click="openTrainerMenu">
-        <AppIcon :name="trainerBusy ? 'close' : 'play'" /><span><strong>{{ trainerButtonLabel }}</strong><small>{{ trainerButtonHint }}</small></span>
+        <AppIcon :name="trainerBusy ? 'close' : 'play'" /><span><strong>{{ trainerButtonLabel }}</strong><small>{{ trainerBusy ? trainerButtonHint : '启动与管理' }}</small></span>
       </button>
       <GameTrainerMenu v-if="trainerMenuOpen" :origin="trainerMenuOrigin" :game="targetGame" :game-name="targetName" :has-game="!!targetGame" :busy="trainerBusy" :hint="trainerButtonHint" :message="statusMsg" :error="errMsg" @close="closeTrainerMenu" @launch="runTrainer" @status="onCustomStatus" />
       <div class="quick-speed" :class="{ 'is-disabled': disabledForAction || !targetGame }" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="1">
-        <span class="quick-speed-title"><AppIcon name="speed" /> 游戏变速</span>
-        <Dropdown ref="speedMenu" :model-value="speedFactor" :options="speedOptions" :commit="commitSpeed" placeholder="待确认" :disabled="disabledForAction || !targetGame" aria-label="游戏变速倍率" gp-row="2" gp-col="1" />
+        <Dropdown ref="speedMenu" width="100%" popup-class="game-speed-list" :model-value="speedFactor" :options="speedOptions" :commit="commitSpeed" :disabled="disabledForAction || !targetGame" :aria-label="'游戏变速 '+speedLabel" gp-row="2" gp-col="1">
+          <template #trigger><AppIcon name="speed"/><span class="factor"><strong>游戏变速</strong><small>{{speedLabel}}</small></span></template>
+        </Dropdown>
       </div>
     </div>
 
-    <GameMenuLevels/>
+    <GameMenuLevels>
+    <div class="dual-tools">
     <GameRulePanel
       :game="targetGame"
       :open="rulesOpen"
@@ -1251,14 +1421,32 @@ onBeforeUnmount(() => {
       @status="onRulesStatus"
       @changed="onRulesChanged"
     />
-    <div class="game-quick-footer" data-gp-group="game-quick-footer" data-gp-game-row="footer">
+    <MenuBubble label="录像" @show="refreshRecording">
+      <template #entry="{toggle,open:expanded}">
+        <button type="button" class="game-rules-head capture-button"
+          :class="{ active: expanded, recording: recording===true, pending: captureBusy }"
+          data-key-feedback-own-cue data-gp-game-row="rules-entry" aria-haspopup="dialog"
+          :aria-expanded="expanded" :aria-busy="captureBusy" @click="!captureBusy && toggle($event)">
+          <span class="rec-symbol" aria-hidden="true"></span>
+          <strong aria-live="polite">{{ captureBusy ? '处理中…' : recording ? '录制中' : '录像' }}</strong>
+        </button>
+      </template>
+      <template #default="{close}">
+        <button :disabled="!targetGame" @click="captureAction('record',close)"><span class="rec-symbol"></span>{{ recording===null ? '开始 / 停止录制' : recording ? '停止录制' : '开始录制' }}</button>
+        <button :disabled="!targetGame" @click="captureAction('shot',close)"><AppIcon name="monitor"/>截图<small>5 秒后</small></button>
+        <button @click="captureAction('folder',close)"><AppIcon name="folder"/>打开截图文件夹</button>
+        <button @click="captureAction('settings',close)"><AppIcon name="settings"/>录制设置</button>
+      </template>
+    </MenuBubble>
+    </div></GameMenuLevels>
+    <div class="game-quick-footer"  data-gp-group="game-quick-footer" data-gp-game-row="footer">
       <button ref="refreshButton" type="button" data-key-feedback-own-cue :disabled="disabledForAction" @click="onRefreshClick"><span class="controller-key quick-key-y" data-controller-key="Y">Y</span>刷新游戏获取</button>
       <button type="button" class="cancel" data-key-feedback-own-cue @click="onCloseClick"><span class="controller-key quick-key-b" data-controller-key="B">B</span>关闭页面</button>
     </div>
 
     <Teleport to="body">
       <Transition name="quick-dialog">
-        <div v-if="fsrDialogOpen" :key="fsrDialogMode" ref="fsrDialogPanelEl" class="quick-dialog" :class="{ above: fsrDialogAbove }" :style="fsrDialogStyle" data-gp-modal data-gp-game-quick-dialog role="alertdialog" aria-modal="true">
+        <div v-if="fsrDialogOpen" :key="fsrDialogMode" ref="fsrDialogPanelEl" class="quick-dialog y-menu-options" :class="{ above: fsrDialogAbove, 'menu-backend':fsrDialogMode==='backend' }" :style="fsrDialogStyle" data-gp-modal data-gp-game-quick-dialog role="alertdialog" aria-modal="true">
           <div class="quick-dialog-title"><AppIcon name="bolt" />{{ fsrDialogTitle }}</div>
           <p>{{ fsrDialogDescription }}</p>
           <template v-if="fsrDialogMode === 'backend'">
@@ -1276,7 +1464,7 @@ onBeforeUnmount(() => {
               <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'client' }" :aria-pressed="fsrBackendChoice === 'client'" data-key-feedback-own-cue @click="selectOptiBackend($event, 'client')">OPT 客户端</button>
             </div>
             <div class="quick-opti-anticheat-actions" role="group" aria-label="反作弊说明与还原">
-              <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'help' }" :aria-pressed="fsrBackendChoice === 'help'" data-key-feedback-own-cue @click="selectOptiBackend($event, 'help')">反作弊离线说明</button>
+              <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'help' }" :aria-pressed="fsrBackendChoice === 'help'" data-key-feedback-own-cue @click="selectOptiBackend($event, 'help')">反作弊说明</button>
               <button
                 type="button"
                 class="quick-opti-option-btn uninstall"
@@ -1302,7 +1490,12 @@ onBeforeUnmount(() => {
 .game-quick-menu { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 8px; }
 .game-quick-header { display:grid;grid-template-columns:minmax(0,1fr);min-width:0;position:relative;isolation:isolate;overflow:hidden;border-radius:8px;align-items:end }
 .game-quick-header.illustrated{height:112px;background:#101a24}
-.game-quick-header img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1;mask-image:linear-gradient(black,#0003)}
+.game-quick-header img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1;opacity:1}
+@media(prefers-reduced-motion:no-preference){
+ .game-quick-header img.ambient{width:160%;height:160%;max-width:none;animation:menu-art 15s steps(240,end) infinite alternate paused}
+ .game-quick-header img.playing{animation-play-state:running}
+}
+@keyframes menu-art{from{transform:translate3d(0,-37.5%,0)}to{transform:translate3d(-37.5%,0,0)}}
 .illustrated .game-quick-target{position:relative;padding:0 12px;color:white;text-shadow:0 1px 3px black}
 .game-quick-target { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--text); font-size: 12px; font-weight: 700; }
 .game-quick-target :deep(svg) { width: 15px; height: 15px; color: var(--accent); flex: 0 0 auto; }
@@ -1367,4 +1560,76 @@ onBeforeUnmount(() => {
 .quick-opti-option-btn.uninstall { color: var(--danger); }
 .quick-opti-option-btn.uninstall:hover, .quick-opti-option-btn.uninstall.selected { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, var(--bg-input)); }
 button:disabled { opacity: .45; cursor: default; }
+.dual-tools{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;position:relative;min-width:0}
+.capture-button{display:flex;align-items:center;gap:8px;width:100%;color:var(--text);cursor:pointer}
+.dual-tools .capture-button:is(.focused,:focus-visible,.active,.pending){
+  background:color-mix(in srgb,var(--accent) 24%,var(--console-surface-alt));
+  border-color:var(--accent);
+}
+.dual-tools .capture-button.recording{
+  background:#992b39;
+  border-color:#ff7681;
+  color:#fff;
+}
+.dual-tools .capture-button.recording strong{color:white}
+.dual-tools .capture-button.recording .rec-symbol{border-color:white;background-color:white}
+.dual-tools .capture-button.recording:is(.active,.focused,:focus-visible){background:#b53240;outline:2px solid white;outline-offset:-3px}
+.dual-tools .capture-button.pending{box-shadow:inset 0 0 0 2px currentColor}
+.rec-symbol{display:inline-block;width:16px;height:16px;flex:none;border:2px solid var(--accent);border-radius:50%;background:var(--accent);padding:2px;background-clip:content-box}
+.menu-fly .rec-symbol{border-color:#ff676d;background-color:#ff676d}
+.quick-dialog.menu-backend{display:grid;gap:4px;padding:6px;overflow:auto;border-radius:11px;background:var(--bg-solid);border:1px solid #344457;box-shadow:0 12px 32px #0009}
+.menu-backend .quick-dialog-title,.menu-backend>p{display:none}
+.menu-backend .quick-opti-options,.menu-backend .quick-opti-anticheat-actions{display:contents}
+.menu-backend .quick-opti-option-btn{min-height:36px;text-align:left;padding:6px 10px;font-size:13px}
+.menu-backend .quick-dialog-actions{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin:0}
+.menu-backend .quick-dialog-actions button{min-width:0;padding:4px;font-size:12px}
+</style>
+
+<!-- The Y panel and its own teleports share the capture row's metrics.
+     No root, shell, standalone view, or global button rules. -->
+<style>
+[data-gp-game-quick-menu] .y-lossless-pair{display:grid;grid-template-columns:minmax(0,1fr) 46px;gap:2px;min-width:0}
+body [data-gp-game-quick-menu] .y-lossless-pair .quick-lossless{border-radius:9px 2px 2px 9px;padding:8px;gap:6px}
+[data-gp-game-quick-menu] .y-lossless-gear{display:grid;place-items:center;border:1px solid var(--console-line);border-radius:2px 9px 9px 2px;background:var(--console-surface-alt);color:var(--accent);cursor:pointer}
+[data-gp-game-quick-menu] .y-lossless-gear svg{width:21px;height:21px}
+[data-gp-game-quick-menu] .y-lossless-gear:is(:hover,:focus-visible,.focused){background:var(--accent-surface)}
+[data-gp-game-quick-menu].integrated-game-menu :is(button,button span,strong,small,.factor,.dd-trigger,.dd-trigger span,.slider-val):not(.controller-key,.overflow-game-name),
+.y-menu-options:is(.trainer-menu,.menu-backend) :is(button,strong),
+.game-speed-list .dd-option {
+  --y-reference:var(--ymcc-action-base, 14px);
+  font-size:calc(var(--y-reference) * var(--text-factor,1) * var(--y-zoom,1))!important;
+  font-weight:650!important;
+  line-height:1.35!important;
+}
+[data-gp-game-quick-menu].integrated-game-menu button small{font-weight:500!important}
+[data-gp-game-quick-menu] .quick-lossless-text small{white-space:nowrap}
+.y-menu-options:is(.trainer-menu,.menu-backend){border:1px solid #344457!important;border-radius:11px!important;background:var(--bg-solid)!important;box-shadow:0 12px 32px #0009!important}
+.y-menu-options:is(.trainer-menu,.menu-backend) button,
+[data-gp-game-quick-menu] .menu-fly button,
+.game-speed-list .dd-option{
+  min-height:3em!important;
+  padding:8px 10px!important;
+  gap:8px!important;
+  border-radius:7px!important;
+}
+.y-menu-options:is(.trainer-menu,.menu-backend) :is(.trainer-menu-action,.quick-opti-option-btn,.trainer-menu-cancel),
+[data-gp-game-quick-menu] .menu-fly button{
+  display:flex;align-items:center;
+  background:var(--console-surface-alt)!important;
+  border:1px solid transparent!important;
+  box-shadow:none!important;
+  outline:none!important;
+}
+.y-menu-options.trainer-menu button svg{width:17px;height:17px;flex:none}
+.y-menu-options.trainer-menu .trainer-menu-action span{gap:0}
+.y-menu-options:is(.trainer-menu,.menu-backend) button:enabled:is(:hover,:focus,.focused,.gp-focus,.selected):not(.quick-dialog-actions button),
+[data-gp-game-quick-menu] .menu-fly button:enabled:is(:hover,:focus,.focused,.gp-focus){
+  background:var(--accent-surface)!important;
+  border-color:var(--accent)!important;
+  color:var(--text);
+}
+.y-menu-options:is(.trainer-menu,.menu-backend) button:enabled:is(:focus-visible,.focused,.gp-focus):not(.quick-dialog-actions button),
+[data-gp-game-quick-menu] .menu-fly button:enabled:is(:focus-visible,.focused,.gp-focus){
+  box-shadow:inset 0 0 0 2px var(--accent)!important;
+}
 </style>

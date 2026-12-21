@@ -94,7 +94,7 @@ if(!filterSpecified&&process.platform==='win32')nodeTest('scratch profile admiss
   function Measure-FixtureTree {param($Path,$MaxEntries,[switch]$Details)
    [pscustomobject]@{entries=$simEntries;bytes=$simBytes;truncated=$false}
   }
-  foreach($case in @(@('boot',512),@('committed-delivery',256),@('browser',2048),@('monitor-native',128),@('hud-module',8),@('standalone-output',4096),@('native-scratch',2048),@('plan',128),@('snapshot',2),@('default',10000))){
+  foreach($case in @(@('boot',512),@('committed-delivery',256),@('browser',2048),@('monitor-native',128),@('monitor-report',2),@('hud-module',8),@('standalone-output',4096),@('native-scratch',2048),@('plan',128),@('snapshot',2),@('default',10000))){
    $simEntries=$limits.maxEntries-$case[1]-3
    $simBytes=0L
    $fit=Get-FixtureStorageStatus -ScratchProfile $case[0]
@@ -102,7 +102,7 @@ if(!filterSpecified&&process.platform==='win32')nodeTest('scratch profile admiss
    $simEntries++
    if((Get-FixtureStorageStatus -ScratchProfile $case[0]).blockedBy -ne 'TOTAL_ENTRIES'){throw 'entry overflow'}
    $simEntries=0
-   $expectedBytes=if($case[0] -eq 'snapshot'){16MB}elseif($case[0] -eq 'monitor-native'){128MB}elseif($case[0] -eq 'hud-module'){24MB}elseif($case[0] -eq 'native-scratch'){512MB}elseif($case[0] -eq 'plan'){64MB}else{$limits.runBytes}
+   $expectedBytes=if($case[0] -eq 'snapshot'){16MB}elseif($case[0] -eq 'monitor-native'){128MB}elseif($case[0] -eq 'monitor-report'){1MB}elseif($case[0] -eq 'hud-module'){24MB}elseif($case[0] -eq 'native-scratch'){512MB}elseif($case[0] -eq 'plan'){64MB}else{$limits.runBytes}
    if($fit.policy.runBytes -ne $expectedBytes){throw 'wrong byte reservation'}
    $simBytes=$limits.maxBytes-$expectedBytes+1
    if((Get-FixtureStorageStatus -ScratchProfile $case[0]).blockedBy -ne 'TOTAL_BYTES'){throw 'byte overflow'}
@@ -256,6 +256,8 @@ if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT
    Need ($details.tempDirectoryCount -eq 6 -and ($details.largestTemp.bytes -join ',') -eq '12,10,8,6,4') 'temp breakdown ordering'
    Need ($details.byArea.Temp.bytes -eq 42 -and $details.largestTemp[0].entries -eq 3 -and $details.largestTemp[0].files -eq 1) 'nested temp accounting'
    Need ($details.mostEntriesTemp.Count -eq 5 -and $details.mostEntriesTemp[0].name -eq 'sample1') 'entry ranking tie break'
+   $family=$details.mostEntriesRepeatedPrefixes | Where-Object prefix -eq 'Temp/sample'
+   Need ($family.directories -eq 6 -and $family.entries -eq 18 -and $family.files -eq 6 -and $family.bytes -eq 42) 'numbered temp family'
    Need ($details.bytes -eq 80 -and ($details.largestRuns.bytes -join ',') -eq '17,6,5,4,3') 'same name in Runs and Temp merged'
    [IO.File]::WriteAllBytes((Join-Path $temp 'sample1\nested\check.OBJ'),[byte[]]::new(11))
    [IO.File]::WriteAllBytes((Join-Path $runDir 'check.obj'),[byte[]]::new(7))
@@ -276,6 +278,14 @@ if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT
    Need (($groups.bytes -join ',') -eq '51,42' -and $groups[0].files -eq 2) 'case folding and descending same-name totals'
    Need (!(Measure-FixtureTree $limits.root 64).PSObject.Properties['repeatedTempNames']) 'name grouping leaked into polling'
    Reject {Invoke-FixtureStorageRun (Join-Path $limits.root 'outside') {throw 'ran'}} 'INVALID_RUN'
+   foreach($suffix in 'file1','browser12','web6','1','18'){
+    [void][IO.Directory]::CreateDirectory((Join-Path $temp "Compact1219-$suffix"))
+   }
+   $variants=(Get-FixtureStorageStatus -Details).usage.mostEntriesRepeatedPrefixes | Where-Object prefix -eq 'Temp/Compact1219'
+   Need ($variants.directories -eq 5 -and $variants.entries -eq 5 -and $variants.files -eq 0) 'numbered variants must share one family'
+   foreach($suffix in 'file1','browser12','web6','1','18'){
+    [IO.Directory]::Delete((Join-Path $temp "Compact1219-$suffix"),$false)
+   }
    $limits.maxEntries=260
    $limits.maxBytes=1MB
    $store=[IO.Directory]::CreateDirectory((Join-Path $temp 'browser-failures'))
@@ -288,6 +298,15 @@ if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT
    $snapshot=Get-FixtureStorageStatus -Details
    Need ($snapshot.capacity.smallRuns.browser.remainingFailureSlots -eq 0 -and $snapshot.capacity.smallRuns.browser.blockedBy -eq 'BROWSER_FAILURE_RUN_LIMIT') 'combined browser retention limit'
    Need (!$snapshot.capacity.smallRuns.boot.blockedBy -and $snapshot.usage.browserRetention.legacyRoots -eq 62) 'browser limit leaked to boot'
+   foreach($i in 1..15){[void][IO.Directory]::CreateDirectory((Join-Path $temp ('hwinfo-boot-'+$i.ToString('D6'))))}
+   $snapshot=Get-FixtureStorageStatus -Details
+   Need ($snapshot.capacity.smallRuns.boot.remainingFailureSlots -eq 1 -and !$snapshot.capacity.smallRuns.boot.blockedBy) 'boot final slot'
+   $last=[IO.Directory]::CreateDirectory((Join-Path $temp 'hwinfo-boot-000016'))
+   [IO.File]::WriteAllBytes((Join-Path $last.FullName 'failure.zip'),[byte[]]::new(23))
+   $snapshot=Get-FixtureStorageStatus -Details
+   Need ($snapshot.usage.bootRetention.bytes -eq 23 -and $snapshot.usage.bootRetention.entries -eq 1) 'boot receipt usage'
+   Need ($snapshot.capacity.smallRuns.boot.remainingFailureSlots -eq 0 -and $snapshot.capacity.smallRuns.boot.blockedBy -eq 'BOOT_FAILURE_RUN_LIMIT') 'boot retention limit'
+   Need (!$snapshot.capacity.smallRuns.'monitor-native'.blockedBy) 'boot limit leaked to native monitor'
    `;
   const env={...process.env,TEMP:scratch.root,TMP:scratch.root,TMPDIR:scratch.root,PSModuleAnalysisCachePath:'NUL'};
   const probe=childProcess.spawnSync('pwsh.exe',['-NoProfile','-NonInteractive','-Command',script],{cwd:repo,env,encoding:'utf8',windowsHide:true,timeout:15000});

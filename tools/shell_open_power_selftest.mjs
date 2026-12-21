@@ -17,7 +17,7 @@ const api = syntax('src/bridge/api.ts');
 const shell = api.statements.flatMap(node => ts.isVariableStatement(node) ? [...node.declarationList.declarations] : [])
   .find(node => node.name.getText(api) === 'shell').initializer;
 const open = shell.properties.find(node => node.name?.getText(api) === 'open').getText(api);
-const functions = ['isSharedPowerLifecycleAdmitted','sharedPowerWriteScope','sharedPowerOperationKey','captureSharedPowerPublicationPermit']
+const functions = ['isSharedPowerLifecycleAdmitted','sharedPowerWriteScope','formatPowerOperationKey','sharedPowerOperationKey','captureSharedPowerPublicationPermit']
   .map(name => fn(source, name)).join('\n');
 const deferred = () => Promise.withResolvers();
 const ready = {phase:'ready',known:true,hardwareWritesAllowed:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:12};

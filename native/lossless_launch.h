@@ -36,6 +36,20 @@ public:
         if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_)) { error_ = GetLastError(); return false; }
         return true;
     }
+    // Read the selected executable's fixed file version without starting LS.
+    bool supportsLsfg4() {
+        if (!validate()) return false;
+        DWORD ignored=0;
+        const DWORD size=GetFileVersionInfoSizeW(executable_.c_str(), &ignored);
+        if (!size || size>1024*1024) return false;
+        std::vector<BYTE> data(size);
+        if (!GetFileVersionInfoW(executable_.c_str(),0,size,data.data())) return false;
+        void* raw=nullptr;
+        UINT bytes=0;
+        if (!VerQueryValueW(data.data(),L"\\",&raw,&bytes) || !raw || bytes<sizeof(VS_FIXEDFILEINFO)) return false;
+        const auto* version=static_cast<const VS_FIXEDFILEINFO*>(raw);
+        return version->dwSignature==VS_FFI_SIGNATURE && version->dwFileVersionMS>=MAKELONG(3,3);
+    }
     bool lock() {
         const auto name = L"Local\\YMCC.LosslessLaunch." + std::to_wstring(session_);
         mutex_ = CreateMutexW(nullptr, FALSE, name.c_str());

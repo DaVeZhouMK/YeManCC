@@ -5,6 +5,7 @@ Correctness repair only; malformed-ACK reproduction is not a field root-cause cl
 from pathlib import Path
 import argparse,datetime,difflib,hashlib,json,os,subprocess,sys
 sys.dont_write_bytecode=True
+if sys.flags.isolated:sys.path.insert(0,str(Path(__file__).resolve().parent))
 from virtual_sample_tree_perf_selftest import source_function,match_brace
 REPO=Path(__file__).resolve().parents[1];OUT=REPO.parents[2]/'Build/Validation/VirtualInputReceiptParser-R28-20261015'
 VCVARS=Path('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat')
@@ -124,10 +125,11 @@ def invoke(run,name,mode,c=None):
  return json.loads(p.stdout)
 
 def prepare():
- run=OUT/('contract-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+str(os.getpid()));run.mkdir(parents=True)
  raw=(REPO/'native/main.cpp').read_bytes();src=raw.decode('utf-8-sig');after=transform(src);newraw=(b'\xef\xbb\xbf' if raw.startswith(b'\xef\xbb\xbf') else b'')+after.encode('utf-8')
+ extracted=header(src,after)
+ run=OUT/('contract-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+str(os.getpid()));run.mkdir(parents=True)
  write(run/'baseline-main.cpp',raw);write(run/'candidate-main.cpp',newraw);write(run/'candidate-UNAPPLIED.patch',''.join(difflib.unified_diff(src.splitlines(True),after.splitlines(True),fromfile='a/native/main.cpp',tofile='b/native/main.cpp')))
- write(run/'extracted.hpp',header(src,after));write(run/'fixture.cpp',(REPO/'tools/virtual_ack_parser_contract_selftest.cpp').read_bytes());write(run/'json.hpp',(REPO/'deps/json/json.hpp').read_bytes());save(run/'acceptance-plan.json',PLAN)
+ write(run/'extracted.hpp',extracted);write(run/'fixture.cpp',(REPO/'tools/virtual_ack_parser_contract_selftest.cpp').read_bytes());write(run/'json.hpp',(REPO/'deps/json/json.hpp').read_bytes());save(run/'acceptance-plan.json',PLAN)
  compile_verify(run)
  assert raw==(REPO/'native/main.cpp').read_bytes(),'source drift during proof'
  save(run/'source-binding.json',{'baselineMainSha256':sha(raw),'candidateMainSha256':sha(newraw),'baselineScanStringSha256':sha(source_function(src,'inline bool scanString(')),'candidateScanStringSha256':sha(source_function(after,'inline bool scanString(')),'baselineValidateValueSha256':sha(source_function(src,'bool validateValue(')),'candidateValidateValueSha256':sha(source_function(after,'bool validateValue(')),'scannerCaptureAndCallerUnchanged':True,'onlyUnicodeEscapeAndUnknownNumberProofChanged':True,'productionEdited':False})
@@ -143,10 +145,11 @@ def cost(run):
  save(run/'cost-result.json',{'pass':all(r['pass'] for r in results),'profiles':results,'plan':PLAN,'correctnessRepairNotOptimizationClaim':True,'productionEdited':False})
 
 def final(accepted):
- run=OUT/('current-source-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S'));run.mkdir(parents=True)
  raw=(REPO/'native/main.cpp').read_bytes();base=(accepted/'baseline-main.cpp').read_bytes()
  assert raw==(accepted/'candidate-main.cpp').read_bytes() and raw.decode('utf-8-sig')==transform(base.decode('utf-8-sig'))
- write(run/'extracted.hpp',header(base.decode('utf-8-sig'),raw.decode('utf-8-sig')));write(run/'fixture.cpp',(REPO/'tools/virtual_ack_parser_contract_selftest.cpp').read_bytes());write(run/'json.hpp',(REPO/'deps/json/json.hpp').read_bytes())
+ extracted=header(base.decode('utf-8-sig'),raw.decode('utf-8-sig'))
+ run=OUT/('current-source-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S'));run.mkdir(parents=True)
+ write(run/'extracted.hpp',extracted);write(run/'fixture.cpp',(REPO/'tools/virtual_ack_parser_contract_selftest.cpp').read_bytes());write(run/'json.hpp',(REPO/'deps/json/json.hpp').read_bytes())
  compile_verify(run);assert raw==(REPO/'native/main.cpp').read_bytes()
  save(run/'source-binding.json',{'currentSourceSha256':sha(raw),'acceptedSourceSha256':sha((accepted/'candidate-main.cpp').read_bytes()),'exactCandidateIdentity':True,'acceptedRun':str(accepted)});save(OUT/'latest-final.json',{'pass':True,'run':str(run)});print(json.dumps({'pass':True,'run':str(run)}))
 

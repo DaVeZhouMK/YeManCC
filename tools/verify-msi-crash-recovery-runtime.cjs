@@ -53,7 +53,7 @@ const runtimeBytes = fs.readFileSync(runtimePath), journalBytes = fs.readFileSyn
 const runtime = runtimeBytes.toString('utf8'), journal = journalBytes.toString('utf8');
 const names = ['msiCrashHasDuty', 'msiCrashNote', 'msiCrashDecision', 'msiCrashLegacyRecord', 'msiCrashNativeLegacyRecord', 'msiCrashStoreLocked', 'msiCrashRetryableRecordReadError', 'msiCrashRecordLoadFailed', 'msiCrashLoadLocked', 'msiCrashLocations', 'msiCrashPhysicalXinputSnapshotEligible', 'msiCrashPrepareOwner',
   'msiCrashRecoveryBeforeModeWrite', 'msiCrashRecoveryBeforeHideImpl', 'msiCrashRecoveryBeforeHide', 'msiCrashRecoveryBeforeNativeHide', 'msiCrashRecoveryAfterOwnedRestore',
-  'msiCrashRecoveryAfterModeDischarge', 'msiCrashRecoveryInitialize', 'msiCrashResolveDinputIdentity', 'msiCrashRetireStartupJournal', 'msiCrashAdoptStartupModeDuty', 'msiCrashRetryOwnedRecordLoad', 'msiCrashReturnNativeConfiguration', 'msiCrashRecoveryMaintenance'];
+  'msiCrashRecoveryAfterModeDischarge', 'msiCrashRecoveryInitialize', 'msiCrashResolveDinputIdentity', 'msiCrashExactStartupJournalLocked', 'msiCrashRetireStartupJournal', 'msiCrashAdoptStartupModeDuty', 'msiCrashRetryOwnedRecordLoad', 'msiCrashReturnNativeConfiguration', 'msiCrashRecoveryMaintenance'];
 const functions = names.map(n => extract(runtime, n));
 const mainPath=path.join(repo,'native/main.cpp');
 const mainSource=fs.readFileSync(mainPath,'utf8');
@@ -218,7 +218,7 @@ struct SP_DEVINFO_DATA {DWORD cbSize=0;GUID ClassGuid{};DWORD DevInst=0;std::uin
 struct SP_DEVICE_INTERFACE_DATA {DWORD cbSize=0;GUID InterfaceClassGuid{};DWORD Flags=0;std::uintptr_t Reserved=0;};
 struct SP_DEVICE_INTERFACE_DETAIL_DATA_W {DWORD cbSize;wchar_t DevicePath[1];};
 struct HIDD_ATTRIBUTES {DWORD Size=0;USHORT VendorID=0,ProductID=0,VersionNumber=0;};
-struct HIDP_CAPS {USHORT UsagePage=0,Usage=0;};
+struct HIDP_CAPS {USHORT UsagePage=0,Usage=0,InputReportByteLength=0;};
 struct FakePreparsed {HANDLE handle;};using PHIDP_PREPARSED_DATA=FakePreparsed*;constexpr int HIDP_STATUS_SUCCESS=1;
 enum class HidResolveReject {None,OpenFailed,ProbeFailed,VirtualMarker,NotGamepad,NoBaseContainer};
 enum class HidBaseWalk {Complete,Incomplete};
@@ -228,6 +228,17 @@ constexpr DWORD ERROR_SUCCESS=0, ERROR_FILE_NOT_FOUND = 2, ERROR_PATH_NOT_FOUND 
 constexpr DWORD ERROR_RETRY=1237,ERROR_SHARING_VIOLATION=32,ERROR_LOCK_VIOLATION=33,ERROR_BUSY=170,ERROR_NOT_READY=21,ERROR_READ_FAULT=30,ERROR_IO_DEVICE=1117,ERROR_DEVICE_NOT_CONNECTED=1167;
 ULONGLONG GetTickCount64(){return 1000;}
 bool legionMotionCollectionAdmitted(USHORT,USHORT,USHORT,USHORT){return false;}
+// MSI-only resolver fixtures never claim a physical Deck or an independent
+// SD endpoint census/pre-target lease. Only the normal return path is modeled.
+namespace ymcc::neptune_source {
+bool collection(unsigned,unsigned,unsigned,unsigned){return false;}
+bool chassis(){return false;}
+bool localUsb(DWORD){return false;}
+}
+bool ownedSdTargetAbsent=false;
+const std::function<bool()>* exactPreTargetReturn=nullptr;
+bool ownedSdReturnScopeCurrent(){return !ownedSdTargetAbsent;}
+void inputHostTargetReturnPruneCompletedPhysicalsLocked(){throw std::logic_error("unexpected endpoint prune");}
 template<class... Args>bool inputHostTargetReturnAfterPhysicalRestoreLocked(Args&&...){return true;}
 enum class PowerLifecycle { Ready, Suspended };
 struct HidHideVisibilitySnapshot { bool valid = true, cloaking = true; std::vector<std::wstring> hidden, applications; };
@@ -287,7 +298,7 @@ namespace fake {
   std::map<std::string,std::string> archiveFiles;
   std::string boardKey = "MICRO-STAR|MS-1T91|FAKE-SYSTEM|ClawCG3EM";
   std::vector<std::wstring> locations{L"PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(4)"};
-  std::function<void()> locationHook;
+  std::function<void()> locationHook,readHook;
   std::vector<HidHidePhysicalIdentity> additionalSources;
   struct Interface {std::string path,root,instance;USHORT vid=0x0db0,pid=0x1902;DWORD devInst=0;};
   struct DeviceSet {std::vector<Interface> rows;};
@@ -330,6 +341,7 @@ bool msiCrashReadBounded(const std::wstring& path, std::size_t limit, std::strin
   text = found->second; return true;
 }
 DWORD msiCrashReadOwnedRecord(const std::wstring& path,std::string& text){
+  if(fake::readHook)fake::readHook();
   if(fake::failRead)return ERROR_READ_FAULT;
   return msiCrashReadBounded(path,32768,text)?ERROR_SUCCESS:ERROR_FILE_NOT_FOUND;
 }
@@ -519,6 +531,7 @@ void restart(DWORD pid = 101) {
   fake::locations={L"PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(4)"};fake::additionalSources.clear();
   fake::locationHook={};
   fake::resetSetup();fake::resolveOk = true; fake::resolveHook = {}; fake::afterCommit = {};fake::snapshotHook={};fake::snapshotValid=true;fake::applications.clear();
+  fake::readHook={};
   fake::failCommit = fake::failRead = fake::cutBeforeCommit = fake::cutAfterCommit = false;
   fake::seam = false; fake::knownBoard = fake::ownerDead = fake::hardwareGate = true;
   fake::unhideOk = true; fake::modeOk = false; fake::visibilityReadOk=true; fake::snapshotReads=0;
@@ -601,7 +614,11 @@ void runStartupAdoptionBoundaryTests() {
     "Failed owner adoption cannot reach owned unhide, command dispatch or the fake observer");
   for(const bool afterCommit:{false,true}) {
     seed();const auto candidate=g_msiCrashRecord;fake::cutBeforeCommit=!afterCommit;fake::cutAfterCommit=afterCommit;
-    bool cut=false;try{(void)msiCrashAdoptStartupModeDuty(candidate);}catch(const fake::Cut&){cut=true;}
+    // msiCrashStoreLocked catches storage exceptions. Only the injected cut
+    // clears the armed flag; verify it fired on the requested side of commit.
+    const bool denied=!msiCrashAdoptStartupModeDuty(candidate);
+    const bool cut=denied && !fake::cutBeforeCommit && !fake::cutAfterCommit &&
+      fake::commits==(afterCommit?1u:0u);
     const auto id=afterCommit?"startup-adoption-cut-after-store-retains-duty-without-episode":"startup-adoption-cut-before-store-retains-old-owner";
     check(id,cut&&durable().ownerPid==(afterCommit?fake::pid:candidate.ownerPid)&&
       durable().modeReturnPending&&durable().hiddenPaths==candidate.hiddenPaths&&
@@ -906,6 +923,66 @@ int main(int argc,char** argv) { try {
       {{"allowed",allowed},{"expected",expected},{"actualTargetAbsent",msiDinputDeviceTargetAbsent()},{"commits",fake::commits}});
   }
 
+  // Claw A8: one SD transaction, four owned 1902 paths, 30 late refreshes.
+  // Topology changes still run the actual ownership gate on every refresh.
+  {
+    const std::vector<std::string> paths{fake::owned,"HID\\VID_0DB0&PID_1902&MI_00&COL02\\AUX",
+      "HID\\VID_0DB0&PID_1902&MI_01&COL03\\CONSUMER",fake::root};
+    HidHidePhysicalIdentity pad; pad.baseContainerDeviceInstanceId=fake::root;pad.resolved=true;
+    HidHideVisibilitySnapshot snapshot;
+    const auto start=[&]{
+      seed(false,false);
+      fake::source.usbInstance="USB\\VID_0DB0&PID_1901\\PREVIOUS";
+      if(!msiCrashRecoveryBeforeModeWrite(2,{"FAKE-COMMAND"}))throw std::logic_error("mode2 seed");
+      fake::source.usbInstance=fake::root;
+      snapshot.hidden=fake::hidden;
+      g_hidHideVisibilityJournal.active=true;g_hidHideVisibilityJournal.transactionId="same-host";
+      if(!msiCrashRecoveryBeforeHide(pad,paths,snapshot,"same-host"))throw std::logic_error("initial hide");
+      for(const auto& path:paths)snapshot.hidden.push_back(U2W(path));
+    };
+    start();
+    const auto bytes=fake::storage;
+    const auto initial=fake::commits;
+    bool all=true;
+    for(int n=0;n<30;++n){
+      ++g_xinputTopologyEpoch;
+      if(!msiCrashRecoveryBeforeHide(pad,paths,snapshot,"same-host"))all=false;
+    }
+    check("refresh-WAL-identical-durable-record",all && initial==2 && fake::commits==initial &&
+      fake::storage==bytes && durable().hiddenPaths==paths && durable().modeReturnPending &&
+      g_hidHideVisibilityJournal.hiddenByUs.size()==paths.size(),
+      "Keep the initial mode and hide commits, not thirty identical replacements",
+      {{"refreshes",30},{"initial",initial},{"extraCommits",fake::commits-initial}});
+    const auto beforeRestart=fake::commits;
+    restart(102);msiCrashRecoveryInitialize();
+    check("refresh-WAL-restart-keeps-all-duties",g_msiCrashInheritedPending && g_msiCrashRecord.modeReturnPending &&
+      g_msiCrashRecord.hiddenPaths==paths && g_msiCrashRecord.transactionId=="same-host" &&
+      g_msiCrashRecord.ownerPid==101 && fake::commits==beforeRestart,
+      "A new process recovers both duties and the original owner after an unchanged refresh");
+    for(const auto& kind:std::vector<std::string>{"rehide","new-target","new-transaction","native","different-birth",
+        "missing-file","different-file","read-failed","failed-repair","read-throws","epoch","power","exit","hardware"}){
+      start();auto targets=paths;std::string tx="same-host";
+      if(kind=="rehide")snapshot.hidden.pop_back(); // same record, real hide still needs WAL
+      if(kind=="new-target")targets.push_back("HID\\VID_0DB0&PID_1902&MI_00&COL01\\NEW");
+      if(kind=="new-transaction")tx="next-host";
+      if(kind=="different-birth")fake::creation="987654";
+      if(kind=="missing-file" || kind=="failed-repair")fake::storePresent=false;
+      if(kind=="different-file"){auto old=durable();old.transactionId="prev-host";save(old);}
+      if(kind=="read-failed")fake::failRead=true;
+      const bool repair=kind=="missing-file" || kind=="different-file" || kind=="read-failed";
+      if(kind=="read-throws")fake::readHook=[]{throw std::runtime_error("read failed");};
+      else if(kind=="epoch" || kind=="power" || kind=="exit" || kind=="hardware"){
+        fake::readHook=[&]{if(kind=="epoch")++fakeEpoch;else if(kind=="power")++fakePower;
+          else if(kind=="exit")fake::exitFence=true;else fake::hardwareGate=false;};
+      }else fake::failCommit=!repair;
+      const bool allowed=kind=="native"?msiCrashRecoveryBeforeNativeHide(pad,targets,snapshot,tx):
+        msiCrashRecoveryBeforeHide(pad,targets,snapshot,tx);
+      const auto id="refresh-WAL-"+kind;
+      check(id.c_str(),allowed==repair && fake::commits==initial+(repair?1u:0u) &&
+        (!repair || (fake::storePresent && fake::storage==bytes)) && g_msiCrashRecord.hiddenPaths==paths,
+        "Changed claims still require a successful write; context changes during readback deny dispatch");
+    }
+  }
   // Storage cut points: external fake state survives logical process restart.
   auto walSeed = [] { seed(false, false); fake::hidden = {U2W(fake::foreign)}; };
   HidHidePhysicalIdentity physical; physical.baseContainerDeviceInstanceId = fake::root;
@@ -1204,8 +1281,8 @@ result.sourceChangedDuringRun = sha(fs.readFileSync(runtimePath)) !== binding.ru
 result.dependencyAdapter = binding.dependencyAdapter;
 result.ownedObserver = binding.ownedObserver;
 result.assertionCounts = {
-  original: result.results.filter(r => !/^(startup-adoption-|owned-observer-boundary-|native-)/.test(r.id)).length,
-  added: result.results.filter(r => /^(startup-adoption-|owned-observer-boundary-|native-)/.test(r.id)).length,
+  original: result.results.filter(r => !/^(startup-adoption-|owned-observer-boundary-|native-|refresh-WAL-)/.test(r.id)).length,
+  added: result.results.filter(r => /^(startup-adoption-|owned-observer-boundary-|native-|refresh-WAL-)/.test(r.id)).length,
   total: result.assertions
 };
 result.retirementDisabledMutation=binding.retirementDisabledMutation;result.restoreSemantics=binding.restoreSemantics;result.existingMode1Gate=binding.existingMode1Gate;result.interfaceResolver=binding.interfaceResolver;result.legacyCallMutation=binding.legacyCallMutation;

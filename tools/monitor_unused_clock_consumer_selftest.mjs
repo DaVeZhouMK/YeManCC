@@ -4,13 +4,15 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {createRequire} from 'node:module';
-import {pathToFileURL} from 'node:url';
+import {withMonitorModelOutput,importMonitorBundle,readPinnedMonitorJson,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 
 const root=process.cwd();
-const out=path.resolve(process.env.YMCC_NV_UNUSED_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-unused-clock-20261016');
+const inputDir=process.env.YMCC_NV_UNUSED_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-unused-clock-20261016';
+const payload=readPinnedMonitorJson(path.join(inputDir,'DATA-EQUIVALENCE-RESULT.json'),48870,'271754e6c365e67026a03c2b3f5ae868d1632d67eca3ea5d009a00f34c6b1633');
+await withMonitorModelOutput(process.env.YMCC_NV_UNUSED_OUT,'unused-clock-consumer',async out=>{
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const sources=['monitorData','monitorHudModel','monitorHudFreshness','desktopHudProtocol','monitorHudProtocol'];
-const mocks={
+const mocks={'./powerLifecycleState':'export const getSharedPowerLifecycle=()=>null,onSharedPowerLifecycle=()=>()=>{},sharedPowerOperationKey=()=>undefined,sharedPowerWriteScope=()=>null;',
   './ipc':'export const isNativeRuntime=false;export const invoke=()=>{throw Error("Unexpected IPC")};export const on=()=>()=>{};',
   './api':'export const fs={};export const windowApi={};',
   './monitorAppliedTdp':'export const advanceMonitorTdpDisplay=()=>{};export const subscribeMonitorTdpState=()=>()=>{};'
@@ -19,10 +21,8 @@ const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:sources.ma
   b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:undefined);
   b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));
 }}]});
-const modulePath=path.join(out,'consumer.mjs');
-fs.writeFileSync(modulePath,bundle.outputFiles[0].text);
-const m=await import(pathToFileURL(modulePath).href);
-const raw=JSON.parse(fs.readFileSync(path.join(out,'DATA-EQUIVALENCE-RESULT.json'),'utf8'));
+const m=await importMonitorBundle(bundle,'unused-clock-consumer');
+const raw=payload;
 const checks=[],now=1700000000000;
 const noIO=()=>{throw Error('Unexpected sensor IO or timer')};
 function model(top,at=now){
@@ -52,5 +52,6 @@ check('optional-clock removal cannot refresh expired ordinary readings',()=>{
 });
 check('missing ordinary clock stays unknown through the output model',()=>assert.equal(model(raw.packets['ordinary-clock-missing-not-replaced-by-measured'].after).values.gpuClock,null));
 const result={ok:true,checks:checks.length,cases:checks,hardwareReads:false,newTimers:false,actualUnifiedHubAndProtocols:true,sourceSha256:Object.fromEntries(sources.map(n=>[n,crypto.createHash('sha256').update(fs.readFileSync(path.join(root,'src/bridge',n+'.ts'))).digest('hex')]))};
-fs.writeFileSync(path.join(out,'CONSUMER-RESULT.json'),JSON.stringify(result,null,2)+'\n');
+if(out)fs.writeFileSync(path.join(out,'CONSUMER-RESULT.json'),monitorReportJson(result,{trailingNewline:true}),{flag:'wx'});
 console.log(JSON.stringify({ok:true,checks:checks.length},null,2));
+});

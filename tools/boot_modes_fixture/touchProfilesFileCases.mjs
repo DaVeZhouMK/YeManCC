@@ -1,9 +1,9 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';
 import {repo,runtimeBundle,hash,require,evidenceInputs,fingerprints} from './harness.mjs';
 import {pathToFileURL} from 'node:url';
-import {prepareDiskSettings,nativeInputs} from './diskSettings.mjs';
+import {prepareDiskSettings,nativeInputs,createDiskEvidence} from './diskSettings.mjs';
 import * as touchProfilePreparation from './touchProfilesNative.mjs';
-export async function runTouchProfilesFileEntry(out,args=[]){
+export async function runTouchProfilesFileEntry(out,args=[],{temporary=false}={}){
  const selectors=args.filter(arg=>arg.startsWith('--touch-profiles-')&&arg!=='--touch-profiles-only'&&arg!=='--touch-profiles-producer');
  assert(selectors.every(arg=>arg.startsWith('--touch-profiles-from=')||arg.startsWith('--touch-profiles-cases=')),'Unknown touch-profile selection');
  const from=selectors.filter(arg=>arg.startsWith('--touch-profiles-from=')),only=selectors.filter(arg=>arg.startsWith('--touch-profiles-cases='));
@@ -12,6 +12,7 @@ export async function runTouchProfilesFileEntry(out,args=[]){
  assert(!from.length||selection.from,'Empty touch-profile continuation');assert(!only.length||selection.only,'Empty touch-profile selection');
  const report={schema:1,caseId:'settings.boot-modes-file-ui',scope:'native-touch-profiles',wholeSuite:'NOT_RUN',pass:false,assertions:[],physicalReboot:false,installedApplication:false};
  const sourceFiles=[...nativeInputs,'tools/boot_modes_file_ui_selftest.mjs','tools/boot_modes_fixture/diskSettings.mjs','tools/boot_modes_fixture/touchProfilesNative.mjs','tools/boot_modes_fixture/touchProfilesFileCases.mjs','tools/boot_modes_fixture/harness.mjs','PowerControl/settings-defaults-v1.json'];
+ if(args.includes('--touch-profiles-producer'))sourceFiles.push('tools/boot_modes_fixture/preparation.mjs');
  const pins=Object.fromEntries(sourceFiles.map(file=>[file,hash(path.join(repo,file))]));let native;
  try{
   native=prepareDiskSettings(path.join(out,'native'),{storageRoot:out,touchProfiles:true,touchProfilePreparation});
@@ -24,14 +25,22 @@ export async function runTouchProfilesFileEntry(out,args=[]){
   await native?.close();report.sourceHashes=pins;
   report.sourceDrift=Object.entries(pins).filter(([file,sha])=>!fs.existsSync(path.join(repo,file))||hash(path.join(repo,file))!==sha).map(([file])=>file);
   report.pass=report.pass&&report.sourceDrift.length===0;report.counts={passed:report.assertions.filter(row=>row.pass).length,failed:report.assertions.filter(row=>!row.pass).length};
+  if(report.pass&&args.includes('--touch-profiles-producer')&&!args.includes('--keep-copies')){
+   try{
+    const {packTouchProducerCases}=await import('./preparation.mjs');
+    report.fileEvidence=await packTouchProducerCases(out,report);
+   }catch(error){report.error=String(error.stack||error);report.pass=false;}
+  }
   fs.writeFileSync(path.join(out,'boot-modes-file-ui.json'),JSON.stringify(report,null,2));
  }
- console.log(JSON.stringify({pass:report.pass,scope:report.scope,wholeSuite:report.wholeSuite,counts:report.counts,error:report.error?.split('\n')[0],sourceDrift:report.sourceDrift,report:path.join(out,'boot-modes-file-ui.json')},null,2));
+ console.log(JSON.stringify({pass:report.pass,scope:report.scope,wholeSuite:report.wholeSuite,counts:report.counts,error:report.error?.split('\n')[0],sourceDrift:report.sourceDrift,report:temporary?null:path.join(out,'boot-modes-file-ui.json')},null,2));
  if(!report.pass)process.exitCode=1;return report;
 }
 export async function runTouchProfilesFileCases(native,out,assertions,selection={}){
- const seedOut=path.join(out,'touch-seed');fs.mkdirSync(seedOut,{recursive:true});
- const runtime=await runtimeBundle(seedOut),model=runtime.model;
+ const keepBundles=process.argv.includes('--keep-bundles');
+ const seedOut=path.join(out,'touch-seed');
+ if(keepBundles)fs.mkdirSync(seedOut,{recursive:true});
+ const runtime=await runtimeBundle(seedOut,{inMemory:!keepBundles}),model=runtime.model;
  const defaults=JSON.parse(fs.readFileSync(path.join(repo,'PowerControl/settings-defaults-v1.json'),'utf8'));
  const first=path.join(native.root,'touch-profiles','defaults','yeman-settings.json');fs.mkdirSync(path.dirname(first),{recursive:true});fs.writeFileSync(first,JSON.stringify(defaults));
  const bank=await native.invoke(first,{operation:'touchDefaults'});
@@ -47,11 +56,24 @@ export async function runTouchProfilesFileCases(native,out,assertions,selection=
   const args={profiles:Object.fromEntries(Object.keys(bank.profiles).map(persona=>[persona,{transparency:65}])),expectedProfiles:structuredClone(bank.profiles),origin:'boot-mode',bootContext:{boot:'file-fixture-boot-1',mode,revision:7,input:structuredClone(value.input),extensions:{bootModes:structuredClone(document)}},powerScope:[4,7,11]};
   const controls={active:-1};mutate?.({value,args,controls});
   const before=JSON.stringify(value,null,2);fs.writeFileSync(file,before);
-  const receipt=await native.invoke(file,{operation:'touchProfiles',args,controls});
-  const after=fs.readFileSync(file,'utf8'),saved=JSON.parse(after);
-  const row={name,mode,pass:false,receipt};
-  fs.writeFileSync(path.join(directory,'before.json'),before);fs.writeFileSync(path.join(directory,'after.json'),after);fs.writeFileSync(path.join(directory,'receipt.json'),JSON.stringify(receipt,null,2));
+  const row={name,mode,pass:false};
+  const standalone=path.resolve(native.root)===path.resolve(out);
+  let after,receipt;
+  const saveEvidence=()=>{
+   const relative=standalone?'touch-profiles/'+serial:'touch-failure-'+serial;
+   const target=standalone?directory:path.join(out,relative);
+   if(!standalone)fs.mkdirSync(target);
+   const evidence=createDiskEvidence(target,!process.argv.includes('--keep-copies'));
+   evidence.save('before.json',before);
+   if(after!==undefined)evidence.save('after.json',after);
+   if(receipt!==undefined)evidence.save('receipt.json',JSON.stringify(receipt,null,2));
+   row.fileEvidence={...evidence.receipt(),directory:relative};
+  };
   try{
+   receipt=await native.invoke(file,{operation:'touchProfiles',args,controls});
+   row.receipt=receipt;
+   after=fs.readFileSync(file,'utf8');
+   const saved=JSON.parse(after);
    assert.equal(receipt.runtime.initialized,controls.ownerInitialized??(controls.active>=0));assert.equal(receipt.runtime.presentationSuspended,true);
    assert.equal(receipt.runtime.touchWindows,false);assert.equal(receipt.runtime.windowCreateAttempts,0);assert.equal(receipt.runtime.injectedInputs,0);
    if(receipt.result.settingsSaved){
@@ -68,7 +90,13 @@ export async function runTouchProfilesFileCases(native,out,assertions,selection=
    }
    await verify({receipt,before,after,value,saved,args,file});row.pass=true;
   }catch(error){row.error=error.stack||String(error);throw error;}
-  finally{assertions.push(row);}
+  finally{
+   assertions.push(row);
+   if(standalone||!row.pass){
+    try{saveEvidence();}
+    catch(error){row.pass=false;row.evidenceError=error.message;throw error;}
+   }
+  }
  };
  const committed=({receipt,saved,value,args})=>{
   assert.equal(receipt.result.settingsSaved,true);assert.equal(receipt.mainCommits,1);assert.equal(receipt.settingsLocks,1);
@@ -244,7 +272,9 @@ export async function runTouchProfileProducerCases(native,out,assertions,selecti
  const prior=globalThis.__bootTouchWire;
  try{
   for(const {mode,kind,name,restore} of cases.filter(row=>names.includes(row.name))){
-   const dir=path.join(out,'producer',name),disk=await createDiskRuntime(dir,native),a=disk.a,r=a.repository;
+   const dir=path.join(out,'producer',name);
+   const disk=await createDiskRuntime(dir,native,{moduleDirectory:path.join(out,'producer-runtime')});
+   const a=disk.a,r=a.repository;
    const boot='file-fixture-boot-1';
    await r.loadSettings();Object.assign(a.ports.settings,await r.loadSettings());
    const bank=await native.invoke(disk.file,{operation:'touchDefaults'}),seed=disk.read();
@@ -313,7 +343,10 @@ export async function runTouchProfileProducerCases(native,out,assertions,selecti
    }
    assert.equal(after.input.revision,beforeNative.input.revision);assert.deepEqual(after.gameProfiles,start.gameProfiles);
    if(restore)assert.equal((await disk.startup(boot,'touch-startup-reopen')).ok,true);
-   const reopened=await disk.moduleAt('reopened'),loaded=await reopened.repository.loadSettings();assert.deepEqual(loaded.screenTouchpads,after.screenTouchpads);
+   const reopened=await disk.moduleAt('reopened');
+   assert.notEqual(reopened.repository,r,'Reopened touch settings require a fresh repository');
+   assert.notEqual(reopened.ports,a.ports,'Reopened touch settings require fresh ports');
+   const loaded=await reopened.repository.loadSettings();assert.deepEqual(loaded.screenTouchpads,after.screenTouchpads);
    let overview=null;
    if(restore){
     reopened.ports.hooks.bootIdentity=()=>boot;

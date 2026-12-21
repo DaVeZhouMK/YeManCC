@@ -1,3 +1,4 @@
+import {withMonitorModelOutput,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 // The former RTSS fast lane was removed. This entry checks the current FPS publication path.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,15 +29,22 @@ function ordered(text, ...anchors) {
 
 const checks = {
   removedFastLaneStaysRemoved: !/g_monitorFastFrames|frameOutput\.sampleRtss|monitorSnapshotPublishFrames/.test(worker),
-  oneHwinfoReadAndOneFrameRender: (worker.match(/\bmonitorReadHWiNFO\(/g) || []).length === 1 &&
+  oneRoutineReadPlusGuardedRefocus: (worker.match(/\bmonitorReadHWiNFO\(/g) || []).length === 2 &&
+    ordered(worker,'monitorReadHWiNFO(hw,&hwParseReuse,','frameOutput.writePacketText(nowMs,monitorFpsText)',
+      'if(!monitorFpsText.empty()||!hwHealthy||!game.pid||!game.processCreated||game.name.empty()||scaled)',
+      'fpsRefocus.missing(', 'monitorReadHWiNFO(hw,nullptr,game.name,false,true,0,&frame)') &&
     (worker.match(/\bframeOutput\.writePacketText\(/g) || []).length === 1,
   admittedGameOwnsFrame: ordered(frame, 'if (fps) {', 'frameOutput.bind(game.pid,game.processCreated,nowMs)',
     'if (!collectionPowerCurrent()) continue;', 'if (game.pid && game.processCreated)',
     'frameOutput.writePacketText(nowMs,monitorFpsText)'),
-  sharedDisplayedTarget: worker.split('targetMatches(hw.displayedTargetCaption.data(), game.name)').length===2 &&
-    ordered(worker,'displayedTargetMatches = fps && ((top && game.pid) || hasDisplayed)',
-      'targetMatches(hw.displayedTargetCaption.data(), game.name)', 'game.pid && displayedTargetMatches && frameOutput.acceptsControlPoll(',
-      'displayedMatches = hasDisplayed && displayedTargetMatches;'),
+  sharedDisplayedTarget: worker.split('match(hw.displayedTargetCaption.data(), game.name)').length===3 &&
+    ordered(worker,'displayedTarget = fps && ((top && game.pid) || hasDisplayed)',
+      'match(hw.displayedTargetCaption.data(), game.name)', 'game.pid && displayedTarget == TargetMatch::Exact && frameOutput.acceptsControlPoll(',
+      'bindSpireDisplay(', 'displayedTarget = ymcc::monitorpresented::match(hw.displayedTargetCaption.data(), game.name)',
+      'hasDisplayed && std::strcmp(hw.fpsTargetCaption.data(), hw.displayedTargetCaption.data()) == 0',
+      '? displayedTarget : ymcc::monitorpresented::match(hw.fpsTargetCaption.data(), game.name)',
+      'displayedMatches = hasDisplayed && displayedTarget == TargetMatch::Exact;',
+      '(hasPresented ? presentedTarget : displayedTarget) == TargetMatch::Foreign'),
   hwinfoFreshnessAndTargetGateFrame: ordered(frame, 'presentedFresh = monitorFpsPayloadAllowed(',
     'presentedAllowed = presentedFresh && presentedMatches;', 'displayedFresh = hw.displayedFps >= 1 &&',
     'displayedAllowed = displayedFresh && displayedMatches;',
@@ -54,7 +62,11 @@ const checks = {
   fpsDisabledClearsFiles: ordered(frame, '} else {\n            monitorDeleteSnapshotGuarded(MONITOR_FPS_JSON, collectionPowerCurrent);',
     'monitorDeleteSnapshotGuarded(MONITOR_FPS_HB, collectionPowerCurrent);', 'game = {};'),
   sharedSnapshotCarriesCurrentPowerAndFrames: ordered(frame, 'if (!sharedPowerLifecycleCurrent(collectionPower)) continue;',
-    'monitorSnapshotPublish(iterGeneration, top, fps, hwHealthy,', 'monitorTopText, monitorFpsText, collectionPower)'),
+    'monitorSnapshotPublish(iterGeneration, top, fps, hwHealthy,', 'monitorTopText, monitorFpsText, collectionPower, fpsGap)'),
+  currentOnlyIsDisplayOnly: ordered(frame, 'frameOutput.bind(game.pid,game.processCreated,nowMs)',
+    '!scaled && !presentedAllowed && !displayedAllowed && hw.hudDisplayedCurrent>=1',
+    'if (!hwHealthy)', 'else if (game.pid && currentOnly)', 'frameOutput.hardware(hw.producerPollTime,hw.hudDisplayedCurrent,-1',
+    'frameOutput.writePacketText(nowMs,monitorFpsText)', 'if (monitorFpsText.empty())', 'missingRowStatus(bound,hwHealthy'),
   frameHelpersExist: ['hardware', 'hardwareUnavailable', 'writePacketText'].every(name =>
     new RegExp(`\\bvoid ${name}\\(`).test(header)),
 };
@@ -63,11 +75,10 @@ const result = {
   checks,
   scope: 'Static source routing for current HWiNFO FPS publication',
 };
-if (args.length === 0) {
-  const task = path.resolve(process.env.YMCC_FAST_GATE_OUT ||
-    '../../../Build/Tasks/YMCC-Steam-HUD-ProBE/monitor-fast-publish-gate-20261016');
-  fs.mkdirSync(task, { recursive: true });
-  fs.writeFileSync(path.join(task, 'WIRING-RESULT.json'), JSON.stringify(result, null, 2));
+if (!args.length && process.env.YMCC_FAST_GATE_OUT) {
+  await withMonitorModelOutput(process.env.YMCC_FAST_GATE_OUT, 'fast-gate', async task => {
+    fs.writeFileSync(path.join(task, 'WIRING-RESULT.json'), monitorReportJson(result), {flag:'wx'});
+  });
 }
 console.log(JSON.stringify(result, null, 2));
 if (!result.ok) process.exitCode = 2;

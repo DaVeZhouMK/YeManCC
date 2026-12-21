@@ -1,4 +1,10 @@
 #include <iostream>
+#include <condition_variable>
+#include "steam_command_coordinator.h"
+#include "steam_request_policy.h"
+#include "steam_failure_diagnostics.h"
+#include "steam_native_return_evidence.h"
+#include "sleep_steam_preferences.h"
 #include <memory>
 #include <cstdint>
 #include <fstream>
@@ -73,6 +79,13 @@ static bool CopyFileW(const wchar_t* source,const wchar_t* target,int) { backups
 static bool sgWriteFileAtomic(const std::wstring& path,const std::string& text) { writes++;if(writeOk)disk[path]=text;return writeOk; }
 static json ymSettingsSection(const char* section) { const std::string key=section;return key=="input"?inputConfig:key=="steamDeckMouse"?receipts:extraPrefs.value(key,json::object()); }
 static bool ymSettingsWriteSection(const char* section,const json& j) { if(!settingsOk)return false;if(std::string(section)=="steamDeckMouse")receipts=j;else extraPrefs[section]=j;return true; }
+static bool ymSettingsWriteSection(const char* section,const json& j,const std::function<bool(json&,json&)>& prepare,
+ const std::function<bool()>& current){
+ auto value=j,root=extraPrefs;
+ root["steamDeckMouse"]=receipts;
+ if(prepare&&!prepare(value,root))return false;
+ return (!current||current())&&ymSettingsWriteSection(section,value);
+}
 static bool ymSettingsPatchSection(const char* section,const json& j){auto value=ymSettingsSection(section);value.update(j);return ymSettingsWriteSection(section,value);}
 static void appendNativeLifecycleLog(const char*,const json&){}
 static void ipc_emit(const std::string&,const json&) { events++; }
@@ -144,6 +157,28 @@ static json run(const std::wstring&,const json& request) {
  return result;
 }
 }
+// The live request body is real. Only the ordinary mouse/settings transport is implemented.
+static std::atomic<bool> g_exitRequested{false};
+static ULONGLONG GetTickCount64(){return 1000;}
+struct FILETIME {DWORD dwLowDateTime{},dwHighDateTime{};};
+static void GetSystemTimePreciseAsFileTime(FILETIME*){throw std::runtime_error("unexpected-menu-clock");}
+namespace ymcc::steamlive {
+struct MenuBrowserReadWindow{static constexpr DWORD contentionMs=25;ULONGLONG deadline=0;bool mayWait=false;};
+enum class ModeTransportWait{Immediate};
+static bool isRunningLinkRead(const json&){return false;}
+static bool isHeldMenuBrowserRead(const json&,const std::string&){return false;}
+static bool isHeldMenuPopupActivation(const json&,const std::string&){return false;}
+static bool menuGameMutation(const json&,const std::string&){return false;}
+static bool isMenuGameBrowserRead(const json&,const std::string&){return false;}
+static std::wstring normalizedPath(const std::wstring&){throw std::runtime_error("unexpected-sleep-path");}
+template<class Observer,class Current,class... Extra>
+static json runOwned(Observer&,const std::wstring& root,const json& request,const std::function<bool()>& admit,
+ DWORD,Current current,const ymcc::steamsession::Session*,bool,ymcc::steamcommand::Disposition* disposition,Extra...){
+ if(!current()||(admit&&!admit()))return {{"ok",false},{"reason","live-action-cancelled"},{"mutated",false}};
+ *disposition=ymcc::steamcommand::Disposition::Submitted;
+ return run(root,request);
+}
+}
 //__PRODUCTION_LIVE_PREFLIGHT__
 static std::mutex g_sofMx;
 static std::atomic<bool> g_sofPending{false}, g_sofEnabled{true};
@@ -152,13 +187,24 @@ static void sofLog(const char*,const char*,int,bool) {}
 static int sofCurrentValue(const std::string& text, bool* = nullptr) {const auto roots=ymcc::steamdeck::Vdf(text).parse();const auto& sys=ymcc::steamsettings::system(roots);const auto scalar=ymcc::steamdeck::scalar(sys.children,"EnableGameOverlay");overlayFile=scalar.empty()?1:std::stoi(scalar);return overlayFile; }
 static bool sofApplyNowLocked(const char*,int desired) { overlayFile=desired;g_sofPending.store(false);return true; }
 static void steamOverlayFixKick(const char*);
-static void steamSettingsQueue(const char*);
+static void steamSettingsQueue(const char*,bool=false);
 static json steamDeckMouseSet(const json&);
 static json queuedMouseReply;
 //__PRODUCTION_OVERLAY_RUNTIME__
+//__TARGET_GATE__
+static bool sdmWriteLayout(const std::wstring& file,const std::string& text,const std::function<bool()>& current){
+ return (!current||current())&&sgWriteFileAtomic(file,text);
+}
 
 // Runtime is extracted verbatim from native/main.cpp by the test runner.
 //__PRODUCTION_RUNTIME__
+static std::function<bool()> steamMonitorCapturePower(){return []{return true;};}
+static json ymSettingsRead(){return extraPrefs;}
+static bool steamMonitorWriteFile(const std::wstring& file,const std::string& text,const std::function<bool()>& current){
+ return current&&current()&&sgWriteFileAtomic(file,text);
+}
+static const char* nativeSteamPrepareSessionModuleProfile(){return "fixture";}
+static json steamDeckMouseSet(const json& args,const std::function<bool()>& current){return fixtureMouseEnqueue(args,current);}
 #include "steam_settings_runtime.h"
 static void steamOverlayFixKick(const char* reason){fixtureCapturing=true;fixtureOverlayEnqueue(reason);fixtureCapturing=false;fixtureDrain();}
 static json steamDeckMouseSet(const json& args){fixtureCapturing=true;auto result=fixtureMouseEnqueue(args,[]{return true;});fixtureCapturing=false;fixtureDrain();if(!poolHold && result.value("ok",false)){auto state=steamDeckMouseGet();if(state.contains("error")&&!state["error"].get<std::string>().empty())state["ok"]=false;return state;}return result;}
@@ -257,6 +303,19 @@ int main(int argc,char** argv) { try {
  reset();liveMode="ok";livePersist=false;result=steamDeckMouseSet({{"percent",137}});expect(result["ok"]==false&&result["error"]=="live-file-not-confirmed"&&writes==0&&!receipts["pending"].get<bool>(),"runtime acceptance without disk confirmation is not reported as saved");
  reset();liveMode="ok";copyOk=false;result=steamDeckMouseSet({{"percent",137}});expect(result["ok"]==false&&liveMutations==0,"live mutation requires a successful original backup");
  reset();disk[path]=ymcc::steamdeck::replaceSensitivity(fixture,300);auto text323=disk[path];text323.replace(text323.find("\"300\""),5,"\"323\"");disk[path]=text323;result=steamDeckMouseGet();expect(result["percent"]==323&&liveMutations==0,"existing 323 percent is readable without clamping or default writes");
+ if constexpr(ymcc::sleepprefs::kOverlayOffFixDeprecated){
+
+ for(auto reason:{"test-on","test-off","test-disabled-debug","setting","test-uncertain","test-isolation","test-worker-full"}){
+  reset();liveMode=std::string(reason)=="test-uncertain"?"live-transport-uncertain":"ok";
+  running=std::string(reason)!="setting";poolOk=std::string(reason)!="test-worker-full";
+  g_aiFanMockSession.isolated=std::string(reason)=="test-isolation";
+  g_sofPending=true;steamOverlayFixKick(reason);
+  const auto reply=steamOverlayFixGet();
+  expect(reply["status"]=="retired"&&reply["mutated"]==false&&!g_sofEnabled&&!g_sofPending&&!timer&&
+         !g_sofQueued&&!writes&&!liveRequests&&!liveMutations&&heldJobs.empty(),"retired overlay never writes or schedules");
+ }
+
+ }else{
  reset();liveMode="ok";steamOverlayFixKick("test-on");expect(steamOverlayFixGet()["via"]=="live"&&overlayRuntime==0&&!g_sofPending.load(),"wake repair switch applies live overlay off");
  g_sofEnabled.store(false);steamOverlayFixKick("test-off");expect(overlayRuntime==1&&overlayFile==1&&steamOverlayFixGet()["persisted"]==true,"wake repair off restores overlay through Steam itself");
  reset();steamOverlayFixKick("test-disabled-debug");expect(steamOverlayFixGet()["via"]=="deferred"&&g_sofPending.load()&&liveMutations==0,"overlay debug unavailable explicitly defers without enabling debug");
@@ -264,6 +323,7 @@ int main(int argc,char** argv) { try {
  reset();liveMode="live-transport-uncertain";steamOverlayFixKick("test-uncertain");expect(steamOverlayFixGet()["via"]=="error"&&!g_sofPending.load(),"overlay uncertain call never falls back to a file overwrite");
  reset();g_aiFanMockSession.isolated=true;steamOverlayFixKick("test-isolation");expect(liveRequests==0&&liveMutations==0,"overlay AI isolation forbids ambient Steam requests");
  reset();poolOk=false;steamOverlayFixKick("test-worker-full");expect(!g_sofQueued.load()&&g_sofPending.load()&&!timer,"overlay queue rejection retains manual retry intent without blocking UI or starting a timer");
+ }
 
 
  reset();liveMode="ok";failFinish=true;result=steamDeckMouseSet({{"percent",137}});expect(result["ok"]==false&&receipts["phase"]=="live-inflight"&&liveMutations==1,"live in-flight phase persists before mutation even when completion receipt fails");
@@ -272,18 +332,33 @@ int main(int argc,char** argv) { try {
  reset();steamDeckMouseSet({{"percent",137}});inputConfig["outputTarget"]["persona"]="elite";running=false;steamDeckMouseRetry();expect(writes==0&&!receipts["pending"].get<bool>(),"turning off SteamDeck cancels a pending request before hardware/file changes");
 
 
+ if constexpr(ymcc::sleepprefs::kOverlayOffFixDeprecated){
+
+ reset();liveMode="ok";poolHold=true;steamOverlayFixKick("queued-on");steamOverlayFixKick("queued-off");
+ expect(heldJobs.empty()&&!g_sofQueued&&!g_sofPending&&!overlayRequests,"retired toggles cannot queue work");
+
+ }else{
  reset();liveMode="ok";poolHold=true;steamOverlayFixKick("queued-on");g_sofEnabled.store(false);steamOverlayFixKick("queued-off");expect(heldJobs.size()==1,"multiple toggles share one worker rather than blocking or flooding the queue");poolHold=false;auto held=std::move(heldJobs.front());heldJobs.clear();held();expect(overlayRuntime==1&&steamOverlayFixGet()["value"]==1&&!g_sofQueued.load(),"queued overlay worker applies latest toggle");
  reset();liveMode="ok";overlayHook=[] {g_sofEnabled.store(false);steamOverlayFixKick("toggle-during-native");};steamOverlayFixKick("initial-toggle");expect(overlayRuntime==1&&steamOverlayFixGet()["value"]==1&&liveMutations==2&&!g_sofQueued.load(),"toggle during native call follows up with latest target, never drops it");
+ }
 
 
  reset();steamDeckMouseSet({{"percent",200}});activeAccount=0;steamDeckMouseRetry();
  expect(receipts["pending"]==true&&receipts["phase"]=="queued"&&receipts["liveReason"]=="steam-session-starting"&&liveMutations==0&&writes==0,"ActiveUser zero is startup wait, not account cancellation");
  activeAccount=42;mockSteamPid=4321;liveMode="ok";steamDeckMouseRetry();
  expect(!receipts["pending"].get<bool>()&&receipts["livePid"]==4321&&steamDeckMouseGet()["percent"]==200&&writes==0,"same-account replacement PID resumes live mouse save");
+ if constexpr(ymcc::sleepprefs::kOverlayOffFixDeprecated){
+
+ reset();liveMode="ok";activeAccount=0;steamOverlayFixKick("setting");
+ activeAccount=43;mockSteamPid=5678;steamOverlayFixKick("setting");
+ expect(!overlayRequests&&!g_sofPending&&!writes,"retired overlay stays inert across accounts");
+
+ }else{
  reset();liveMode="ok";activeAccount=0;steamOverlayFixKick("setting");
  expect(steamOverlayFixGet()["via"]=="deferred"&&g_sofPending.load()&&liveRequests==0,"overlay waits while login account is unknown without transport work");
  activeAccount=43;mockSteamPid=5678;g_sofEnabled.store(false);steamOverlayFixKick("setting");
  expect(overlayRuntime==1&&steamOverlayFixGet()["via"]=="live","overlay user intent follows a verified different account and PID");
+ }
  reset();liveMode="ok";transportHook=[] {mockSteamPid=4321;};
  auto changedRead=steamLiveRequest(42,{{"operation","mouse.get"},{"controllerType","controller_neptune"},{"path",W2U(path)}});
  expect(changedRead["reason"]=="steam-session-changed"&&!changedRead["mutated"].get<bool>()&&steamLiveCanDefer(changedRead),"PID change during a read is safe to defer");
@@ -293,6 +368,15 @@ int main(int argc,char** argv) { try {
  reset();liveMode="steam-session-changed";steamDeckMouseSet({{"percent",200}});
  expect(receipts["pending"]==true&&receipts["phase"]=="queued"&&liveMutations==0,"negative acknowledgement remains queued rather than uncertain-inflight");
  liveMode="ok";steamDeckMouseRetry();expect(steamDeckMouseGet()["percent"]==200&&liveMutations==1,"definite preflight failure heals once session is ready");
+ if constexpr(ymcc::sleepprefs::kOverlayOffFixDeprecated){
+
+ reset();steamSettingsObserverStart();liveMode="ok";mockSteamPid=4321;
+ g_steamSettingsObserver.changed(true);
+ expect(steamOverlayFixGet()["deprecated"]==true&&!overlayRequests,"retired overlay idle at observer startup");
+ steamOverlayFixKick("setting");g_steamSettingsObserver.changed(false);g_steamSettingsObserver.changed(true);
+ expect(!g_sofPending&&!g_sofQueued&&!overlayRequests&&!g_sofRequestSerial,"retired overlay has no session retry");
+
+ }else{
  reset();steamSettingsObserverStart();liveMode="ok";mockSteamPid=4321;g_steamSettingsObserver.changed(true);
  expect(steamOverlayFixGet()["via"]=="none"&&g_sofRequestSerial.load()==0&&overlayRequests==0,"startup and session changes never apply an enabled remembered overlay choice");
  g_sofPending.store(true);
@@ -309,9 +393,15 @@ int main(int argc,char** argv) { try {
  expect(overlayRequests==2&&steamOverlayFixGet()["via"]=="live"&&g_sofRequestSerial.load()==1,"only previously explicit deferred overlay intent is retried by unified Steam session event");
  reset();liveMode="ok";overlayHook=[] {mockSteamPid=4321;steamOverlayFixKick("setting");};steamOverlayFixKick("initial");
  expect(steamOverlayFixGet()["via"]=="live"&&!g_sofQueued.load(),"same-target user submission during IO gets a followup, not dropped");
+ }
  reset();receipts={{"account",42},{"path",W2U(path)},{"pending",false},{"error","steam-account-changed"}};
  expect(!steamDeckMouseGet().contains("error"),"legacy account-change error is not left stuck in UI");
  reset();steamDeckMouseSet({{"percent",200}});g_sdmEventPending.store(false);poolOk=false;steamSettingsObserverStart();
+ expect(!g_sdmEventPending.load()&&!g_steamSettingsObserver.needsRetry()&&receipts["pending"]==true,
+        "receipt alone cannot arm the session retry after worker rejection");
+ poolOk=true;liveMode="ok";g_steamSettingsObserver.changed(false);
+ expect(!liveMutations&&!writes,"no replay without a current event");
+ reset();steamDeckMouseSet({{"percent",200}});poolOk=false;steamSettingsObserverStart();
  expect(g_sdmEventPending.load()&&receipts["pending"]==true,"startup worker rejection retains durable mouse retry demand");
  poolOk=true;liveMode="ok";g_steamSettingsObserver.changed(false);
  expect(steamDeckMouseGet()["percent"]==200&&!receipts["pending"].get<bool>(),"bounded startup retry recovers mouse after initial queue rejection");

@@ -1,6 +1,8 @@
 // Real settings controls in the memory-only navigation preview.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import {buildProductPreview} from './ymcc_sim/global/ui-navigation/templates/build.mjs';
+import {withHwinfoFixtureOutput,withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
@@ -15,28 +17,52 @@ import { radialReturnFeedback } from './key_feedback_radial_return_cases.mjs';
 import { steamMappingReturnFeedback } from './key_feedback_steam_mapping_return_cases.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
-assert(process.argv[2],'Specify a new evidence directory');
-const out=path.resolve(process.argv[2]);
-fs.mkdirSync(out);
-const preview=path.join(out,'preview');
-fs.cpSync(path.join(root,'tools/ymcc_sim/global/ui-navigation/templates'),preview,{recursive:true,errorOnExist:true,force:false});
+const [requested,...extra]=process.argv.slice(2);
+const usage='Usage: node tools/key_feedback_section_navigation_browser_selftest.mjs [absolute-fresh-directory]';
+assert(!extra.length,usage);
+if(requested==='--help')console.log(usage);
+else if(requested===undefined)await scratch();
+else{
+ assert(path.isAbsolute(requested),usage);
+ await withFreshFixtureOutput(requested,out=>scratch(out),{boundedOutput:true});
+}
+async function scratch(output){
+ return withHwinfoFixtureOutput(null,'browser',async (dir,env)=>{
+  const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR','YMCC_UI_INCLUDE_NOTICE_ROUTER'];
+  const prior=keys.map(key=>process.env[key]);
+  try{
+   for(const key of keys.slice(0,4))process.env[key]=dir;
+   await run(output||dir,env);
+  }finally{
+   keys.forEach((key,i)=>{if(prior[i]===undefined)delete process.env[key];else process.env[key]=prior[i];});
+  }
+ },{logCleanup:()=>{}});
+}
+async function run(out,env){
 const routeFilter=process.env.YMCC_SECTION_FEEDBACK_ROUTE;
 const modeFilter=process.env.YMCC_SECTION_FEEDBACK_MODE;
-const build=spawnSync(process.execPath,[path.join(preview,'build.mjs')],{
-  cwd:root,env:{...process.env,YMCC_UI_SOURCE_ROOT:root,
-    YMCC_UI_INCLUDE_LIBRARY_ENTRY:modeFilter==='library-handoff'?'1':'0',
-    YMCC_UI_INCLUDE_NOTICE_ROUTER:(!routeFilter||routeFilter==='/sleep'||routeFilter==='/schedule')&&(!modeFilter||modeFilter==='undervolt-actions')?'1':'0'},stdio:'inherit',
-});
-if(build.error)throw build.error;
-assert.equal(build.status,0,'Production preview build');
-const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const {chromium}=createRequire(path.join(runtime,'_section-feedback.cjs'))('playwright');
+process.env.YMCC_UI_INCLUDE_NOTICE_ROUTER=(!routeFilter||routeFilter==='/sleep'||routeFilter==='/schedule')&&(!modeFilter||modeFilter==='undervolt-actions')?'1':'0';
+const workspace=path.resolve(root,'../../..');
+const runtime=displayOwnerDirectory(process.env.YMCC_UI_BROWSER_MODULE_DIR||path.join(workspace,'Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
+const load=createRequire(path.join(runtime,'_section-feedback.cjs'));
+const driver=fs.realpathSync.native(load.resolve('playwright'));
+displayOwnerDirectory(path.dirname(driver));
+const {chromium}=load(driver);
+const defaults=['monitor-historical-browser-20261213-intake/browsers','WakePasswordPw-20261207']
+ .map(folder=>path.join(workspace,'Temp',folder,'chromium_headless_shell-1194/chrome-win/headless_shell.exe'));
+const executablePath=process.env.YMCC_UI_BROWSER_EXE||defaults.find(file=>fs.existsSync(file));
+assert(executablePath&&path.isAbsolute(executablePath),'Missing local headless browser');
+displayOwnerDirectory(path.dirname(executablePath));
+assert(fs.lstatSync(executablePath).isFile()&&!path.relative(executablePath,fs.realpathSync.native(executablePath)));
+const {assets,receipt}=await buildProductPreview({sourceRoot:root,memoryOnly:true,includeLibraryEntry:modeFilter==='library-handoff'});
+assert.equal(receipt.pass,true,'Production preview build');
+fs.writeFileSync(path.join(out,'build-result.json'),JSON.stringify(receipt),{flag:'wx'});
 const types={'/product.html':'text/html','/product.js':'text/javascript','/product.css':'text/css'};
 const server=createServer((request,response)=>{
   const name=new URL(request.url,'http://127.0.0.1').pathname;
   if(!Object.hasOwn(types,name)){response.writeHead(404).end();return;}
   response.setHeader('Content-Type',types[name]+'; charset=utf-8');
-  response.end(fs.readFileSync(path.join(preview,'site',name.slice(1))));
+  response.end(assets[name]);
 });
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
 const cases=[],failures=[];
@@ -3427,7 +3453,7 @@ async function customTouchActions(page,input,expected,power){
 }
 let browser;
 async function shortcutEditorDraftFeedback(page,input,expected){
-  const opener=page.getByRole('button',{name:'打开编辑器',exact:true});
+  const opener=page.getByRole('button',{name:'设置手柄快捷键',exact:true});
   const editor=page.getByRole('dialog',{name:'自定义快捷规则编辑器'});
   const unsaved=page.getByRole('dialog',{name:'退出前保存修改'});
   const rows=editor.locator('.rule-list .rule-row');
@@ -3534,7 +3560,7 @@ async function shortcutEditorDraftFeedback(page,input,expected){
   assert.deepEqual(await snapshot(),before);
 }
 async function shortcutEditorFeedback(page,input,expected){
-  const opener=page.getByRole('button',{name:'打开编辑器'});
+  const opener=page.getByRole('button',{name:'设置手柄快捷键'});
   const editor=page.getByRole('dialog',{name:'自定义快捷规则编辑器'});
   const unsaved=page.getByRole('dialog',{name:'退出前保存修改'});
   const action=name=>editor.locator('[data-editor-action="'+name+'"]');
@@ -4782,7 +4808,7 @@ async function steamSessionFeedback(page,input,expected){
   await hold('steam.ui.showBigPicture');
   assert.deepEqual(await input('confirm'),[],'A must not confirm before the Big Picture command receipt');
   await held();
-  assert.deepEqual((await calls()).at(-1),{cmd:'steam.ui.showBigPicture',pid:100,birth:'456',userInitiated:true});
+  assert.deepEqual((await calls()).at(-1),{cmd:'steam.ui.showBigPicture',pid:100,birth:'456',userInitiated:true,powerScope:[3,2,10],powerPublicationRevision:10});
   await release({ok:false,requestedMode:'bigpicture',commandSubmitted:true,reason:'steam-session-changed'});
   await settle();assert.deepEqual(await sounds(),[]);
 
@@ -4791,11 +4817,11 @@ async function steamSessionFeedback(page,input,expected){
   await release({ok:true,requestedMode:'bigpicture'});await settle();
   assert.deepEqual(await sounds(),expected('DefaultOk'));
 
-  await page.locator('[data-settings-section="wallpaper"]').tap();
+  await page.locator('[data-settings-section="integration"]').tap();
   const threshold=page.getByRole('button',{name:'自动下载 CPU 暂停阈值',exact:true});
   await hold('steam.ui.showBigPicture');await status.focus();assert.deepEqual(await input('confirm'),[]);await held();
   const submitted=await calls();
-  assert.deepEqual(submitted.at(-1),{cmd:'steam.ui.showBigPicture',pid:100,birth:'456',userInitiated:true});
+  assert.deepEqual(submitted.at(-1),{cmd:'steam.ui.showBigPicture',pid:100,birth:'456',userInitiated:true,powerScope:[3,2,10],powerPublicationRevision:10});
   await threshold.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
   assert.equal(await threshold.getAttribute('aria-expanded'),'true');await clear();
   await release({ok:true,requestedMode:'bigpicture'});await settle();
@@ -4806,13 +4832,13 @@ async function steamSessionFeedback(page,input,expected){
   assert.deepEqual(await calls(),submitted,'Dismissing the dropdown cannot replay the Steam command');
 
   await hold('steam.ui.showBigPicture');await status.focus();assert.deepEqual(await input('confirm'),[]);await held();
-  await page.locator('[data-settings-section="integration"]').tap();
+  await page.locator('[data-settings-section="theme"]').tap();
   await page.locator('[data-settings-section="library"]').tap();await clear();
   await release({ok:true,requestedMode:'bigpicture'});await settle();
   assert.deepEqual(await sounds(),[],'A stale section cannot confirm a valid submission');
 
   await hold('steam.uiMode.set');await powerButton.focus();assert.deepEqual(await input('confirm'),[]);await held();
-  assert.deepEqual((await calls()).at(-1),{cmd:'steam.uiMode.set',mode:'desktop',pid:100,birth:'456',userInitiated:true});
+  assert.deepEqual((await calls()).at(-1),{cmd:'steam.uiMode.set',mode:'desktop',pid:100,birth:'456',userInitiated:true,powerScope:[3,2,10],powerPublicationRevision:10});
   await release({ok:true,requestedMode:'desktop'},desktop);await settle();
   assert.deepEqual(await sounds(),expected('DefaultOk'));
   await status.locator('.sc-text').filter({hasText:'桌面Steam运行中'}).waitFor();
@@ -4851,7 +4877,7 @@ async function steamLibraryHandoffFeedback(page,input,expected){
   const release=ok=>page.evaluate(ok=>window.__fixture.steamLibraryHandoffFeedback.release(ok),ok);
   const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   await button.waitFor();
-  await page.evaluate(()=>{window.__fixture.steamLibraryHandoffFeedback={ticket:0,calls:[]};});
+  await page.evaluate(()=>{window.__fixture.steamLibraryHandoffFeedback={ticket:0,calls:[],foreground:true};});
   await library.focus();
   assert.deepEqual(await input('nav-down'),expected('BasicNav'));
   assert.equal(await button.evaluate(el=>el===document.activeElement?true:document.activeElement.outerHTML.slice(0,240)),true,
@@ -4909,9 +4935,9 @@ async function steamRepairFeedback(page,input,expected){
   await page.waitForFunction(()=>document.querySelector('[data-gp-id="steam-decky-repair"]:enabled'));
   assert.deepEqual(await calls(),[],'Status updates cannot dispatch repairs');
   await from.focus();
-  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
   assert.equal(await active(repair),true);
-  assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
   assert.equal(await active(from),true);
 
   const modes=['success','progress','denied','missing-dispatch','uncertain','loader-roundtrip','section-roundtrip','touch','old-input','power'];
@@ -4922,14 +4948,14 @@ async function steamRepairFeedback(page,input,expected){
       mode==='uncertain'?{...success,uncertain:true}:success;
     await page.evaluate(receipt=>Object.assign(window.__fixture,{deckyRepairHold:true,deckyRepairReceipt:receipt}),receipt);
     await from.focus();
-    assert.deepEqual(await input('nav-down'),expected('BasicNav'),mode);
+    assert.deepEqual(await input('nav-left'),expected('BasicNav'),mode);
     assert.equal(await active(repair),true,mode);
     if(mode==='touch'){await clear();await repair.tap();}
     else assert.deepEqual(await input('confirm',mode==='old-input'?[2,2,9]:undefined),[],mode);
     await page.waitForFunction(()=>typeof window.__fixture.releaseDeckyRepair==='function');
     assert.deepEqual(await sounds(),[],mode);
     assert.equal(await repair.isDisabled(),true,mode);
-    assert.deepEqual((await calls()).at(-1),{userInitiated:true,pid:100,birth:'456',revision},mode);
+    assert.deepEqual((await calls()).at(-1),{userInitiated:true,pid:100,birth:'456',revision,powerScope:[3,2,10],powerPublicationRevision:10},mode);
     if(mode==='progress') await update({revision:revision+1,connectionRevision:2,mirrorConnected:true});
     if(mode==='loader-roundtrip'){
       await update({revision:revision+1,pid:999});
@@ -4956,7 +4982,7 @@ async function steamRepairFeedback(page,input,expected){
   }
 }
 async function steamWallpaperManualFeedback(page,input,expected){
-  const wallpaper=page.locator('[data-settings-section="wallpaper"]');
+  const wallpaper=page.locator('[data-settings-section="integration"]');
   const library=page.locator('[data-settings-section="library"]');
   const threshold=page.getByRole('button',{name:'自动下载 CPU 暂停阈值',exact:true});
   const manual=page.locator('[data-gp-id="steam-wallpaper-download-now"]');
@@ -4985,7 +5011,7 @@ async function steamWallpaperManualFeedback(page,input,expected){
       window.__fixture.wallpaperManualFeedback.state=state;
       window.__emitNativeEvent('gameMedia.downloadsChanged',state);
     },state);
-    const label=stop?'停止本轮补齐':'立即补齐壁纸';
+    const label=stop?'停止下载':'立即补齐';
     await page.getByRole('button',{name:label,exact:true}).waitFor();
     await threshold.focus();
     assert.deepEqual(await input('nav-down'),expected('BasicNav'),mode);
@@ -4995,7 +5021,7 @@ async function steamWallpaperManualFeedback(page,input,expected){
     await page.waitForFunction(()=>typeof window.__fixture.wallpaperManualFeedback.release==='function');
     assert.equal(await manual.isDisabled(),true,mode);
     assert.deepEqual(await sounds(),[],mode);
-    assert.deepEqual((await calls()).at(-1),stop?{cancelManual:true,expectedManualRequestId:previous}:{manual:true},mode);
+    assert.deepEqual((await calls()).at(-1),stop?{cancelManual:true,expectedManualRequestId:previous}:{manual:true,powerScope:[3,2,10],powerPublicationRevision:10},mode);
     const result={...seed,statusRevision:rev+1,manualRequestId:mode==='replaced-in-reply'?'batch-replacement':batch,manualUntil:stop?0:Date.now()+60000,
       ...(['duplicate','stale-stop'].includes(mode)?{}:{manualReceipt:{action:stop?'cancel':'start',requestId:batch}})};
     if(mode==='stale-stop'||mode==='replaced-start'){
@@ -5017,7 +5043,7 @@ async function steamWallpaperManualFeedback(page,input,expected){
     await page.evaluate(result=>window.__fixture.wallpaperManualFeedback.release(result),result);
     await page.waitForFunction(()=>document.querySelector('[data-gp-id="steam-wallpaper-download-now"]:enabled'));
     if(covered){
-      await page.getByRole('button',{name:stop?'立即补齐壁纸':'停止本轮补齐',exact:true}).waitFor();
+      await page.getByRole('button',{name:stop?'立即补齐':'停止下载',exact:true}).waitFor();
       assert.equal(await threshold.getAttribute('aria-expanded'),'true','The batch update must not close the current menu');
     }
     assert.deepEqual(await sounds(),['start','cancel','touch'].includes(mode)?expected('DefaultOk'):[],mode);
@@ -5952,7 +5978,7 @@ async function shortcutCardSyncFeedback(page,input,expected){
   const card=page.locator('.shortcuts-card');
   const toggle=card.locator('.shortcut-toggle').first();
   const retry=card.getByRole('button',{name:'重试同步',exact:true});
-  const press=card.getByRole('button',{name:'打开编辑器',exact:true});
+  const press=card.getByRole('button',{name:'设置手柄快捷键',exact:true});
   const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
   const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
   const saved=()=>page.evaluate(()=>window.__shortcutFixture.read());
@@ -7087,7 +7113,7 @@ async function wallpaperPositionFeedback(page,input,expected){
   }
 }
 try{
-  browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+  browser=await chromium.launch({headless:true,executablePath,env});
   const settingsSwitchCases=[['/settings','feedback-tiers'],['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning'],['/settings','ccd-settings']];
   if(modeFilter==='diagnostic-controls')settingsSwitchCases.push(['/settings','diagnostic-controls']);
   const personaCases=['persona-layer','persona-runtime','persona-conflict','persona-late-write','persona-late-clear','ownership-sound','ownership-conflict','ownership-late-success','shortcut-editor-entry-layer','shortcut-editor-late-layer'].map(mode=>['/button-mapping',mode]);
@@ -7095,7 +7121,7 @@ try{
   personaCases.push(['/steam','mapping-return'], ['/gyro-motion','gyro-save-power'], ['/gyro-motion','gyro-calibration-power']);
   for(const height of [720,800])for(const [route,mode] of [...personaCases,['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/settings','top-music-notice'],['/settings','top-music-notice-late'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','mouse-rules'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','scanner-return'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
-    if(modeFilter&&mode!==modeFilter)continue;
+    if(modeFilter&&mode!==modeFilter&&!(route==='/steam'&&!mode&&modeFilter==='repair'))continue;
     if((mode==='library-handoff'||mode==='mouse-rules')&&modeFilter!==mode)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
@@ -7521,7 +7547,9 @@ try{
 }finally{
   await browser?.close();
   await new Promise(resolve=>server.close(resolve));
-  fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({cases,failures,routeFilter:routeFilter||null,scope:'Real Vue and gamepad engine, memory IPC, no device or audio output'},null,2));
+  fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({cases,failures,routeFilter:routeFilter||null,scope:'Real Vue and gamepad engine, memory IPC, no device or audio output'},null,2),{flag:'wx'});
 }
 assert.deepEqual(failures,[]);
 if(routeFilter)assert.ok(cases.length>0,'The route filter matched no scenarios');
+
+}

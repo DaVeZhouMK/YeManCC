@@ -117,7 +117,7 @@ async function checkShortcutRetirement(height){
   await state(f,'controller/start-f7/'+seed+'/card',height);
   await f.locator('.shortcut-toggle').first().evaluate(el=>window.__gamepadAudit.focus(el));await shot('start-f7-'+seed+'-card-'+height);
   if(custom){await press(f,f.locator('.shortcut-pager').getByRole('button',{name:'下一页 ›',exact:true}));await state(f,'controller/start-f7/custom/card-page2',height);await shot('start-f7-custom-card-page2-'+height);}
-  await press(f,f.getByRole('button',{name:'打开编辑器',exact:true}));await f.locator('.editor-overlay').waitFor();
+  await press(f,f.getByRole('button',{name:'设置手柄快捷键',exact:true}));await f.locator('.editor-overlay').waitFor();
   await f.waitForFunction(()=>document.querySelectorAll('.rule-row').length>=8);
   const editor=await f.locator('.rule-row').allTextContents();
   assert.equal(editor.length,custom?9:8);assert.equal(editor.filter(text=>text.includes('键盘 · F7')).length,custom?1:0,'editor excludes retired F7 while reading custom F7');
@@ -151,7 +151,7 @@ async function checkShortcutRetirement(height){
   await f.evaluate(()=>window.__navigate('/fan'));await f.locator('.fan-page').waitFor();
   await f.evaluate(()=>window.__navigate('/button-mapping'));await f.locator('.shortcut-toggle').first().waitFor();
   const reenteredCard=await shortcutCardRows(f);assert.equal(reenteredCard.length,custom?9:8);
-  await press(f,f.getByRole('button',{name:'打开编辑器',exact:true}));await f.locator('.rule-row').first().waitFor();
+  await press(f,f.getByRole('button',{name:'设置手柄快捷键',exact:true}));await f.locator('.rule-row').first().waitFor();
   assert.equal(await f.locator('.rule-row').count(),custom?9:8);assert.equal(await f.locator('.rule-row').filter({hasText:'键盘 · F7'}).count(),custom?1:0);
   assert.deepEqual(await memoryShortcutRules(f),afterCard,'reenter remains stable without resurrecting retired defaults');
   await state(f,'controller/start-f7/'+seed+'/reentered',height,'.editor-overlay');
@@ -259,7 +259,7 @@ async function checkShortcutRetirement(height){
   await actionCase('Native LB/RB route commands, rail excluded',height,async()=>{await command(f,'page-next');await f.locator('.fan-page').waitFor();await command(f,'page-prev');await f.locator('.continuous-performance').waitFor();assert.equal(await f.evaluate(()=>window.__gamepadAudit.focusables().some(el=>el.closest('.navrail'))),false);});
   f=await open('/schedule',height);await command(f,'edit-game');await f.locator('[data-gp-game-quick-menu]').waitFor();await state(f,'top-game-menu/collapsed',height,'[data-gp-game-quick-menu]');
   await press(f,f.locator('[data-gp-custom-entry]'));await page.waitForTimeout(130);await state(f,'top-game-menu/dedicated/auto',height,'[data-gp-game-quick-menu]');await press(f,f.locator('[data-gp-game-quick-menu]').getByRole('button',{name:'手动模式',exact:true}));assert.equal(await f.locator('[data-gp-game-quick-menu] .manual-bubble').count(),1);await state(f,'top-game-menu/dedicated/manual',height,'[data-gp-game-quick-menu]');await shot('dedicated-'+height);await command(f,'back');
-  f=await open('/button-mapping',height,{shortcuts:'paged'});await press(f,f.getByRole('button',{name:'下一页 ›',exact:true}));await state(f,'controller/shortcuts-page2',height);await press(f,f.getByRole('button',{name:'打开编辑器',exact:true}));await f.locator('.editor-overlay').waitFor();await state(f,'controller/editor',height,'.editor-overlay');await shot('controller-editor-'+height);
+  f=await open('/button-mapping',height,{shortcuts:'paged'});await press(f,f.getByRole('button',{name:'下一页 ›',exact:true}));await state(f,'controller/shortcuts-page2',height);await press(f,f.getByRole('button',{name:'设置手柄快捷键',exact:true}));await f.locator('.editor-overlay').waitFor();await state(f,'controller/editor',height,'.editor-overlay');await shot('controller-editor-'+height);
   await actionCase('Controller editor B returns to original page',height,async()=>{await command(f,'back');assert.equal(await f.locator('.editor-overlay').count(),0);assert.ok(await f.locator('.controller-page').isVisible());});
   await checkShortcutRetirement(height);
   await virtualClickStartCases({height,open,actionCase});

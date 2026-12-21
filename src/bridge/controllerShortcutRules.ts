@@ -76,6 +76,8 @@ export interface OemSpecialKey {
   label: string;                 // 真实键名（M1/CLAW/QS/L4...）
   backIndex: number | null;      // 1-4 背部键位（背部键才有；非背部如 CLAW/QS 为 null）
   triggerCapability: OemTriggerCapability;
+  rogVolumeKey?: 'VolumeDown' | 'SharedVolumeDown';
+  rogObservedKey?: 'F19' | 'F20'; // Hardware key pair seen on the current built-in keyboard.
   physicalForm?: OemKeyPhysicalForm; // 采集形态（键盘 VK / HID 按钮 / WMI 事件 / 嵌入式）
   captureImplemented?: boolean; // 缺省沿用旧机型行为；false 仅保留目录展示
   captureReason?: string; // 内部能力原因，不直接展示给用户
@@ -118,6 +120,10 @@ export function normalizeOemKeysSnapshot(raw: unknown): OemKeysSnapshot {
           // native 用 0 表示非背部；统一归一为 null（背部卡牌仅认 1-4）
           backIndex: Number.isFinite(k.backIndex) && Number(k.backIndex) >= 1 && Number(k.backIndex) <= 4 ? Number(k.backIndex) : null,
           triggerCapability: k.triggerCapability === 'click-only' ? 'click-only' as const : 'full' as const,
+          ...((k.keyId === 'cc' || k.keyId === 'lib') && (k.rogVolumeKey === 'VolumeDown' || k.rogVolumeKey === 'SharedVolumeDown')
+            ? { rogVolumeKey: k.rogVolumeKey as 'VolumeDown' | 'SharedVolumeDown' } : {}),
+          ...(k.keyId === 'cc' && k.rogObservedKey === 'F19' ? { rogObservedKey: 'F19' as const } :
+            k.keyId === 'lib' && k.rogObservedKey === 'F20' ? { rogObservedKey: 'F20' as const } : {}),
           ...(k.physicalForm === 'keyboard-vk' || k.physicalForm === 'hid-button' || k.physicalForm === 'wmi-event' || k.physicalForm === 'embedded'
             ? { physicalForm: k.physicalForm as OemKeyPhysicalForm }
             : {}),
@@ -254,8 +260,8 @@ export const CONTROLLER_SHORTCUT_ACTIONS: ControllerShortcutAction[] = [
   { id: 'window.summon', label: '呼出 YMCC', category: '窗口', scope: 'native-global', available: true },
   { id: 'window.hideToTray', label: '隐藏 YMCC', category: '窗口', scope: 'native-global', available: true },
   { id: 'os.switchProgram', label: '切换程序', category: '系统', scope: 'hybrid', available: true },
-  { id: 'monitor.toggle', label: '监控显示开关', category: '系统', scope: 'hybrid', available: true,
-    parameters: [{ id: 'operation', label: '操作', type: 'select', default: 'toggle', options: [{value:'toggle',label:'显示 / 隐藏切换'},{value:'show',label:'显示监控'},{value:'hide',label:'隐藏监控'}] }] },
+  { id: 'monitor.toggle', label: '监控总开关', category: '系统', scope: 'hybrid', available: true,
+    parameters: [{ id: 'operation', label: '操作', type: 'select', default: 'toggle', options: [{value:'toggle',label:'开启 / 关闭切换'},{value:'show',label:'开启监控'},{value:'hide',label:'关闭监控'}] }] },
   { id: 'display.frameRateControl', label: '锁帧控制', category: '性能', scope: 'hybrid', available: true,
     description: '沿用当前供电侧与现有游戏专属配置的独立锁帧，不改变性能调度档位。',
     parameters: [{ id:'operation',label:'操作',type:'select',default:'toggle',options:[{value:'toggle',label:'关闭锁帧 / 指定帧率切换'},{value:'set',label:'设置指定帧率'}]},
@@ -269,6 +275,8 @@ export const CONTROLLER_SHORTCUT_ACTIONS: ControllerShortcutAction[] = [
   { id: 'app.exit', label: '退出软件', category: '窗口', scope: 'native-global', available: false },
   { id: 'os.returnDesktop', label: '返回桌面', category: '系统', scope: 'native-global', available: true },
   { id: 'game.killCurrent', label: '结束当前游戏', category: '游戏', scope: 'native-global', available: true },
+  { id: 'os.gameRecord', label: '开始 / 停止录制', category: '系统', scope: 'native-global', available: true, description: '回到当前游戏，按一次开始录制，再按一次停止。' },
+  { id: 'os.gameScreenshot', label: '截图', category: '系统', scope: 'native-global', available: true, description: '回到当前游戏，5 秒后截图。' },
   { id: 'os.openTouchKeyboard', label: '打开触控键盘', category: '系统', scope: 'native-global', available: true },
   { id: 'mouse.toggle', label: '模拟鼠标开关', category: '输入', scope: 'native-global', available: true, description: '手动开启／关闭' },
   { id: 'mouse.cycle', label: '模拟鼠标模式切换', category: '输入', scope: 'native-global', available: true, description: '关闭 → 自动 → 开启 → 关闭' },
@@ -608,6 +616,8 @@ export function validateControllerShortcutRules(rules: ControllerShortcutRule[],
     ? oemKeys.keys.filter((key) => key.triggerCapability === 'click-only').map((key) => key.keyId)
     : []);
   let embeddedGuideBound = false;
+  const rogSources = new Map<string, string>();
+  const rogBoard = oemKeys?.supported && oemKnown?.has('rog-xbox-guide');
   for (const rule of rules) {
     if (seenIds.has(rule.id)) problems.push('动作编号重复，请重新新建动作。');
     seenIds.add(rule.id);
@@ -615,10 +625,27 @@ export function validateControllerShortcutRules(rules: ControllerShortcutRule[],
     // They must not prevent disabling/removing an unavailable input.
     if (!rule.enabled) continue;
     if (!triggerSet.has(rule.trigger)) problems.push('请选择有效的触发方式。');
+    if (rogBoard) {
+      for (const input of rule.inputs) {
+        if (input.source !== 'oem' || (input.code !== 'cc' && input.code !== 'lib')) continue;
+        const expected = input.code === 'cc' ? 'F19' : 'F20';
+        const src = rule.params.rogSourceKey;
+        const selected = rule.inputs.length === 1 && (src === expected || src === 'VolumeDown' || src === 'SharedVolumeDown') ? src : 'hid';
+        if (selected === 'SharedVolumeDown' && [...rogSources].some(([id, source]) => id !== input.code && source === selected))
+          problems.push('控制中心和媒体库共用音量减时，请只选一颗键保存共用动作。');
+        if (rogSources.has(input.code) && rogSources.get(input.code) !== selected)
+          problems.push('同一个 ROG 专用键的所有动作需要使用相同的输入来源。');
+        rogSources.set(input.code, selected);
+        if (selected === expected && rules.some(other => other.enabled && other.inputs.some(key =>
+          key.source === 'keyboard' && key.code.toUpperCase() === selected)))
+          problems.push('请先移除重复使用 ' + selected + ' 的键盘快捷方式。');
+      }
+    }
     const validTime = (value: number, min: number, max: number) => Number.isInteger(value) && value >= min && value <= max;
     if ((rule.trigger === 'hold' || rule.trigger === 'repeat') && !validTime(rule.holdMs, rule.trigger === 'repeat' ? 0 : 100, 10000)) problems.push('请重新选择有效的长按时间。');
     if (rule.trigger === 'double' && !validTime(rule.doubleWindowMs, 200, 2000)) problems.push('请重新选择 200 至 2000 ms 的双击窗口。');
     if (rule.trigger === 'repeat' && !validTime(rule.intervalMs, 40, 2000)) problems.push('请重新选择 40 至 2000 ms 的连发间隔。');
+    if (['os.gameRecord','os.gameScreenshot'].includes(rule.actionId) && rule.trigger === 'repeat') problems.push('录制和截图不支持连发。');
     if (rule.actionId === 'input.gyroPower' && rule.trigger === 'repeat') problems.push('陀螺仪开关不支持连发。');
     if (rule.actionId.startsWith('keyboard.') && Object.prototype.hasOwnProperty.call(rule.params, 'keySequence') && !parseKeyboardSequence(rule.params.keySequence)) problems.push('键盘组合或顺序无效，请检查按键、时长和等待步骤。');
     if (rule.actionId.startsWith('keyboard.') && parseKeyboardSequence(rule.params.keySequence)?.mode === 'toggle' && rule.trigger === 'repeat') problems.push('循环输出请使用按下、长按、松开或双击触发，避免连发反复开关。');

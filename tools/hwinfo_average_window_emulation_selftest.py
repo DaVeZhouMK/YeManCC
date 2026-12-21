@@ -6,7 +6,10 @@ from pathlib import Path
 import argparse,sys,struct,json,hashlib,math
 root=Path(__file__).resolve().parents[1]
 work=(root/'../../../Build/Tasks/YMCC-Steam-HUD-Probe').resolve()
-p=argparse.ArgumentParser();p.add_argument('--out',type=Path,default=work/'hwinfo-average-window-20261017');args=p.parse_args();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from hwinfo_emulation_fixture import emulation_output, save_receipt
+receipt_dir=emulation_output()
 sys.path.insert(0,str(work/'hwinfo-unused-clock-20261016/python-libs'))
 import unicorn,pefile
 from unicorn.x86_const import *
@@ -67,5 +70,5 @@ for name,v in [('cpu-power',30.0),('temperature',75.0),('presented-fps',180.0),(
    cases.append({'name':name,'count':count,'cold':cold,'before':before,'after':after})
 assert different>0
 result={'ok':True,'cases':cases,'caseCount':len(cases),'averageDifferencesExpected':different,'imageSha256':hashlib.sha256(raw).hexdigest(),'originalBlockSha256':hashlib.sha256(code[entry-code_page:end-code_page]).hexdigest(),'emulatorVersion':unicorn.__version__,'realHwinfoExecuted':False,'realAPICalls':False,'hardwareSampling':False,'wholeProcessCpuBenchmark':False,'scope':'Original averaging block only. Current/min/max/outgoing current unchanged; historical Average intentionally changes. Invocation frequency and total process CPU are not asserted.'}
-(out/'EMULATED-AVERAGE-RESULT.json').write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
+save_receipt(receipt_dir,'EMULATED-AVERAGE-RESULT.json',result)
 print(json.dumps({k:v for k,v in result.items() if k!='cases'},indent=2))

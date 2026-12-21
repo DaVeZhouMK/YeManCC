@@ -9998,8 +9998,18 @@ internal sealed partial class RealHcBackend : IDisposable
                 object? BoardValue(string name) => board.GetProperty(name, BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
                 var manufacturer = BoardValue("Manufacturer") as string;
                 var product = BoardValue("Product") as string;
-                var aliasedFactory = SelectLegacyFanFactoryAlias(manufacturer, product, options.HcDeviceType,
-                    BoardValue("SystemModel") as string);
+                var systemModel = BoardValue("SystemModel") as string;
+                var aliasedFactory = SelectLegacyFanFactoryAlias(manufacturer, product, options.HcDeviceType, systemModel);
+                if (IsLegionGoInvalidModel(manufacturer, product, systemModel))
+                {
+                    // HC Version is BaseBoard.Version. The distinguishing string is SMBIOS SystemVersion.
+                    using var bios = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS");
+                    aliasedFactory = SelectLegionGoFanAlias(manufacturer, product, systemModel,
+                        BoardValue("ProcessorName") as string, bios?.GetValue("SystemProductName") as string,
+                        bios?.GetValue("SystemVersion") as string, options.HcDeviceType);
+                    if (aliasedFactory is not null)
+                        Diagnostic?.Invoke("legion-go.fan-factory-selected", new { model = "8APU1", factory = aliasedFactory });
+                }
                 var factory = SelectLegacyFanFactory(manufacturer, product, aliasedFactory, options.HcDeviceType, Diagnostic);
                 // SteamDeck.Open runs in the HC constructor and again after suspend.
                 // Pin this dedicated Host's resource directory before either factory path.
@@ -10022,7 +10032,8 @@ internal sealed partial class RealHcBackend : IDisposable
                         // This fixed headless profile admits only the audited HC device class set.
                         if (requestedType.Assembly != assembly || requestedType.IsAbstract ||
                             !deviceType!.IsAssignableFrom(requestedType) ||
-                            requestedType.Namespace != "HandheldCompanion.Devices")
+                            (requestedType.Namespace != "HandheldCompanion.Devices" &&
+                             !(aliasedFactory == LegionGoTabletFactory && requestedType.FullName == LegionGoTabletFactory)))
                             throw new InvalidOperationException($"HC type is outside the approved device profile: {factory}");
                         var selected = Activator.CreateInstance(requestedType)
                             ?? throw new InvalidOperationException($"HC device type could not be constructed: {factory}");
@@ -10066,6 +10077,24 @@ internal sealed partial class RealHcBackend : IDisposable
         {
             lock (hardwareGate) hcInitializationInFlight = false;
         }
+    }
+
+    private const string LegionGoTabletFactory = "HandheldCompanion.Devices.Lenovo.LegionGoTablet";
+    private static bool IsLegionGoInvalidModel(string? manufacturer, string? product, string? model) =>
+        string.Equals(manufacturer?.Trim(), "LENOVO", StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(product?.Trim(), "LNVNB161216", StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(model?.Trim(), "INVALID", StringComparison.OrdinalIgnoreCase);
+
+    internal static string? SelectLegionGoFanAlias(string? manufacturer, string? product, string? model,
+        string? processor, string? systemProduct, string? systemVersion, string? diagnosticFactory)
+    {
+        if (!IsLegionGoInvalidModel(manufacturer, product, model) ||
+            !string.Equals(processor?.Trim(), "AMD RYZEN Z1 EXTREME", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(systemProduct?.Trim(), "INVALID", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(systemVersion?.Trim(), "LEGION GO 8APU1", StringComparison.OrdinalIgnoreCase)) return null;
+        if (!string.IsNullOrWhiteSpace(diagnosticFactory) && diagnosticFactory != LegionGoTabletFactory)
+            throw new InvalidOperationException("LEGACY_FAN_ALIAS_DIAGNOSTIC_IDENTITY_MISMATCH");
+        return LegionGoTabletFactory;
     }
 
     internal static string? SelectLegacyFanFactoryAlias(string? manufacturer, string? product, string? diagnosticFactory,
@@ -27873,6 +27902,22 @@ internal static class FanHostSelfTest
                 throw new InvalidOperationException("Inconsistent GPD Mini fan route: " + suffix);
         }
         checks.Add("gpd-mini-2025-fan-alias-and-family-isolation");
+        static string? LegionAlias(string vendor = "LENOVO", string board = "LNVNB161216", string model = "INVALID",
+            string cpu = "AMD Ryzen Z1 Extreme   ", string sku = "INVALID", string version = "Legion Go 8APU1",
+            string? requested = null) => RealHcBackend.SelectLegionGoFanAlias(vendor, board, model, cpu, sku, version, requested);
+        var go = LegionAlias();
+        if (go != "HandheldCompanion.Devices.Lenovo.LegionGoTablet" ||
+            RealHcBackend.ResolveRouteForSelfTest(go) is not { Kind: FanRouteKind.ProfileCurve,
+                RestoreStrategy: FanRestoreStrategy.LenovoHcDefaultTable, WriteReadyByDefault: true, HcCallbackReady: true } ||
+            LegionAlias(vendor:"other") != null || LegionAlias(board:"other") != null || LegionAlias(cpu:"Z2") != null ||
+            LegionAlias(sku:"83N0") != null || LegionAlias(version:"Legion Go S 8APU1") != null ||
+            LegionAlias(version:"") != null || LegionAlias(model:"") != null)
+            throw new InvalidOperationException("Legion Go fallback identity or fan route mismatch");
+        foreach (var mtm in new[] { "83E1", "83N0", "83N1", "83L3", "83N6", "83Q2", "83Q3" })
+            if (LegionAlias(model:mtm) != null) throw new InvalidOperationException("Legion Go valid MTM overridden");
+        try { LegionAlias(requested:go+"2"); throw new InvalidOperationException("Legion Go override admitted"); }
+        catch (InvalidOperationException ex) when (ex.Message == "LEGACY_FAN_ALIAS_DIAGNOSTIC_IDENTITY_MISMATCH") { }
+        checks.Add("legion-go-8apu1-invalid-model-fan-route-isolation");
         if (!winMini.WriteReadyByDefault || !winMini.HcCallbackReady)
             throw new InvalidOperationException("GPD Win Mini mapped HC route must remain enabled after handshake");
         var steamDeck = routeRegistry["HandheldCompanion.Devices.SteamDeck"];

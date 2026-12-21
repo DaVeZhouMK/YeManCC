@@ -64,9 +64,21 @@ class Lane {
     Epoch epoch_{};
     Sample sample_{};
     bool have_=false,selected_=false;
+    // Only the selected RC73XA direct reader records digital releases.
+    WORD rogHeld_=0;
+    std::uint64_t rogReleasedAt_[16]{};
 public:
-    void clear() noexcept {epoch_={};sample_={};have_=selected_=false;}
+    void clear() noexcept {
+        if(have_ && sample_.isolationSharedRead) {
+            rogHeld_=0;
+            for(auto& tick:rogReleasedAt_)tick=0;
+        }
+        epoch_={};sample_={};have_=selected_=false;
+    }
     bool hasSample() const noexcept {return have_;}
+    bool observedThrough(std::uint64_t tick) const noexcept {
+        return have_ && sample_.observedTick<=tick;
+    }
     bool selected() const noexcept {return selected_;}
     void observe(const Epoch& e,const Sample& sample) noexcept {
         if(!e.power || !e.identity || !e.occupant || e.slot>=4 ||
@@ -95,9 +107,9 @@ public:
         return true;
     }
     CombinedTriggerFallback readCombinedTrigger(const Epoch& e, std::uint64_t host,
-        const XINPUT_GAMEPAD& native) noexcept {
+        const XINPUT_GAMEPAD& native,bool rogDirect=false) noexcept {
         if(!host || !have_ || epoch_!=e || sample_.combinedTriggerHost!=host ||
-           !sample_.completeBasic || sample_.independentTriggers || sample_.isolationSharedRead ||
+           !sample_.completeBasic || sample_.independentTriggers || sample_.isolationSharedRead!=rogDirect ||
            sample_.combinedTriggerRaw>65535)return {};
 
         // XUSB HID Z is centered at 0x8000. Positive is LT, negative is RT.
@@ -118,6 +130,49 @@ public:
         if(!value)return {};
         return {host,sample_.sequence,sample_.observedTick,sample_.combinedTriggerRaw,
             delta>0?value:BYTE{0},delta<0?value:BYTE{0}};
+    }
+    // The Ally X may keep updating XInput analogs while digital input stalls.
+    // Use a single button mask, preserve native triggers and never OR two edges.
+    bool readRogFallback(const Epoch& e,bool eligible,const XINPUT_GAMEPAD& native,
+        std::uint64_t now,Sample& out) noexcept {
+        if(!have_)return false;
+        if(!eligible || epoch_!=e || !sample_.completeBasic || !sample_.isolationSharedRead ||
+           native.wButtons || now<sample_.observedTick ||
+           (!selected_ && now-sample_.observedTick>250)){clear();return false;}
+        if(!selected_ && !basicActive(sample_.pad) &&
+           !readCombinedTrigger(e,sample_.combinedTriggerHost,native,true).host)return false;
+        if(!read(e,true,native,out,false))return false;
+        const WORD released=static_cast<WORD>(rogHeld_ & ~out.pad.wButtons);
+        if(released)for(unsigned bit=0;bit<16;++bit)
+            if(released & (1u<<bit))rogReleasedAt_[bit]=out.observedTick;
+        rogHeld_=out.pad.wButtons;
+        return true;
+    }
+    // Both transports can see the same physical DOWN. Its WM_INPUT may
+    // remain queued while direct HID has already delivered DOWN and UP.
+    // A queued UP from that tap cannot release a subsequent DOWN either.
+    // New chords and ambiguous equal-tick reports still pass immediately.
+    bool staleRogRawButtons(const Epoch& e,std::uint64_t host,
+            std::uint64_t queuedTick,WORD buttons) const noexcept {
+        if(!queuedTick || !host || !have_ || !selected_ || epoch_!=e ||
+           !sample_.isolationSharedRead || sample_.combinedTriggerHost!=host)return false;
+        const WORD affected=buttons?buttons:rogHeld_;
+        if(!affected)return false;
+        for(unsigned bit=0;bit<16;++bit)
+            if((affected & (1u<<bit)) && queuedTick>=rogReleasedAt_[bit])return false;
+        return true;
+    }
+    // An active native stick stays independent of the other stick and buttons.
+    static unsigned preserveNativeSticks(const XINPUT_GAMEPAD& native,Sample& out) noexcept {
+        const auto active=[](SHORT v){return v>1000 || v< -1000;};
+        unsigned mask=0;
+        if(active(native.sThumbLX) || active(native.sThumbLY)){
+            out.pad.sThumbLX=native.sThumbLX;out.pad.sThumbLY=native.sThumbLY;mask|=1u;
+        }
+        if(active(native.sThumbRX) || active(native.sThumbRY)){
+            out.pad.sThumbRX=native.sThumbRX;out.pad.sThumbRY=native.sThumbRY;mask|=2u;
+        }
+        return mask;
     }
     bool readWakeFallback(const Epoch& e,bool eligible,const XINPUT_GAMEPAD& native,
         std::uint64_t now,Sample& out) noexcept {

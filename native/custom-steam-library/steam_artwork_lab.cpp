@@ -14,6 +14,11 @@
 #include <gdiplus.h>
 #include <objidl.h>
 #include <shellapi.h>
+#include <xmllite.h>
+#include <shlwapi.h>
+#include <wrl/client.h>
+#pragma comment(lib, "xmllite.lib")
+#pragma comment(lib, "shlwapi.lib")
 #include <tlhelp32.h>
 
 #include <algorithm>
@@ -348,9 +353,9 @@ static std::string scanTitleAcronym(const std::string& value) {
     return out;
 }
 
-static std::set<int> titleOrdinalSet(const std::string& value) {
+static std::set<int> titleOrdinalsFromTokens(const std::vector<std::string>& tokens) {
     std::set<int> ordinals;
-    for (const auto& token : titleTokens(value)) {
+    for (const auto& token : tokens) {
         const auto roman = romanNumber(token);
         const auto numeric = !roman.empty() ? roman : token;
         if (numeric.empty() || !std::all_of(numeric.begin(), numeric.end(), [](unsigned char ch) {
@@ -362,6 +367,10 @@ static std::set<int> titleOrdinalSet(const std::string& value) {
         } catch (...) {}
     }
     return ordinals;
+}
+
+static std::set<int> titleOrdinalSet(const std::string& value) {
+    return titleOrdinalsFromTokens(titleTokens(value));
 }
 
 static bool noisyDirectory(const std::string& value);
@@ -387,8 +396,8 @@ static double scoreTitle(const std::string& query, const std::string& candidate)
 
     if (containsSteamRelatedContentMarker(candidate) &&
         !containsSteamRelatedContentMarker(query)) score -= 0.30;
-    const auto queryOrdinals = titleOrdinalSet(query);
-    const auto candidateOrdinals = titleOrdinalSet(candidate);
+    const auto queryOrdinals = titleOrdinalsFromTokens(queryList);
+    const auto candidateOrdinals = titleOrdinalsFromTokens(candidateList);
     if (queryOrdinals != candidateOrdinals && (!queryOrdinals.empty() || !candidateOrdinals.empty())) {
         score = (std::min)(score, 0.72);
     }
@@ -2454,6 +2463,32 @@ struct ResolvedGame {
     std::string resolverVersion = STEAM_RESOLVER_VERSION;
 };
 
+// Search identifies a DLC storefront, while the media queue imports the base
+// game. Use its independently verified store record only for a direct pair.
+// The original search result remains in matchedContentAppId and arbitration.
+static int mediaIdentityStorefront(const ResolvedGame& game) {
+    const int original = game.storefrontAppId;
+    if (!game.confident || game.primaryProvider != "steam" || game.identityStatus != "verified" ||
+        game.steamVerificationStatus != "steam-verified" || game.resolverVersion != STEAM_RESOLVER_VERSION ||
+        game.identityKind != "steam-base-game-with-explicit-content" ||
+        game.contentRelation != "explicit-folder-title-match-with-verified-fullgame" ||
+        game.appId <= 0 || game.baseGameAppId != game.appId || original <= 0 || original == game.appId ||
+        game.matchedContentAppId != original || game.steamIdCandidate != original ||
+        game.contentType != "dlc" || game.matchedContentType != "dlc" ||
+        !game.details.is_object() || !game.baseGameDetails.is_object()) return original;
+    const auto& dlc = game.details;
+    const auto& base = game.baseGameDetails;
+    const auto full = dlc.find("fullgame");
+    if (full == dlc.end() || !full->is_object() || !full->contains("appid") ||
+        !dlc.contains("type") || dlc["type"] != "dlc" || !base.contains("type") || base["type"] != "game" ||
+        !dlc.contains("steam_appid") || dlc["steam_appid"] != original ||
+        !base.contains("steam_appid") || base["steam_appid"] != game.appId) return original;
+    const auto& link = full->at("appid");
+    if ((link.is_number_integer() && link == game.appId) ||
+        (link.is_string() && link == std::to_string(game.appId))) return game.appId;
+    return original;
+}
+
 // Keep network evidence close to the resolver so a successful metadata
 // fallback can still describe an unavailable Steam verification path.  This
 // distinction is important: metadata can be shown immediately, but it must
@@ -2703,6 +2738,7 @@ struct SteamOfficialSearchItem {
     int canonicalHintAppId = 0;
     std::string language = "english";
     std::string country = "US";
+    double queryTitleScore = 0.0;
 };
 
 struct SteamSearchLocale {
@@ -3141,7 +3177,7 @@ static std::optional<ResolvedGame> resolveSteamGame(
     auto mergeCandidate = [&](const NameRound& round, const std::string& query,
                               const SteamOfficialSearchItem& item,
                               const std::string& endpoint, json& itemLog) {
-        const double queryScore = scoreTitle(query, item.name);
+        const double queryScore = item.queryTitleScore;
         const double pathScore = scorePathEvidence(pathEvidence, item.name);
         const double reliability = steamEvidenceReliability(round.source);
         const double rankScore = std::clamp(1.0 - (std::max)(0, item.officialRank - 1) * 0.06, 0.30, 1.0);
@@ -3260,6 +3296,16 @@ static std::optional<ResolvedGame> resolveSteamGame(
                 continue;
             }
             std::vector<SteamOfficialSearchItem> queryItems;
+            // Append-only until the final stable sort. Provider fallbacks can
+            // append a different localized name even for the same app ID.
+            size_t scored = 0;
+            const auto scoreNewTitles = [&] {
+                while (scored < queryItems.size()) {
+                    auto& item = queryItems[scored];
+                    item.queryTitleScore = scoreTitle(query, item.name);
+                    ++scored;
+                }
+            };
             auto runResultsSearch = [&](bool gameCategory, const SteamSearchLocale& locale) {
                 json endpointRecord = {
                     {"endpoint", "official-search-results-json"},
@@ -3340,22 +3386,25 @@ static std::optional<ResolvedGame> resolveSteamGame(
             }
             if (!compactExact) for (const auto& locale : locales) {
                 runResultsSearch(true, locale);
-                const bool exactOfficialCandidate = std::any_of(queryItems.begin(), queryItems.end(), [&](const auto& item) {
-                    return scoreTitle(query, item.name) >= 0.96;
+                scoreNewTitles();
+                const bool exactOfficialCandidate = std::any_of(queryItems.begin(), queryItems.end(), [](const auto& item) {
+                    return item.queryTitleScore >= 0.96;
                 });
                 if (exactOfficialCandidate || providerCircuitOpen) break;
             }
+            scoreNewTitles();
             const auto hasStrongOfficialCandidate = [&]() {
                 for (const auto& item : queryItems) {
-                    if (scoreTitle(query, item.name) >= 0.86) return true;
+                    if (item.queryTitleScore >= 0.86) return true;
                 }
                 return false;
             };
             if (!hasStrongOfficialCandidate() && !providerCircuitOpen) {
                 for (const auto& locale : locales) {
                     runResultsSearch(false, locale);
-                    const bool exactOfficialCandidate = std::any_of(queryItems.begin(), queryItems.end(), [&](const auto& item) {
-                        return scoreTitle(query, item.name) >= 0.96;
+                    scoreNewTitles();
+                    const bool exactOfficialCandidate = std::any_of(queryItems.begin(), queryItems.end(), [](const auto& item) {
+                        return item.queryTitleScore >= 0.96;
                     });
                     if (exactOfficialCandidate || providerCircuitOpen) break;
                 }
@@ -3402,9 +3451,10 @@ static std::optional<ResolvedGame> resolveSteamGame(
             }
 
             std::set<int> querySeen;
-            std::stable_sort(queryItems.begin(), queryItems.end(), [&](const auto& left, const auto& right) {
-                const double leftScore = scoreTitle(query, left.name);
-                const double rightScore = scoreTitle(query, right.name);
+            scoreNewTitles();
+            std::stable_sort(queryItems.begin(), queryItems.end(), [](const auto& left, const auto& right) {
+                const double leftScore = left.queryTitleScore;
+                const double rightScore = right.queryTitleScore;
                 if (std::abs(leftScore - rightScore) > 0.0001) return leftScore > rightScore;
                 return left.officialRank < right.officialRank;
             });
@@ -8643,6 +8693,7 @@ static std::vector<fs::path> firstRunDefaultLibraryRoots() {
         const std::wstring driveRoot = std::wstring(1, static_cast<wchar_t>(L'A' + index)) + L":\\";
         if (GetDriveTypeW(driveRoot.c_str()) != DRIVE_FIXED) continue;
         const fs::path drive(driveRoot);
+        add(drive/L"XboxGames");
         std::error_code error;
         for (const auto& first : fs::directory_iterator(
                  drive, fs::directory_options::skip_permission_denied, error)) {
@@ -11411,7 +11462,8 @@ static std::optional<std::string> platformLibraryKind(const fs::path& directory)
 
 static std::vector<fs::path> steamLibraryRootsForNativeScan(
     const std::vector<fs::path>& configuredRoots, const std::vector<fs::path>& observedSteamChildren,
-    const std::optional<fs::path>& registeredRoot, const char*& scanIssue) {
+    const std::optional<fs::path>& registeredRoot, const char*& scanIssue,
+    std::set<std::string>& offlineRoots) {
     std::vector<fs::path> candidates;
     auto relatedToConfiguredRoot = [&](const fs::path& value) {
         return std::any_of(configuredRoots.begin(), configuredRoots.end(), [&](const auto& configured) {
@@ -11472,8 +11524,20 @@ static std::vector<fs::path> steamLibraryRootsForNativeScan(
             // An empty or partly rewritten index is not proof of no libraries.
             if (text.empty() || text.find('\0') != std::string::npos)
                 throw std::runtime_error("invalid-library-index");
-            for (const auto& declared : ymcc::steamdeck::libraryPaths(text))
-                addCandidate(fs::path(toWide(declared)), true);
+            for (const auto& declared : ymcc::steamdeck::libraryPaths(text)) {
+                const fs::path path(toWide(declared));
+                const auto drive=lowerWide(path.root_name().wstring());
+                // A VDF can retain an unplugged secondary drive indefinitely.
+                // Query only the declared drive, never enumerate the machine.
+                // Registered root, malformed paths and access errors retain
+                // their original conservative coverage rules.
+                if (path.is_absolute() && drive.size()==2 && drive[1]==L':' &&
+                    drive[0]>=L'a' && drive[0]<=L'z' && GetDriveTypeW(path.root_path().c_str())==DRIVE_NO_ROOT_DIR) {
+                    offlineRoots.insert(asciiLower(toUtf8(path.lexically_normal().make_preferred().wstring())));
+                    continue;
+                }
+                addCandidate(path,true);
+            }
         } catch (...) {
             // Keep scanning roots that were independently found.
             if (!scanIssue) scanIssue = "library-index-unreadable";
@@ -11880,7 +11944,7 @@ static json scanOneGameDirectory(
     int maxDepth,
     const json& config,
     const std::vector<TrainerRecord>& trainers,
-    int nativeSteamAppId = 0) {
+    int nativeSteamAppId = 0, const fs::path& platformExecutable = {}) {
     std::vector<LibraryExeCandidate> candidates;
     const auto executableExclusions = libraryExecutableExclusions();
     json excludedExecutables = json::array();
@@ -11895,7 +11959,10 @@ static json scanOneGameDirectory(
         const bool isDirectory = it->is_directory(ec);
         if (ec) { scanComplete = false; ec.clear(); continue; }
         if (isDirectory) {
-            if (it.depth() >= maxDepth || excludedLibrarySubdirectory(it->path())) it.disable_recursion_pending();
+            const bool onLaunchPath = !platformExecutable.empty() && it.depth()<12 &&
+                it.depth()>=maxDepth && pathWithin(platformExecutable,it->path());
+            if ((it.depth() >= maxDepth && !onLaunchPath) || excludedLibrarySubdirectory(it->path()) ||
+                (!platformExecutable.empty() && isReparsePoint(it->path()))) it.disable_recursion_pending();
             continue;
         }
         const bool isRegularFile = it->is_regular_file(ec);
@@ -11943,6 +12010,17 @@ static json scanOneGameDirectory(
             status = "ready";
         } else {
             status = "manual-primary-missing";
+        }
+    } else if (!platformExecutable.empty()) {
+        const auto target = canonicalPathKey(platformExecutable);
+        const auto match = std::find_if(candidates.begin(),candidates.end(),[&](const auto& item) {
+            return item.role=="main-game" && canonicalPathKey(item.path)==target;
+        });
+        if (match!=candidates.end()) {
+            std::rotate(candidates.begin(),match,match+1);
+            selected=candidates.front();
+            selectionSource="platform-manifest";
+            status="ready";
         }
     } else if (nativeSteamAppId == 223850) {
         // 3DMark's DLC workloads reuse its ProductName. They are not the
@@ -12219,6 +12297,148 @@ static fs::path refineLibraryGameBoundary(const fs::path& directory,const fs::pa
     }catch(...) { /* A directory read failure must not invent another game's root. */ }
     return directory;
 }
+static bool localPlatformPath(const fs::path& path) {
+    if (!path.is_absolute() || path.root_name().native().size()!=2 || path==path.root_path() ||
+        !firstRunFixedDrivePath(path)) return false;
+    for (auto part=path; part!=part.root_path(); part=part.parent_path())
+        if (part.filename()==L".." || firstRunProtectedDirectory(part) || isReparsePoint(part)) return false;
+    return true;
+}
+
+static fs::path platformEntry(const fs::path& base,const fs::path& relative) {
+    if (relative.has_root_path() || lowerWide(relative.extension().wstring())!=L".exe" ||
+        relative.native().find(L':')!=std::wstring::npos) return {};
+    for (const auto& component:relative) if (component==L"..") return {};
+    const auto path=(base/relative).lexically_normal();
+    std::error_code ec;
+    return localPlatformPath(path) && fs::is_regular_file(path,ec) && pathWithin(path,base) ? path : fs::path{};
+}
+
+static fs::path xboxManifestEntry(const fs::path& manifest) {
+    using Microsoft::WRL::ComPtr;
+    if (!localPlatformPath(manifest)) return {};
+    const auto bytes=readBinaryFile(manifest,1u<<20);
+    ComPtr<IStream> stream;
+    stream.Attach(SHCreateMemStream(bytes.data(),static_cast<UINT>(bytes.size())));
+    ComPtr<IXmlReader> reader;
+    if (!stream || FAILED(CreateXmlReader(IID_PPV_ARGS(&reader),nullptr)) ||
+        FAILED(reader->SetProperty(XmlReaderProperty_DtdProcessing,DtdProcessing_Prohibit)) ||
+        FAILED(reader->SetInput(stream.Get()))) return {};
+    XmlNodeType type;
+    HRESULT hr;
+    bool inList=false;
+    fs::path entry;
+    while ((hr=reader->Read(&type))==S_OK) {
+        if (type!=XmlNodeType_Element) continue;
+        UINT depth=0;
+        const wchar_t* name=nullptr;
+        if (FAILED(reader->GetDepth(&depth)) || FAILED(reader->GetLocalName(&name,nullptr))) return {};
+        if (!depth && wcscmp(name,L"Game")) return {};
+        if (depth==1) inList=wcscmp(name,L"ExecutableList")==0;
+        if (!inList || depth!=2 || wcscmp(name,L"Executable")) continue;
+        auto attribute=[&](const wchar_t* key) {
+            std::wstring result;
+            if (reader->MoveToAttributeByName(key,nullptr)==S_OK) {
+                const wchar_t* value=nullptr;
+                if (reader->GetValue(&value,nullptr)==S_OK) result=value;
+                reader->MoveToElement();
+            }
+            return result;
+        };
+        const auto dev=lowerWide(attribute(L"IsDevOnly"));
+        const auto family=lowerWide(attribute(L"TargetDeviceFamily"));
+        if ((!dev.empty() && dev!=L"false" && dev!=L"0") || (!family.empty() && family!=L"pc")) continue;
+        const auto path=platformEntry(manifest.parent_path(),attribute(L"Name"));
+        if (path.empty()) continue;
+        if (!entry.empty() && entry!=path) return {};
+        entry=path;
+    }
+    return hr==S_FALSE ? entry : fs::path{};
+}
+
+struct EpicInstallations {
+    std::map<std::string,std::string> names;
+    std::map<std::string,fs::path> entries;
+    fs::path defaultDir;
+};
+
+// Ask Windows for Epic installation locations once per scan. Registry strings
+// are hints only. Never execute DisplayIcon or the launcher's uninstall URI.
+static EpicInstallations epicInstallations() {
+    EpicInstallations result;
+    auto query = [&](HKEY hive, REGSAM view) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(hive, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+                          0, KEY_READ | view, &key) != ERROR_SUCCESS) return;
+        struct CloseKey { HKEY handle; ~CloseKey() { RegCloseKey(handle); } } close{key};
+        for (DWORD index = 0; index < 32768; ++index) {
+            wchar_t subkey[256]{};
+            DWORD length = 256;
+            if (RegEnumKeyExW(key,index,subkey,&length,nullptr,nullptr,nullptr,nullptr) != ERROR_SUCCESS) break;
+            if (_wcsnicmp(subkey,L"EpicGames-",10) != 0) continue;
+            auto read = [&](const wchar_t* field) {
+                wchar_t buffer[2048]{};
+                DWORD bytes = sizeof(buffer);
+                return RegGetValueW(key,subkey,field,RRF_RT_REG_SZ,nullptr,buffer,&bytes) == ERROR_SUCCESS
+                    ? std::wstring(buffer) : std::wstring{};
+            };
+            auto path = fs::path(read(L"InstallLocation")).lexically_normal();
+            if (!path.is_absolute() || path.root_name().native().size()!=2 || !firstRunFixedDrivePath(path)) continue;
+            if (!path.has_filename()) path = path.parent_path();
+            std::error_code ec;
+            if (!localPlatformPath(path) || !fs::is_directory(path,ec) ||
+                firstRunProtectedDirectory(path) || knownNonGameDirectoryKind(path) || platformLibraryKind(path)) continue;
+            auto title = read(L"DisplayName");
+            if (title.size()>256 || title.find_first_of(L"\r\n\t")!=std::wstring::npos) title.clear();
+            result.names.emplace(canonicalPathKey(path),toUtf8(title));
+        }
+    };
+    query(HKEY_CURRENT_USER,0);
+    query(HKEY_LOCAL_MACHINE,KEY_WOW64_64KEY);
+    query(HKEY_LOCAL_MACHINE,KEY_WOW64_32KEY);
+    const auto local=environmentPath(L"LOCALAPPDATA");
+    if (!local) return result;
+    const auto data=*local / L"com.epicgames.eglv2";
+    auto read=[&](const fs::path& file) {
+        std::error_code ec;
+        if (!fs::is_regular_file(file,ec) || isReparsePoint(file)) return std::string{};
+        try {
+            const auto bytes=readBinaryFile(file,8u<<20);
+            return std::string(bytes.begin(),bytes.end());
+        } catch (const std::exception&) { return std::string{}; }
+    };
+    const auto settings=json::parse(read(data/L"settings"/L"app-settings.json"),nullptr,false);
+    if (settings.is_object()) {
+        const fs::path dir(toWide(jsonStringOr(settings,"defaultInstallDir")));
+        std::error_code ec;
+        if (localPlatformPath(dir) && fs::is_directory(dir,ec)) result.defaultDir=dir;
+    }
+    std::istringstream lines(read(data/L"installations.jsonl"));
+    for (std::string line;std::getline(lines,line);) {
+        const auto item=json::parse(line,nullptr,false);
+        if (!item.is_object() || !jsonBoolSafe(item,"complete") || jsonStringOr(item,"platform")!="Windows") continue;
+        const fs::path dir(toWide(jsonStringOr(item,"dir")));
+        if (!localPlatformPath(dir)) continue;
+        const auto exe=platformEntry(dir,toWide(jsonStringOr(item,"launchExecutable")));
+        if (exe.empty() || platformLibraryKind(dir) || knownNonGameDirectoryKind(dir)) continue;
+        const auto key=canonicalPathKey(dir);
+        result.names.try_emplace(key);
+        result.entries.emplace(key,exe);
+    }
+    return result;
+}
+
+static bool epicLocalManifest(const fs::path& directory, std::error_code& ec) {
+    const auto store = directory / L".egstore";
+    if (!fs::exists(store,ec) || isReparsePoint(store)) return false;
+    for (fs::directory_iterator it(store,ec), end; !ec && it!=end; it.increment(ec)) {
+        if (it->path().extension()==L".manifest" && !isReparsePoint(it->path()) &&
+            it->is_regular_file(ec)) return true;
+        if (ec) break;
+    }
+    return false;
+}
+
 static json scanLibraryRoots(
     const std::vector<fs::path>& roots,
     const std::vector<fs::path>& trainerRoots,
@@ -12244,6 +12464,16 @@ static json scanLibraryRoots(
     size_t steamNativeGames = 0;
     size_t nonGames = 0;
     std::set<std::string> discoveredGameDirectories;
+    const auto epic = epicInstallations();
+    const auto& epicNames=epic.names;
+    auto platformContainer = [&](const fs::path& path) -> std::string {
+        const auto label=scanLabelKey(toUtf8(path.filename().wstring()));
+        if (label=="xboxgames" || label=="xbox") return "xbox";
+        if (label=="epicgames") return "epic";
+        // A custom default download location may be shared with ordinary games.
+        // Only treat dedicated library names as exclusive platform containers.
+        return {};
+    };
     auto recordBuiltinExclusion = [&](const fs::path& directory) {
         const auto key = canonicalPathKey(directory);
         if (!discoveredGameDirectories.insert(key).second) return;
@@ -12338,6 +12568,84 @@ static json scanLibraryRoots(
         }
         return true;
     };
+    auto scanPlatformGame = [&](const fs::path& path, bool& complete, bool xbox) {
+        if (isReparsePoint(path)) return false;
+        const auto key = canonicalPathKey(path);
+        if (discoveredGameDirectories.contains(key)) return true;
+        const auto found = epicNames.find(key);
+        std::error_code error;
+        fs::path entry;
+        if (xbox) {
+            if (lowerWide(path.filename().wstring())==L"gamesave") return true;
+            auto manifest=path/L"Content"/L"MicrosoftGame.config";
+            if (isReparsePoint(path/L"Content")) return true;
+            if (!fs::exists(manifest,error) && !error) manifest=path/L"MicrosoftGame.config";
+            if (error || !fs::exists(manifest,error)) {
+                if (error) complete=false;
+                return true;
+            }
+            try { entry=xboxManifestEntry(manifest); }
+            catch (const std::exception&) { entry.clear(); }
+            if (entry.empty()) {
+                skippedDirectories.push_back({{"path",toUtf8(path.wstring())},{"reason","xbox-entry-unconfirmed"}});
+                return true;
+            }
+        } else if (const auto it=epic.entries.find(key);it!=epic.entries.end()) {
+            entry=it->second;
+        } else if (found == epicNames.end() && !epicLocalManifest(path,error)) {
+            if (error) complete = false;
+            return false;
+        }
+        if (knownNonGameDirectoryKind(path) ||
+            firstRunProtectedDirectory(path) || platformLibraryKind(path)) return true;
+        if (configuredDirectory(config.value("excludedGameDirectories",json::array()),path)) {
+            ++userRemovedDirectoriesSkipped;
+            skippedDirectories.push_back({{"path",toUtf8(path.wstring())},{"reason","user-removed-from-library"}});
+            return true;
+        }
+        if (handleNativeDirectory(path)) return true;
+        auto game = scanOneGameDirectory(path,maxDepth,config,trainers,0,entry);
+        const auto status = jsonStringOr(game,"status");
+        if (status!="ready" && status!="manual-primary-missing" && status!="scan-incomplete-needs-review") {
+            recordAutomaticRejection(game);
+            return true;
+        }
+        game["discoverySource"]=xbox ? "xbox" : "epic";
+        if (!xbox) {
+            game["epicEvidence"]=!entry.empty() ? "installations.jsonl" : found==epicNames.end() ? "egstore" : "registry";
+            if (found!=epicNames.end() && !found->second.empty()) game["epicDisplayName"]=found->second;
+        }
+        appendGame(std::move(game));
+        return true;
+    };
+    // One level is relative to the platform library, even when both the
+    // parent and the platform library were explicitly configured.
+    std::map<std::string, bool> scannedPlatformLibraries;
+    auto scanPlatformLibrary = [&](const fs::path& library,const std::string& platform) {
+        const auto key = canonicalPathKey(library);
+        if (auto cached = scannedPlatformLibraries.find(key); cached != scannedPlatformLibraries.end())
+            return cached->second;
+        const auto before = games.size();
+        bool complete = true;
+        std::error_code error;
+        std::vector<fs::path> children;
+        for (fs::directory_iterator it(library,error),end; !error && it!=end; it.increment(error)) {
+            requireWorkspaceWorkerWritePower();
+            if (!isReparsePoint(it->path()) && it->is_directory(error)) children.push_back(it->path());
+            if (error) break;
+        }
+        if (error) complete = false;
+        std::sort(children.begin(),children.end());
+        for (const auto& child : children) {
+            requireWorkspaceWorkerWritePower();
+            scanPlatformGame(child,complete,platform=="xbox");
+        }
+        collectionContainers.push_back({{"path",toUtf8(library.wstring())},
+            {"reason","platform-library"},{"platform",platform},{"scanComplete",complete},
+            {"discoveredGames",games.size()-before}});
+        scannedPlatformLibraries.emplace(key,complete);
+        return complete;
+    };
     for (const auto& rawRoot : roots) {
         requireWorkspaceWorkerWritePower();
         std::error_code ec;
@@ -12377,6 +12685,19 @@ static json scanLibraryRoots(
             rootItems.push_back(std::move(rootItem));
             continue;
         }
+        const auto platformRoot = platformContainer(root);
+        bool rootScanComplete = true;
+        const size_t gamesBeforeRoot = games.size();
+        const bool xboxGame = platformContainer(root.parent_path())=="xbox";
+        if (!platformRoot.empty() || scanPlatformGame(root,rootScanComplete,xboxGame)) {
+            if (!platformRoot.empty()) rootScanComplete = scanPlatformLibrary(root,platformRoot);
+            rootItem["mode"] = !platformRoot.empty() ? platformRoot+"-library" : xboxGame ? "xbox-installation" : "epic-installation";
+            rootItem["scanComplete"] = rootScanComplete;
+            rootItem["status"] = rootScanComplete ? "scanned" : "scan-incomplete";
+            rootItem["gameDirectoryCount"] = games.size()-gamesBeforeRoot;
+            rootItems.push_back(std::move(rootItem));
+            continue;
+        }
         if (const auto platform = platformLibraryKind(root)) {
             rootItem["scanComplete"] = true;
             rootItem["status"] = "platform-library-root-excluded";
@@ -12386,7 +12707,6 @@ static json scanLibraryRoots(
             continue;
         }
         std::vector<fs::path> directories;
-        bool rootScanComplete = true;
         fs::directory_iterator rootIterator(root, fs::directory_options::none, ec), rootEnd;
         if (ec) { rootScanComplete = false; rootItem["scanError"] = ec.message(); ec.clear(); }
         for (; rootIterator != rootEnd; rootIterator.increment(ec)) {
@@ -12399,7 +12719,6 @@ static json scanLibraryRoots(
         std::sort(directories.begin(), directories.end(), [](const auto& left, const auto& right) {
             return canonicalPathKey(left) < canonicalPathKey(right);
         });
-        const size_t gamesBeforeRoot = games.size();
         rootItem["status"] = "scanning";
         for (const auto& directory : directories) {
             requireWorkspaceWorkerWritePower();
@@ -12425,6 +12744,11 @@ static json scanLibraryRoots(
                 });
                 continue;
             }
+            if (const auto kind=platformContainer(directory); !kind.empty() && !isReparsePoint(directory)) {
+                if (!scanPlatformLibrary(directory,kind)) rootScanComplete=false;
+                continue;
+            }
+            if (scanPlatformGame(directory,rootScanComplete,false)) continue;
             if (handleNativeDirectory(directory)) continue;
             if (const auto platform = platformLibraryKind(directory)) {
                 if (*platform == "steam") observedSteamChildren.push_back(directory);
@@ -12584,7 +12908,8 @@ static json scanLibraryRoots(
     }
     const auto installation = observeSteamInstallation();
     if (!installation.observed && !scanIssue) scanIssue = "installation-unavailable";
-    for (const auto& steamRoot : steamLibraryRootsForNativeScan(roots, observedSteamChildren, installation.root, scanIssue)) {
+    std::set<std::string> offlineRoots;
+    for (const auto& steamRoot : steamLibraryRootsForNativeScan(roots, observedSteamChildren, installation.root, scanIssue,offlineRoots)) {
         const auto common = steamRoot / L"steamapps" / L"common";
         std::error_code ec;
         bool complete = true;
@@ -12605,6 +12930,11 @@ static json scanLibraryRoots(
         }
         if (ec && ec != std::errc::no_such_file_or_directory && !scanIssue)
             scanIssue = "library-directory-unreadable";
+    }
+    for (const auto& offline:offlineRoots) {
+        skippedDirectories.push_back({{"path",offline},{"reason","steam-library-offline"}});
+        if (unavailableNativeCommonDirs)
+            unavailableNativeCommonDirs->insert(canonicalPathKey(fs::path(toWide(offline))/L"steamapps"/L"common"));
     }
     if (nativeSteamScanIssue) *nativeSteamScanIssue = scanIssue;
     json suggestedWhitelist = json::array();
@@ -12688,7 +13018,20 @@ static json scanLibraryRoots(
         {"continuousScanDefault", config.value("enabled", true)},
         {"automaticTriggers", config.value("automaticTriggers", json::array())},
         {"maxDepth", maxDepth},
-        {"rootPolicy", "Only immediate child directories with one confident main-game EXE enter automatic games; tool/unresolved directories are skipped, and Steam import still requires verified SteamID"},
+        {"rootPolicy", "One level per configured root and Epic or Xbox sublibrary. Explicit Steam import can omit SteamID."},
+        {"epicLocations", [&]() {
+            json locations = json::array();
+            if (!epic.defaultDir.empty() && !scannedPlatformLibraries.contains(canonicalPathKey(epic.defaultDir)) &&
+                !configuredDirectory(config.value("excludedGameDirectories",json::array()),epic.defaultDir))
+                locations.push_back(toUtf8(epic.defaultDir.wstring()));
+            for (const auto& [key,name] : epicNames) {
+                const fs::path path(toWide(key));
+                if (!discoveredGameDirectories.contains(key) &&
+                    !configuredDirectory(config.value("excludedGameDirectories",json::array()),path))
+                    locations.push_back(toUtf8(path.wstring()));
+            }
+            return locations;
+        }()},
         {"trainerRoots", [&]() {
             json value = json::array();
             for (const auto& root : trainerRoots) value.push_back(toUtf8(root.wstring()));
@@ -12717,6 +13060,7 @@ static json scanLibraryRoots(
         }},
         {"roots", rootItems},
         {"collectionContainers", collectionContainers},
+        {"offlineSteamLibraries",json(offlineRoots)},
         {"skippedDirectories", skippedDirectories},
         {"summary", {
             {"games", games.size()}, {"duplicateExecutablesRemoved", duplicateExecutablesRemoved},
@@ -12894,7 +13238,8 @@ static bool libraryScanCoversGame(const json& report, const json& config, const 
     for (const auto& skipped : report.value("skippedDirectories", json::array())) {
         const auto path = fs::path(toWide(jsonStringOr(skipped, "path")));
         const auto reason = jsonStringOr(skipped, "reason");
-        if (!path.empty() && (reason == "manual-game-scan-unavailable" || reason == "steam-appmanifest-unreadable") &&
+        if (!path.empty() && (reason == "manual-game-scan-unavailable" || reason == "steam-appmanifest-unreadable" ||
+            reason == "xbox-entry-unconfirmed") &&
             pathWithin(directory, path)) return false;
     }
     if (configuredDirectory(config.value("manualGameDirectories", json::array()), directory)) return true;
@@ -14250,7 +14595,7 @@ static json buildSteamLibraryAddPlan(
             // Import is intentionally unrestricted once the scanner has
             // explicitly selected it from the waiting queue. Artwork and
             // SteamID are optional metadata for this manual import path.
-            const auto fallbackName = game.value("directoryName", std::string{"未命名游戏"});
+            const auto fallbackName = jsonStringOr(game,"epicDisplayName",game.value("directoryName", std::string{"未命名游戏"}));
             const auto quotedExecutable = quotedSteamPath(executable);
             const auto quotedStartDirectory = quotedSteamPath(executable.parent_path());
             const int32_t signedAppId = steamShortcutAppId(quotedExecutable, fallbackName);
@@ -19267,7 +19612,7 @@ int wmain(int argc, wchar_t** argv) {
             const bool steamInstallationObserved = !nativeSteamScanIssue;
             // With no confirmed results, only publish if direct evidence
             // supports keeping at least one previously visible game pending.
-            if (noConfirmedResults && !steamInstallationObserved && !hasDeferredNativeGame) {
+            if (noConfirmedResults && (!steamInstallationObserved || !report["offlineSteamLibraries"].empty()) && !hasDeferredNativeGame) {
                 printLibraryScanUnavailable("[steam-information-unavailable] Steam 安装信息暂不可用，已保留原游戏清单，请稍后重新扫描。");
                 return 2;
             }
@@ -20498,6 +20843,9 @@ int wmain(int argc, wchar_t** argv) {
             identityNetworkRetry = enqueueNetworkFailure(identityFailure);
         }
 
+        const int identityStorefront = callerManagedRetry && !directIdMode && manualName.empty() &&
+            !manualIdCleared && !requestedShortcutId && !consoleIdentity
+            ? mediaIdentityStorefront(*resolved) : resolved->storefrontAppId;
         const json metadata = buildGameMetadata(*resolved);
         const int resolvedReleaseYear = releaseYearFromValue(metadata.value("releaseDate", json(nullptr)));
         const auto resolvedReleaseDisplay = releaseDisplayFromValue(metadata.value("releaseDate", json(nullptr)));
@@ -20607,7 +20955,7 @@ int wmain(int argc, wchar_t** argv) {
                 {"identityKind", resolved->identityKind},
                 {"displayName", resolved->displayName},
                 {"contentType", resolved->contentType},
-                {"storefrontAppId", resolved->storefrontAppId > 0 ? json(resolved->storefrontAppId) : json(nullptr)},
+                {"storefrontAppId", identityStorefront > 0 ? json(identityStorefront) : json(nullptr)},
                 {"matchedContentAppId", resolved->matchedContentAppId > 0 ? json(resolved->matchedContentAppId) : json(nullptr)},
                 {"matchedContentName", resolved->matchedContentName.empty() ? json(nullptr) : json(resolved->matchedContentName)},
                 {"matchedContentType", resolved->matchedContentType.empty() ? json(nullptr) : json(resolved->matchedContentType)},

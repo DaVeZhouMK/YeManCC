@@ -4,7 +4,10 @@ This is HWiNFO's duplicate mirror, not PresentMon or YMCC's RTSS reader.
 from pathlib import Path
 import sys,struct,hashlib,json,os
 ROOT=Path(__file__).resolve().parent.parent;BASE=(ROOT/'../../../Build/Tasks/YMCC-Steam-HUD-Probe').resolve()
-OUT=Path(os.environ.get('YMCC_HWINFO_RTSS_MIRROR_OUT',BASE/'hwinfo-duplicate-frame-research-20261016'));OUT.mkdir(parents=True,exist_ok=True)
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from hwinfo_emulation_fixture import emulation_output, save_receipt
+receipt_dir=emulation_output('YMCC_HWINFO_RTSS_MIRROR_OUT')
 sys.path.insert(0,str(BASE/'hwinfo-unused-clock-20261016/python-libs'))
 import pefile
 from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE,UC_HOOK_MEM_READ
@@ -123,4 +126,4 @@ for instance,signature,version in [(1,True,0x20015),(31,True,0x20015),(0,False,0
  result=run(1,1,True,version,signature,instance);assert result['initializedGroup']=='0x0';cases.append({'name':'unsupported-init','result':result})
 primary_cases=[primary(1),primary(0)]
 report={'ok':True,'checks':len(cases)+len(primary_cases),'cases':cases,'presentMonIndependentInit':primary_cases,'imageSha256':hashlib.sha256(raw).hexdigest(),'blockSha256':{n:hashlib.sha256(BLOB[a-IB:b-IB]).hexdigest() for n,a,b in [('initialize',0x14035c4ec,0x14035c571),('projection',0x14035c574,0x14035ca02),('registryLoad',0x1403b1a04,0x1403b1a98),('gate',0x14035a26b,0x14035a2b9)]},'realHwinfoExecuted':False,'realRTSSOrForegroundQueries':False,'registryWrites':False,'cpuPercentageMeasured':False,'scope':'Original initializer, Enabled loading, gate and per-reading mirror projection. All external Windows calls and string formatting are inert; counts do not cover total HWiNFO CPU or startup costs.'}
-(OUT/'RTSS-MIRROR-EMULATION-RESULT.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8');print(json.dumps({'ok':True,'checks':report['checks'],'largeMirrorBefore':cases[2]['before'],'largeMirrorAfter':cases[2]['after']},indent=2))
+save_receipt(receipt_dir,'RTSS-MIRROR-EMULATION-RESULT.json',report);print(json.dumps({'ok':True,'checks':report['checks'],'largeMirrorBefore':cases[2]['before'],'largeMirrorAfter':cases[2]['after']},indent=2))

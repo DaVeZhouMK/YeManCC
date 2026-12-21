@@ -69,7 +69,58 @@ try{
  };
  const enabled=()=>page.waitForFunction(()=>!document.querySelector('.fan-toggle').disabled,null,{timeout:18000});
  const crossGenerationOnly=process.env.YMCC_FAN_WAKE_CROSS_GENERATION_ONLY==='1';
- if(mergedReadyOnly){
+ if(process.env.YMCC_FAN_VISIBILITY_ONLY==='1'){
+  await page.goto(url('ROGAlly'));
+  const control=page.locator('.fan-toggle button[role=switch]');
+  await control.click();
+  const confirmed=()=>page.waitForFunction(()=>window.__chain.boundary.writes && !window.__chain.lifecycle.recoveryActive &&
+   document.querySelector('.fan-toggle button[role=switch]')?.getAttribute('aria-checked')==='true',null,{timeout:6500});
+  await confirmed();
+  const counts=()=>page.evaluate(()=>{
+   const f=window.__chain,n=op=>f.trace.filter(t=>t.op===op).length;
+   return {state:n('state'),heartbeat:n('heartbeat'),enable:n('enable'),open:n('Open'),writes:f.boundary.writes,
+    intent:f.lifecycle.hasControlIntent,hidden:document.hidden};
+  });
+  const send=name=>page.evaluate(n=>window.dispatchEvent(new CustomEvent('ipc:window.'+n)),name);
+  const evidence=[];
+  for(const [hide,show] of [['hidden','shown'],['minimized','restored']]){
+   await send(hide);
+   const a=await counts();
+   await page.waitForTimeout(5650);
+   const b=await counts();
+   await send(show);await send(show);
+   await page.waitForTimeout(200);
+   const c=await counts();
+   evidence.push({hide,show,a,b,c});
+  }
+  const visible=await counts();
+  await page.waitForTimeout(5300);
+  const next=await counts();
+  assert.equal(next.state,visible.state+1,'the visible 5s display timer resumed exactly once');
+  assert.ok(next.heartbeat>visible.heartbeat);
+  await send('hidden');
+  await page.evaluate(()=>window.dispatchEvent(new CustomEvent('fan:guard-state',{detail:{active:true}})));
+  await page.waitForTimeout(300);
+  assert.equal((await counts()).state,next.state,'a guard notification cannot refresh a hidden page');
+  await send('summoned');
+  await confirmed();
+  assert.equal((await counts()).state,next.state+1);
+  await control.click();
+  await page.waitForFunction(()=>!window.__chain.lifecycle.hasControlIntent && !window.__chain.boundary.writes);
+  const off=await counts();
+  await send('hidden');await send('shown');await page.waitForTimeout(300);
+  assert.deepEqual(await counts(),off,'show after OFF must never restart control');
+  fs.writeFileSync(path.join(out,'visibility.json'),JSON.stringify(evidence,null,2));
+  for(const {a,b,c} of evidence){
+   assert.equal(a.hidden,false);assert.equal(b.hidden,false);
+   assert.equal(b.writes,true);assert.equal(b.intent,true);
+   assert.ok(b.heartbeat>a.heartbeat,'background heartbeat must continue');
+   assert.equal(c.enable,a.enable);assert.equal(c.open,a.open);
+   assert.equal(b.state,a.state,'no hidden page GET');
+   assert.equal(c.state,b.state+1,'one fresh display read, no duplicates');
+  }
+  cases.push('native hide and minimize with document visible: only presentation polling pauses');
+ }else if(mergedReadyOnly){
   const matrices=[];
   for(const boundary of ['same-scope','new-serial','readmission']){
    const nextSerial=boundary==='new-serial',reentry=boundary==='readmission';

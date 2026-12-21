@@ -200,7 +200,7 @@ const DEFAULTS: UnifiedSettings = {
     steamWallpaperPauseOnBattery: false,
     steamControllerCursorHide: true,
     steamMenuGameIdRepair: true,
-    backgroundOpacity: 0.7,
+    backgroundOpacity: 1,
     backgroundBlur: 0,
     backgroundPositionX: 50,
     backgroundPositionY: 50,
@@ -273,6 +273,7 @@ const DEFAULTS: UnifiedSettings = {
   },
   sleep: {
     mode: 'custom',
+    sleepBluetooth: 'temporary',
     pauseGameOnSleep: true,
     retryOnEntryFailure: true,
     retryOnSleepTimeout: true,
@@ -399,6 +400,8 @@ function runtimeSettings(candidate: UnifiedSettings = normalizeSettings(DEFAULTS
   next.performanceSchedule.suspended = true;
   next.tdp.autoApply = { ...next.tdp.autoApply, boot: false, wake: false };
   next.cpu.autoEnable = { ...next.cpu.autoEnable, mode: 'off' };
+  // Match native safe-stop on the detached fallback only. A retry rereads the original intent.
+  delete next.cpu.ccdMode;
   next.cpu.autostart.ccd.enabled = false;
   next.cpu.autostart.uv.enabled = false;
   next.fan.featureEnabled = false;
@@ -531,6 +534,8 @@ export function normalizeSettings(raw: unknown): UnifiedSettings {
   if (!isObject(source.sleep) || typeof source.sleep.staticWakeAutoScanEnabled !== 'boolean')
     merged.sleep.staticWakeAutoScanEnabled = merged.sleep.sleepPowerPlanOptimizationEnabled !== false;
   // This abandoned key can survive older imports, but can never become active.
+  if (merged.sleep.sleepBluetooth !== 'keep' && merged.sleep.sleepBluetooth !== 'off')
+    merged.sleep.sleepBluetooth = 'temporary';
   merged.sleep.steamOverlayOffFix = false;
   if (typeof merged.sleep.autoWakeRecovery !== 'boolean') merged.sleep.autoWakeRecovery = false;
   // An explicit saved frame pair predates the fresh-template marker unless stated otherwise.
@@ -1552,7 +1557,7 @@ export function saveWallpaperTuning(channel: 'opacity' | 'blur', expected: numbe
       if (!isCurrent() || (isObject(reply) && reply.status === 'power-superseded')) return;
       if (!isObject(reply) || (reply.status !== 'changed' && reply.status !== 'conflict') ||
           typeof reply.value !== 'number' || !Number.isInteger(reply.value) ||
-          reply.value < (channel === 'opacity' ? 20 : 0) || reply.value > (channel === 'opacity' ? 80 : 24) ||
+          reply.value < (channel === 'opacity' ? 20 : 0) || reply.value > (channel === 'opacity' ? 100 : 24) ||
           (reply.status === 'changed' ? reply.value !== value : reply.value === expected)) throw Error('壁纸外观保存未确认');
       const patch = channel === 'opacity' ? { backgroundOpacity: reply.value / 100 } : { backgroundBlur: reply.value };
       if (cache && recoveryState.persisted) cache = { ...cache, ui: { ...cache.ui, ...patch } };
@@ -2046,7 +2051,7 @@ export async function readPersistedUiScopedSwitch(key: import('./uiSettings').Ui
   const ui = await readScopedUiPreferences(check, power);
   if (key === 'radialTestingEnabled' || key === 'steamWallpaperPauseOnBattery') return ui[key] === true;
   return key === 'floatingSummonEnabled' || key === 'videoBatteryPause' || key === 'trainerAutoPrepare' ||
-    key === 'steamControllerCursorHide' || key === 'steamMenuGameIdRepair' || key === 'steamWallpaperBackgroundDownload' || key === 'steamDynamicWallpaperEnabled'
+    key === 'steamControllerCursorHide' || key === 'steamMenuGameIdRepair' || key === 'steamOptiClientLink' || key === 'steamWallpaperBackgroundDownload' || key === 'steamDynamicWallpaperEnabled'
     ? ui[key] !== false : ui[key] === undefined || ui[key] === true;
 }
 
@@ -2234,19 +2239,86 @@ export async function updateSettingsForInputReceipt(
   }
 }
 
+// Only user choices belong here. Do not erase pending brightness restoration,
+// crash reports, sleep/battery history, downloaded media or unrelated site data.
+function localSettingsForReset() {
+  const names = new Set(['ymcc.appearance.v1', 'ymcc.wallpaper.modes.v1', 'ymcc.debug.preferences.v1',
+    'yeman.ui.theme', 'yeman.ui.dynamic-background-enabled', 'yeman.ui.background-opacity',
+    'yeman.ui.background-blur', 'yeman.ui.video-battery-pause', 'yeman.ui.schedule-monitor']);
+  const prefixes = ['ymcc.menu.display.v1:', 'ymcc.y.lossless.v1:', 'YMCC.steamAppearanceDraft.v1:'];
+  const values: Record<string, string> = {};
+  for (const name of Object.keys(localStorage)) {
+    if (!names.has(name) && !prefixes.some(prefix => name.startsWith(prefix))) continue;
+    const value = localStorage.getItem(name);
+    if (value !== null) values[name] = value;
+  }
+  return values;
+}
+
+/** Destructive maintenance action, never invoked by automatic recovery. */
+export function resetAllUserSettings(permit: { current(): boolean; wire: Parameters<typeof settingsStore.resetAll>[3] },
+  ownsDialog: () => boolean) {
+  const generation = getSettingsGeneration();
+  const run = writeQueue.then(async () => {
+    if (!settingsLocationResolved) await resolveSettingsLocation();
+    assertSettingsGeneration(generation);
+    const local = localSettingsForReset();
+    const defaults = normalize({});
+    if (!ownsDialog() || !permit.current()) return null;
+    let receipt: Awaited<ReturnType<typeof settingsStore.resetAll>>;
+    try {
+      receipt = await settingsStore.resetAll(SETTINGS_FILE, defaults, local, permit.wire);
+      assertSettingsGeneration(generation);
+      if (receipt?.ok !== true || receipt.allSettingsReset !== true || !Array.isArray(receipt.backups))
+        throw new Error('未确认设置已重置，请重新加载后检查。');
+    } catch (error) {
+      // A lost reply is not proof that Native failed before commit. Retire
+      // queued edits, but leave unconfirmed local preferences untouched.
+      if (generation === getSettingsGeneration()) clearSettingsCache();
+      throw error;
+    }
+    // A committed reset retires all queued pre-reset writes even if the page was hidden.
+    let localReady = true;
+    for (const [key, previous] of Object.entries(local)) {
+      try {
+        if (localStorage.getItem(key) === previous) localStorage.removeItem(key);
+      } catch { localReady = false; }
+    }
+    // Another view can create a game preset while Native archives the snapshot.
+    // Report remaining preferences, but never erase an unarchived choice.
+    try {
+      if (Object.keys(localSettingsForReset()).length) localReady = false;
+    } catch { localReady = false; }
+    clearSettingsCache();
+    return { backupReady: receipt.backupReady === true, localReady };
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
 /** Only explicit recovery UI may call this; never reset on load/read failure. */
 export async function resetApplicationSettings(beforeSubmit: () => import('./powerLifecycleState').SharedPowerWriteScope | null): Promise<{ backups: string[]; protectedDataRecovered: boolean } | null> {
   const generation = getSettingsGeneration();
-  if (!settingsLocationResolved) await resolveSettingsLocation();
-  assertSettingsGeneration(generation);
-  const powerScope = beforeSubmit();
-  if (!powerScope) return null;
-  if (!settingsStore.reset) throw new Error('当前后端不支持安全配置恢复');
-  const result = await settingsStore.reset(SETTINGS_FILE, normalize({}), powerScope);
-  assertSettingsGeneration(generation);
-  if (!result?.ok) throw new Error('配置恢复没有成功，原设置未清理');
-  clearSettingsCache();
-  return result;
+  // Recovery shares the write queue with full reset and ordinary UI edits.
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    if (!settingsLocationResolved) await resolveSettingsLocation();
+    assertSettingsGeneration(generation);
+    const powerScope = beforeSubmit();
+    if (!powerScope) return null;
+    if (!settingsStore.reset) throw new Error('当前后端不支持安全配置恢复');
+    try {
+      const result = await settingsStore.reset(SETTINGS_FILE, normalize({}), powerScope);
+      assertSettingsGeneration(generation);
+      if (result?.ok !== true || !Array.isArray(result.backups))
+        throw new Error('未确认配置恢复结果，请重新加载后检查。');
+      return result;
+    } finally {
+      if (generation === getSettingsGeneration()) clearSettingsCache();
+    }
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
 }
 
 const settingsInvalidationListeners = new Set<() => void>();

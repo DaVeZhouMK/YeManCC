@@ -21,10 +21,20 @@ assert.doesNotMatch(ordinaryReload, /g_webviewBugReportFailure/);
 assert.match(childContext, /"child-"/);
 assert.doesNotMatch(childContext, /bugReportWebViewFailure/);
 
+const bindings = /^static std::shared_ptr<unsigned long long> g_viewFailureGeneration;[\s\S]*?^\}/m.exec(main)?.[0];
+assert.ok(bindings);
+for (const name of ['g_viewFailureGeneration', 'g_browserExitGeneration']) {
+  assert.ok(main.includes('[binding = ' + name + ']'));
+  assert.ok(main.includes(name + '.reset();'));
+}
+assert.match(main, /static void completeWebViewRecovery\(\) \{[^}]*g_webviewRecoveryAction == "reload"\)\s*advanceReloadSubscriptions\(/);
+
 await writeFile(output, `
 #include <Windows.h>
 #include <WebView2.h>
 #include "json.hpp"
+#include <memory>
+${bindings}
 #include <atomic>
 #include <cassert>
 #include <cstdio>
@@ -119,6 +129,24 @@ static void reset() {
 }
 int main() {
   reset();
+  {
+    const auto oldView = g_viewFailureGeneration = std::make_shared<unsigned long long>(5);
+    const auto oldEnv = g_browserExitGeneration = std::make_shared<unsigned long long>(5);
+    const auto view = g_viewFailureGeneration = std::make_shared<unsigned long long>(6);
+    const auto env = g_browserExitGeneration = std::make_shared<unsigned long long>(6);
+    const auto exited = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+    const auto crashed = COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED;
+    const WebViewFailureInfo queued{exited, crashed, 0, *view};
+    advanceReloadSubscriptions(7);
+    assert(*oldView == 5 && *oldEnv == 5 && *view == 7 && *env == 7);
+    receiveWebViewProcessFailure(queued);
+    assert(!budgetCharges && !recoveries);
+    receiveWebViewProcessFailure(WebViewFailureInfo{exited, crashed, 0, *env, 9084, true});
+    receiveWebViewProcessFailure(WebViewFailureInfo{exited, crashed, 0, *view});
+    assert(budgetCharges == 1 && recoveries == 1 && markerWrites == 1);
+    std::puts("PASS reload keeps both live callbacks and rejects older receipts");
+    reset();
+  }
   const auto clean = renderContext({});
   assert(clean.size() == 5 && clean.at("generation") == "7" && clean.at("navigationId") == "10");
   if constexpr (!kBugReportingAvailable) {
@@ -158,6 +186,11 @@ int main() {
   recoverWebViewProcess(Info{browser, crash, 0, 7});
   recoverWebViewProcess(Info{browser, crash, 0, 7, 9084, true});
   assert(budgetCharges == 1 && recoveries == 1 && degraded == 0 && lastDiagnostic.at("event") == "process-failed-stale-generation");
+  reset();
+  receiveWebViewProcessFailure(Info{browser, crash, 0, 7, 9084, true});
+  receiveWebViewProcessFailure(Info{browser, crash, 0, 7});
+  assert(budgetCharges == 1 && recoveries == 1 && markerWrites == 1);
+  std::puts("PASS browser exit and process failure in either order charge once");
   reset(); attempts = 3; recoverWebViewProcess(Info{renderer, crash, 0, 7});
   assert(seen() == kBugReportingAvailable && g_webviewGeneration == 7);
   assert(budgetCharges == 1 && degraded == 1);

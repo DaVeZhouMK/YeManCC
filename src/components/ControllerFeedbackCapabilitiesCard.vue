@@ -2,7 +2,7 @@
 // [AI:USER:FEEDBACK] 震动测试/灯光调整→请求对应实体效果；能力与当前设备/消费者绑定，先查 capabilities/ 总库。
 // 保存强度、手动测试、触摸反馈与真实游戏反馈分别判断；不支持或未确认时如实呈现，不能由一项成功推断其他项。
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef } from 'vue';
-import InlineIcon from '@/components/InlineIcon.vue';
+import PadFeedbackDiagram from './PadFeedbackDiagram.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import Slider from '@/components/Slider.vue';
 import Toggle from '@/components/Toggle.vue';
@@ -71,6 +71,28 @@ const vibrationTestBusy = ref(false);
 const vibrationTestMessage = ref('');
 const vibrationTestFailed = ref(false);
 let retireVibrationTest: (() => void) | undefined;
+function lightingFailure(reason?: string): string {
+  switch (reason?.trim()) {
+    case 'aura-device-unavailable':
+    case 'aura-reopen-failed':
+      return 'ROG Aura 灯光接口未连接或无法打开，请等待内置手柄连接后重试。';
+    case 'aura-interface-mismatch':
+      return 'ROG Aura 接口信息已变化，已停止写入。请重新启动 YMCC。';
+    case 'aura-probe-failed':
+      return 'ROG Aura 灯光接口未响应，请稍后重试。';
+    case 'aura-short-write':
+      return 'ROG Aura 灯效数据未完整发送，请重试。';
+    case 'aura-output-failed':
+      return 'ROG Aura 灯效写入失败，请重试。';
+    case 'aura-brightness-failed':
+      return 'ROG Aura 亮度写入失败，请重试。';
+    case 'power-transition':
+      return '电源状态已变化，请稍后重试。';
+    default:
+      return reason?.trim() || '设备未返回失败原因，请导出本次日志。';
+  }
+}
+
 function vibrationFailure(reason?: string): string {
   if (reason === 'neptune-source-pending') return '等待 Steam Deck 内置手柄的实时输入，请稍后再试。';
   if (reason === 'no-xinput-physical-source' || reason === 'source-pending') return '实体手柄震动源未就绪，请待手柄恢复后再试。';
@@ -181,15 +203,15 @@ const vibrationStateText = computed(() => {
 const splitColorEffect = computed(() => settings.value.lighting.mode === 'ambilight' && caps.value.ledEffects.includes('ambilight'));
 const supportsSecondColor = computed(() => caps.value.supportsSecondColor === true || splitColorEffect.value);
 const ledReasonText = computed(() => {
-  if (caps.value.ledReason === 'machine-unsupported') return '当前机型在机型库中无灯光能力（HC 无 DynamicLighting），灯光功能已隐藏。';
-  if (caps.value.ledReason === 'backend-not-implemented') return '机型库支持本机灯光，但 YMCC 尚未实现该机型灯光后端，选项已禁用。';
+  if (caps.value.ledReason === 'machine-unsupported') return '当前机型未提供灯光控制。';
+  if (caps.value.ledReason === 'backend-not-implemented') return '当前机型的灯光暂未适配。';
   if (caps.value.ledReason === 'rog-hid-not-matched') return '未在本机发现 0B05 Aura 设备（PID 1ABE/1B4C）。';
   if (caps.value.ledReason === 'rog-hid-control-not-open') return '已发现 Aura 设备，但控制句柄未打开。';
   return caps.value.ledReason && caps.value.ledReason !== 'ok' ? `内部原因：${caps.value.ledReason}` : '';
 });
 const vibrationReasonText = computed(() => {
   if (caps.value.vibrationReason === 'neptune-source-pending') return '正在等待 Steam Deck 内置手柄的实时输入。';
-  if (caps.value.vibrationReason === 'no-xinput-slots') return 'XInput 无槽位连接，物理手柄未就绪。';
+  if (caps.value.vibrationReason === 'no-xinput-slots') return '等待手柄连接。';
   return caps.value.vibrationReason && caps.value.vibrationReason !== 'ok' ? `内部原因：${caps.value.vibrationReason}` : '';
 });
 
@@ -206,7 +228,7 @@ const presetOptions = computed(() => (caps.value.ledPresets ?? []).map((preset) 
 const effectOptions = computed(() =>
   caps.value.ledEffects
     .filter((effect) => effectLabels[effect] && (effect !== 'preset' || presetOptions.value.length > 0))
-    .map((effect) => ({ value: effect, label: effectLabels[effect]! })));
+    .map((effect) => ({ value: effect, label: effect === 'breathing' && caps.value.secondaryBreathingOnly ? '副灯呼吸' : effectLabels[effect]! })));
 const speedRelevant = computed(() => caps.value.lightingFixedSpeed !== true && !['solid', 'ambilight', 'preset'].includes(settings.value.lighting.mode));
 const presetSecondColor = computed(() => settings.value.lighting.mode === 'preset' && caps.value.presetSupportsSecondColor === true);
 // 颜色预设：HC 用开放式 ColorPicker（任意色），YMCC 以常用色下拉近似。
@@ -467,7 +489,7 @@ async function applyLed(permit: LightingPermit): Promise<boolean> {
         ? '归还请求已完成，原厂灯光和充电显示仍需手动确认。'
         : `原厂灯光归还未完成：${result.reason ?? '回执未确认'}`
       : !result.ok
-      ? `灯光应用失败：${result.reason ?? '未知原因'}`
+      ? `灯光应用失败：${lightingFailure(result.reason)}`
       : result.physicalEffectVerified === true
         ? '掌机灯光已应用并取得实体确认。'
         : '灯光请求已完成，实体效果仍需手动确认。';
@@ -686,16 +708,11 @@ onBeforeUnmount(deactivateFeedback);
 
 <template>
   <section class="card feedback-card">
-    <div class="card-head">
-      <div>
-        <h3 class="card-title"><InlineIcon name="gamepad" /> 灯光与震动</h3>
-        <p class="card-subtitle">掌机灯光按设备能力执行；震动强度为发送力度。</p>
-      </div>
-      <span class="state-chip" :class="{ on: ledAvailable || vibrationAvailable }">
-        {{ capsLoading ? '加载中' : ledAvailable || vibrationAvailable ? '接口可用' : '设备不可用' }}
-      </span>
-    </div>
-
+    <PadFeedbackDiagram
+      :lit="ledAvailable && feedbackLoaded && !oemLightingSelected && settings.lighting.enabled && !settings.lighting.off"
+      :color="settings.lighting.color" :secondary="supportsSecondColor || presetSecondColor ? settings.lighting.color2 : settings.lighting.color"
+      :brightness="caps.brightnessAvailable ? lightingValue('brightness') : 100"
+      :strength="vibrationAvailable ? settings.vibrationStrength : 0" :testing="vibrationTestBusy" />
     <div class="feedback-grid">
       <div class="feedback-bubble rumble-bubble">
         <div class="feedback-title-row">
@@ -817,7 +834,7 @@ onBeforeUnmount(deactivateFeedback);
               :commit="(value, accepted) => chooseLighting('color2', value, accepted)"
             />
           </div>
-          <p v-if="splitColorEffect" class="unavailable-hint lighting-effect-hint">当前氛围为左右分区固定配色，可分别调整；不会随屏幕或时间自动变色。</p>
+          <p v-if="splitColorEffect" class="unavailable-hint lighting-effect-hint">左右分区独立配色。</p>
           <p v-if="caps.lightingFixedSpeed" class="unavailable-hint">本机灯效速度由固件固定。</p>
           <div class="light-slider-grid" data-gp-slider-draft @gp:slider-edit-cancel="cancelLightingDraft">
             <Slider
@@ -863,4 +880,10 @@ onBeforeUnmount(deactivateFeedback);
 .card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.card-head-actions{flex:0 0 auto;display:inline-flex;align-items:center;gap:8px}.copy-button{min-height:24px;padding:0 8px;border:1px solid rgba(255,255,255,.12);border-radius:999px;background:color-mix(in srgb,var(--bg-input) 86%,transparent);color:var(--text-dim);font-size:10px;font-weight:700;cursor:pointer}.copy-button:hover{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent)}.card-title{margin:0}.card-subtitle{margin:4px 0 0;color:var(--text-dim);font-size:11px;line-height:1.45}.state-chip,.availability-chip{display:inline-flex;align-items:center;justify-content:center;border-radius:999px;font-weight:700}.state-chip{flex:0 0 auto;min-height:24px;padding:0 8px;border:1px solid rgba(255,255,255,.12);background:color-mix(in srgb,var(--bg-input) 86%,transparent);color:#f4c76b;font-size:10px}.state-chip.on{border-color:color-mix(in srgb,var(--accent) 58%,transparent);background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent)}.feedback-grid{display:grid;grid-template-columns:1fr;gap:8px;margin-top:12px}.feedback-bubble{border:1px solid rgba(255,255,255,.07);border-radius:var(--radius-ctrl);background:color-mix(in srgb,var(--bg-input) 88%,transparent);min-width:0;padding:10px}.feedback-bubble.dimmed{opacity:.45;pointer-events:none}.feedback-title-row{display:flex;align-items:flex-start;justify-content:space-between;gap:7px}.feedback-title-row strong{font-size:12px}.feedback-title-row p{margin:3px 0 0;color:var(--text-dim);font-size:10px;line-height:1.4}.availability-chip{flex:0 0 auto;min-height:19px;padding:0 6px;border:1px solid rgba(255,255,255,.1);color:var(--text-dim);font-size:9px}.availability-chip.available{border-color:color-mix(in srgb,var(--accent) 58%,transparent);color:var(--accent)}.availability-chip.unavailable{border-color:color-mix(in srgb,#f4c76b 45%,transparent);color:#f4c76b}.unavailable-reason{margin:8px 0 0;padding:6px 8px;border:1px solid rgba(244,199,107,.3);border-radius:calc(var(--radius-ctrl) - 2px);background:color-mix(in srgb,#f4c76b 8%,transparent);color:#f4c76b;font-size:10px;line-height:1.4}.unavailable-hint{margin:8px 0 0;color:var(--text-dim);font-size:10px;line-height:1.4}.sidebar-rc{border-radius:var(--radius-ctrl)}.rumble-row{display:flex;align-items:flex-end;gap:10px;margin-top:11px}.rumble-row :deep(.slider){flex:1 1 0;min-width:0;margin-top:0}.rumble-row :deep(.slider-label),.light-bubble :deep(.slider-label){font-size:10px}.rumble-row :deep(.slider-val),.light-bubble :deep(.slider-val){font-size:11px}.vibrate-button{flex:0 0 auto;min-height:32px;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:0 14px;border:1px solid color-mix(in srgb,var(--accent) 55%,transparent);border-radius:var(--radius-ctrl);background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);font-size:11px;font-weight:700;cursor:pointer}.vibrate-button:disabled{opacity:.45;cursor:not-allowed}.vibrate-button:hover:not(:disabled){background:color-mix(in srgb,var(--accent) 20%,transparent)}.light-switch{margin-top:9px}.light-switch :deep(.toggle-row){align-items:flex-start}.setting-field{margin-top:8px}.field-label{display:block;margin-bottom:5px;color:var(--text-dim);font-size:10px}.setting-field.muted{opacity:.55}.effect-field :deep(.seg){min-height:29px}.effect-field :deep(.seg-btn){min-height:25px;padding:4px 3px;font-size:10px}.light-slider-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px}.light-slider-grid :deep(.slider-head){margin-bottom:5px}.light-slider-grid :deep(.slider-track-wrap){height:17px}
 .vibration-test-receipt{margin:8px 0 0;color:var(--text-dim);font-size:10px;line-height:1.5;overflow-wrap:anywhere}.vibration-test-receipt.failed{color:#f4c76b}
 .feedback-save-receipt{margin:8px 0 0;color:#f4c76b;font-size:10px;line-height:1.5;overflow-wrap:anywhere}
+.feedback-card .feedback-grid{margin-top:8px;gap:10px}
+.feedback-card .feedback-bubble{border-radius:10px;padding:10px 12px}
+.feedback-card .feedback-title-row strong{font-size:15px}
+.feedback-card .feedback-bubble.dimmed{opacity:1}
+.feedback-card .feedback-bubble :deep(.slider-label),.feedback-card .feedback-bubble :deep(.slider-val),.feedback-card .field-label{font-size:13px}
+.feedback-card .feedback-bubble .availability-chip{font-size:12px}
 </style>

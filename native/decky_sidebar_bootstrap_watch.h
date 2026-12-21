@@ -224,31 +224,21 @@ public:
                 if(enabled.contains("error"))throw std::runtime_error("mirror-bootstrap-watch-enable-failed");
                 const auto binding=command("Runtime.addBinding",{{"name","__YMCC_DECKY_HEALTH_V1"}});
                 if(binding.contains("error"))throw std::runtime_error("mirror-bootstrap-health-binding-failed");
-                const auto stopForFatal=[&](const std::string& fatal,const Json* sourceFailure=nullptr) -> bool {
-                    if(fatal.empty())return false;
+                // One confirmed report per fault class and document. Keep this
+                // socket alive for later panel proof, navigation and account loss.
+                bool bootReported=false,boundaryReported=false;
+                const auto reportFault=[&](const std::string& fatal,const Json* sourceFailure=nullptr) {
+                    if(!activeContext||!ymcc::deckyhealth::frontendFault(fatal))return;
+                    auto& reported=fatal=="decky-render-failed"?boundaryReported:bootReported;
+                    if(reported)return;
                     requireOwner();
-                    // A bundled entry also handles optional features. An uncaught exception alone
-                    // is insufficient: stop only if the upstream constructor never produced a loader.
-                    if(fatal=="decky-frontend-incompatible"){
-                        const auto boot=command("Runtime.evaluate",{{"expression","!window.DeckyPluginLoader"},{"contextId",activeContext},{"returnByValue",true}});
-                        if(boot.value("result",Json::object()).value("result",Json::object()).value("value",Json())!=true)return false;
-                    }
-                    // An exception from a context already destroyed during navigation is stale.
-                    const auto current=command("Runtime.evaluate",{{"expression","window.__YMCC_DECKY_MIRROR__?.runId === "+Json(runId).dump()+" && window.__YMCC_DECKY_MIRROR__?.revoked !== true"},{"contextId",activeContext},{"returnByValue",true}});
-                    if(current.value("result",Json::object()).value("result",Json::object()).value("value",Json())!=true)return false;
-                    // Upstream's Disable Decky button restarts Steam. Use lifecycle teardown only;
-                    // the YMCC owner thread then runs the normal off/settings/owned-Job path.
-                    // Recheck inside the mutation too: logout/new bootstrap can
-                    // land after the preceding CDP read. A proven refusal never
-                    // authorizes the parent's normal OFF notification.
-                    // Recheck the SAME fault inside this existing mutation: a recovered Loader
-                    // or boundary must survive a late verdict. No additional CDP round trip.
-                    const std::string teardownExpression="(() => { const fatal="+Json(fatal).dump()+"; try { if (window.__YMCC_DECKY_MIRROR__?.runId !== "+Json(runId).dump()+" || window.__YMCC_DECKY_MIRROR__?.revoked === true || !['decky-frontend-incompatible','decky-render-failed'].includes(fatal) || (fatal === 'decky-frontend-incompatible' && window.DeckyPluginLoader) || (fatal === 'decky-render-failed' && window.__YMCC_DECKY_HEALTH__?.read() !== 'decky-render-failed')) return false; } catch { return false; } window.dispatchEvent(new Event('ymcc-decky-health-stop')); const l=window.DeckyPluginLoader; for(const method of ['dismountAll','deinit']) { try { if(typeof l?.[method]==='function')l[method](); } catch {} } return true; })()";
-                    try{
-                        const auto stopped=command("Runtime.evaluate",{{"expression",teardownExpression},{"contextId",activeContext},{"returnByValue",true}});
-                        if(stopped.value("result",Json::object()).value("result",Json::object()).value("value",Json())==false)return false;
-                    }catch(...){};
-                    requireOwner();notify("terminal",fatal,sourceFailure);return true;
+                    // Check ownership and the fault in a single read of the same
+                    // document. A recovered loader or a plugin error is harmless.
+                    const std::string verifyExpression="(() => { const fatal="+Json(fatal).dump()+"; try { if (window.__YMCC_DECKY_MIRROR__?.runId !== "+Json(runId).dump()+" || window.__YMCC_DECKY_MIRROR__?.revoked === true) return false; return fatal === 'decky-render-failed' ? window.__YMCC_DECKY_HEALTH__?.read() === 'decky-render-failed' : !window.DeckyPluginLoader; } catch { return false; } })()";
+                    const auto verified=command("Runtime.evaluate",{{"expression",verifyExpression},{"contextId",activeContext},{"returnByValue",true}});
+                    if(verified.value("result",Json::object()).value("result",Json::object()).value("value",Json())!=true)return;
+                    requireOwner();reported=true;
+                    notify("connection-check",fatal,sourceFailure);
                 };
                 notify("watching");readiness->set_value({});readyReported=true;
                 for(;;){
@@ -280,23 +270,20 @@ public:
                         requireOwner();notify("connection-check",source);continue;
                     }
                     std::string fatal=ymcc::deckyhealth::exception(packet,activeContext);
+                    if(!fatal.empty()&&ymcc::deckyhealth::jsxBootRace(packet,activeContext))fatal="jsx-module-unavailable";
                     Json eventFailure;
                     // Preserve only the accepted source event's bounded facts.
                     // The existing readonly verification commands can clear their
                     // own error slot; they must not erase this distinct cause.
                     if(!fatal.empty())try{
                         eventFailure=ymcc::steamfailure::cdp({{"result",{{"exceptionDetails",packet.at("params").at("exceptionDetails")}}}});
-                    }catch(...){} // A diagnostic projection never changes the terminal policy.
-                    if(ymcc::deckyhealth::boundarySignal(packet,activeContext,runId)){
-                        // Do not trust a marker alone. Re-read the actual visible official error boundary.
-                        const auto verified=command("Runtime.evaluate",{{"expression","window.__YMCC_DECKY_HEALTH__?.read() || ''"},{"contextId",activeContext},{"returnByValue",true}});
-                        if(verified.value("result",Json::object()).value("result",Json::object()).value("value",std::string{})=="decky-render-failed")fatal="decky-render-failed";
-                    }
-                    if(stopForFatal(fatal,eventFailure.is_object()?&eventFailure:nullptr))break;
+                    }catch(...){} // A diagnostic projection never changes the recovery policy.
+                    if(ymcc::deckyhealth::boundarySignal(packet,activeContext,runId))fatal="decky-render-failed";
+                    reportFault(fatal,eventFailure.is_object()?&eventFailure:nullptr);
                     if(method!="Runtime.executionContextCreated")continue;
                     const auto value=packet.value("params",Json::object()).value("context",Json::object());
                     if(!usableContext(value))continue;
-                    ++generation;activeContext=value["id"].get<int>();
+                    ++generation;activeContext=value["id"].get<int>();bootReported=boundaryReported=false;
                     // Pinned process + listener/user/session revalidated on EACH actual context event.
                     const auto reply=command("Runtime.evaluate",{{"expression",expression},{"contextId",value["id"]},{"returnByValue",true}});
                     if(reply.contains("error")||!reply.contains("result")||reply["result"].contains("exceptionDetails")){
@@ -311,12 +298,12 @@ public:
                     // A retained same-run health observer reports a fatal page
                     // only once. That marker can belong to the old CDP channel.
                     // Read current state once per verified attachment; reuse the
-                    // same ownership/run checks and normal terminal stop below.
+                    // same ownership/run checks and bounded health request below.
                     const auto health=command("Runtime.evaluate",{{"expression","window.__YMCC_DECKY_HEALTH__?.read() || ''"},{"contextId",activeContext},{"returnByValue",true}});
                     if(health.contains("error")||!health.contains("result")||health["result"].contains("exceptionDetails")){
                         notify("context-replaced","mirror-bootstrap-reload-pending");continue;
                     }
-                    if(health["result"].value("result",Json::object()).value("value",std::string{})=="decky-render-failed"&&stopForFatal("decky-render-failed"))break;
+                    if(health["result"].value("result",Json::object()).value("value",std::string{})=="decky-render-failed")reportFault("decky-render-failed");
                     requireOwner();notify("context-attached");
                 }
             }catch(const std::exception& error){

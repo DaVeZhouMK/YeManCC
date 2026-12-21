@@ -47,7 +47,7 @@ export function readShortcutActionRequest(raw: unknown, now=Date.now()): Shortcu
   }
   return {schemaVersion:1,id:p.id,actionId:p.actionId!,params,issuedAtUnixMs:p.issuedAtUnixMs!,expiresAtUnixMs:p.expiresAtUnixMs!,powerGeneration:p.powerGeneration!,inputRevision:p.inputRevision!,powerScope};
 }
-const titles: Record<UiShortcutAction,string>={'os.switchProgram':'切换程序','monitor.toggle':'监控显示','display.frameRateControl':'锁帧控制','fan.switchPreset':'风扇预设','app.launchQuickApp':'快捷应用'};
+const titles: Record<UiShortcutAction,string>={'os.switchProgram':'切换程序','monitor.toggle':'监控总开关','display.frameRateControl':'锁帧控制','fan.switchPreset':'风扇预设','app.launchQuickApp':'快捷应用'};
 export function shortcutActionFailure(actionId: UiShortcutAction, error: unknown): ShortcutActionOutcome {
   const code=error instanceof Error?error.message:String(error);
   const message=code==='SHORTCUT_APP_REMOVED'?'快捷应用已移除或路径已更改，请重新选择。':

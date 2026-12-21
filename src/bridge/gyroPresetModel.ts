@@ -37,7 +37,10 @@ export function gyroMotionParamsForPreset(kind: GyroPresetKey, presets: unknown)
   const uiMode = typeof source.motionMode === 'string' ? source.motionMode : 'on';
   const trigger = typeof source.motionTrigger === 'string' ? source.motionTrigger.trim() : '';
   const params: Record<string, unknown> = { ...source };
-  delete params.gyroMode; // legacy 死字段：陀螺仪页落盘时同样剔除。
+  // Keep the current device and global switches when opening older preset records.
+  for (const key of ['gyroMode', 'provider', 'calibrationId', 'calibration', 'controllerSensorIndex',
+    'closure', 'revision', 'schemaVersion', 'unit', 'presets', 'virtualPadLink', 'enabled', 'outputMode', 'preset', 'activePreset'])
+    delete params[key];
   params.motionMode = uiMode === 'suppress' ? 'on' : uiMode;
   params.motionTrigger = uiMode === 'on' ? null : (trigger || 'LT');
   if (kind === 'steam') {

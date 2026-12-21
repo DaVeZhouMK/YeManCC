@@ -105,8 +105,11 @@ export function installConsoleDefault(dfl:any,host:any,id:number,owns:()=>boolea
         finally{opening.delete(this);}
         try{
           if(!alreadyOpen&&checkable(this)&&this.GetOpenSideMenu()===dfl.SideMenu.QuickAccess&&
-            typeof host.dispatchEvent==='function'&&typeof host.Event==='function')
-            host.dispatchEvent(new host.Event('ymcc-decky-connection-check'));
+            typeof host.dispatchEvent==='function'&&typeof host.Event==='function'){
+            const event=new host.Event('ymcc-decky-connection-check');
+            try{event.ymccMainMenu=this===dfl.Router?.WindowStore?.GamepadUIMainWindowInstance?.MenuStore;}catch{}
+            host.dispatchEvent(event);
+          }
         }catch{/* Observation must never change Steam's action or its return value. */}
         return result;
       });

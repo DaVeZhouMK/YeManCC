@@ -2,6 +2,7 @@
 #include "mouse_mode_policy.h"
 #include "game_application_catalog.h"
 #include <utility>
+#include <bit>
 namespace ymcc::mousePolicy {
 struct AutoOverrides {
  bool valid=true;std::uint64_t epoch=0;
@@ -42,6 +43,22 @@ inline bool matchesAutoOverrideName(std::wstring_view name,const std::vector<std
    sameMouseImageChar);
  });
 }
+// Reject impossible literal names before the manual and Auto catalog lookups.
+// Collisions only cost an exact lookup. A future wildcard disables this shortcut.
+inline constexpr auto kLibraryInitialLengths=[] {
+ std::array<std::uint64_t,128> masks{};
+ for(auto name:ymcc::gameApplications::kGameLibraryRules){
+  if(name.empty()||name.front()>=masks.size()||name.find_first_of(L"*?")!=name.npos){
+   masks.fill(~std::uint64_t{});break;
+  }
+  masks[name.front()]|=std::uint64_t{1}<<(name.size()%64);
+ }
+ return masks;
+}();
+inline bool possibleLibraryName(wchar_t initial,std::size_t length){
+ return initial>=kLibraryInitialLengths.size()||
+  (kLibraryInitialLengths[initial]&(std::uint64_t{1}<<(length%64)))!=0;
+}
 // Manual mode matches literal entries. Group by length once so unrelated
 // names never need a fold or allocation, even for a long foreground basename.
 inline constexpr auto kManualLibraryByLength=[] {
@@ -60,6 +77,7 @@ inline constexpr auto kManualLibraryOffsets=[] {
 }();
 inline bool manualMouseGameLibraryName(std::wstring_view name){
  if(name.size()>kManualLibraryByLength.back().size())return false;
+ if(!name.empty()&&!possibleLibraryName(autoOverrideLower(name.front()),name.size()))return false;
  const auto match=[&](std::wstring_view platform){
   return std::equal(name.begin(),name.end(),platform.begin(),platform.end(),
    [](wchar_t a,wchar_t b){return autoOverrideLower(a)==b;});
@@ -106,18 +124,44 @@ inline bool matchesGameTarget(const Context& context,std::wstring_view image,con
 struct ApplicationClassification {
  bool applies=false,emulator=false,gameLibrary=false,game=false;
 };
+// Index the immutable emulator patterns only. Each candidate still uses
+// the original wildcard matcher, in catalog order.
+inline bool matchesMouseEmulator(std::wstring_view executable){
+ using namespace ymcc::gameApplications;
+ const auto& rules=emulators();
+ static const auto first=[]{
+  std::array<std::uint64_t,128> masks{};
+  const auto& entries=ymcc::gameApplications::emulators();
+  if(entries.size()<=64)for(std::size_t i=0;i<entries.size();++i){
+   const auto& rule=entries[i];
+   if(rule.empty()||rule.front()>=128||rule.front()==L'*'||rule.front()==L'?'){
+    masks.fill(~std::uint64_t{});break;
+   }
+   masks[rule.front()]|=std::uint64_t{1}<<i;
+  }
+  return masks;
+ }();
+ const auto mask=executable.empty()||executable.front()>=128?~std::uint64_t{}:first[executable.front()];
+ if(rules.size()>64||mask==~std::uint64_t{})
+  return std::any_of(rules.begin(),rules.end(),[&](const auto& rule){return patternMatches(executable,rule);});
+ for(auto bits=mask;bits;bits&=bits-1)
+  if(patternMatches(executable,rules[std::countr_zero(bits)]))return true;
+ return false;
+}
 inline ApplicationClassification classifyExecutableFacts(const Context& context,std::wstring_view executable,
  const std::vector<std::wstring>& whitelist,const std::vector<std::wstring>& configured,bool targetMatches){
  using namespace ymcc::gameApplications;
  const auto matchesName=[&](const std::vector<std::wstring>& patterns){
   return std::any_of(patterns.begin(),patterns.end(),[&](const auto& rule){return patternMatches(executable,rule);});
  };
- const bool emulator=matchesName(emulators());
- const bool gameLibrary=nativeMouseLibrarySurface(context,executable)||(!emulator&&matchesGameLibraryName(executable));
+ const bool emulator=matchesMouseEmulator(executable);
+ const bool gameLibrary=nativeMouseLibrarySurface(context,executable)||(!emulator&&
+  (executable.empty()||possibleLibraryName(executable.front(),executable.size()))&&matchesGameLibraryName(executable));
  // A matching PID, process birth and full path already prove this foreground game.
  // Keep that proof through a shared observation refresh and skip the name rules.
  // Explicit whitelist and configured names still qualify other foreground games.
- const bool game=(context.created!=0&&targetMatches)||matchesName(whitelist)||matchesName(configured);
+ const bool game=(!gameLibrary||!isOemFrontend(executable))&&
+  ((context.created!=0&&targetMatches)||matchesName(whitelist)||matchesName(configured));
  return {true,emulator,gameLibrary,game};
 }
 inline std::wstring_view applicationFilename(std::wstring_view image){

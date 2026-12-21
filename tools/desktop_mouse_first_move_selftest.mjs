@@ -4,13 +4,15 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
-import {withDesktopMouseFixtureOutput,desktopMouseFixtureEnv} from './fixtures/desktop_mouse_fixture_output.mjs';
+import {desktopMouseFixtureEnv,pinMouseBuild} from './fixtures/desktop_mouse_fixture_output.mjs';
+import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
-withDesktopMouseFixtureOutput(root,process.argv[2],'mouse-first-',runFixture);
+const explicit=process.argv[2]?.startsWith('--')?undefined:process.argv[2];
+await withMotionOutput(path.resolve(root,'../../..'),explicit,out=>runFixture(out));
 
 function runFixture(out){
-const switches=process.argv.slice(3);
+const switches=process.argv.slice(explicit===undefined?2:3);
 const sources=switches.filter(arg=>!arg.startsWith('--'));
 assert.ok(sources.length<=1,'Expected at most one alternate source file');
 const source=path.resolve(sources[0]??path.join(root,'native/main.cpp'));
@@ -54,8 +56,10 @@ const options={cwd:out,encoding:'utf8',windowsHide:true,timeout:90000,
 const build=spawnSync('cmd.exe',['/d','/c',cmd],options);
 fs.writeFileSync(path.join(out,'compile.log'),(build.stdout??'')+(build.stderr??''));
 assert.equal(build.status,0,(build.stdout??'')+(build.stderr??''));
+const retire=pinMouseBuild(out);
 const run=spawnSync(exe,flags.has('--cadence')?['--cadence']:[],options);
 fs.writeFileSync(path.join(out,'run.log'),(run.stdout??'')+(run.stderr??''));
 console.log(run.stdout);
 assert.equal(run.status,0,run.stderr??run.error?.message);
+retire();
 }

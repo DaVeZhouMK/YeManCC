@@ -504,14 +504,22 @@ static void run() {
  reset(); const auto live = listenerParents();
  expect(live.count(self) == 1 && live.at(self) == selfParent, "default live listener topology agrees with independent Toolhelp self-parent control");
  expect(listenerToolhelpCalls == (supported ? 0u : 1u), "default live Basic support selects zero Toolhelp calls or the original fallback");
- // Every production Basic call must publish through the one shared owner.
+ // TopologyOnly reads fresh parents without replacing the shared name inventory.
  reset();
- const auto ownerBefore=ymcc::processInventory::read(query,ymcc::processInventory::currentTime,0,false);
+ constexpr ULONGLONG at=10000;
+ const auto ownerBefore=ymcc::processInventory::read(query,at,0,false);
  const auto heldGeneration=ownerBefore->generation;
+ inputs.front().parent=6000;
  const auto ownerParents=listenerParents(query);
- const auto ownerAfter=ymcc::processInventory::read(query,ymcc::processInventory::currentTime,250,false);
- expect(ownerParents==std::map<DWORD,DWORD>{{8001,4000},{8002,5000}} && ownerAfter->generation==heldGeneration+1 && queryCalls==2,
-     "listener Basic discovery advances the single owner and subsequent consumers reuse it");
+ const auto reused=ymcc::processInventory::read(query,at+249,250,false);
+ expect(ownerParents==std::map<DWORD,DWORD>{{8001,6000},{8002,5000}} && reused==ownerBefore &&
+     reused->generation==heldGeneration && queryCalls==2 && !listenerToolhelpCalls,
+     "fresh listener parents are independent of the unchanged shared name inventory");
+ const auto ownerAfter=ymcc::processInventory::read(query,at+250,250,false);
+ expect(ownerAfter->generation==heldGeneration+1 && ownerAfter->rows.size()==2 &&
+     ownerAfter->rows[0].parentPid==6000 && queryCalls==3,
+     "expired name inventory independently advances to the new parent");
+ inputs.front().parent=4000;
  expect(ownerBefore->generation==heldGeneration && ownerBefore->rows.size()==2 && ownerBefore->rows[0].parentPid==4000,
      "listener refresh leaves an already-held owner receipt immutable");
  for(int fault: {1,2,3}) {

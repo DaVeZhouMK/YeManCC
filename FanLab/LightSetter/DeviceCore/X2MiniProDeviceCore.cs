@@ -61,10 +61,16 @@ public static class X2MiniProDeviceCore
                 (byte)Clamp(request.G2 ?? request.G ?? 0), (byte)Clamp(request.B2 ?? request.B ?? 0));
             var level = string.Equals(request.Level, "breathing", StringComparison.OrdinalIgnoreCase)
                 ? LEDLevel.Breathing : LEDLevel.SolidColor;
-            note = protocol.SetLedColor(main, second, level) ? "ok" : "setLedColor-false";
-            if (request.Brightness is not null &&
-                !protocol.SetLedBrightness(Math.Clamp(request.Brightness.Value, 0, 100)) && note == "ok")
-                note = "setLedBrightness-false";
+            // Arm the zones before selecting animation. A trailing FD brightness
+            // command can overwrite the F0 mode. Keep zero brightness last.
+            int? brightness = request.Brightness is int value ? Math.Clamp(value, 0, 100) : null;
+            bool brightnessFirst = level == LEDLevel.Breathing && brightness > 0;
+            bool brightnessOk = !brightnessFirst || protocol.SetLedBrightness(brightness.GetValueOrDefault());
+            bool colorOk = protocol.SetLedColor(main, second, level);
+            if (!brightnessFirst && brightness is int remaining)
+                brightnessOk = protocol.SetLedBrightness(remaining);
+            note = brightnessFirst && !brightnessOk ? "setLedBrightness-false" :
+                !colorOk ? "setLedColor-false" : !brightnessOk ? "setLedBrightness-false" : "ok";
         }
         cancellationToken.ThrowIfCancellationRequested();
         ensureOwnerCurrent();

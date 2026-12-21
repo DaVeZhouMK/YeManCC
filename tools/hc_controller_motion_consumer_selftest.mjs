@@ -1,12 +1,12 @@
 // Actual existing Legion consumers plus provider/source/bank/final-binding scenarios.
 import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} from 'node:url';import {createHash} from 'node:crypto';import {spawnSync} from 'node:child_process';
-import {freeze,verify,extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
+import {freeze,verify} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {activationInputs,runLegionActivationConsumer} from './fixtures/unified_controller_motion/activation.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const args=process.argv.slice(2);const repoArg=args.indexOf('--repo');const repo=repoArg>=0?path.resolve(args[repoArg+1]):path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 if(args.includes('--prepare-only')){await prepareMotionOnly(repo,args);process.exit(0);}
 import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
-import {resolveHwinfoOutput,withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {resolveHwinfoOutput,withFreshFixtureOutput,withFrameOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
 const activationOnly=args.at(-1)==='--activation-only';
 const options=activationOnly?args.slice(0,-1):args;
@@ -14,9 +14,9 @@ if(options.length&&(options.length!==2||options[0]!=='--out'||!options[1]||optio
 const retained=options.length===2;
 const destination=retained?resolveHwinfoOutput(path.resolve(options[1])):undefined;
 if(destination&&fs.existsSync(destination))throw Error('FRESH_OUTPUT_REQUIRED');
-const perform=action=>retained?withFreshFixtureOutput(destination,action,{boundedOutput:true}):
- withCalibrationRun(path.resolve(repo,'../../..'),true,action);
-await perform(async directory=>{
+const perform=action=>retained?withFreshFixtureOutput(destination,(dir,_env,_measure,writer)=>action(dir,writer),{boundedOutput:true}):
+ withCalibrationRun(path.resolve(repo,'../../..'),true,(dir,_retire,writer)=>action(dir,writer));
+await perform(async (directory,writer)=>{
 const formalOut=path.resolve(directory);
 const out=path.join(formalOut,'b');
 fs.mkdirSync(out);
@@ -31,11 +31,11 @@ if(activationOnly){
   const activation=runLegionActivationConsumer({repo,out:path.join(out,'activation'),env});
   fs.mkdirSync(path.join(formalOut,'activation'),{recursive:true});fs.copyFileSync(activation.path,path.join(formalOut,'activation/result.json'));
   write(path.join(out,'result.json'),{schemaVersion:1,status:'PASS',scope:'Lenovo family initialization subcase only; original 37-case/pipe stages are not run by this filter',filter:'activation-only',workspaceOwner,actualHardware:false,activation:{path:activation.path,sha256:activation.sha256,status:activation.status,models:activation.models,runs:activation.runs}});
-  console.log('LEGION_ACTIVATION_MODELS_COMPLETED models=4 configurations=2 faults=2');return;
+  console.log('LEGION_ACTIVATION_MODELS_COMPLETED models=4 configurations=2 faults=2');
+  console.log('ACTIVATION_OBJECT_BYTES_RELEASED='+activation.runs.reduce((sum,row)=>sum+row.removedObject.bytes,0));return;
  }catch(error){write(path.join(out,'result.json'),{status:'FAIL',filter:'activation-only',error:error.stack,workspaceOwner,actualHardware:false});console.error(error.stack);process.exitCode=1;return;}
 }
-const binding=freeze(repo,out),source=fs.readFileSync(path.join(repo,'native/main.cpp'),'utf8'),extra=extract(source,'inputCaptureLegionBankWorkCurrent');
-fs.appendFileSync(path.join(out,'production_functions.generated.h'),'\n'+extract(source,'inputHostFrameSharedPowerCurrent').code+'\n'+extra.code+'\n');
+const binding=freeze(repo,out,{unifiedMotion:true});
 const sourceRoot=path.join(out,'source'),native=path.join(sourceRoot,'native'),fixture=path.join(sourceRoot,'tools/fixtures/legion_motion_consumer');fs.mkdirSync(native,{recursive:true});fs.mkdirSync(fixture,{recursive:true});
 const headers=['input_host_shared_power.h','sleep_power_state.h','sleep_power_observation.h','sleep_power_revocation.h','touch_haptic_dispatch.h','game_feedback_receipt.h','controller_motion_bank_sessions.h','controller_motion_session.h','controller_motion_processor.h','controller_motion_calibration.h','legion_motion_source.h','legion_motion_bank_evidence.h','legion_motion_message_clock.h','legion_input_protocol.h','input_frame_submission.h','windows_motion_submission.h','virtual_output_status.h'];
 const files=[...activationInputs,'native/controller_hid_source_lane.h','native/neptune_gamepad.h','native/neptune_input_protocol.h','tools/fixtures/input_frame_pipe_issue/request_cases.inc','native/input_host_shared_power.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','native/msi_virtual_report_diagnostic.h','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/lib/hc_motion_matrix_guard.mjs','tools/input_frame_pipe_issue_selftest.mjs','tools/lib/hc_controller_input_fixture.mjs','capabilities/HcControllerInputCapabilityCatalog.h','capabilities/HcControllerInputCapabilityCatalog.generated.h','native/input_host_pipe_transport.h','tools/fixtures/input_frame_pipe_issue/fixture.cpp','tools/fixtures/input_frame_pipe_issue/windows.h',...headers.map(n=>'native/'+n),'deps/json/json.hpp','tools/fixtures/legion_motion_calibration_consumer/platform_boundary.h',...fs.readdirSync(path.join(repo,'tools/fixtures/legion_motion_consumer')).filter(n=>fs.statSync(path.join(repo,'tools/fixtures/legion_motion_consumer',n)).isFile()).map(n=>'tools/fixtures/legion_motion_consumer/'+n),'tools/fixtures/unified_controller_motion/extra.cpp.inc','tools/hc_controller_motion_consumer_selftest.mjs','tools/lib/hc_controller_motion_fixture.mjs','tools/lib/hc_controller_motion_catalog.mjs','capabilities/hc-controller-motion-policy.json','capabilities/hc-device-catalog.json','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'];
@@ -87,13 +87,13 @@ try{
   fs.writeFileSync(path.join(root,'harness.cpp'),localHarness);fs.writeFileSync(path.join(root,'production_functions.generated.h'),functions);
   for(const [config,flags]of configurations)execute(name,root,config,flags,witness);
  }
- const pipeRoot=path.join(out,'pipe'),pipe=spawnSync(process.execPath,[path.join(repo,'tools/input_frame_pipe_issue_selftest.mjs'),'--out',pipeRoot,'--case-group','original'],{cwd:repo,env:process.env,encoding:'utf8',windowsHide:true,timeout:60000,maxBuffer:4e6});fs.writeFileSync(path.join(out,'pipe.log'),(pipe.stdout||'')+(pipe.stderr||''));
+ const pipeRoot=path.join(out,'pipe'),pipe=spawnSync(process.execPath,[path.join(repo,'tools/input_frame_pipe_issue_selftest.mjs'),'--out',pipeRoot,'--case-group','original',...(retained?[]:['--memory-runtime'])],{cwd:repo,env:process.env,stdio:writer===undefined?'pipe':[writer,'pipe','pipe'],encoding:'utf8',windowsHide:true,timeout:60000,maxBuffer:4e6});fs.writeFileSync(path.join(out,'pipe.log'),(pipe.stdout||'')+(pipe.stderr||''));
  if(pipe.status!==0)throw Error('ORIGINAL_PIPE_CONSUMER_FAILED');
  // The current fixed pipe template counts38 in-case assertions plus its final targetCreateEntries==0 invariant.
  const pipeRuns=fs.readdirSync(path.join(pipeRoot,'runs'));if(pipeRuns.length!==1)throw Error('ORIGINAL_PIPE_RUN_COUNT');const pipeReportPath=path.join(pipeRoot,'runs',pipeRuns[0],'RESULT.json'),pipeReport=JSON.parse(fs.readFileSync(pipeReportPath));if(pipeReport.sourceChanged.length||Object.keys(pipeReport.profiles).length!==2||['Release','Checked'].some(config=>pipeReport.profiles[config]?.passed!==true||pipeReport.profiles[config].tests!==27||pipeReport.profiles[config].assertions!==40))throw Error('ORIGINAL_PIPE_CONSUMER_INCOMPLETE');
  const activation=runLegionActivationConsumer({repo,out:path.join(out,'activation'),env});
  fs.mkdirSync(path.join(formalOut,'activation'),{recursive:true});fs.copyFileSync(activation.path,path.join(formalOut,'activation/result.json'));
- const stability=verify(repo,binding);if(!stability.selectedMethodsStable||!stability.anchorsStable||extract(fs.readFileSync(path.join(repo,'native/main.cpp'),'utf8'),extra.symbol).sha256!==extra.sha256)throw Error('PRODUCTION_CHANGED');if(inputs.some(row=>sha(fs.readFileSync(path.join(repo,row.path)))!==row.sha256))throw Error('INPUT_CHANGED');
+ const stability=verify(repo,binding);if(!stability.selectedMethodsStable||!stability.anchorsStable)throw Error('PRODUCTION_CHANGED');if(inputs.some(row=>sha(fs.readFileSync(path.join(repo,row.path)))!==row.sha256))throw Error('INPUT_CHANGED');
  const sourceHashes=[...inputs,...binding.motionBinding.inputs.map(row=>({path:row.file,sha256:row.sha256})),{path:'native/main.cpp',sha256:binding.binding.sourceSha256},...tree(out).map(file=>({path:file,sha256:sha(fs.readFileSync(file))}))];
  const result={schemaVersion:1,status:'PASS',workspaceOwner,activation:{path:activation.path,sha256:activation.sha256,status:activation.status,models:activation.models,runs:activation.runs},sourceHashes,sourceStability:stability,actualHardware:false,actualDllLoaded:false,pipeConsumer:{report:pipeReportPath,profiles:pipeReport.profiles,sourceChanged:pipeReport.sourceChanged},originalProtocolUnchanged:sha(fs.readFileSync(path.join(repo,'native/legion_input_protocol.h')))===JSON.parse(fs.readFileSync(path.join(repo,'capabilities/hc-controller-motion-policy.json'))).protocolSourceSha256,results,summary:{models:4,protocols:2,originalCases:31,addedCases:7,configurations:2,checks:results.filter(r=>r.name==='current').map(r=>r.checks),compiledFaults:faults.length,negativeExecutions:faults.length*2},scope:'Actual decoder, binding source factory, lease, selected session, bank evidence and final/background guards; controlled callbacks, identity/clock/IO and no actual Host or device'};write(path.join(out,'result.json'),result);console.log('CONTROLLER_MOTION_BINDINGS_COMPLETED configurations=2 faults=9');console.log('LEGION_ACTIVATION_MODELS_COMPLETED models=4 configurations=2 faults=2');
 }catch(error){write(path.join(out,'result.json'),{status:'FAIL',error:error.message,results,actualHardware:false});console.error(error.message);process.exitCode=1;}
@@ -109,17 +109,19 @@ function useProductionPowerGate(harness){
 
 async function prepareMotionOnly(repo,args){
  const allowed=new Set(['--prepare-only','--repo','--MainFile','--HeaderRoot','--out']);const values={};
- for(let i=0;i<args.length;i++){const key=args[i];if(!allowed.has(key))throw Error('UNKNOWN_MOTION_PREPARE_ARG:'+key);if(key==='--prepare-only')continue;const value=args[++i];if(!value||value.startsWith('--'))throw Error('EMPTY_MOTION_PREPARE_ARG:'+key);values[key]=path.resolve(value);}
+ for(let i=0;i<args.length;i++){const key=args[i];if(!allowed.has(key))throw Error('UNKNOWN_MOTION_PREPARE_ARG:'+key);if(Object.hasOwn(values,key))throw Error('DUPLICATE_MOTION_PREPARE_ARG:'+key);if(key==='--prepare-only'){values[key]=true;continue;}const value=args[++i];if(!value||value.startsWith('--'))throw Error('EMPTY_MOTION_PREPARE_ARG:'+key);values[key]=path.resolve(value);}
  for(const key of ['--MainFile','--HeaderRoot','--out'])if(!values[key])throw Error('REQUIRED_MOTION_PREPARE_ARG:'+key);
- const out=values['--out'];if(fs.existsSync(out))throw Error('FRESH_OUTPUT_REQUIRED');fs.mkdirSync(out,{recursive:true});
+ const out=values['--out'];
+ return withFrameOutput(out,async ()=>{
  const root=path.join(out,'read-root');fs.mkdirSync(path.join(root,'native'),{recursive:true});
  const pins=[];const copy=(from,to)=>{const bytes=fs.readFileSync(from);fs.mkdirSync(path.dirname(to),{recursive:true});fs.writeFileSync(to,bytes,{flag:'wx'});pins.push({path:from,copy:to,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')});};
- copy(values['--MainFile'],path.join(root,'native/main.cpp'));
+ // freeze writes the only main snapshot. Derive all additional symbols from those exact bytes.
  for(const name of ['HcControllerMotionCapabilityCatalog.h','HcControllerMotionCapabilityCatalog.generated.h','hc-device-catalog.generated.h'])copy(path.join(repo,'capabilities',name),path.join(root,'capabilities',name));
  copy(path.join(repo,'native/legion_input_protocol.h'),path.join(root,'native/legion_input_protocol.h'));
- const binding=freeze(root,out),source=fs.readFileSync(values['--MainFile'],'utf8');
- const shared=extract(source,'inputHostFrameSharedPowerCurrent'),bank=extract(source,'inputCaptureLegionBankWorkCurrent');
- fs.appendFileSync(path.join(out,'production_functions.generated.h'),'\n'+shared.code+'\n'+bank.code+'\n');
+ const mainFile=values['--MainFile'],snapshot=path.join(out,'main.cpp.snapshot');
+ const binding=freeze(root,out,{mainFile,unifiedMotion:true}),bytes=fs.readFileSync(snapshot);
+ if(createHash('sha256').update(bytes).digest('hex')!==binding.binding.sourceSha256)throw Error('MOTION_SNAPSHOT_MISMATCH');
+ pins.unshift({path:mainFile,copy:snapshot,bytes:bytes.length,sha256:binding.binding.sourceSha256});
  const functionsFile=path.join(out,'production_functions.generated.h');let functions=fs.readFileSync(functionsFile,'utf8');
  const cap='#include '+JSON.stringify(path.join(out,'controller-motion/capabilities/HcControllerMotionCapabilityCatalog.h').replaceAll('\\','/'));
  if(!functions.includes(cap))throw Error('ACTUAL_CAP_INCLUDE');functions=functions.replace(cap,'#include "HcControllerMotionCapabilityCatalog.h"');fs.writeFileSync(functionsFile,functions);
@@ -136,7 +138,9 @@ async function prepareMotionOnly(repo,args){
  harness=harness.replace('static const Scenario scenarios[] = {',()=> 'static const Scenario scenarios[] = {\n'+extension.map(([n,f])=>'    {"'+n+'",'+f+'},').join('\n'));
  harness=harness.replace('#include "../legion_motion_calibration_consumer/platform_boundary.h"','#include "platform_boundary.h"');
  fs.writeFileSync(path.join(out,'harness.cpp'),harness,{flag:'wx'});
- const parts=[...binding.entries,...binding.anchors,shared,bank].map(({code,...row})=>row);
- const prepared={status:'PREPARED_ONLY',source:values['--MainFile'],sourceSha256:createHash('sha256').update(fs.readFileSync(values['--MainFile'])).digest('hex'),harness:path.join(out,'harness.cpp'),pins,selected:parts,canonical:'controller.unified-motion-providers',defaultOriginalCasesPreserved:true,extraCases:extension.map(row=>row[0]),helperMetadataEdited:false,compiled:false};
+ const parts=[...binding.entries,...binding.anchors].map(({code,...row})=>row);
+ if(!fs.readFileSync(mainFile).equals(bytes))throw Error('MOTION_SOURCE_CHANGED_DURING_PREPARATION');
+ const prepared={status:'PREPARED_ONLY',source:mainFile,sourceSha256:binding.binding.sourceSha256,harness:path.join(out,'harness.cpp'),pins,selected:parts,canonical:'controller.unified-motion-providers',defaultOriginalCasesPreserved:true,extraCases:extension.map(row=>row[0]),helperMetadataEdited:false,compiled:false};
  fs.writeFileSync(path.join(out,'PREPARED.json'),JSON.stringify(prepared,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify(prepared));
+ },'motion');
 }

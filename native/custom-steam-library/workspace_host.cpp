@@ -97,10 +97,13 @@ static constexpr ULONGLONG kSteamPreflightBudgetMs = 3000;
 static constexpr UINT WM_WORKSPACE_DIRECTORY_DIRTY = WM_APP + 0x42;
 static constexpr UINT WM_WORKSPACE_NETWORK_RESTORED = WM_APP + 0x43;
 static constexpr UINT WM_WORKSPACE_WRITES_DRAINED = WM_APP + 0x46;
+static constexpr UINT WM_WORKSPACE_WEB_FOCUS = WM_APP + 0x47;
+static constexpr UINT WM_LIBRARY_FOCUS_READY = WM_APP + 0x563;
 static constexpr UINT_PTR DIRECTORY_DEBOUNCE_TIMER = 0x51;
 static constexpr UINT_PTR GAMEPAD_TIMER = 0x52;
 static constexpr UINT_PTR UPDATE_HEALTH_EXIT_TIMER = 0x53;
 static constexpr UINT_PTR WORKSPACE_STARTUP_TIMER = 0x54;
+static constexpr UINT_PTR WORKSPACE_FOCUS_TIMER = 0x55;
 static constexpr UINT WORKSPACE_STARTUP_TIMEOUT_MS = 10000;
 static constexpr UINT WM_WORKSPACE_TITLEBAR_ACTION = WM_APP + 0x44;
 static constexpr int kWorkspaceTitlebarHeight = 46;
@@ -7405,6 +7408,21 @@ static json executeWorkspaceCommand(
         dialog->GetOptions(&options);
         dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
         dialog->SetTitle(L"选择自定义游戏库文件夹");
+        const auto suggested = jsonStringOr(arguments,"epicLocation");
+        if (!suggested.empty()) {
+            // A suggestion can only set the initial folder. The user's dialog
+            // result still supplies the path and the existing write permission.
+            const auto scan = readJson(g_dataRoot / L"state" / L"library-scan.json",json::object());
+            const auto locations = jsonArrayOr(scan,"epicLocations");
+            const fs::path path(toWide(suggested));
+            if (std::find(locations.begin(),locations.end(),suggested)!=locations.end() &&
+                path.is_absolute() && path.root_name().native().size()==2 &&
+                GetDriveTypeW(path.root_path().c_str())==DRIVE_FIXED) {
+                ComPtr<IShellItem> folder;
+                if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(),nullptr,IID_PPV_ARGS(&folder))))
+                    dialog->SetFolder(folder.Get());
+            }
+        }
         const HRESULT showResult = dialog->Show(g_window);
         if (showResult == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
             if (uninitialize) CoUninitialize();
@@ -9168,15 +9186,15 @@ static int scrapeQueueLimit() {
     return kDefaultScrapeQueueLimit;
 }
 
-// Keep each game's identity -> artwork chain serial, but let independent
-// games resolve SteamIDs aggressively. Artwork is separately guarded below so
-// a burst of fast identity matches cannot flood Steam CDN requests.
-static int scrapeIdentityConcurrency() {
-    return 50;
-}
-
-static int scrapeArtworkConcurrency() {
-    return 4;
+// Automatic opening and follow-up batches share the background budget.
+// Artwork occupies an identity lane, it is not an additional worker pool.
+struct ScrapeDispatchLimits {
+    int identities;
+    int artwork;
+    int launchSpacingMs;
+};
+static constexpr ScrapeDispatchLimits scrapeDispatchLimits(bool manual) {
+    return manual ? ScrapeDispatchLimits{50,4,0} : ScrapeDispatchLimits{4,2,250};
 }
 
 static bool startScrapeQueue(bool forceManual,bool continueAfterBusy,ScrapePower power) {
@@ -9223,8 +9241,9 @@ static bool startScrapeQueue(bool forceManual,bool continueAfterBusy,ScrapePower
             // boundary while each EXE spends up to its full network timeout in
             // the worker. Individual JSON mutations use only short locks.
             int limit = scrapeQueueLimit();
-            const int identityConcurrency = scrapeIdentityConcurrency();
-            const int artworkConcurrency = scrapeArtworkConcurrency();
+            const auto dispatchLimits = scrapeDispatchLimits(forceManual);
+            const int identityConcurrency = dispatchLimits.identities;
+            const int artworkConcurrency = dispatchLimits.artwork;
             std::atomic<int> completed{0};
             size_t total = 0;
             std::atomic<bool> cancelled{false};
@@ -10367,6 +10386,8 @@ static bool startScrapeQueue(bool forceManual,bool continueAfterBusy,ScrapePower
                     };
 
                     const int laneCount = (std::min)(identityConcurrency, static_cast<int>(queue.size()));
+                    int initialAdmissions = 0;
+                    std::chrono::steady_clock::time_point nextAdmission{};
                     std::vector<std::thread> lanes;
                     std::exception_ptr laneError;
                     std::mutex laneErrorMutex;
@@ -10379,6 +10400,7 @@ static bool startScrapeQueue(bool forceManual,bool continueAfterBusy,ScrapePower
                         history["dispatch"] = {
                             {"startedAt", unixTimeMsHost()},
                             {"identityLanes", laneCount},
+                            {"initialSpacingMs", dispatchLimits.launchSpacingMs},
                             {"queueSize", queue.size()}
                         };
                     }
@@ -10398,13 +10420,17 @@ static bool startScrapeQueue(bool forceManual,bool continueAfterBusy,ScrapePower
                                                 pendingTargetsCv.wait(lock);
                                                 continue;
                                             }
-                                            const auto due = pendingTargets.top().due;
+                                            // Space the first wave from actual dispatch, not
+                                            // from queue construction or history persistence.
+                                            const auto due = (std::max)(pendingTargets.top().due,nextAdmission);
                                             const auto now = std::chrono::steady_clock::now();
                                             if (due > now) {
                                                 pendingTargetsCv.wait_until(lock, due);
                                                 continue;
                                             }
                                             pending = pendingTargets.top();
+                                            if (dispatchLimits.launchSpacingMs && ++initialAdmissions<laneCount)
+                                                nextAdmission = now + std::chrono::milliseconds(dispatchLimits.launchSpacingMs);
                                             pendingTargets.pop();
                                             ++activePendingTargets;
                                             break;
@@ -12592,6 +12618,14 @@ static void navigateWorkspaceDocument();
 static bool workspaceStartupCurrent(const WorkspacePowerPermit& startup) noexcept;
 static HRESULT retireWorkspaceStartup(const char* reason = "workspace-launch-power-superseded");
 static WorkspacePowerPermit g_pendingWorkspaceStartup;
+static WorkspacePowerPermit g_workspaceFocusRetry;
+static HWND g_workspaceLaunchForeground = nullptr;
+static bool workspaceLaunchStillSelected() {
+    // Continuous controller input updates GetLastInputInfo even while the
+    // initiating surface remains foreground. Gate on the actual window.
+    return parentInputModeEnabled() && g_workspaceLaunchForeground &&
+        g_workspaceLaunchForeground != g_window.load() && GetForegroundWindow()==g_workspaceLaunchForeground;
+}
 static ULONGLONG g_workspaceStartupDeadline = 0;
 static bool g_workspaceStartupRetiring = false;
 static void recoverWorkspaceWebView(COREWEBVIEW2_PROCESS_FAILED_KIND kind, int exitCode);
@@ -12694,8 +12728,15 @@ static void handleWorkspaceNavigationCompleted(
         UpdateWindow(g_window);
         if (!workspaceStartupCurrent(startup)) { retireWorkspaceStartup(); return; }
         focusWorkspaceWindow();
+        // The initiating surface can be Steam even for a parent-owned launch.
+        if (workspaceLaunchStillSelected() && SetTimer(g_window, WORKSPACE_FOCUS_TIMER, 160, nullptr))
+            g_workspaceFocusRetry = startup;
         KillTimer(g_window, WORKSPACE_STARTUP_TIMER);
         RemovePropW(g_window, kStartupPendingProperty);
+        DWORD foregroundPid=0;
+        if (workspaceLaunchStillSelected() && GetWindowThreadProcessId(g_workspaceLaunchForeground,&foregroundPid) &&
+            foregroundPid==g_launchOptions.parentPid && workspaceStartupCurrent(startup))
+            PostMessageW(g_workspaceLaunchForeground, WM_LIBRARY_FOCUS_READY, GetCurrentProcessId(), 0);
         g_pendingWorkspaceStartup.reset();
     }
     g_webviewMainDocumentReady = true;
@@ -13104,8 +13145,14 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             syncWorkspaceGamepadTimer(LOWORD(wParam)!=WA_INACTIVE);
             break;
         case WM_SETFOCUS:
+            if (g_controller) PostMessageW(window, WM_WORKSPACE_WEB_FOCUS, 0, 0);
             syncWorkspaceGamepadTimer();
             break;
+        case WM_WORKSPACE_WEB_FOCUS:
+            if (g_controller && GetForegroundWindow()==window && GetFocus()==window &&
+                !g_shuttingDown.load() && !g_closeAfterWrites.load() && !IsIconic(window))
+                g_controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            return 0;
         case WM_ACTIVATEAPP:
             // The file picker runs on the command worker: even an owned dialog
             // can cause this message when it activates on another thread.
@@ -13129,6 +13176,31 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             if (g_controller) g_controller->put_IsVisible(wParam && !IsIconic(window));
             break;
         case WM_TIMER:
+            if (wParam == WORKSPACE_FOCUS_TIMER) {
+                KillTimer(window, WORKSPACE_FOCUS_TIMER);
+                const auto retry = std::move(g_workspaceFocusRetry);
+                if (retry && workspaceStartupCurrent(retry) && !g_closeAfterWrites.load() &&
+                    IsWindowVisible(window) && !IsIconic(window) && workspaceLaunchStillSelected()) {
+                    const DWORD caller = GetCurrentThreadId();
+                    const DWORD owner = GetWindowThreadProcessId(g_workspaceLaunchForeground, nullptr);
+                    // One activation only. Never leave the foreground queue
+                    // attached during WebView focus, timers or input dispatch.
+                    const bool attached=owner && owner!=caller && !IsHungAppWindow(g_workspaceLaunchForeground) &&
+                        AttachThreadInput(caller,owner,TRUE);
+                    const DWORD attachError=attached?0:GetLastError();
+                    if (attached) {
+                        if (workspaceLaunchStillSelected()) {
+                            BringWindowToTop(window);
+                            SetForegroundWindow(window);
+                        }
+                        AttachThreadInput(caller,owner,FALSE);
+                    }
+                    if (GetForegroundWindow()==window && workspaceStartupCurrent(retry)) focusWorkspaceWindow();
+                    else if (workspaceLaunchStillSelected() && workspaceStartupCurrent(retry))
+                        appendUiError({{"type","workspace-foreground-denied"},{"attached",attached},{"attachError",attachError}});
+                }
+                return 0;
+            }
             if (wParam == WORKSPACE_STARTUP_TIMER) {
                 KillTimer(window, WORKSPACE_STARTUP_TIMER);
                 if (g_pendingWorkspaceStartup) retireWorkspaceStartup("workspace-launch-timeout");
@@ -13256,6 +13328,8 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             RemovePropW(window, kParentPidProperty);
             RemovePropW(window, kStartupPendingProperty);
             g_pendingWorkspaceStartup.reset();
+            KillTimer(window, WORKSPACE_FOCUS_TIMER);
+            g_workspaceFocusRetry.reset();
             KillTimer(window, WORKSPACE_STARTUP_TIMER);
             RemovePropW(window,ymcc::libraryfeedback::capability);
             ymcc::keyfeedback::publishWindowEpoch(window,0);
@@ -13451,6 +13525,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 3;
     }
     if (startupPower) {
+        g_workspaceLaunchForeground=GetForegroundWindow();
         g_pendingWorkspaceStartup = startupPower;
         g_workspaceStartupDeadline = GetTickCount64() + WORKSPACE_STARTUP_TIMEOUT_MS;
         if (!SetPropW(g_window, kStartupPendingProperty, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(1))) ||

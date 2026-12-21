@@ -178,20 +178,74 @@ struct Store {
         pins.push_back(std::move(dir));
         return Presence::Present;
     }
+    static constexpr wchar_t gateName[] = L".ymcc-linked-config.lock";
     File lock() const {
-        auto gate = openLegacyLock(directory / L".ymcc-linked-config.lock");
+        auto gate = openLegacyLock(directory / gateName);
         if (!gate || !plain(gate.get(), false)) return {};
         return gate;
     }
     fs::path path(const std::string& id, bool enabled) const {
         return directory / (L"custom-" + toWide(id) + L".txt" + (enabled ? L"" : L".disabled"));
     }
-    bool ids(std::set<std::string>& result) const {
+    // Recheck path ownership under the same nonblocking gate used by edits.
+    // The caller keeps the gate alive until dispatch returns. A broken unrelated
+    // record does not prevent valid programs from starting.
+    bool pinUniquePath(const std::wstring& exe, const std::string& selected, std::vector<File>& pins) const {
+        auto gate = lock();
+        if (!gate) return false;
+        std::set<std::string> choices;
+        if (!ids(choices)) return false;
+        for (const auto& other : choices) {
+            if (other == selected) continue;
+            for (bool enabled : {true, false}) {
+                const auto row = readRecord(path(other, enabled));
+                if (!row.exe.empty() && equivalent(row.exe, exe)) return false;
+            }
+        }
+        pins.push_back(std::move(gate));
+        return true;
+    }
+    bool pinLibraryStartup(const std::wstring& exe, std::vector<File>& pins) const {
+        const auto backing = pin(pins, false, [] { return false; });
+        if (backing == Presence::Absent) return presence(directory) == Presence::Absent;
+        return backing == Presence::Present && pinUniquePath(exe, {}, pins);
+    }
+    // Hold the enabled record through the final dispatch. A disabled twin, a
+    // replacement, or an unverified path cannot authorize a common startup.
+    bool pinStartup(const Json& selection, const std::wstring& exe, std::vector<File>& pins) const {
+        if (!selection.is_object() || selection.size() != 2 || !selection.contains("id") ||
+            !selection.at("id").is_string() || !selection.contains("token") || !selection.at("token").is_string()) return false;
+        const auto id = selection.at("id").get<std::string>();
+        if (!validId(id) || pin(pins, false, [] { return false; }) != Presence::Present) return false;
+        for (const auto& item : fixed) if (id == item.key) {
+            auto record = readRecord(directory / item.file);
+            if (record.state != Presence::Present || exe != toWide(item.exe) ||
+                fixedRow(item, record).at("token") != selection.at("token")) return false;
+            pins.push_back(std::move(record.file));
+            return true;
+        }
+        if (!pinUniquePath(exe, id, pins)) return false;
+        auto record = readRecord(path(id, true));
+        if (record.state != Presence::Present || exe != record.exe ||
+            readRecord(path(id, false)).state != Presence::Absent ||
+            customRow(id, record, true).at("token") != selection.at("token")) return false;
+        pins.push_back(std::move(record.file));
+        return true;
+    }
+    bool ids(std::set<std::string>& result, size_t* used = nullptr) const {
         std::error_code error;
         size_t visited = 0;
+        bool seenGate = false;
         for (fs::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+            const auto filename = it->path().filename();
+            // The temporary editor lock is not inventory. Discount it once,
+            // so ordinary reads and locked launch/settlement reads agree.
+            if (!seenGate && iequal(filename.native(), gateName)) {
+                seenGate = true;
+                continue;
+            }
             if (++visited > maxEntries) return false;
-            auto name = toUtf8(it->path().filename().wstring());
+            auto name = toUtf8(filename.native());
             for (auto& ch : name) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
             if (!name.starts_with("custom-")) continue;
             if (name.ends_with(".disabled")) name.resize(name.size() - 9);
@@ -199,6 +253,7 @@ struct Store {
             const auto id = name.substr(7, name.size() - 11);
             if (validId(id)) result.insert(id);
         }
+        if (used) *used = visited;
         return !error;
     }
     Json get(const std::string& key = {}, bool settleEdit = false) const {
@@ -225,13 +280,18 @@ struct Store {
         std::set<std::string> choices;
         if (backing == Presence::Present && !ids(choices)) return {{"ok", false}, {"reason", "inventory-unavailable"}};
         Json custom = Json::array();
+        size_t unreadable = 0;
         for (const auto& id : choices) {
             const auto on = readRecord(path(id, true)), off = readRecord(path(id, false));
             auto row = on.state == Presence::Present ? customRow(id, on, true, off.state == Presence::Absent) :
                 customRow(id, off, false, on.state == Presence::Absent);
             if (!row.is_null()) custom.push_back(std::move(row));
+            else if ((on.state == Presence::Unknown && !cssBackend(on.exe)) ||
+                     (off.state == Presence::Unknown && !cssBackend(off.exe))) ++unreadable;
         }
-        return {{"ok", true}, {"fixed", std::move(slots)}, {"custom", std::move(custom)}};
+        Json result = {{"ok", true}, {"fixed", std::move(slots)}, {"custom", std::move(custom)}};
+        if (unreadable) result["unreadableCustom"] = unreadable;
+        return result;
     }
 
     Json getAfterEditScope(const Json& old, const std::array<std::uint64_t, 3>& live,
@@ -320,6 +380,9 @@ struct Store {
             const auto reply = [&](const char* value) { return Json{{"status", value}, {"key", item->key}, {"row", row}}; };
             if (row["enabled"] == enabled) return reply("unchanged");
             if (enabled) {
+                std::set<std::string> choices;
+                size_t used = 0;
+                if (!ids(choices, &used) || used >= maxEntries) return status("unavailable");
                 const auto attr = GetFileAttributesW(toWide(item->exe).c_str());
                 if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return status("unavailable");
                 if (!publish(file, item->exe, record, current)) return status("unavailable");
@@ -335,7 +398,8 @@ struct Store {
 
         if (add) {
             std::set<std::string> choices;
-            if (!ids(choices)) return status("unavailable");
+            size_t used = 0;
+            if (!ids(choices, &used)) return status("unavailable");
             std::string match;
             for (const auto& choice : choices) {
                 const auto on = readRecord(path(choice, true)), off = readRecord(path(choice, false));
@@ -347,7 +411,8 @@ struct Store {
                 }
             }
             if (!match.empty()) id = std::move(match);
-            else if (choices.size() >= maxEntries - 1) return status("unavailable");
+            // Preserve the existing custom limit as well as the shared data budget.
+            else if (used >= maxEntries || choices.size() >= maxEntries - 1) return status("unavailable");
         }
         const auto active = path(id, true), inactive = path(id, false);
         // Do not perform a path-based rename or delete after inspecting a name.

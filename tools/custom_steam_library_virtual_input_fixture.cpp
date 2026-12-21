@@ -222,6 +222,11 @@ static InputHostMutex g_inputHostMx;
 static HANDLE g_inputHostProcess = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(1));
 static bool g_inputHostPrepared = true, g_inputHostNeutralized = true, g_inputHostTransportFault = false;
 static std::string g_inputHostBoundPersona;
+static std::atomic<bool> g_inputHostRequestedPersonaMatchesBound{false};
+static void bindFixturePersona(const std::string& persona) {
+    g_inputHostBoundPersona.assign(persona);
+    g_inputHostRequestedPersonaMatchesBound.store(!persona.empty(), std::memory_order_release);
+}
 static unsigned long long g_inputHostEpoch = 1;
 static unsigned long long inputHostEpochToken() { return g_inputHostEpoch; }
 static std::atomic<bool> g_inputHostFaultHoldsStart{false}, g_inputReady{true}, g_inputHostPowerAdmissionRevoked{false};
@@ -310,13 +315,13 @@ static std::array<uint8_t, 100> dsuOutput(const FocusPlan& focusPlan, bool live 
 static FocusPlan nativeDsuPlan() {
     g_realStickTest.enabled = g_realStickTest.virtualTargetEnabled = false;
     g_inputHostProcess = nullptr;
-    g_inputHostBoundPersona.clear();
+    bindFixturePersona("");
     return focusIsolationPlanTick(true);
 }
 static FocusPlan deckPlan() { FocusPlan plan; plan.steamDeckTarget = true; return plan; }
 static FocusPlan ps5Plan() { FocusPlan plan; plan.ps5Target = true; return plan; }
 static FocusPlan virtualPlan(const std::string& persona) {
-    g_inputHostBoundPersona = persona;
+    bindFixturePersona(persona);
     return focusIsolationPlanTick(true);
 }
 static void check(bool value, const char* reason) { ++assertionCount;if (!value) throw std::runtime_error(reason); }
@@ -371,7 +376,7 @@ static void reset() {
     g_inputHostProcess = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(1));
     g_inputHostPrepared = g_inputHostNeutralized = fixtureVirtualWriterAllowed = true;
     g_inputHostTransportFault = fixtureHostLifecycleBusy = false;
-    g_inputHostBoundPersona.clear(); g_inputHostEpoch = 1;
+    bindFixturePersona(""); g_inputHostEpoch = 1;
     g_inputHostFaultHoldsStart = g_inputHostPowerAdmissionRevoked = false; g_inputReady = true;
     g_focusIsolationSubmitSkipped = g_focusIsolationNeutralFrames = 0;
     fixtureTick = 50000; g_realStickTest = {true, true};
@@ -498,7 +503,7 @@ int main(int argc,char** argv) {
     test("frontend-isolation-off-source-loss-keeps-neutral-cleanup", [] {
         g_controllerFrontendIsolationEnabled.store(false);
         for (const auto& persona : {"elite", "steamdeck", "dualsense-edge"}) {
-            g_inputHostBoundPersona = persona;
+            bindFixturePersona(persona);
             const auto plan = focusIsolationPlanTick(false);
             check(plan.decision == FocusDecision::Neutral && plan.neutralCleanup && !gamepadUiOutputIsolationEligible(), "Isolation OFF changed source-loss cleanup admission");
             check(outputFrame(plan, liveFrame()) == focusIsolationAssembleFrame(focusIsolationNeutralContent()), "Isolation OFF leaked virtual output after source loss");
@@ -917,14 +922,23 @@ int main(int argc,char** argv) {
         g_realStickTest.virtualTargetPersona = "elite";
         const auto unbound = focusIsolationPlanTick(true);
         check(!virtualUiOwnsInput(unbound), "Requested target gained ownership before binding");
-        g_inputHostBoundPersona = "elite"; g_inputHostEpoch = 91;
+        bindFixturePersona("elite"); g_inputHostEpoch = 91;
         g_realStickTest.virtualTargetPersona = "disabled";
         const auto bound = focusIsolationPlanTick(true);
         check(virtualUiOwnsInput(bound) && std::strcmp(bound.virtualUiPersona, "elite") == 0 &&
             bound.virtualUiHostEpoch == 91, "Output did not capture actual bound target and generation");
     });
     test("virtual-plan-host-and-power-publication-guards-remain-authoritative", [] {
-        g_inputHostBoundPersona = "elite";
+        for (const auto* persona : {"steamdeck", "elite", "dualsense-edge"}) {
+            bindFixturePersona(persona);
+            g_inputHostRequestedPersonaMatchesBound.store(false, std::memory_order_release);
+            for (bool live : {false,true}) {
+                const auto retired = focusIsolationPlanTick(live);
+                check(retired.decision == FocusDecision::SkipHostUnavailable && !retired.neutralCleanup,
+                      "Retiring Host scheduled output or cleanup for its successor");
+            }
+        }
+        bindFixturePersona("elite");
         g_inputHostProcess = nullptr;
         check(focusIsolationPlanTick(true).decision == FocusDecision::SkipHostUnavailable, "Missing Host lost publication guard");
         g_inputHostProcess = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(1));
@@ -942,7 +956,7 @@ int main(int argc,char** argv) {
         check(focusIsolationPlanTick(true).decision == FocusDecision::SkipHostUnavailable, "Closed virtual writer gained admission");
     });
     test("virtual-plan-source-loss-retains-complete-neutral-cleanup", [] {
-        g_inputHostBoundPersona = "elite"; foregroundWindow = otherHandle;
+        bindFixturePersona("elite"); foregroundWindow = otherHandle;
         const auto plan = focusIsolationPlanTick(false);
         check(plan.decision == FocusDecision::Neutral && plan.neutralCleanup &&
             outputFrame(plan, liveFrame()) == focusIsolationAssembleFrame(focusIsolationNeutralContent()), "Background source loss retained live output");

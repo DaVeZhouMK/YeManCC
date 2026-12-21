@@ -1,14 +1,23 @@
 import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url),ts=require('typescript'),vue=require('vue');
-const clean=v=>JSON.parse(JSON.stringify(v));
+const clean=v=>v===undefined?undefined:JSON.parse(JSON.stringify(v));
+export function dependency(file,id){
+  if(!id.startsWith('.')&&!id.startsWith('@/'))return null;
+  const resolved=path.posix.normalize(id.startsWith('@/')?'src/'+id.slice(2):path.posix.join(path.posix.dirname(file),id));
+  assert(!resolved.startsWith('../')&&!path.isAbsolute(resolved)&&!/[\\:]/.test(resolved),'Invalid test import '+id);
+  return /\.(json|mjs)$/.test(resolved)?resolved:resolved+'.ts';
+}
 export function environment(repo,overrides={}) {
   const cache=new Map(),listeners=new Map(),nativeListeners=new Map(),posts=[];
   const window={chrome:{webview:{postMessage:m=>posts.push(m),addEventListener:(n,f)=>nativeListeners.set(n,f)}},addEventListener:(n,f)=>{if(!listeners.has(n))listeners.set(n,new Set());listeners.get(n).add(f);},removeEventListener:(n,f)=>listeners.get(n)?.delete(f),dispatchEvent:e=>{for(const f of listeners.get(e.type)||[])f(e);}};
   class CustomEvent {constructor(type,options){this.type=type;this.detail=options?.detail;}}
-  const globals={console,structuredClone,queueMicrotask,setTimeout,clearTimeout,window,CustomEvent};
+  const document=Object.assign(new EventTarget(),{hidden:false,visibilityState:'visible'});
+  const globals={console,structuredClone,queueMicrotask,setTimeout,clearTimeout,window,document,CustomEvent,AbortController,AbortSignal,performance};
   const source=p=>overrides[p]??fs.readFileSync(path.join(repo,p),'utf8');
-  function load(file){file=file.replaceAll('\\','/');if(cache.has(file))return cache.get(file).exports;const module={exports:{}};cache.set(file,module);const text=source(file),js=ts.transpileModule(text,{fileName:file,compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}}).outputText;
-    const scope={...globals,module,exports:module.exports,require:id=>{if(id==='vue')return vue;if(!id.startsWith('.'))throw Error('Unexpected test import '+id);const resolved=path.posix.normalize(path.posix.join(path.posix.dirname(file),id));return resolved.endsWith('.json') ? JSON.parse(source(resolved)) : load(resolved+'.ts');}};vm.createContext(scope);vm.runInContext(js,scope,{filename:file,timeout:1000});return module.exports;
+  function load(file){file=file.replaceAll('\\','/');if(cache.has(file))return cache.get(file).exports;const module={exports:{}};cache.set(file,module);const text=file==='src/bug-report/client.ts'
+    ? source(file).replace(/import\.meta\.env\?\.(?:VITE_YMCC_BUG_RELAY|DEV)\b/g,'undefined')
+    : source(file),js=ts.transpileModule(text,{fileName:file.replace(/\.mjs$/,".js"),compilerOptions:{esModuleInterop:true,target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}}).outputText;
+    const scope={...globals,module,exports:module.exports,require:id=>{if(id==='vue')return vue;const resolved=dependency(file,id);if(!resolved)throw Error('Unexpected test import '+id);return resolved.endsWith('.json')?JSON.parse(source(resolved)):load(resolved);}};vm.createContext(scope);vm.runInContext(js,scope,{filename:file,timeout:1000});return module.exports;
   }
   const ipc=load('src/bridge/ipc.ts'),policy=load('src/bridge/virtualTargetPolicy.ts'),state=load('src/bridge/virtualTargetPolicyState.ts');
   const emit=data=>nativeListeners.get('message')({data:{event:'gamepad.state',data}});
@@ -206,7 +215,7 @@ export async function suite(repo,overrides={},options={}) {
       object: value => value && typeof value === 'object' && !Array.isArray(value) ? value : {},
     }, ['syncStartupInput']);
     const document = {
-      global: { input: { persona: 'steamdeck' }, gyro: { motion: { enabled: true, activePreset: 'fps' } } },
+      global: { performance: {}, input: { persona: 'steamdeck' }, gyro: { motion: { enabled: true, activePreset: 'fps' } } },
       scenes: {
         xbox: { overrides: { input: { persona: 'elite' } } },
         steam: { overrides: { input: { persona: 'dualsense-edge' } } },
@@ -214,6 +223,8 @@ export async function suite(repo,overrides={},options={}) {
       },
     };
     const settings = { input: snapshot('elite'), startupDesired: { futureField: true } };
+    const initialization = clean(e.posts);
+    eq(initialization, [{cmd:'power.lifecycle',args:{},id:0}]);
     const liveInput = clean(settings.input);
     for (const [selected, enabled, persona, preset] of [
       ['global', true, 'steamdeck', 'fps'], ['xbox', true, 'elite', 'fps'],
@@ -228,7 +239,7 @@ export async function suite(repo,overrides={},options={}) {
       eq(selectedDocument, before);
     }
     ok(e.policy.virtualTargetSelectionError(settings.startupDesired.virtualGamepadPersona, e.state.currentVirtualTargetPolicy()));
-    eq(e.posts.length, 0);
+    eq(e.posts, initialization);
   });
   // The dedicated profile panel no longer owns controller settings. The live
   // selector and queued write checks above exercise the global input editor.
@@ -257,7 +268,9 @@ export async function suite(repo,overrides={},options={}) {
     const status = vue.ref('');
     const updates = [];
     e.emit({ virtualTargetPolicy: blocked });
-    const api = actualFunctions(e, 'src/views/ControllerShortcutEditorView.vue', ['updateParameter', 'chooseAction'], {
+    const api = actualFunctions(e, 'src/views/ControllerShortcutEditorView.vue', ['needsExplicitRepair','updateParameter', 'chooseAction'], {
+      props:{presetDraft:false},newDraft:vue.ref(null),explicitFields:new Map(),
+      storedShortcutRecords:vue.ref(new Map([['a',copy[0]]])),
       activeRule, status, creating: vue.ref(false),
       actionById: catalog.actionById,
       defaultParameters: catalog.defaultParameters,

@@ -15,6 +15,9 @@ internal static class HidMaestroPackagePreparation
     internal const long CoreBytes = 63_076_352;
     internal const string EmbeddedManifest = "894aad9e4aa7365e13b387a3db497ee554a693efcecef636f9760ff0d1c264ff";
     internal const string CurrentVersion = "2.0.0.2201";
+    internal const string CurrentInfDate = "10/19/2026";
+    static readonly DateTime ApprovedDate = DateTime.ParseExact(CurrentInfDate, "MM/dd/yyyy", CultureInfo.InvariantCulture);
+    static readonly Version ApprovedVersion = Version.Parse(CurrentVersion);
     internal const string Previous112Version = "1.12.0.2302";
     internal const string SdkVersion = "2.0.0.0";
     internal const string StagingVersionTag = "2.0.0";
@@ -125,23 +128,26 @@ internal static class HidMaestroPackagePreparation
     static bool PublishedInf(string value) => value.Length is >= 8 and <= 32 &&
         value.StartsWith("oem", StringComparison.OrdinalIgnoreCase) && value.EndsWith(".inf", StringComparison.OrdinalIgnoreCase) &&
         value.AsSpan(3, value.Length - 7).IndexOfAnyExceptInRange('0', '9') < 0;
-    internal static string VersionClass(string raw)
+    internal static string VersionClass(string raw) => ClassifyStamp(raw, ApprovedDate, ApprovedVersion);
+    internal static string ClassifyStamp(string raw, DateTime targetDate, Version target)
     {
         var fields = raw.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (fields.Length != 2 || !DateTime.TryParseExact(fields[0], ["MM/dd/yyyy", "M/d/yyyy", "MM/d/yyyy", "M/dd/yyyy"],
                 CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)) return "unproven";
-        if (date.Date == new DateTime(2026, 10, 19) && fields[1] == CurrentVersion) return "current";
-        if (date.Date == new DateTime(2026, 10, 13) && fields[1] == Previous112Version) return "known-legacy-112";
-        if (date.Date == new DateTime(2026, 8, 21) && fields[1] == LegacyVersion) return "known-legacy";
+        if (date.Date == targetDate.Date && fields[1] == target.ToString()) return "current";
         if (Version.TryParse(fields[1], out var version) && version.Build >= 0 && version.Revision >= 0) {
             // Official DriverStamp compares release, date, then revision. A newer
             // store is preserved; this is not a claim its live protocol serves us.
             var release = new Version(version.Major, version.Minor, version.Build);
-            int comparison = release.CompareTo(new Version(2, 0, 0));
+            int comparison = release.CompareTo(new Version(target.Major, target.Minor, target.Build));
             if (comparison > 0 || (comparison == 0 &&
-                    (date.Date > new DateTime(2026, 10, 19) ||
-                    (date.Date == new DateTime(2026, 10, 19) && version.Revision > 2201))))
+                    (date.Date > targetDate.Date ||
+                    (date.Date == targetDate.Date && version.Revision > target.Revision))))
                 return "newer-preserved-protocol-unverified";
+            // A reviewed former target, not arbitrary lower version numbers.
+            if (date.Date == new DateTime(2026, 10, 19) && fields[1] == "2.0.0.2201") return "known-legacy";
+            if (date.Date == new DateTime(2026, 10, 13) && fields[1] == Previous112Version) return "known-legacy-112";
+            if (date.Date == new DateTime(2026, 8, 21) && fields[1] == LegacyVersion) return "known-legacy";
         }
         return "unknown-version";
     }
@@ -236,7 +242,7 @@ internal static class HidMaestroPackagePreparation
         if (manifest != EmbeddedManifest) throw new InvalidDataException("SDK payload manifest mismatch");
         var infs = Infs.Select(name => {
             var bytes = ReadResource(sdk, NativePrefix + name); var info = ReadInfVersion(bytes);
-            if (info.Version != "10/19/2026,2.0.0.2201" || info.Catalog != Path.ChangeExtension(name, ".cat"))
+            if (info.Version != CurrentInfDate + "," + CurrentVersion || info.Catalog != Path.ChangeExtension(name, ".cat"))
                 throw new InvalidDataException("SDK INF metadata mismatch");
             return new InfContract(name, Hash(bytes), info.Version, info.Catalog);
         }).ToArray();

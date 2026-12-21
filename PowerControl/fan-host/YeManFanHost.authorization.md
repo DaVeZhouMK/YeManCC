@@ -1,8 +1,8 @@
 ﻿candidateOnly: true
 releaseApproved: false
 installed: false
-sourceBatch: candidate-deck-rpm-20261217
-sourceSnapshotManifestSha256: 9edcaa7b9fa0735d234dcf3f0fa21f73a6b55bd874d910ca7895627caa1c56c2
+sourceBatch: candidate-legion-go-20261219
+sourceSnapshotManifestSha256: 6fdbd31756da2281b6943f244a5afc7314f502294f8a720a2ea934e8e1642059
 
 # YeManFanHost 正式授权记录
 
@@ -13,7 +13,7 @@ hardwareWritesAuthorized: true
 allMappedFanRoutesAuthorized: true
 authorizationMode: production-gated
 approvedHostExeSha256: AE22A21E83F3199D36BFF67CFDC1656A866F31E219B039A8EBB70C30C2453526
-approvedHostDllSha256: FE1F94F3068DA3697D20221AC0F76CF46F6F8574B9099E37ADC43F575EB79B4D
+approvedHostDllSha256: 8A479CEE869FCFE5879A59CE266156C0A0A070AA48547D9807F66E09F020EC98
 approvedHcSha256: 08A386607A0E5E72C5FCAA98D3A6C0B3B256EB0FCA7D6547F6F124C1F1F33583
 baselineId: YMCC-DEVICECORE-20261018-v1
 previousBaseline: FAN-V6-mainline
@@ -114,3 +114,5 @@ fanColdWakePreparedCandidate: candidate-fan-exit-20261217; fan-only initializati
 fanColdWakePreparedCandidate: candidate-steamdeck-fan-20261217; fan-only initialization and authenticated on-demand handshake; staged-not-promoted
 
 fanColdWakePreparedCandidate: candidate-deck-rpm-20261217; fan-only initialization and authenticated on-demand handshake; staged-not-promoted
+
+fanColdWakePreparedCandidate: candidate-legion-go-20261219; fan-only initialization and authenticated on-demand handshake; staged-not-promoted

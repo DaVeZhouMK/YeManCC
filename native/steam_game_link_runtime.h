@@ -409,14 +409,15 @@ static Game discoverGame(const Client& client,DWORD session,json& evidence,Nativ
     }
     // Steam supplies association evidence for this exact YMCC process only.
     // Another tracked/native-primary game must never replace the selected EXE.
-    const auto tracker=tracking(client,game,TrackingScope::RunningListAndProcess,ymcc::steamgamefacts::TrackerGroupCapturePolicy::Capture);
-    evidence["trackerLog"]=tracker.log;evidence["nativePrimary"]=tracker.primary;
+    auto tracker=tracking(client,game,TrackingScope::RunningListAndProcess,ymcc::steamgamefacts::TrackerGroupCapturePolicy::Capture);
+    evidence["trackerLog"]=std::move(tracker.log);
+    const auto& primary=(evidence["nativePrimary"]=std::move(tracker.primary));
     evidence["trackerStatus"]=tracker.binding.status;
     const char* associationRefusal=nullptr;
     if(!tracker.complete) associationRefusal="association-tracker-incomplete";
     else if(tracker.binding.status!="tracked") associationRefusal="association-target-not-tracked";
     else if(tracker.gameId.empty()) associationRefusal="association-game-id-unavailable";
-    else if((!flag(tracker.primary,"nativePrimaryVerified")||!flag(tracker.primary,"originalAllowed"))&&
+    else if((!flag(primary,"nativePrimaryVerified")||!flag(primary,"originalAllowed"))&&
             !originalGroupCandidate(tracker,client,game)) associationRefusal="association-original-evidence-unavailable";
     if(associationRefusal){
         evidence["reason"]="running-link-selected-steam-association-unavailable";
@@ -608,7 +609,7 @@ static void run(const std::shared_ptr<Control>& c) {
     ymcc::threadRole::describe(L"YMCC.SteamGameLink");
     ObservationScope observations{c};
     State state;Client client;Game game;Handle clientHandle,gameHandle;
-    std::string consoleSpare;
+    std::string consoleSpare,gameProcessSpare;
     SleepSteamRecovery::CurrentRecordPre currentRecordPre;
     json currentReadMetadata;
     struct RevokedOriginal {Game game;Handle handle;};std::vector<RevokedOriginal> revokedOriginals;
@@ -786,7 +787,7 @@ static void run(const std::shared_ptr<Control>& c) {
                     }}
             };
             if(e.game==IdentityStatus::Same&&e.steam==IdentityStatus::Same&&enabled&&state.configEpoch()==epoch){
-                ymcc::steamgamefacts::ConsoleTailScope reuseConsole(consoleSpare);
+                ymcc::steamgamefacts::ConsoleTailScope reuseLogs(consoleSpare,&gameProcessSpare);
                 auto tracker=tracking(client,game,TrackingScope::ProcessLifetime,ymcc::steamgamefacts::TrackerGroupCapturePolicy::Capture);
                 if(originalGroupCandidate(tracker,client,game))observedGroup=tracker.processGroup;
                 // Revocation hint only; the Running owner still qualifies its
@@ -842,7 +843,9 @@ static void run(const std::shared_ptr<Control>& c) {
                                 const auto listed=row.find("inRunningList");
                                 if(listed==row.end()||!listed->is_boolean())continue;
                                 const auto status=number(row,"localDisplayStatus");
-                                if(status==4||status==1)e.ui=listed->get<bool>()?UiStatus::RunningAndListed:UiStatus::RunningMissingList;
+                                // A listed Launching entry may still fail or be replaced.
+                                if(status==4)e.ui=listed->get<bool>()?UiStatus::RunningAndListed:UiStatus::RunningMissingList;
+                                else if(status==1&&!listed->get<bool>())e.ui=UiStatus::RunningMissingList;
                                 else if(status==11)e.ui=UiStatus::NotRunning;
                             }
                         }
@@ -945,7 +948,7 @@ static void run(const std::shared_ptr<Control>& c) {
             if(originalRecoveryIdentityReady(e,privateRecordIdentity,client.account,appid,gameId,
                     state.configEpoch(),currentRecordRulesEpoch,UiStatus::RunningAndListed,nativeGroupRole)){
                 steamOriginalRecoveryIdentityReady(game.pid,game.created,client.pid,client.created,gameId,appid,
-                    e.configEpoch,currentRecordRulesEpoch);
+                    e.configEpoch,currentRecordRulesEpoch,nativeRecordReadGeneration==capturePower?capturePower:0);
                 detail["originalRecoveryQualificationReadyHintOffered"]=true;
             }
             if(nativeRecordReadGeneration&&nativeRecordReadGeneration==capturePower&&
@@ -984,7 +987,10 @@ static void run(const std::shared_ptr<Control>& c) {
                 // Recheck once through normal discovery, never retarget its identity.
                 pending=e.enabled;idleDue=e.tick;}
         }
-        if(!state.active())std::string{}.swap(consoleSpare);
+        if(!state.active()){
+            std::string{}.swap(consoleSpare);
+            std::string{}.swap(gameProcessSpare);
+        }
         HANDLE waits[5]{c->stopEvent};DWORD count=1,dirIndex=MAXDWORD,gameIndex=MAXDWORD,steamIndex=MAXDWORD;
         // Ready process exits win over recurring hints and directory traffic.
         if(state.active()){gameIndex=count;waits[count++]=gameHandle.value;steamIndex=count;waits[count++]=clientHandle.value;}

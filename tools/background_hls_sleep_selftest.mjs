@@ -14,7 +14,7 @@ const { code } = transformSync([
   select(power, 'function isUiPowerReady', '// The write scope follows'),
   select(app, 'let hlsInstance:', 'function invalidateBackgroundMedia'),
   select(app, 'function shouldSuspendBackgroundVideo', 'function reconcileBackgroundLifecycle'),
-  select(app, 'async function setupBackgroundVideo', 'const backgroundStyle'),
+  select(app, 'async function setupBackgroundVideo', 'watchGameWallpaper('),
   'globalThis.setup = setupBackgroundVideo; globalThis.retire = destroyHls;',
 ].join('\n'), { loader: 'ts' });
 const ready = { phase: 'ready', known: true, hardwareWritesAllowed: true, generation: 12,

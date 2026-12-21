@@ -1,5 +1,6 @@
 import {fxSound,unknownFxSound} from './fxSound';
 import {gameSteamContext} from './gameSteamContext';
+import {startDeckyMenuControls} from './deckyMenuControls';
 import {startDeckyUpdaterHost} from './deckyUpdaterHost';
 import {createProfileMirrorActions,gameProfileRevision,gameProfileImportSource} from './deckyProfileActions';
 import {createPerformanceMirrorActions,performanceMirrorSource,performanceMirrorView} from './deckyPerformanceActions';
@@ -37,6 +38,7 @@ import { fanFeatureEnabled, fanControlActive, getFanSelectedPreset, getFanPreset
   setFanControlActive, setFanNavigationDuty, recordFanHandshake, FAN_IMPORT_ENABLED, FAN_FORCE_PREVIEW } from './fanFeature';
 import { createFanMirrorActions } from './deckyFanActions';
 import { makeGameMirrorAdmission, gameMirrorIdentity } from './deckyGameActions';
+import { gameSpeedLabel, gameSpeedOptions, gameSpeedValue } from './gameSpeedPresentation';
 import { createSpeedMirrorActions, type SpeedMirrorNativeState } from './deckySpeedActions';
 import { SPEED_PRESETS, applyGameSpeed, clearGameSpeed, getGameSpeedState, isMinecraftTarget, onGameSpeedStateChanged } from './speedhack';
 import { readGameMirrorGyroDefaults } from './deckyGyroDefaults';
@@ -147,6 +149,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   const gameTargetReady=()=>hostReady&&!ended&&isGameStatusCurrent();
   const readMutationPower=({readPower}:RelayMutationContext)=>readPower?
     readPower(signal=>powerLifecycle.get(undefined,signal)):powerLifecycle.get();
+  const stopMenuControls=startDeckyMenuControls(()=>hostReady&&!ended);
   const updaterHost=startDeckyUpdaterHost(()=>hostReady&&!ended);
   let steam:SteamRunningObservation = {availability:'unavailable'};
   const fanActions = createFanMirrorActions({
@@ -545,8 +548,6 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       const entry = game ? profileConfig.entries[gamePolicyKey(game)] : undefined;
       // Input always mirrors global settings, independently of performance profiles.
       const fields: Record<string,MirrorField> = {};
-      const speedState=getGameSpeedState(),ownSpeed=speedState?.pid===game?.pid && speedState?.processCreated===game?.processCreated;
-      fields.speedFactor=field(ownSpeed&&speedState?.cleanupPending?'unknown':String(ownSpeed && speedState?.enabled ? speedState.factor : 1),SPEED_PRESETS.map(factor=>({data:String(factor),label:`${factor}×`})),!!game && !isMinecraftTarget(game));
       const [frameRead,touchpadRead,globalRead,monitorRead,performanceRead]=await controls;
       const audio=await audioRead;
       if(!audio.ok)throw (audio as {ok:false;error:unknown}).error;
@@ -599,11 +600,20 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
       const fanView=readFanView();
       const audioOptimization=fxSound.observationCurrent(audio.value)?audio.value:unknownFxSound();
       const gameSteam=optionalGameSteam(game,power.generation)?.value;
+      // Use the same final in-memory observation for the trigger and mutation admission.
+      const speedState = game ? getGameSpeedState() : null;
+      if (game) {
+        const speed = gameSpeedValue(game, speedState);
+        fields.speedFactor = {
+          value:String(speed), displayLabel:gameSpeedLabel(speed), supported:!isMinecraftTarget(game),
+          choices:gameSpeedOptions(SPEED_PRESETS, speed).map(({value,label,disabled}) => ({data:String(value),label,disabled})),
+        };
+      }
       const view:RelayReadSnapshot={ gameAdmission:game ? {...makeGameMirrorAdmission(entry,schedule!,lossless?.xml),speed:JSON.stringify(speedState),profile:freshProfileSource,excludeOnRemove,profileSource:performance?gameProfileImportSource(performance):undefined} : undefined,steam:structuredClone(steam),gameSteam,generation:power.generation,ready:power.phase === 'ready' && power.hardwareWritesAllowed === true,
         powerAdmission:mirrorPowerScope(power),controlAdmission:{audioOptimization:JSON.stringify(audioOptimization),performance:performance?freshPerformanceSource:undefined,trainer:trainerMirrorSource(readyTrainer),frames:frames?.source,touchpads:touchpads?.source,global:global?.source,monitor:monitor?JSON.stringify(monitor):undefined},
         audioOptimization,losslessProgram,trainer,performance:performanceView,performancePowerRevision:power.publicationRevision,virtualController,
         monitor:monitor?{enabled:monitor.enabled}:undefined,
-        global:global?{fields:global.fields}:undefined,
+        global:global?{fields:global.fields,tuning:global.tuning}:undefined,
         frames:frames?{pair:frames.pair,dedicated:frames.dedicated}:undefined,
         touchpads:touchpads?{persona:touchpads.persona,fields:touchpads.fields}:undefined,
         actions:{audioOptimization:audioOptimization.known&&audioOptimization.installed,performance:isGameStatusCurrent()&&!!performanceView?.enabled,monitor:!!monitor,global:!game&&gameTargetReady()&&!!global&&!controllerView.locked,frames:isGameStatusCurrent()&&!!frames&&powerSourceMode.value!==null,touchpads:!!touchpads&&touchpads.state.ok&&touchpads.state.available,fan:FAN_IMPORT_ENABLED && !FAN_FORCE_PREVIEW && !isFanMirrorUiBusy(),game:isGameStatusCurrent()&&!!game && !!gamePolicyKey(game)},
@@ -827,7 +837,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
     execute(command,args,context) {
       // Global input checks readiness in its own action owner, including
       // legacy game-addressed controls.
-      const globalInput=command==='global.setField'||command==='game.setField'&&['padPersona','gyroEnabled','gyroPreset'].includes(String(args.field));
+      const globalInput=command==='global.setField'||command==='game.setField'&&(['padPersona','gyroEnabled','gyroPreset'].includes(String(args.field))||String(args.field).startsWith('gyro.'));
       if(!globalInput&&(command==='game.setField'||command==='performance.setControls'||command==='frame.setField')){
         const checkpoint=context.checkpoint;
         context={...context,checkpoint:()=>{checkpoint();if(!isGameStatusCurrent())throw Error('GAME_MIRROR_TARGET_PENDING');}};
@@ -940,6 +950,6 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   return {
     startupPhase,
     ready() {if(ended)return;if(!hostReady){startupPhase('ready');hostReady=true;updaterHost.ready();relay.invalidateFresh(true);}attach();},
-    stop() { ended = true;gameSteamDisplayVisible=false;retireGameSteamDisplay(); updaterHost.stop(); trainerActions.stop(); losslessObservation.dispose(); losslessProgramObservation.dispose(); fanActions.stop(); monitorActions.stop(); stopRequests(); stopPeers(); relay.dispose(); },
+    stop() { ended = true;gameSteamDisplayVisible=false;retireGameSteamDisplay(); stopMenuControls(); updaterHost.stop(); trainerActions.stop(); losslessObservation.dispose(); losslessProgramObservation.dispose(); fanActions.stop(); monitorActions.stop(); stopRequests(); stopPeers(); relay.dispose(); },
   };
 }

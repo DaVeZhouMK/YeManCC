@@ -93,17 +93,25 @@ nlohmann::json brightnessLevel(const nlohmann::json& args, bool write, Current c
     const auto frame = [&](bool ok, bool saved = false) -> Json {
         return {{"ok", ok}, {"value", observed}, {"source", source}, {"saved", saved}};
     };
-    if (!write) return frame(true);
+    const auto stillCurrent = [&] { return current() && side() == initialSide && current(); };
+    if (!write) return stillCurrent() ? frame(true) : Json{{"ok", false}};
     if (args.at("source") != source || args.at("expected") != observed) return frame(false);
     const auto target = args.at("value").get<ULONG>();
-    if (!current() || side() != initialSide || !current()) return {{"ok", false}};
+    if (!stillCurrent()) return {{"ok", false}};
     // Also re-apply an unchanged target: an earlier plan write may have
     // succeeded while the corresponding PowerSetActiveScheme failed.
     if (target != observed && set(nullptr, &scheme, &group, &setting, target) != ERROR_SUCCESS) return frame(false);
     if (read(nullptr, &scheme, &group, &setting, &observed) != ERROR_SUCCESS || observed > 100) return {{"ok", false}};
     if (observed != target) return frame(false);
-    if (!current() || side() != initialSide || !current()) return {{"ok", false}, {"saved", true}};
+    if (!stillCurrent()) return {{"ok", false}, {"saved", true}};
     const bool applied = PowerSetActiveScheme(nullptr, &scheme) == ERROR_SUCCESS;
-    return current() && side() == initialSide && current() ? frame(applied, true) : Json{{"ok", false}, {"saved", true}};
+    if (!stillCurrent()) return {{"ok", false}, {"saved", true}};
+    if (!applied) return frame(false, true);
+    // Activation can race another writer. The Y menu retires its global
+    // restore journal on success, so never acknowledge a pre-activation value.
+    if (read(nullptr, &scheme, &group, &setting, &observed) != ERROR_SUCCESS || !stillCurrent())
+        return {{"ok", false}, {"saved", true}};
+    if (observed > 100) return {{"ok", false}};
+    return observed == target ? frame(true, true) : frame(false);
 }
 }

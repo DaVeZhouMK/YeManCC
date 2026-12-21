@@ -163,6 +163,18 @@ await check('global gyro toggle and preset in a recognized game never implicitly
  assert.equal(f.state.input.gyroMotion.preset,'racing');assert.equal(f.counts.inputSaves,2);assert.equal(f.memory.stats().fakeWrites,0);
  assert.equal((await f.read()).game.fields.profile.value,'global');f.stop();
 });
+await check('in-game gyro tuning follows the global input CAS and never rewrites a dedicated game',async()=>{
+ const f=await fixture(seed()),before=f.memory.view();
+ try{
+  assert.equal((await f.request('on',null,{field:'gyroEnabled',value:'on'})).ok,true);
+  const s=await f.read();
+  assert.equal(s.global.tuning.values.gyroWeight,'1.3');
+  const result=await f.request('1.9',s,{field:'gyro.gyroWeight',value:'1.9'});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.equal(f.state.input.gyroMotion.presets.fps.gyroWeight,1.9);
+  assert.equal(f.counts.inputSaves,2);same(f.memory.view(),before);
+ }finally{f.stop();}
+});
 await check('dormant input records display global values and stay byte-for-byte dormant after a global edit',async()=>{
  const initial=seed();initial.entries['game.exe'].enabled=false;initial.entries['game.exe'].padPersona='elite';
  const f=await fixture(initial),before=f.memory.view(),s=await f.read();assert.equal(s.game.fields.padPersona.value,'steamdeck');

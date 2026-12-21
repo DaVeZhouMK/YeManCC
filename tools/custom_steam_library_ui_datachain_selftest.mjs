@@ -344,6 +344,18 @@ run('changed-primary-does-not-inherit-old-directory-plan-or-media',()=>{
 run('directory-plan-without-an-executable-retains-legacy-display-fallback',()=>{
  const state=mergeFixture(1);delete state.steamPlan.items[0].primaryExecutable;mergeContext.snapshot=state;assert.equal(mergeContext.mergedGames()[0].steam.appId,1000);
 });
+{
+ const state=mergeFixture(1);
+ mergeContext.snapshot=state;
+ const game={gameDirectory:'D:/Game/Epic Games/AbsoluteDrift',discoverySource:'epic',status:'ready',
+   primaryExecutable:'D:/Game/Epic Games/AbsoluteDrift/absolutedrift.exe',primaryRole:'main-game',
+   steam:{status:'needs-identity-and-artwork'}};
+ assert.equal(mergeContext.category(game),'not-in-steam');
+ assert.equal(mergeContext.category({...game,discoverySource:'xbox'}),'not-in-steam');
+ assert.equal(mergeContext.category({...game,steam:{status:'already-in-steam'}}),'in-steam');
+ assert.equal(mergeContext.category({...game,steam:{status:'shortcut-id-collision'}}),'unclassified');
+ assert.equal(mergeContext.category({...game,contentType:'non-game'}),'non-game');
+}
 function ownedDirectoryAliasFixture(){
  const state=mergeFixture(1),game=state.library.games[0],row=state.steamPlan.items[0],old=game.gameDirectory;
  game.gameDirectory=old+'/bin';game.primaryExecutable=old+'/bin/game.exe';
@@ -489,10 +501,10 @@ for(const command of ['commit','deleteFromSteam','refreshSteamArtwork']){
       cancelInFlight:false,libraryNotice:{},notice:{},
       clearNotice(){},setBusy(visible,title,detail,owner){fixture.busyOwner=visible?owner:null;},
       async invoke(request){assert(['state','plan'].includes(request));calls.push(request);if(request==='plan')return new Promise(resolve=>replies.push(resolve));return {dataRoot:'D:/Fixture',committedAccounts:1};},
-      editorOpen:()=>false,
+      editorOpen:()=>false,activeWorkspaceModal:()=>null,
       libraryRenderAllowed(){return focused;},applyLibrarySnapshot(state,options){writes.push([state.committedAccounts,options.deferRender]);fixture.snapshot=state;},
       syncOpenEditorMedia(){},renderSilentSnapshot(){},
-      $(id){assert.equal(id,'#library-view');return {classList:{contains(){return false;}}};},
+      $(id){assert(['#library-view','#edit-modal'].includes(id));return {classList:{contains(){return false;}}};},
       showSteamAddNotice(text,isError){errors.push([text,isError]);},showError(error){errors.push([error.message,true]);},
       showSteamArtworkNotice(text,isError){errors.push([text,isError]);},showSteamRemovalNotice(text,isError){errors.push([text,isError]);},
       reportUiError(kind,error){assert.fail(kind+': '+error.message);}

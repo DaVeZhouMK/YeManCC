@@ -116,6 +116,24 @@ const rogNative = {
   ],
 };
 const embeddedKeys = ['gpd-menu', 'onex-xbox-guide', 'rog-xbox-guide'];
+for (const [code, key] of [['cc','F19'],['lib','F20']] as const) {
+  const catalog = normalizeOemKeysSnapshot({ ...rogNative, keys: [
+    ...rogNative.keys.map(k => ({ ...k, rogObservedKey: key })),
+    { keyId: 'rog-xbox-guide', label: 'Xbox', triggerCapability: 'click-only' },
+  ] });
+  if (catalog.keys.filter(k => k.rogObservedKey).length !== 1 ||
+      catalog.keys.find(k => k.keyId === code)?.rogObservedKey !== key) throw new Error('ROG front source identity');
+  const legacy = { ...oemPress, inputs: [{ source: 'oem' as const, code }] };
+  const mapped = { ...legacy, id: 'mapped-' + code, params: { ...legacy.params, rogSourceKey: key } };
+  const saved = readControllerShortcutRules({shortcutRules:[mapped]})[0];
+  if (saved.params.rogSourceKey !== key || saved.inputs[0]?.code !== code ||
+      validateControllerShortcutRules([saved],catalog).length) throw new Error('ROG source selection did not survive reload');
+  const desktop = { ...oemPress, inputs:[{source:'keyboard' as const, code:key}] };
+  for (const conflict of [legacy, desktop]) {
+    if (!validateControllerShortcutRules([saved, conflict],catalog).length) throw new Error('ROG duplicate source admitted');
+    if (validateControllerShortcutRules([saved,{...conflict,enabled:false}],catalog).length) throw new Error('ROG disabled source conflict');
+  }
+}
 for (const code of embeddedKeys) {
   const key = { source: 'oem' as const, code };
   const rule = { ...oemPress, id: code, inputs: [key] };

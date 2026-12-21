@@ -238,7 +238,27 @@ static std::wstring yemancc_data_dir(){return L"owned-charge-component-memory-po
 // external component. Actual boot admission has its own original consumer.
 static std::function<bool()> monitorHudBootOwnerCheck(const json&){return {};}
 static struct {bool isolated=true;} g_aiFanMockSession;
+// Inert ports for the charge registration. The ordinary settings fixture
+// has no target hardware and must never dispatch a health or disk request.
+enum class YmccFamily { Unknown, MsiClaw };
+static struct {std::string deviceClass;YmccFamily family=YmccFamily::Unknown;} g_machineIdentity;
+static void appendNativeLifecycleLog(const char*,const json&){}
+namespace ymcc::diskstats {
+struct Item {std::string token,label;};
+struct Lifetime {std::string reads,writes,hours;};
+static std::vector<Item> listDevices(const std::function<bool()>&){throw std::logic_error("unexpected disk list");}
+static Lifetime readSelected(const std::string&,const std::function<bool()>&){throw std::logic_error("unexpected disk query");}
+}
+namespace ymcc::monitorbattery {
+struct WindowsBattery {
+ struct Health {int percent,fullMwh,designMwh;};
+ static Health readHealth(){throw std::logic_error("unexpected health query");}
+};
+}
 namespace ymcc::powerSource {
+struct Sample {SYSTEM_POWER_STATUS status{};bool readable=true,batteryKnown=true,hasBattery=true;unsigned sampleSequence=0;int ac=1;};
+static Sample snapshot(){return {};}
+static Sample refresh(bool){throw std::logic_error("unexpected power refresh");}
 static bool fixtureReadable=true;static BYTE fixtureAc=1;
 static bool read(SYSTEM_POWER_STATUS& value){value={};value.ACLineStatus=fixtureAc;return fixtureReadable;}
 }
@@ -342,7 +362,6 @@ static BOOL fixtureEnumDisplaySettingsExW(LPCWSTR device,DWORD mode,DEVMODEW* va
 static LONG fixtureSetDisplayConfig(UINT32, DISPLAYCONFIG_PATH_INFO*, UINT32, DISPLAYCONFIG_MODE_INFO*, UINT32){throw std::runtime_error("Unexpected topology write");}
 #define SetDisplayConfig fixtureSetDisplayConfig
 #define EnumDisplaySettingsExW fixtureEnumDisplaySettingsExW
-static void appendNativeLifecycleLog(const char*,const json&){}
 // SETTINGS_BASELINE_DISPLAY_REGISTRATION
 #undef EnumDisplaySettingsExW
 #undef SetDisplayConfig
@@ -1288,6 +1307,10 @@ static int run(const json& defaults){
  need(deepFault.value("readFault",std::string{})=="invalid-document"&&deepFault==ymSettingsReadSnapshot("")&&ymSettingsReadRaw(YM_SETTINGS_FILE)==tooDeep,"IPC settings snapshot did not preserve depth rejection and original file");
  write(valid);
  reg_battery_charge();
+ for(const char* name:{"disk.lifetime.list","disk.lifetime.read","battery.health.read"})
+  need(chargeHandlers.erase(name)==1,"missing auxiliary read registration");
+ for(const char* name:{"battery.charge.get","battery.charge.refresh","battery.charge.set","battery.charge.release"})
+  need(chargeHandlers.count(name)==1,"missing charge registration");
  need(chargeHandlers.size()==4&&ymcc::batterycharge::fixtureRestores==0,"isolated registration loaded or restored the real charge component");
  inputRuntimePowerFixture::ready();
 #if defined(YMCC_SETTINGS_CHARGE_QUEUE_FIXTURE)
@@ -1804,11 +1827,12 @@ static bool sgWriteFileAtomicFlags(const std::wstring& file,const std::string& v
  if(installed)*installed={};
  if(!durable)throw std::runtime_error("runtime input settings lost durable write");if(current&&!current())return false;if(prepare)prepare();if(beforeAtomicCommit)beforeAtomicCommit();if(current&&!current())return false;return sgWriteFileAtomic(file,value);
 }
+static unsigned long long resetTickAdvance=0;
 static unsigned long long GetTickCount64(){
 #if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
  return virtualStartClock;
 #else
- return 1234;
+ return 1234+resetTickAdvance;
 #endif
 }
 static unsigned long GetCurrentProcessId(){return 42;}
@@ -2620,7 +2644,12 @@ int run(int argc,char** argv){try{
   files.clear();files[YM_SETTINGS_FILE]=broken;files[YM_SETTINGS_BACKUP_FILE]="{broken-backup";archiveAttempts=0;
   auto requested=defaults;requested["startupDesired"]["virtualGamepadPersona"]="xbox";requested["startupDesired"]["fanControl"]=true;
   requested["performanceSchedule"]["enabled"]=true;requested["input"]["appliedRevision"]=23;requested["input"]["applyStatus"]="active";
+  requested["extensions"]["bootModes"]={{"bootEnabled",true},{"boot","steam"},{"current","steam"},{"schema",1}};
+  requested["extensions"]["bootModesAppliedBoot"]="stale";
+  requested["extensions"]["unrelated"]={{"keep",true}};
   need(ymSettingsWriteDocumentUnlocked(requested.dump(),nullptr,&emptyBaseline,nullptr,true),"both-corrupt initialization does not self-heal");
+  need(!disk()["extensions"].contains("bootModes")&&!disk()["extensions"].contains("bootModesAppliedBoot")&&
+       disk()["extensions"]["unrelated"]["keep"]==true,"both-corrupt initialization retained armed mode or lost unrelated data");
   need(disk()["startupDesired"]["virtualGamepadPersona"]=="disabled"&&disk()["performanceSchedule"]["enabled"]==false,"recovery activates remembered hardware intent");
   need(disk()["input"]["appliedRevision"].is_null()&&disk()["input"]["applyStatus"]=="safe-stop","recovery fabricates an applied input receipt");
   bool savedMain=false,savedBackup=false;for(const auto& [file,value]:files){if(file.starts_with(YM_SETTINGS_FILE+L".before-auto-recovery-"))savedMain=value==broken;if(file.starts_with(YM_SETTINGS_BACKUP_FILE+L".before-auto-recovery-"))savedBackup=value=="{broken-backup";}
@@ -2721,21 +2750,99 @@ int run(int argc,char** argv){try{
  need(logged.value("ok",false)&&disk()["music"]["volume"]==0.43,"stale diagnostic logging failure hides committed save");pass("postcommit stale-guard diagnostics cannot invalidate the committed transaction");
  seed(defaults);failMainWrite=true;effectCalls.clear();const auto refused=writeHandler({{"path",W2U(YM_SETTINGS_FILE)},{"content",defaults.dump()},{"baseline",defaults}});failMainWrite=false;
  need(!refused.value("ok",true)&&effectCalls.empty(),"failed disk commit runs runtime consumers or reports success");pass("failed transaction emits neither successful receipt nor runtime refresh");
+ const auto resetNow=[] {return std::chrono::duration_cast<std::chrono::milliseconds>(
+     std::chrono::system_clock::now().time_since_epoch()).count();};
  for(const auto* failed:{"fxsound","gesture"}){
   seed(defaults);effectCalls.clear();failingEffect=failed;
-  const auto response=resetHandler({{"path",W2U(YM_SETTINGS_FILE)},{"confirm","reset-application-settings"},{"defaults",defaults},{"powerScope",{1,2,3}}});failingEffect.clear();
+  const auto response=resetHandler({{"requestedAtUnixMs",resetNow()},{"path",W2U(YM_SETTINGS_FILE)},{"confirm","reset-application-settings"},{"defaults",defaults},{"powerScope",{1,2,3}}});failingEffect.clear();
   need(response.value("ok",false)&&response.contains("refreshWarnings")&&response["backups"].size()==1,"explicit reset loses successful commit receipt on refresh exception");
   need(effectCalls.contains("fxsound")&&effectCalls.contains("gesture")&&disk()["tdp"]["autoApply"]["boot"]==false,"explicit reset refresh failures block another consumer or activate hardware");
  }pass("actual settings.reset preserves successful durable receipt across runtime refresh failures");
  seed(defaults);const auto original=files.at(YM_SETTINGS_FILE);
  for(const auto& scope:{json(),json::array({1,2,2}),json::array({1,2,3})}){
-  auto request=json{{"path",W2U(YM_SETTINGS_FILE)},{"confirm","reset-application-settings"},{"defaults",defaults}};
+  auto request=json{{"requestedAtUnixMs",resetNow()},{"path",W2U(YM_SETTINGS_FILE)},{"confirm","reset-application-settings"},{"defaults",defaults}};
   if(!scope.is_null())request["powerScope"]=scope;
   resetPowerChecks=0;revokeResetPowerOnCheck=3;effectCalls.clear();bool refused=false;
   try{(void)resetHandler(request);}catch(const std::runtime_error&){refused=true;}
   need(refused&&files.at(YM_SETTINGS_FILE)==original&&effectCalls.empty(),"stale reset replaced original bytes or ran refresh consumers");
   need(resetPowerChecks==(scope==json::array({1,2,3})?3u:0u),"reset did not check the expected commit boundary");
  }revokeResetPowerOnCheck=0;pass("actual settings.reset rejects missing, stale and precommit-revoked power scope");
+ {
+  usePublicationFixture=true;inputRuntimePowerFixture::ready();
+  auto saved=defaults;
+  saved["extensions"]["bootModes"]={{"boot","steam"}};
+  saved["fan"]["configured"]=true;saved["input"]["revision"]=27;saved["input"]["outputTarget"]["persona"]="xbox";
+  saved["unknownSetting"]=true;saved["ui"]["theme"]="red-black";
+  const json request={{"requestedAtUnixMs",resetNow()},{"path",W2U(YM_SETTINGS_FILE)},{"confirm","reset-all-ymcc-settings"},{"defaults",defaults},
+    {"powerScope",{7,3,19}},{"powerPublicationRevision",11u},{"localPreferences",{{"ymcc.appearance.v1","old"}}}};
+  const auto prepareReset=[&]{seed(saved);files[YM_SETTINGS_BACKUP_FILE]="old-backup";};
+  for(const auto& stamp:std::vector<json>{nullptr,true,"1",resetNow()-15000,resetNow()+60000}){
+   prepareReset();auto invalid=request;invalid["requestedAtUnixMs"]=stamp;bool rejected=false;
+   try{(void)resetHandler(invalid);}catch(const std::runtime_error&){rejected=true;}
+   need(rejected&&writeAttempts==0&&disk()==saved,"expired reset reached storage");
+  }
+  for(const auto* missing:{"requestedAtUnixMs","powerPublicationRevision","localPreferences","confirm"}){
+   prepareReset();auto invalid=request;invalid.erase(missing);bool rejected=false;
+   try{(void)resetHandler(invalid);}catch(const std::runtime_error&){rejected=true;}
+   need(rejected&&disk()==saved&&writeAttempts==0,"incomplete full reset must not write");
+  }
+  for(int failure:{1,2,3,4}){
+   prepareReset();failWriteOrdinal=failure;bool rejected=false;
+   try{(void)resetHandler(request);}catch(const std::runtime_error&){rejected=true;}
+   need(rejected&&disk()==saved&&files.at(YM_SETTINGS_BACKUP_FILE)=="old-backup","reset crossed an archive or primary failure");
+  }
+  prepareReset();corruptWriteOrdinal=2;bool refused=false;
+  try{(void)resetHandler(request);}catch(const std::runtime_error&){refused=true;}
+  need(refused&&disk()==saved,"corrupt reset archive accepted");
+  prepareReset();const auto receipt=resetHandler(request);
+  need(receipt.at("allSettingsReset")==true&&receipt.at("backupReady")==true&&receipt.at("backups").size()==3,"full reset receipt");
+  const auto actual=disk();
+  need(actual.at("extensions").empty()&&!actual.contains("unknownSetting")&&actual.at("fan")==defaults.at("fan")&&
+       actual.at("input").at("revision")==28&&actual.at("input").at("outputTarget")==defaults.at("input").at("outputTarget")&&
+       actual.at("ui")==defaults.at("ui")&&actual.at("tdp").at("autoApply").at("boot")==false&&
+       json::parse(files.at(YM_SETTINGS_BACKUP_FILE))==actual,"full reset retained old configuration");
+  auto armed=saved;
+  armed["extensions"]["bootModes"]={{"schema",1},{"boot","steam"},{"current","steam"},{"bootEnabled",true}};
+  const auto armedBytes=armed.dump();
+  const auto seedArmed=[&]{seed(saved);files[YM_SETTINGS_BACKUP_FILE]=armedBytes;};
+  for(int failure:{4,5}){
+   seedArmed();failWriteOrdinal=failure;refused=false;
+   try{(void)resetHandler(request);}catch(const std::runtime_error&){refused=true;}
+   need(refused&&disk()==saved&&files.at(YM_SETTINGS_BACKUP_FILE)==armedBytes,"armed backup failure did not preserve original pair");
+  }
+  seedArmed();corruptWriteOrdinal=4;refused=false;
+  try{(void)resetHandler(request);}catch(const std::runtime_error&){refused=true;}
+  need(refused&&disk()==saved,"unverified staged backup allowed reset");
+  seedArmed();files[YM_SETTINGS_FILE]="{broken";refused=false;
+  try{(void)resetHandler(request);}catch(const std::runtime_error&){refused=true;}
+  need(refused&&writeAttempts==0&&files.at(YM_SETTINGS_BACKUP_FILE)==armedBytes,"reset overwrote only usable copy");
+  seedArmed();refused=false;int resetCommits=0;
+  beforeAtomicCommit=[&]{if(++resetCommits==2)inputRuntimePowerFixture::revoke();};
+  try{(void)resetHandler(request);}catch(const std::runtime_error&){refused=true;}
+  beforeAtomicCommit={};inputRuntimePowerFixture::ready();
+  need(refused&&resetCommits==2&&disk()==saved&&json::parse(files.at(YM_SETTINGS_BACKUP_FILE))==actual,
+       "lost permit after staging changed primary or authorized a late rollback");
+  seedArmed();refused=false;resetCommits=0;
+  auto delayed=request;delayed["requestedAtUnixMs"]=resetNow()-10000;
+  beforeAtomicCommit=[&]{if(++resetCommits==2)resetTickAdvance=5000;};
+  try{(void)resetHandler(delayed);}catch(const std::runtime_error&){refused=true;}
+  beforeAtomicCommit={};resetTickAdvance=0;
+  need(refused&&resetCommits==2&&disk()==saved&&json::parse(files.at(YM_SETTINGS_BACKUP_FILE))==actual,
+       "reset timeout ignored earlier dispatch delay, changed primary or retried rollback");
+  seedArmed();const auto stagedReceipt=resetHandler(request);
+  need(stagedReceipt.at("backupReady")==true&&disk()==actual,"usable backup reset failed");
+  need(files.at(U2W(stagedReceipt.at("backups").at(1).get<std::string>()))==armedBytes,"old mode missing from user archive");
+  files[YM_SETTINGS_FILE]="{lost-after-reset";
+  need(ymSettingsReadUnlocked()==actual,"post-reset primary loss resurrected old mode");
+  pass("full reset fences armed backup before primary commit and preserves sole usable copy");
+  prepareReset();failWriteOrdinal=5;const auto partial=resetHandler(request);
+  need(partial.at("allSettingsReset")==true&&partial.at("backupReady")==false&&disk()==actual,"lost primary reset receipt on backup failure");
+  prepareReset();beforeAtomicCommit=[]{inputRuntimePowerFixture::revoke(true);};refused=false;
+  try{(void)resetHandler(request);}catch(const std::runtime_error&){refused=true;}
+  beforeAtomicCommit={};usePublicationFixture=false;
+  need(refused&&disk()==saved,"revoked power accepted full reset");
+  pass("explicit full reset archives main, recovery and UI; retires input, boot and fan settings without weakening repair");
+ }
  const auto ioChecks=settingsIoFixture::run(defaults);pass("actual Win32 settings IO encoding/size/sharing and timed-lock recovery");
  std::cout<<"{\"status\":\"PASS\",\"cases\":"<<passed<<",\"ioChecks\":"<<ioChecks<<",\"negativeWrites\":"<<negatives+12<<",\"storage\":\"memory-and-isolated-win32-io\",\"installedSettingsWritten\":false,\"hardwareValidated\":false}\n";return 0;
  }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}

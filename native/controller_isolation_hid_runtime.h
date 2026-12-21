@@ -60,7 +60,7 @@ struct Port {
     static bool samePhysicalSource(const ymcc::isolationhid::Key& key,const std::wstring& path) {
         DEVINST node=0;std::wstring instance;
         return !path.empty() && ymccBackgroundUi::interfaceNode(path,node,instance) &&
-            sameXusbSource(path,key.slotPath,key.coldIntent!=0) &&
+            sameXusbSource(path,key.slotPath,key.coldIntent!=0 && !key.rogFse) &&
             ymcc::targetReturn::physicalPath::verify(W2U(key.root),W2U(instance)).proven();
     }
     enum class Probe {Other,Gamepad,Unknown};
@@ -155,7 +155,7 @@ struct Port {
                 const bool bound=port.bound();
                 const BindFailure failure{preferredStage,stage,port.lastError,configResult};
                 const bool limitReached=!bound && attempt==ymcc::isolationhid::maxBindAttempts;
-                const char* boundary=bound?(port.haveBindFailure?"bound-after-failure":key.wakeSuspend?"bound-win5-wake":key.coldIntent?"bound-cold-fse":nullptr):
+                const char* boundary=bound?(port.haveBindFailure?"bound-after-failure":key.rogFse?"bound-rog-fse-sd":key.wakeSuspend?"bound-win5-wake":key.coldIntent?"bound-cold-fse":nullptr):
                     limitReached?"bind-attempt-limit":!port.haveBindFailure?"first-failure":
                     port.previousBindFailure!=failure?"failure-changed":nullptr;
                 port.haveBindFailure=!bound;
@@ -166,7 +166,7 @@ struct Port {
                     {"boundary",boundary?json(boundary):json(nullptr)},
                     {"error",port.lastError},{"power",key.power},{"edge",key.edge},{"topology",key.topology},
                     {"identity",key.identity},{"occupant",key.occupant},{"slot",key.slot},
-                    {"readerRole",key.wakeSuspend?"win5-kept-sd-wake":key.coldIntent?"cold-fse":"original-isolation"},
+                    {"readerRole",key.role()},
                     {"wakeSuspendSerial",key.wakeSuspend},{"wakeNotificationSequence",key.wakeNotice},
                     {"path",W2U(selected.empty()?key.preferredPath:selected)},{"preferredPath",W2U(key.preferredPath)},
                     {"root",W2U(key.root)},{"preferredStage",preferredStage},{"stage",stage},{"configRet",configResult},
@@ -186,6 +186,8 @@ struct Port {
                 receipt.stage="bound-preferred";return true;
             }
             close();
+            // Never widen an Ally X MI05 failure to another game interface.
+            if(key.rogFse){receipt.stage="rog-mi05-unavailable";return false;}
             if(!returned() || receipt.preferredStage==std::string_view("read-event"))return false;
             if(!findCurrentPath(key,receipt.selected,receipt.stage,receipt.configResult))return false;
             if(_wcsicmp(receipt.selected.c_str(),key.preferredPath.c_str())==0) {
@@ -244,6 +246,8 @@ struct Port {
         stage="hid-report-layout";
         descriptor.maxData=HidP_MaxDataListLength(HidP_Input,preparsed);
         descriptor.reportLayout=ymcc::controllerhid::PreparedLayout::prepare(descriptor.descriptor());
+        if(key.rogFse && (attributes.VendorID!=0x0b05 || attributes.ProductID!=0x1b4c ||
+            descriptor.reportLayout.profile()!=ymcc::controllerhid::Profile::XusbCombinedZ16Buttons))return false;
         if(descriptor.reportLayout.profile()==ymcc::controllerhid::Profile::Unknown ||
             descriptor.maxData<caps.NumberInputDataIndices || descriptor.maxData>64)return false;
         session.buf.assign(caps.InputReportByteLength,0);session.bound=true;
@@ -340,9 +344,14 @@ static bool currentWin5Wake(const Epoch& source,ymcc::isolationhid::Key& next,bo
         wakePower.suspendSerial,wakePower.observedNotificationSequence,demand};
     return true;
 }
-static bool coldScene() {
+static bool coldScene(bool* rogSession=nullptr) {
     std::uint64_t intent=0,host=0;
     if(!coldFseReaderCurrent(currentPowerGeneration(),intent,host))return false;
+    // A live ROG grant may reenter FSE. Departure still drains the port.
+    if(host==g_rogFseReaderHost.load(std::memory_order_relaxed)){
+        if(rogSession)*rogSession=true;
+        return ymccBackgroundUi::fseActive();
+    }
     static bool entered=false,departed=false;
     if(departed)return false;
     if(!ymccBackgroundUi::fseActive()){
@@ -369,8 +378,12 @@ static bool currentColdFse(const Epoch& source,ymcc::isolationhid::Key& next,boo
     if(!physical.owns_lock())return false;
     const auto& selected=g_hidHidePhysicalIdentity;
     if(!selected.resolved || selected.baseContainerDeviceInstanceId.empty() || selected.sourcePath.empty())return false;
+    const bool rog=host==g_rogFseReaderHost.load(std::memory_order_relaxed);
+    auto path=U2W(selected.sourcePath);
+    if(rog && (selected.vendorId!=0x0b05 || selected.productId!=0x1b4c ||
+        !ymcc::isolationhid::rogGamepadPaths(path,slotPath)))return false;
     next={source.power,host,source.topology,source.identity,source.occupant,source.slot,
-        U2W(selected.baseContainerDeviceInstanceId),U2W(selected.sourcePath),std::move(slotPath),0,0,0,intent};
+        U2W(selected.baseContainerDeviceInstanceId),std::move(path),std::move(slotPath),0,0,0,intent,rog};
     return true;
 }
 static bool current(ymcc::isolationhid::Key& next,bool retainPending=false,OriginalPermit* admittedPermit=nullptr) {
@@ -498,13 +511,13 @@ static void observe(bool ui,const Epoch& source,bool coldPrimarySelected=false) 
             {"basicActive",ymcc::commonhid::basicActive(frame.pad)},{"gameConsumptionProven",false}});}catch(...){}
     }
     if(key.coldIntent && !reportSequence){
-        try{appendNativeLifecycleLog("gamepad-cold-fse-first-hid-report",{
+        try{appendNativeLifecycleLog(key.rogFse?"gamepad-rog-fse-first-hid-report":"gamepad-cold-fse-first-hid-report",{
             {"power",key.power},{"hostEpoch",key.edge},{"reportSequence",observedSequence},
             {"observedTick",observedTick},{"completeBasic",frame.completeBasic},
             {"basicActive",ymcc::commonhid::basicActive(frame.pad)},{"gameConsumptionProven",false}});}catch(...){}
     }
     reportSequence=observedSequence;
     lane.observe({key.power,key.topology,key.identity,key.occupant,key.slot},
-        {frame.pad,++sequence,observedTick,frame.independentTriggers,frame.completeBasic,frame.combinedTriggerRaw,true});
+        {frame.pad,++sequence,observedTick,frame.independentTriggers,frame.completeBasic,frame.combinedTriggerRaw,true,key.rogFse?key.edge:0});
 }
 }

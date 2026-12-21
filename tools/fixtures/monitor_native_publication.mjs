@@ -3,7 +3,7 @@ import {spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {resolveHwinfoInput,withHwinfoFixtureOutput} from './hwinfo_fixture_output.mjs';
+import {resolveHwinfoBaseline,resolveHwinfoInput,withHwinfoFixtureOutput} from './hwinfo_fixture_output.mjs';
 import {monitorWorkspaceMsvc} from './monitor_workspace_msvc.mjs';
 import {createFixtureCaseScratch} from '../boot_modes_fixture/harness.mjs';
 import {calibrationFixtureChildEnvironment, calibrationToolchainPreamble} from './hc_reviewed_calibration/toolchain.mjs';
@@ -74,13 +74,13 @@ export function runPublicationEquivalence(variable,tag,test){
 }
 
 // Generate from this checkout for every replay. No previous build is reused.
-export function runPublicationParser({variable,name,receipt,buildSource,verify,report,logFile,baseline,recordedRows=false,equivalence=false}){
+export function runPublicationParser({variable,name,receipt,buildSource,verify,report,logFile,baseline,recordedRows=false,equivalence=false,optimizedCopy=false,combinedBudget=false}){
   assert(/^[a-z][a-z0-9-]*$/.test(name),'Invalid parser name');
   const binding=name+'-binding.json';
   const outputs=[receipt,binding,report,logFile].filter(Boolean);
   assert(receipt&&outputs.every(f=>/^[a-z0-9_-]+\.(?:json|log)$/i.test(f))&&
     new Set(outputs.map(f=>f.toLowerCase())).size===outputs.length,'Invalid or duplicate parser report');
-  const explicit=process.env[variable];
+  const explicit=variable===null?undefined:process.env[variable];
   const root=process.cwd();
   // Reject malformed external rows before acquiring a writer or creating scratch.
   // The input is re-pinned below, after admission, before compiling the parser.
@@ -129,9 +129,9 @@ export function runPublicationParser({variable,name,receipt,buildSource,verify,r
       const cpp=path.join(work,name+'.cpp'),exe=path.join(work,name+'.exe'),obj=path.join(work,name+'.obj');
       fs.writeFileSync(cpp,source,{flag:'wx'});
       const deadline=performance.now()+45000;
-      const flags=equivalence?['/MT','/O2']:['/W4'];
+      const flags=optimizedCopy?['/MT','/O2','/DUNICODE','/D_UNICODE']:equivalence?['/MT','/O2']:['/W4'];
       const compile=invoke(vc,['/nologo','/std:c++20','/utf-8','/EHsc',...flags,
-        '/I'+path.join(root,'native'),'/I'+path.join(root,'deps/json'),cpp,'/Fo'+obj,'/Fe'+exe],equivalence?45000:60000);
+        '/I'+path.join(root,'native'),'/I'+path.join(root,'deps/json'),cpp,'/Fo'+obj,'/Fe'+exe],equivalence||combinedBudget||optimizedCopy?45000:60000);
       log+=(compile.stdout??'')+(compile.stderr??'');
       assert.ifError(compile.error);
       assert.equal(compile.status,0,log.slice(-3500));
@@ -142,7 +142,7 @@ export function runPublicationParser({variable,name,receipt,buildSource,verify,r
         fs.writeFileSync(local,JSON.stringify({rows:sample.rows}),{flag:'wx'});
         args.push(local);
       }
-      const remaining=equivalence?Math.floor(deadline-performance.now()):15000;
+      const remaining=equivalence?Math.floor(deadline-performance.now()):combinedBudget?Math.min(15000,Math.floor(deadline-performance.now())):15000;
       assert(remaining>0,'Native parser compile/run budget exhausted');
       const run=invoke(exe,args,remaining);
       const output=(run.stdout??'')+(run.stderr??'');
@@ -243,4 +243,74 @@ export function publishFixture({variable, name, stem, executable, receipt, consu
     write(batch, command);
     console.log(path.join(out, batch));
   });
+}
+
+// Reuse the production publisher and the original frozen comparison harness.
+// Both compiler and executable draw from the original single 60 second budget.
+export function runTopPayload(kind,baselineHash,script){
+  const projected=process.argv.length===3&&process.argv[2]==='--current-schema';
+  assert(projected||process.argv.length===2,'Only --current-schema is supported');
+  assert(['node_reuse','field_lookup','payload_core_move'].includes(kind));
+  const source=path.resolve(process.env.YMCC_TOP_PAYLOAD_SOURCE||process.cwd()).replaceAll('\\','/');
+  const baseline=resolveHwinfoBaseline(process.env.YMCC_TOP_PAYLOAD_BEFORE||
+    path.join(import.meta.dirname,'monitor_top_'+kind+'_before_20261017.inc'),baselineHash);
+  const fixture=resolveHwinfoInput(path.join(import.meta.dirname,'..','monitor_top_'+
+    (kind==='payload_core_move'?kind:'node_reuse')+'_selftest.cpp'));
+  const main=resolveHwinfoInput(path.join(source,'native/main.cpp'));
+  const read=file=>fs.readFileSync(file,'utf8').replaceAll('\r\n','\n');
+  const current=read(main),old=read(baseline),template=read(fixture);
+  const {structure,publisher}=publicationParts(current);
+  const start=current.indexOf('static void nativeMonitorLoop() {');
+  const end=current.indexOf('static bool nativeMonitorSetMode(',start);
+  assert(start>=0&&end>start);
+  const worker=current.slice(start,end);
+  assert.match(worker,/cpuUsageValid,\s*static_cast<long long>\(nowEpochMs\),\s*&coreUsage\s*[,)]/,
+    'ordinary collector transfers its exact local array');
+  const headers=['monitor_hw_text','monitor_voltage','monitor_memory_network','monitor_presented_target']
+    .map(name=>'#include "__ROOT__/native/'+name+'.h"').join('\n');
+  const unit=template.replace('__STRUCTURE__',()=>headers+'\n'+structure)
+    .replace('__BEFORE__',()=>old).replace('__AFTER__',()=>publisher).replaceAll('__ROOT__',()=>source);
+  const includes=[...unit.matchAll(/^#include "([^"]+)"/gm)].map(m=>resolveHwinfoInput(m[1]));
+  const snapshot=()=>Object.fromEntries([main,baseline,fixture,script,import.meta.filename,...includes]
+    .map(file=>[file,sha(fs.readFileSync(file))]));
+  const inputs=snapshot();
+  assert.equal(inputs[baseline],baselineHash);
+  assert(current===read(main)&&old===read(baseline)&&template===read(fixture));
+  const explicit=process.env.YMCC_TOP_PAYLOAD_OUT;
+  const result=withHwinfoFixtureOutput(explicit,'top-payload',out=>{
+    for(const name of ['RESULT.json','SOURCE-PINS.json']){
+      assert(!fs.lstatSync(path.join(out,name),{throwIfNoEntry:false}),'Report already exists: '+name);
+    }
+    const scratch=explicit?createFixtureCaseScratch(out):null;
+    const cwd=scratch?.root??out;
+    try{
+      const {vc,env}=monitorWorkspaceMsvc(cwd);
+      const stem=path.join(cwd,'top-payload'),exe=stem+'.exe',receipt=path.join(cwd,'RESULT.json');
+      fs.writeFileSync(stem+'.cpp',unit,{flag:'wx'});
+      const deadline=performance.now()+60000;
+      function invoke(command,args){
+        const timeout=Math.floor(deadline-performance.now());
+        assert(timeout>0,'Top payload budget exhausted');
+        const run=spawnSync(command,args,{windowsHide:true,cwd,env,encoding:'utf8',timeout,maxBuffer:3e6});
+        assert.ifError(run.error);
+        assert.equal(run.status,0,((run.stdout||'')+(run.stderr||'')).slice(0,3500));
+      }
+      invoke(vc,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2',...(projected?['/DYMCC_CURRENT_SCHEMA']:[]),'/I'+path.join(source,'native'),
+        stem+'.cpp','/Fo'+stem+'.obj','/Fe'+exe]);
+      invoke(exe,[receipt]);
+      assert.deepEqual(snapshot(),inputs,'Top publisher inputs changed');
+      assert(fs.statSync(resolveHwinfoInput(receipt)).size<=reportLimit);
+      const raw=fs.readFileSync(receipt),value=JSON.parse(raw);
+      assert.equal(value.ok,true);
+      if(explicit){
+        const pins=JSON.stringify({source,projected,before:sha(old),after:sha(publisher),structure:sha(structure),
+          worker:sha(worker),test:inputs[script],fixture:inputs[fixture],inputs,unit:sha(unit),receipt:sha(raw)},null,2);
+        assert(Buffer.byteLength(pins)<=reportLimit);
+        fs.writeFileSync(path.join(out,'SOURCE-PINS.json'),pins,{flag:'wx'});
+        fs.writeFileSync(path.join(out,'RESULT.json'),raw,{flag:'wx'});
+      }
+      return value;
+    }finally{scratch?.remove();}
+  });
+  console.log(JSON.stringify(result,null,2));
 }

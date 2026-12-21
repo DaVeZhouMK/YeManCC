@@ -45,6 +45,7 @@ const sources = [
   'native/msi_crash_recovery_journal.h',
   'native/xinput_identity_refresh_policy.h',
   'native/touch_haptic_dispatch.h',
+  'native/controller_hid_source_lane.h', 'native/neptune_input_protocol.h', 'native/neptune_gamepad.h',
   'deps/json/json.hpp',
   'tools/msi_owned_return_runtime_selftest.cpp',
   'tools/verify-msi-owned-return-runtime.mjs',
@@ -115,7 +116,9 @@ const debt = [
   ['function', 'msiTerminalReturnMissingTransport'],
   ['function', 'xinputNonVirtualConnectedMask'], ['function', 'xinputPhysicalConnectedMask'],
 ].map(([kind, name]) => extract(kind, name)).join('\n\n');
-fs.writeFileSync(path.join(snapshot, 'tools/production_types.h'), '#pragma once\n#include "../native/touch_haptic_dispatch.h"\n' + types + '\n');
+// Extract just the field type to keep the inert XInput and Win32 boundary.
+const triggerFallback=extract('struct','CombinedTriggerFallback','native/controller_hid_source_lane.h');
+fs.writeFileSync(path.join(snapshot, 'tools/production_types.h'), '#pragma once\n#include "../native/touch_haptic_dispatch.h"\nnamespace ymcc::commonhid {\n' + triggerFallback + '\n}\n#include "../native/neptune_gamepad.h"\n' + types + '\n');
 fs.writeFileSync(path.join(snapshot, 'tools/production_debt_helpers.h'), '#pragma once\n' + debt + '\n');
 const restore = [
   'msiModeReadbackFacts', 'msiMode1TerminalReason', 'msiMode1WritebackVerdict',

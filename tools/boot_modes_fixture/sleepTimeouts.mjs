@@ -2552,7 +2552,7 @@ export async function runStaticWakeReceiptValidation(){
   const flag=value=>({value});
   const state={staticWakeAutoScanEnabled:flag(true),staticWakePreferenceLoading:flag(false),staticWakePendingRequest:flag(null),
    staticWakeError:flag(''),staticWakeStatusReadFailed:flag(false),staticWakeAction:flag(null),staticWakeStatus:flag(null),staticWakeLoading:flag(false),busy:flag(false),msg:flag('')};
-  const selected=['staticWakeReadbackKey','staticWakePreferenceScope','captureStaticWakeGesture','staticWakeScopeAdvanced','applyStaticWake','onStaticWakeRestore','onStaticWakeAutoScan','refreshStaticWakePreference','refreshStaticWakeStatus','reconcileStaticWakeReadScope','onStaticWakeUpdated','setStaticWakeActionError','staticWakeJournalBlock','staticWakeRestoreDeviceBlock','staticWakeFailure','staticWakeSummary','staticWakeRestorePending','staticWakeNeedsRestore'];
+  const selected=['staticWakeReadbackKey','staticWakePreferenceScope','captureStaticWakeGesture','staticWakeScopeAdvanced','applyStaticWake','onStaticWakeRestore','onStaticWakeAutoScan','refreshStaticWakePreference','refreshStaticWakeStatus','reconcileStaticWakeReadScope','onStaticWakeUpdated','setStaticWakeActionError','staticWakeJournalBlock','staticWakeRestoreDeviceBlock','staticWakeFailure','staticWakeSummary','staticWakeDiagnostic','staticWakeRestorePending','staticWakeNeedsRestore'];
   if(declaresFunction(script,'retryStaticWakeStatus'))selected.push('retryStaticWakeStatus');
   if(declaresFunction(script,'retryStaticWakePreference'))selected.push('retryStaticWakePreference');
   const functions=evaluate(select(script,selected),{
@@ -2563,41 +2563,50 @@ export async function runStaticWakeReceiptValidation(){
    captureKeyFeedbackPopupActivation:()=>null,crypto:{randomUUID:()=>id},AbortController});
   return {...state,...functions};
  };
+ await check('Wake row shows only retained total across phases',async()=>{
+  const v=view();
+  for(const phase of ['partial','applied','restore-pending']){
+   v.staticWakeStatus.value={...base,phase,devices:2,software:946,timers:2,failed:2,restorePending:1,protectedDevices:4};
+   assert.equal(v.staticWakeSummary.value,'已屏蔽 950 项');
+  }
+  v.staticWakeStatus.value=null;
+  assert.equal(v.staticWakeSummary.value,'已屏蔽 — 项');
+ });
  await check('Current restore prerequisite takes precedence over the previous action error',async()=>{
   const v=view();
   v.setStaticWakeActionError('上次操作结果未确认，电源状态已变化');
   v.staticWakeStatus.value={...base,phase:'restore-pending',restorePending:1,lastError:'restore-read: device-name-or-instance-identity-changed'};
-  assert.match(v.staticWakeSummary.value,/自动扫描受阻.*原设备身份.*待恢复 1/);
+  assert.match(v.staticWakeDiagnostic.value,/自动扫描受阻.*原设备身份.*待恢复 1/);
   v.staticWakeStatus.value={...base,phase:'restore-pending',restorePending:1,lastError:'journal-load: journal-file-security-read:5'};
-  assert.match(v.staticWakeSummary.value,/自动扫描受阻.*无法读取恢复记录权限/);
+  assert.match(v.staticWakeDiagnostic.value,/自动扫描受阻.*无法读取恢复记录权限/);
   v.staticWakeAutoScanEnabled.value=false;
-  assert.equal(v.staticWakeSummary.value,'操作受阻 · 无法读取恢复记录权限');
+  assert.equal(v.staticWakeDiagnostic.value,'操作受阻 · 无法读取恢复记录权限');
  });
  await check('Restore read failures explain ambiguous wake aliases and invalid state',async()=>{
   const v=view();
   for(const [phase,label] of [['restore-read','恢复前读取'],['restore-prewrite-read','写入前复核'],['restore-readback','恢复后读回']]){
    v.staticWakeStatus.value={...base,phase:'restore-pending',restorePending:2,lastError:`${phase}: invalid-state`};
-   assert.equal(v.staticWakeSummary.value,`自动扫描受阻 · 恢复受阻：${label}返回无效状态 · 待恢复 2`);
+   assert.equal(v.staticWakeDiagnostic.value,`自动扫描受阻 · 恢复受阻：${label}返回无效状态 · 待恢复 2`);
   }
   v.staticWakeStatus.value={...base,phase:'restore-pending',restorePending:1,lastError:'restore-readback: wake-armed-target-alias-ambiguous'};
-  assert.equal(v.staticWakeSummary.value,'自动扫描受阻 · 恢复受阻：恢复后读回无法确认唤醒名称对应的设备 · 待恢复 1');
+  assert.equal(v.staticWakeDiagnostic.value,'自动扫描受阻 · 恢复受阻：恢复后读回无法确认唤醒名称对应的设备 · 待恢复 1');
   assert.equal(v.staticWakeFailure('restore',v.staticWakeStatus.value),'恢复受阻：恢复后读回无法确认唤醒名称对应的设备 · 待恢复 1');
  });
  await check('Same-scope read failure stops presenting the previous automatic blocker as current',async()=>{
   power=readyPower();const v=view();calls.length=0;
   reply={...base,phase:'restore-pending',restorePending:1,lastError:'restore-read: device-name-or-instance-identity-changed'};
   await v.refreshStaticWakeStatus();
-  assert.match(v.staticWakeSummary.value,/自动扫描受阻.*待恢复 1/);
+  assert.match(v.staticWakeDiagnostic.value,/自动扫描受阻.*待恢复 1/);
   const prior=v.staticWakeStatus.value;
   v.setStaticWakeActionError('上次操作结果未确认，电源状态已变化');
   reply=null;await v.refreshStaticWakeStatus();
-  assert.equal(v.staticWakeSummary.value,'屏蔽状态读取失败，当前状态未确认');
+  assert.equal(v.staticWakeDiagnostic.value,'屏蔽状态读取失败，当前状态未确认');
   assert.equal(v.staticWakeStatus.value,prior); // Retain recovery and scan-epoch evidence, not a current display claim.
   assert.equal(v.staticWakeRestorePending.value,true);
   assert.match(v.staticWakeError.value,/上次操作结果未确认/);
   reply={...base,enabled:true,phase:'applied',lastScanEpoch:prior.lastScanEpoch+1};
   await v.refreshStaticWakeStatus();
-  assert.match(v.staticWakeSummary.value,/扫描完成 · 无已屏蔽项/);
+  assert.equal(v.staticWakeSummary.value,'已屏蔽 0 项');
   assert.deepEqual(calls.map(call=>call.command),Array(3).fill('sleep.staticWake.get'));
  });
  for(const epoch of [100,101])await check('Ready scope keeps only the comparison baseline for a clean scan '+epoch,async()=>{
@@ -2611,7 +2620,8 @@ export async function runStaticWakeReceiptValidation(){
   reply={...base,enabled:true,phase:'applied',lastScanEpoch:epoch,devices:2};
   v.reconcileStaticWakeReadScope(v.staticWakeReadbackKey(power));await new Promise(setImmediate);
   assert.equal(v.staticWakeError.value,epoch===101?'':oldError);
-  assert.equal(v.staticWakeSummary.value,epoch===101?'已应用支持项 · 保留的屏蔽记录：设备 2、软件 0、定时器 0':oldError);
+  assert.equal(v.staticWakeSummary.value,'已屏蔽 2 项');
+  assert.equal(v.staticWakeDiagnostic.value,epoch===101?'':oldError);
   assert.deepEqual(calls.map(x=>x.command),['sleep.staticWake.get','sleep.staticWake.get']);
  });
  await check('A completed restore failure with debt retires only on a current clean journal',async()=>{
@@ -2649,7 +2659,7 @@ export async function runStaticWakeReceiptValidation(){
   reply={...base,lastScanEpoch:100};await v.refreshStaticWakeStatus();
   v.setStaticWakeActionError('恢复结果未确认，请查看普通日志');
   await v.refreshStaticWakeStatus();
-  assert.match(v.staticWakeSummary.value,/恢复结果未确认/);
+  assert.match(v.staticWakeDiagnostic.value,/恢复结果未确认/);
   assert.deepEqual(calls.map(x=>x.command),['sleep.staticWake.get','sleep.staticWake.get']);
  });
  await check('A later partial scan cannot clear a previously unconfirmed recovery',async()=>{
@@ -2661,7 +2671,7 @@ export async function runStaticWakeReceiptValidation(){
   reply={...base,lastScanEpoch:101,phase:'restore-pending',restorePending:1,lastError:'restore-read: device-instance-id-mismatch'};
   v.reconcileStaticWakeReadScope(v.staticWakeReadbackKey(power));await new Promise(setImmediate);
   assert.equal(v.staticWakeError.value,oldError);
-  assert.match(v.staticWakeSummary.value,/自动扫描受阻.*同名设备.*待恢复 1/);
+  assert.match(v.staticWakeDiagnostic.value,/自动扫描受阻.*同名设备.*待恢复 1/);
   assert.equal(v.staticWakeNeedsRestore.value,true);
   assert.deepEqual(calls.map(x=>x.command),['sleep.staticWake.get','sleep.staticWake.get']);
  });
@@ -2722,7 +2732,7 @@ export async function runStaticWakeReceiptValidation(){
    statusReply=async (requestId)=>{reads.push(requestId);throw new Error('unavailable');};
    await v.refreshStaticWakeStatus();
    assert.equal(v.staticWakePendingRequest.value,pending);
-   assert.equal(v.staticWakeSummary.value,'上次恢复结果未确认，屏蔽状态读取失败');
+   assert.equal(v.staticWakeDiagnostic.value,'上次恢复结果未确认，屏蔽状态读取失败');
    assert.match(fs.readFileSync(viewFile,'utf8'),/<div v-if="staticWakeStatusReadFailed\|\|staticWakePendingRequest"[^>]*>\s*<button[^>]+@click="retryStaticWakeStatus"[^>]*>重新读取屏蔽状态<\/button>/);
    let complete;
    statusReply=(requestId)=>{reads.push(requestId);return new Promise(resolve=>{complete=resolve;});};
@@ -2789,7 +2799,7 @@ export async function runStaticWakeReceiptValidation(){
    await v.refreshStaticWakeStatus();
    assert.equal(oldSignal.aborted,true);
    rejectOld(new Error('old failure'));await first;
-   assert.match(v.staticWakeSummary.value,/已应用支持项/);
+   assert.equal(v.staticWakeDiagnostic.value,'');
    assert.equal(v.staticWakeStatusReadFailed.value,false);
   }finally{statusReply=undefined;}
  });
@@ -2797,7 +2807,7 @@ export async function runStaticWakeReceiptValidation(){
   const v=view();
   for(const lastScanEpoch of [0,123]){
    v.staticWakeStatus.value={...base,lastScanEpoch};
-   assert.equal(v.staticWakeSummary.value,'自动扫描已开启 · 当前未屏蔽');
+   assert.equal(v.staticWakeDiagnostic.value,'自动扫描已开启 · 当前未屏蔽');
   }
  });
  await check('Outstanding restore hides stale coverage and reports activity only during its read',async()=>{
@@ -2805,15 +2815,15 @@ export async function runStaticWakeReceiptValidation(){
   v.staticWakeStatus.value={...base,enabled:true,phase:'applied'};
   const pending={requestId:id,action:'restore',scope:api.captureStaticWakeActionAdmission()};
   v.staticWakePendingRequest.value=pending;
-  assert.equal(v.staticWakeSummary.value,'上次恢复结果尚未确认');
+  assert.equal(v.staticWakeDiagnostic.value,'上次恢复结果尚未确认');
   let reads=0;
   try{
    statusReply=async requestId=>{assert.equal(requestId,id);++reads;await gate.promise;return {...base,operation:running};};
    const read=v.retryStaticWakeStatus();
-   assert.equal(v.staticWakeSummary.value,'正在确认上次恢复结果…');
+   assert.equal(v.staticWakeDiagnostic.value,'正在确认上次恢复结果…');
    await v.retryStaticWakeStatus();
    gate.resolve();await read;
-   assert.equal(v.staticWakeSummary.value,'上次恢复结果尚未确认');
+   assert.equal(v.staticWakeDiagnostic.value,'上次恢复结果尚未确认');
    assert.equal(v.staticWakePendingRequest.value,pending);
    assert.equal(reads,1);assert.equal(calls.length,0);
   }finally{gate.resolve();statusReply=undefined;}

@@ -1,16 +1,57 @@
 // Production SteamView, Dropdown, settings repository and gamepad engine; only IPC is in memory.
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {pathToFileURL} from 'node:url';
+import {withHwinfoFixtureOutput,withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
 import {createServer} from 'node:http';
 import {createRequire} from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const root=path.resolve(import.meta.dirname,'..');
-assert(process.argv.length===3,'Usage: node tools/steam_cpu_threshold_feedback_selftest.mjs <new evidence directory>');
-const out=path.resolve(process.argv[2]),preview=path.join(out,'preview');
-fs.mkdirSync(out);
-fs.cpSync(path.join(root,'tools/ymcc_sim/global/ui-navigation/templates'),preview,{recursive:true,errorOnExist:true,force:false});
+const [requested,...extra]=process.argv.slice(2);
+const usage='Usage: node tools/steam_cpu_threshold_feedback_selftest.mjs [absolute-fresh-directory]';
+assert(!extra.length,usage);
+if(requested==='--help')console.log(usage);
+else if(requested===undefined)await scratch();
+else{
+ assert(path.isAbsolute(requested),usage);
+ await withFreshFixtureOutput(requested,out=>scratch(out),{boundedOutput:true});
+}
+async function scratch(output){
+ return withHwinfoFixtureOutput(null,'browser',async (dir,env)=>{
+  const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+  const prior=keys.map(key=>process.env[key]);
+  try{
+   for(const key of keys)process.env[key]=dir;
+   await run(output||dir,env,dir);
+  }finally{
+   keys.forEach((key,i)=>{if(prior[i]===undefined)delete process.env[key];else process.env[key]=prior[i];});
+  }
+ },{logCleanup:()=>{}});
+}
+async function run(out,env,dir){
+const workspace=path.resolve(root,'../../..');
+const runtime=displayOwnerDirectory(process.env.YMCC_UI_BROWSER_MODULE_DIR||path.join(workspace,'Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
+const load=createRequire(path.join(runtime,'_section-feedback.cjs'));
+const driver=fs.realpathSync.native(load.resolve('playwright'));
+displayOwnerDirectory(path.dirname(driver));
+const {chromium}=load(driver);
+const defaults=['monitor-historical-browser-20261213-intake/browsers','WakePasswordPw-20261207']
+ .map(folder=>path.join(workspace,'Temp',folder,'chromium_headless_shell-1194/chrome-win/headless_shell.exe'));
+const executablePath=process.env.YMCC_UI_BROWSER_EXE||defaults.find(file=>fs.existsSync(file));
+assert(executablePath&&path.isAbsolute(executablePath),'Missing local headless browser');
+displayOwnerDirectory(path.dirname(executablePath));
+assert(fs.lstatSync(executablePath).isFile()&&!path.relative(executablePath,fs.realpathSync.native(executablePath)));
+
+const preview=path.join(dir,'preview');
+const templates=path.join(root,'tools/ymcc_sim/global/ui-navigation/templates');
+fs.mkdirSync(preview);
+for(const item of fs.readdirSync(templates,{withFileTypes:true})){
+ if(item.isFile()&&(item.name==='build.mjs'||/\.(ts|css|vue)$/.test(item.name))){
+  fs.copyFileSync(path.join(templates,item.name),path.join(preview,item.name),fs.constants.COPYFILE_EXCL);
+ }
+}
 const ipcPath=path.join(preview,'memoryIpc.ts');
 const ipc=fs.readFileSync(ipcPath,'utf8');
 const ipcEntry='export async function invoke(cmd:string,args:any={}){';
@@ -78,20 +119,15 @@ fs.writeFileSync(ipcPath,ipc.replace(ipcEntry,ipcHook+ipcEntry+`
 `));
 const entryPath=path.join(preview,'entry.ts');
 fs.appendFileSync(entryPath,'\n(window as any).__steamCpuReload=loadUiSettings;\n');
-const build=spawnSync(process.execPath,[path.join(preview,'build.mjs')],{
- cwd:root,env:{...process.env,YMCC_UI_SOURCE_ROOT:root},stdio:'inherit',
-});
-if(build.error)throw build.error;
-assert.equal(build.status,0,'Production preview build');
-
-const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const {chromium}=createRequire(path.join(runtime,'_steam-threshold.cjs'))('playwright');
+const {buildProductPreview}=await import(pathToFileURL(path.join(preview,'build.mjs')).href);
+const {assets:site,receipt}=await buildProductPreview({sourceRoot:root,memoryOnly:true});
+assert.equal(receipt.pass,true,'Production preview build');
 const assets={'/product.html':'text/html','/product.js':'text/javascript','/product.css':'text/css'};
 const server=createServer((req,res)=>{
  const name=new URL(req.url,'http://127.0.0.1').pathname;
  if(!Object.hasOwn(assets,name)){res.writeHead(404).end();return;}
  res.setHeader('Content-Type',assets[name]+'; charset=utf-8');
- res.end(fs.readFileSync(path.join(preview,'site',name.slice(1))));
+ res.end(site[name]);
 });
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
 const cases=[],failures=[];
@@ -99,7 +135,7 @@ const power=[3,2,10], ok=[{cue:'DefaultOk',document:'section-feedback',power}];
 const key='steamWallpaperDownloadCpuThreshold';
 let browser;
 try{
- browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+ browser=await chromium.launch({headless:true,executablePath,env});
  for(const mode of ['match','write-conflict','receipt-mismatch','readback-conflict','readback-failed','section-roundtrip']){
   const page=await browser.newPage({viewport:{width:1280,height:720}}), pageErrors=[];
   page.on('pageerror',error=>pageErrors.push(error.message));
@@ -120,12 +156,13 @@ try{
    const input=action=>page.evaluate(async ({action,stamp,uiSeq})=>{
     const f=window.__sectionFeedback;f.sounds.length=0;
     window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq,repeat:false,
-      provenance:{session:'steam-threshold-fixture',keyFeedbackPower:stamp}}}));
+      provenance:{session:'steam-threshold-fixture',keyFeedbackPower:stamp,keyFeedbackConfirm:false,
+        inputPowerScope:f.scope(),inputPowerPublicationRevision:window.__uiPowerFixture.state.publicationRevision}}}));
     while(f.pending())await new Promise(requestAnimationFrame);
     return f.sounds.slice();
    },{action,stamp:power,uiSeq:++seq});
    const playing=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
-   const tab=page.locator('[data-settings-section="wallpaper"]');
+   const tab=page.locator('[data-settings-section="integration"]');
    const download=page.locator('[data-steam-wallpaper-setting="download"] [role="switch"]');
    const row=page.locator('[data-steam-wallpaper-setting="cpu"]');
    const trigger=row.locator('.dd-trigger');
@@ -220,6 +257,8 @@ try{
  }
 }finally{
  await browser?.close();await new Promise(resolve=>server.close(resolve));
- fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({cases,failures,scope:'Production Vue, settings repository and gamepad engine; memory IPC only'},null,2));
+ fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({cases,failures,scope:'Production Vue, settings repository and gamepad engine; memory IPC only'},null,2),{flag:'wx'});
 }
 assert.deepEqual(failures,[]);
+
+}

@@ -119,10 +119,15 @@ export const fs = {
 // Unified settings writes are handled by native so the backup and the main
 // document are protected by one cross-process transaction.
 export interface InputRuntimePower { generation: number; observedNotificationSequence?: number; }
+const settingsResetTimeoutMs = 15000;
 export const settingsStore = {
+  resetAll: (path: string, defaults: Record<string, unknown>, localPreferences: Record<string, string>,
+    power: { powerScope: SharedPowerWriteScope; powerPublicationRevision: number }) =>
+    invoke<{ ok: boolean; allSettingsReset: boolean; backupReady: boolean; backups: string[] }>('settings.reset',
+      { path, defaults, localPreferences, ...power, requestedAtUnixMs: Date.now(), confirm: 'reset-all-ymcc-settings' }, { timeoutMs: settingsResetTimeoutMs }),
   // Native owns the effective PowerControl root, including the supported override.
   location: () => invoke<{ directory: string; file: string; backup: string }>('settings.location', {}, { timeoutMs: 10000 }),
-  reset: (path: string, defaults: Record<string, unknown>, powerScope: SharedPowerWriteScope) => invoke<{ ok: boolean; backups: string[]; protectedDataRecovered: boolean }>('settings.reset', { path, defaults, powerScope, confirm: 'reset-application-settings' }, { timeoutMs: 15000 }),
+  reset: (path: string, defaults: Record<string, unknown>, powerScope: SharedPowerWriteScope) => invoke<{ ok: boolean; backups: string[]; protectedDataRecovered: boolean }>('settings.reset', { path, defaults, powerScope, requestedAtUnixMs: Date.now(), confirm: 'reset-application-settings' }, { timeoutMs: settingsResetTimeoutMs }),
   read: (path: string, stamp: string | null) => invoke<{ stamp: string; unchanged: boolean; content?: string; readFault?: string }>('settings.read', { path, stamp }),
   write: (path: string, content: string, transaction?: { baseline: Record<string, any>; initialize?: boolean; expectedInputRevision?: number; guardBootMode?: boolean; inputRuntimePower?: InputRuntimePower; readPreimage?: { main: string; backup?: string }; powerScope?: SharedPowerWriteScope; powerPublicationRevision?: number; expectedCcdLease?: { generation: number; mode: number } }) =>
     invoke<boolean | { ok: boolean; content: string; stamp?: string; reason?: string; writeStarted?: boolean; startProtection?: VirtualStartProtectionState }>('settings.write', { path, content, ...transaction }),
@@ -194,6 +199,7 @@ export interface LosslessActivation { ok:boolean;enabled:boolean|null;invoked:bo
 type LosslessControlPower = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>['wire'];
 // LS launch and UIA share exact process identity. No generic focus/input fallback.
 export const losslessRuntime = {
+  supportsLsfg4: (exe: string) => invoke<boolean>('lossless.supportsLsfg4', {exe}, {timeoutMs:1500}),
   initialHdr: (target?: {pid:number;processCreated:string;path:string}) =>
     invoke<boolean>('lossless.initialHdr', target ? {pid:target.pid,processCreated:target.processCreated,path:target.path} : {}, {timeoutMs:1500}),
   detect: () => invoke<LosslessRuntimeReceipt>('lossless.detect', {}, {timeoutMs:4000}),
@@ -257,9 +263,13 @@ export const shell = {
   open: (url: string, permit: Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'>, options?: { timeoutMs: number }) =>
     permit.current() ? invoke<boolean>('shell.open', { url, ...permit.wire }, options) : Promise.resolve(false),
   execute: (program: string, args: string[] = [], bootContext?: MouseBootContext,
-    permit?: Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'>) =>
+    permit?: Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'>,
+    startup?: {id:string; token:string} | {quickAppGrant: {id?:unknown}}) =>
     bootContext === undefined ? invoke<boolean>('shell.execute', { program, args }) :
-      permit?.current() ? invoke<boolean>('shell.execute', { program, args, bootContext, ...permit.wire }) : Promise.resolve(false),
+      permit?.current() ? invoke<boolean>('shell.execute', {
+        program, args, bootContext, ...permit.wire,
+        ...(startup ? 'quickAppGrant' in startup ? { quickAppGrant: startup.quickAppGrant } : { commonStartup: startup } : {}),
+      }) : Promise.resolve(false),
   // 复用原生返回桌面动作，回执只表示 Win+D 输入已被接受。
   returnDesktop: (permit: Pick<NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>, 'wire' | 'current'>) =>
     permit.current() ? invoke<boolean>('shell.returnDesktop', permit.wire, { timeoutMs: 6000 }) : Promise.resolve(false),
@@ -333,18 +343,7 @@ export const rtss = {
       ...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}),
       powerScope:options.powerScope,powerPublicationRevision:options.powerPublicationRevision });
   },
-  prepareOverlay: (dir: string, powerControlDir: string, options:RtssOverlayWrite, offlineLayout?: string) => {
-    const submitted=captureBootPreferenceWrite(options);
-    return invoke<RtssReloadResult>('rtss.prepareOverlay', { dir, powerControlDir, ...(offlineLayout ? { offlineLayout } : {}), powerScope:options.powerScope,powerPublicationRevision:options.powerPublicationRevision,...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}) }, { timeoutMs: 15000 });
-  },
-  loadOverlay: (dir: string, layout: string, options:RtssOverlayWrite) => {
-    const submitted=captureBootPreferenceWrite(options);
-    return invoke<RtssReloadResult>('rtss.loadOverlay', { dir, layout,powerScope:options.powerScope,powerPublicationRevision:options.powerPublicationRevision,...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}) }, { timeoutMs: 10000 });
-  },
-  setOsdVisible: (dir: string, visible: boolean, options:RtssOverlayWrite) => {
-    const submitted=captureBootPreferenceWrite(options);
-    return invoke<RtssReloadResult>('rtss.setOsdVisible', { dir, visible,powerScope:options.powerScope,powerPublicationRevision:options.powerPublicationRevision,...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}) });
-  },
+
 };
 
 export interface TdpDaemonResponse {
@@ -471,6 +470,7 @@ export interface LedFeedbackCapabilities {
   supportsSecondColor?: boolean;
   /** 总库确认当前灯效速度由固件固定。 */
   lightingFixedSpeed?: boolean;
+  secondaryBreathingOnly?: boolean;
   /** 预设仍消费副色（如标志灯／功能键），与普通双色能力分别判断。 */
   presetSupportsSecondColor?: boolean;
   vibrationAvailable: boolean;
@@ -675,6 +675,8 @@ export const music = {
 };
 
 export const windowApi = {
+  focusGameValue: (session: string, pid: number, created: string) =>
+    invoke<boolean>('window.focusGameValue', { session, pid, created }, { timeoutMs: 2000 }),
   prepareTaskViewTouch: (evidence: ScopedWindowActionEvidence) =>
     invoke<{ touchTicket?: number; requestedAtUnixMs?: number; reason?: string }>('window.touchTaskViewButton',
       { ...evidence, prepareTouch: true }, { timeoutMs: 1000 }),

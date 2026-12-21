@@ -67,6 +67,30 @@
         return {_ymccPrivateNativeRecord:{status:'unavailable',reason:'native-record-ui-identity-raced'}};
       return {_ymccPrivateNativeRecord:{status:'observed',source:'steam-ui-exact-native-record-identity',steamid64:end.steamid64,gameid64:end.gameid64,appid:end.appid}};
     };
+    // Decky 4 writes its marker BEFORE importing the module. A suspend can
+    // interrupt that import, leaving no Loader object for empty-plugin proof.
+    // Only the existing final-cleanup path can use this independent witness.
+    const interruptedDeckyBuild = () => {
+      try {
+        if (window.deckyHasLoaded !== true || window.DeckyPluginLoader != null ||
+            window.DeckyBackend != null || window.__TABS_HOOK_INSTANCE != null ||
+            window.__YMCC_DECKY_FRONTEND__ != null || window !== window.top ||
+            location.origin !== 'https://steamloopback.host') return;
+        const bridge=window.__YMCC_DECKY_MIRROR__, boot=window.__YMCC_DECKY_FRONTEND_BOOT__;
+        if (bridge?.recoverFrontend !== true || bridge.loaderVersion !== 'v4.0.0' || bridge.revoked === true ||
+            !/^[a-f0-9]{32}$/.test(bridge.runId) || !/^[a-f0-9]{64}$/.test(bridge.frontendBuildId) ||
+            boot?.stamp !== bridge.runId+':'+bridge.frontendBuildId || boot.dispatched !== false ||
+            !['waiting-loader','failed'].includes(boot.phase)) return;
+        const key='http://localhost:1337/frontend/index.js?v=v4.0.0';
+        const entries=performance.getEntriesByName(key,'resource');
+        if (entries.length !== 1) return;
+        const entry=entries[0], status=entry.responseStatus;
+        if (entry.initiatorType === 'script' && entry.name === key &&
+            (status === 0 || (Number.isInteger(status) && status >= 400 && status < 600)) &&
+            entry.responseEnd > 0 && performance.now()-entry.responseEnd >= 5000)
+          return bridge.frontendBuildId;
+      } catch {} // No resource history is never evidence of a failed import.
+    };
     const checkAccount = () => {
       // Explicit menu keys act on Steam's current UI context, not account data.
       // This fixed operation list grants no settings, game or input-lease access.
@@ -90,7 +114,10 @@
       // Fail before any mode read, timer, marker or UI mutation, including stale native callers.
       if (automatic) fail('steam-ui-refresh-requires-user');
       const emptyBridgePin = Object.prototype.hasOwnProperty.call(request, 'expectedEmptyBridgeBuild');
-      if (Object.keys(request).length !== (cleanup ? 7 : 5) + (emptyBridgePin ? 1 : 0) ||
+      const interrupted = Object.prototype.hasOwnProperty.call(request, 'interruptedDeckyImport');
+      if (Object.keys(request).length !== (cleanup ? 7 : 5) + (emptyBridgePin || interrupted ? 1 : 0) ||
+          (interrupted && (!cleanup || emptyBridgePin || request.interruptedDeckyImport !== true ||
+            request.loaderVersion !== 'v4.0.0' || request.expectedFrontendBuild !== null)) ||
           (emptyBridgePin && (request.expectedFrontendBuild !== null || !hex(request.expectedEmptyBridgeBuild))) || (cleanup ? request.cleanupAuthorized !== true : automatic ? request.automatic !== true : request.userInitiated !== true) ||
           !(hex(request.expectedFrontendBuild) || request.expectedFrontendBuild === null) || !hex(request.installedFrontendBuild) ||
           !/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(request.loaderVersion || '')) fail('invalid-decky-repair-request');
@@ -115,10 +142,14 @@
         return Array.isArray(rows) && rows.findIndex(row => row == null) === -1 &&
           rows.some(row => row.name === 'ymcc-sidebar');
       };
+      const initialBridge = interrupted ? window.__YMCC_DECKY_MIRROR__ : null;
+      const initialBoot = interrupted ? window.__YMCC_DECKY_FRONTEND_BOOT__ : null;
       const current = () => cleanupCurrent() && window === window.top && location.origin === 'https://steamloopback.host' &&
         window.DeckyPluginLoader === loader && window.__YMCC_DECKY_FRONTEND__ === frontend &&
-        (missing ? ownEmpty() : frontend?.active === true && frontend.buildId === request.expectedFrontendBuild && hasRegisteredFrontend()) &&
-        loader.deckyState?.publicState?.()?.versionInfo?.current === request.loaderVersion;
+        (interrupted ? initialBridge === window.__YMCC_DECKY_MIRROR__ && initialBoot === window.__YMCC_DECKY_FRONTEND_BOOT__ &&
+          interruptedDeckyBuild() === request.installedFrontendBuild :
+          (missing ? ownEmpty() : frontend?.active === true && frontend.buildId === request.expectedFrontendBuild && hasRegisteredFrontend()) &&
+          loader.deckyState?.publicState?.()?.versionInfo?.current === request.loaderVersion);
       if (!current() || typeof SteamClient?.UI?.GetUIMode !== 'function' ||
           typeof SteamClient?.Browser?.RestartJSContext !== 'function') fail('decky-repair-context-changed');
       const mode = await bounded(SteamClient.UI.GetUIMode());
@@ -329,9 +360,11 @@
           const active=patch=>!!patch&&patch.hasUnpatched===false;
           // v4 moved the tab list to DeckyQAMState. Never trust stale v3 tabs on v4.
           const tabs=version==='v4.0.0'?hooks?.qamState?.publicState?.()?.tabs:hooks?.tabs;
+          let homeMissing=false;
+          try{homeMissing=version==='v4.0.0'&&mode==='bigpicture'&&frontend?.active===true&&frontend.homeMountMissing===true;}catch{}
           deckyHooksInstalled=!!(hooks&&hooks===window.DeckyPluginLoader.tabsHook&&active(hooks.qamBrowserViewPatch)&&
             (!hooks.qamEmbeddedPatch||active(hooks.qamEmbeddedPatch))&&frontend?.qamReady!==false&&
-            Array.isArray(tabs)&&tabs.some(tab=>tab?.id===999));
+            !homeMissing&&Array.isArray(tabs)&&tabs.some(tab=>tab?.id===999));
           deckyClientConnected=frontend?.active===true&&frontend.connectionReady===true;
           deckyClientChecking=frontend?.active===true&&frontend.connectionChecking===true;
           // Optional native reply proof is a memory getter, not another request.
@@ -353,7 +386,9 @@
       }catch{if(mode==='bigpicture'&&!deckyBackendState)deckyBackendProbeGap='probe-read-failed';}
       // Diagnostic only: unknown must not become socket-closed, and no raw
       // version, router URL, external error text or source object is returned.
-      return { ok: true, ...(deckyBackendProbeGap?{deckyBackendProbeGap}:{}), ...(typeof deckyBackendConnected==='boolean'?{deckyBackendConnected}:{}), ...(typeof deckyBackendState==='string'?{deckyBackendState}:{}), ...(typeof deckyHooksInstalled==='boolean'?{deckyHooksInstalled}:{}), ...(typeof deckyClientConnected==='boolean'?{deckyClientConnected}:{}), ...(typeof deckyClientChecking==='boolean'?{deckyClientChecking}:{}), ...(typeof deckyClientVerified==='boolean'?{deckyClientVerified}:{}), ...(typeof deckyClientState==='string'?{deckyClientState}:{}), ...(deckyQamPanelState?{deckyQamPanelState}:{}), ...(observedAccount?{observedAccount}:{}), deckyAccountWatchAvailable, mode, rawMode: Number.isInteger(raw) ? raw : null, modeEpoch: watch.active ? watch.id + ':' + watch.entries : '', ...(deckyUpdateResidue?{deckyUpdateResidue}:{}), ...(deckyEmptyFrontend?{deckyEmptyFrontend}:{}), ...(typeof deckyFrontendLoaded === 'boolean'?{deckyFrontendLoaded}:{}), mutated: false, via: 'live' };
+      const deckyInterruptedBuild = deckyFrontendLoaded === true && deckyBackendProbeGap === 'loader-not-present' &&
+        interruptedDeckyBuild();
+      return { ok: true, ...(deckyInterruptedBuild?{deckyInterruptedBuild}:{}), ...(deckyBackendProbeGap?{deckyBackendProbeGap}:{}), ...(typeof deckyBackendConnected==='boolean'?{deckyBackendConnected}:{}), ...(typeof deckyBackendState==='string'?{deckyBackendState}:{}), ...(typeof deckyHooksInstalled==='boolean'?{deckyHooksInstalled}:{}), ...(typeof deckyClientConnected==='boolean'?{deckyClientConnected}:{}), ...(typeof deckyClientChecking==='boolean'?{deckyClientChecking}:{}), ...(typeof deckyClientVerified==='boolean'?{deckyClientVerified}:{}), ...(typeof deckyClientState==='string'?{deckyClientState}:{}), ...(deckyQamPanelState?{deckyQamPanelState}:{}), ...(observedAccount?{observedAccount}:{}), deckyAccountWatchAvailable, mode, rawMode: Number.isInteger(raw) ? raw : null, modeEpoch: watch.active ? watch.id + ':' + watch.entries : '', ...(deckyUpdateResidue?{deckyUpdateResidue}:{}), ...(deckyEmptyFrontend?{deckyEmptyFrontend}:{}), ...(typeof deckyFrontendLoaded === 'boolean'?{deckyFrontendLoaded}:{}), mutated: false, via: 'live' };
     }
     // Steam sleep captures bind the account only through this fixed read.
     // Native code pins the verified Steam PID/birth/root and never uses this to
@@ -365,7 +400,15 @@
       const account = id.GetAccountID();
       if (!Number.isInteger(account) || account <= 0 || account > 0xffffffff) fail('steam-session-starting');
       if (window.settingsStore?.m_CMInterface?.steamid !== id || id.GetAccountID() !== account) fail('steam-session-changed');
-      return { ok:true, mutated:false, stage, observedAccount:account, source:'verified-steam-ui-account-read',...privateNativeRecordReply() };
+      // Share the existing identity read. This hint can only suppress a
+      // redundant fallback, never confer ownership or approve a repair.
+      let alreadyListed=false;
+      if(privateRecordStart?.status==='observed')try{
+        const app=privateRecordStart.overview;
+        alreadyListed=app.local_per_client_data?.display_status===4&&window.SteamUIStore?.m_runningAppIDs?.includes(app.appid)===true;
+      }catch{}
+      return { ok:true, mutated:false, stage, observedAccount:account, source:'verified-steam-ui-account-read',
+        ...(alreadyListed?{originalAlreadyListed:true}:{}),...privateNativeRecordReply() };
     }
     checkAccount();
     if (request.operation === 'input.gamepadLease') {
@@ -1351,7 +1394,7 @@
         // Delayed cache catch-up belongs to bounded read-only wake observation.
         checkAccount();assertInteractiveIdle();const after=snapshot(),afterContext=await inputSnapshot(false);
         checkAccount();assertInteractiveIdle();
-        const associationCurrent=!!(after.overviews[0]?.localRunning&&after.overviews[0]?.inRunningList);
+        const associationCurrent=after.overviews[0]?.localDisplayStatus===4&&after.overviews[0]?.inRunningList===true;
         // A genuine native overview update can replace its JS object during
         // return. Rebind exact GameID/type after the action, not object address;
         // native postflight still verifies the original OS PID + process birth.
@@ -1395,30 +1438,204 @@
         if(contactRequested&&missing&&!contactGlobalScopeSafe)return {ok:false,mutated:false,stage,reason:'steam-contact-global-running-unsafe',before,contactRecovery:{requested:true,proofAccepted:true,globalScopeSafe:false,readOnly:true},gameInput:'unknown',healthVerified:false};
         let rescopeContract=null;
         if(missing) {
-          if(typeof ui.ScopeRunningApps!=='function')fail('steam-rescope-unavailable');
-          const source=Function.prototype.toString.call(ui.ScopeRunningApps);
-          let hash=2166136261;for(let n=0;n<source.length;++n)hash=Math.imul(hash^source.charCodeAt(n),16777619)>>>0;
-          // Manifest-verified Valve Windows sources, inspected through 2026-11-13.
-          // Both derive membership from native local state; unknown bodies stay blocked.
-          const knownScopes=[
-            [998,2265414143,'valve-win64-1788652215'],
-            [1038,4095097876,'valve-win64-1791856936'],
-            [1043,3939488289,'valve-win64-1794424036']
-          ];
-          const contract=knownScopes.find(([length,fingerprint])=>source.length===length&&hash===fingerprint);
-          rescopeContract={profile:contract?.[2]??'unknown',sourceLength:source.length,sourceFnv1a32:hash};
-          if(!contract)return {ok:false,mutated:false,stage,reason:'steam-rescope-schema-changed',rescopeContract,gameInput:'unknown',healthVerified:false};
-          checkAccount();stage='sleep-rescope';mutated=true;
-          await bounded(ui.ScopeRunningApps());
+          // Steam owns the overview callback. A change to the global
+          // rescope implementation must not stop this independent refresh.
+          rescopeContract={profile:'overview-only'};
+          checkAccount();
+          // A reconnect can leave the original shortcut at 11 in the local
+          // overview. ScopeRunningApps alone only sees that stale snapshot.
+          // Ask Steam to replay its overview to the initialized AppStore.
+          // No status, list entry, launch or focus change is supplied by YMCC.
+          const apps=SteamClient.Apps,accountOwner=window.settingsStore?.m_CMInterface?.steamid;
+          const canReplay=contactTargetValid&&targetBefore.localDisplayStatus===11&&
+            (targetBefore.appType&0x40000000)!==0&&contactGlobalScopeSafe&&
+            typeof contact.power==='string'&&/^[1-9][0-9]{0,19}$/.test(contact.power)&&
+            store.m_bIsInitialized===true&&typeof store.UpdateAppOverview==='function'&&
+            typeof apps?.RegisterForAppOverviewChanges==='function';
+          let needScope=true;
+          if(canReplay){
+            const ownerCurrent=()=>window.SteamUIStore===ui&&window.appStore===store&&
+              window.settingsStore?.m_CMInterface?.steamid===accountOwner&&SteamClient.Apps===apps&&
+              ui.GetShowingLockScreen?.()===false;
+            const sameCard=o=>exactGameId(o,ids[0])&&o.gameidString===targetBefore.gameidString&&o.appType===targetBefore.appType;
+            const fresh=snapshot();
+            if(!ownerCurrent()||!sameCard(fresh.overviews[0]))fail('steam-contact-proof-rejected');
+            if(fresh.rawRunningCount!==0&&!fresh.overviews[0].inRunningList)fail('steam-contact-global-running-unsafe');
+            if(fresh.rawRunningCount===0&&fresh.overviews[0].localDisplayStatus===11){
+              checkAccount();
+              stage='sleep-overview-refresh';
+              const scopeKey=[contact.power,contact.created,contact.pid,ids[0]].join('/');
+              rescopeContract.overviewRefresh=await refreshContactOverview(apps,store,scopeKey,request.manualCardRefresh===true,
+                request.manualCardRefresh===true&&request.steamButtonRefresh===true,rescopeContract,ids[0],targetBefore.gameidString);
+              mutated=rescopeContract.overviewRefresh!=='coalesced';
+              checkAccount();
+            }
+            const live=snapshot(),target=live.overviews[0];
+            if(!ownerCurrent()||!sameCard(target))fail('steam-contact-proof-rejected');
+            if(live.rawRunningCount!==0&&!target.inRunningList)fail('steam-contact-global-running-unsafe');
+            // The native overview consumer normally rescopes on a 11 -> 4/1
+            // transition. Never repeat its work or promote a still-stopped app.
+            needScope=target.localRunning&&!target.inRunningList;
+          }
+          if(needScope){
+            // Only a direct global call depends on this implementation.
+            if(typeof ui.ScopeRunningApps!=='function')fail('steam-rescope-unavailable');
+            const scopeMethod=ui.ScopeRunningApps,source=Function.prototype.toString.call(scopeMethod);
+            let hash=2166136261;for(let n=0;n<source.length;++n)hash=Math.imul(hash^source.charCodeAt(n),16777619)>>>0;
+            // Manifest-verified Valve Windows sources. Unknown bodies stay blocked.
+            const knownScopes=[
+              [998,2265414143,'valve-win64-1788652215'],
+              [1038,4095097876,'valve-win64-1791856936'],
+              [1043,3939488289,'valve-win64-1794424036'],
+              [932,47543343,'valve-win64-1797451042']
+            ];
+            const contract=knownScopes.find(([length,fingerprint])=>source.length===length&&hash===fingerprint);
+            Object.assign(rescopeContract,{profile:contract?.[2]??'unknown',sourceLength:source.length,sourceFnv1a32:hash});
+            if(!contract)return {ok:false,mutated,stage,reason:'steam-rescope-schema-changed',rescopeContract,gameInput:'unknown',healthVerified:false};
+            checkAccount();
+            if(window.SteamUIStore!==ui||window.appStore!==store||ui.ScopeRunningApps!==scopeMethod)fail('steam-session-changed');
+            stage='sleep-rescope';mutated=true;
+            await bounded(ui.ScopeRunningApps());
+          }
         }
         checkAccount();const after=snapshot();
         const contactIdentityStable=!contactRequested||(contactTargetValid&&after.overviews.length===1&&
           exactGameId(after.overviews[0],ids[0])&&after.overviews[0].gameidString===targetBefore.gameidString&&
           after.overviews[0].appType===targetBefore.appType);
-        const accepted=contactIdentityStable&&after.overviews.every(o=>o.overviewAvailable&&o.localRunning&&o.inRunningList);
+        // Valve includes Launching (1) in its UI list. It is useful for
+        // scoping windows, but cannot confirm a lost process association.
+        const accepted=contactIdentityStable&&after.overviews.every(o=>o.overviewAvailable&&o.localRunning&&o.inRunningList&&
+          (!contactRequested||o.localDisplayStatus===4));
         const contactAccepted=contactRequested&&contactTargetValid&&accepted;
         return {ok:accepted,mutated,stage,reason:accepted?'steam-association-current':contactTargetValid?'steam-contact-rescope-not-confirmed':'steam-rescope-not-confirmed',
-          refreshed:missing,runtimeAccepted:accepted,rescopeContract,contactRecovery:{requested:contactRequested,proofAccepted:contactTargetValid,accepted:contactAccepted,readOnly:true},before,after,gameInput:'unknown',healthVerified:false};
+          refreshed:mutated,runtimeAccepted:accepted,rescopeContract,contactRecovery:{requested:contactRequested,proofAccepted:contactTargetValid,accepted:contactAccepted,readOnly:true},before,after,gameInput:'unknown',healthVerified:false};
+      }
+      // Diagnostic only. Observe existing CAppOverview_Change packets during the
+      // original wait. No registration, rescope, retry or mutation is driven by this.
+      function overviewTargetReader(appid,gameid){
+        let remaining=16384,packets=0,seen=null,unknown=false;
+        return bytes=>{
+          if(unknown)return 'unknown';
+          try{
+            if(++packets>32)throw 0;
+            const b=ArrayBuffer.isView(bytes)?new Uint8Array(bytes.buffer,bytes.byteOffset,bytes.byteLength):
+              Object.prototype.toString.call(bytes)==='[object ArrayBuffer]'?new Uint8Array(bytes):null;
+            if(!b||!b.length)throw 0;
+            let pos=0;
+            const uint=end=>{
+              let v=0,mul=1;
+              for(let i=0;i<10&&pos<end;i++,mul*=128){
+                const x=b[pos++];
+                if(i===9&&x>1)throw 0;
+                v+=(x&127)*mul;
+                if(x<128)return v;
+              }
+              throw 0;
+            };
+            // Skip unrelated rows by their encoded length. Only local client
+            // zero is relevant. Keep 64-bit game IDs as exact decimal strings.
+            const fields=(end,visit)=>{
+              while(pos<end){
+                if(--remaining<0)throw 0;
+                const tag=uint(end),wire=tag%8;
+                if(tag<8||tag>0xffffffff)throw 0;
+                let val=null,len=0;
+                if(wire===0)val=uint(end);
+                else if(wire===2)len=uint(end);
+                else if(wire===1)len=8;
+                else if(wire===5)len=4;
+                else throw 0;
+                const next=pos+len;
+                if(next>end)throw 0;
+                if(visit(tag,val,next)===false){pos=end;return;}
+                pos=next;
+              }
+            };
+            const readCard=end=>{
+              let id,type,exact=false,local=null;
+              fields(end,(tag,v,next)=>{
+                if(tag===8){
+                  if(id!==undefined)throw 0;
+                  id=v;
+                  if(v!==appid)return false;
+                }else if(tag===56)type=v;
+                else if(tag===330){
+                  exact=next-pos===gameid.length;
+                  for(let j=0;exact&&j<gameid.length;j++)exact=b[pos+j]===gameid.charCodeAt(j);
+                }else if(tag===346){
+                  let client=0,status=null;
+                  fields(next,(key,value)=>{
+                    if(key===8)client=value;
+                    if(key===24)status=value;
+                  });
+                  if(client===0){
+                    if(local!==null||status===null)throw 0;
+                    local=status;
+                  }
+                }
+              });
+              if(!id)throw 0;
+              if(id===appid){
+                if(seen!==null||type!==0x40000000||!exact)throw 0;
+                seen=local===null?'no-local':[1,4,11].includes(local)?'local-'+local:'other-status';
+              }
+            };
+            fields(b.length,(tag,v,end)=>{
+              if(tag===10)readCard(end);
+              else if(tag===16&&v===appid)throw 0;
+              else if(tag===18)while(pos<end){if(--remaining<0||uint(end)===appid)throw 0;}
+              else if(![16,24,32].includes(tag))throw 0;
+            });
+            return seen??'no-target-row';
+          }catch{unknown=true;return 'unknown';}
+        };
+      }
+      async function refreshContactOverview(apps,appStore,scopeKey,manual,steamButton,report,appid,gameid){
+        // This Windows client returns no disposer. Keep just the normal
+        // AppStore consumer alive after initialization, never a request,
+        // power token, account, or timeout callback. Reuse the same receiver.
+        const key=Symbol.for('ymcc.steam.overview.replay.v2');
+        let receiver=window[key];
+        const now=performance.now();
+        // A completed automatic read permits one gesture. A completed
+        // QAM read permits one higher-priority Steam button request.
+        // Never overlap reads or let alternating keys reset the limit.
+        if(receiver?.owner===appStore){
+          if(receiver.finish)return 'coalesced';
+          if(receiver.scopeKey===scopeKey&&now-receiver.at<5000&&
+              !(manual&&receiver.manual===false)&&!(steamButton&&receiver.steamButton===false))return 'coalesced';
+        }
+        const prior=receiver;
+        receiver={owner:appStore,scopeKey,manual,steamButton,at:now,finish:null};
+        receiver.note=overviewTargetReader(appid,gameid);
+        receiver.accept=bytes=>{
+          if(window[key]!==receiver||window.appStore!==appStore)return;
+          let complete;
+          try{complete=appStore.UpdateAppOverview(bytes)===true;}
+          catch{receiver.note=null;receiver.finish?.('update-failed');return;}
+          if(receiver.note){
+            const observed=receiver.note(bytes);
+            if(complete){
+              receiver.note=null;
+              receiver.observed=observed;
+            }
+          }
+          if(complete)receiver.finish?.('complete');
+        };
+        window[key]=receiver;
+        let timer,handle;
+        try{
+          return await new Promise(resolve=>{
+            receiver.finish=resolve;
+            timer=setTimeout(()=>resolve('timeout'),500);
+            handle=apps.RegisterForAppOverviewChanges(receiver.accept);
+          });
+        }catch{if(window[key]===receiver)window[key]=prior;return 'unavailable';}
+        finally{
+          if(receiver.observed)report.overviewTarget=receiver.observed;
+          receiver.note=null;receiver.finish=null;clearTimeout(timer);
+          if(typeof handle?.unregister==='function')handle.unregister();
+        }
       }
       let overlayEnabled=null;try{const v=window.settingsStore?.GetClientSetting('enable_overlay')?.[0];overlayEnabled=typeof v==='boolean'?v:null}catch{}
       // Persistent association reads do not spend their independent 2s lane on
@@ -2183,6 +2400,18 @@
       const short=shortcut && registered===BigInt(appid) &&
         (proof.registeredAppid===appid || proof.registeredAppid===(appid&0xffffff));
       const base=shortcut && proof.registeredAppid<=0xffffff && registered===BigInt(proof.registeredAppid);
+      const stoppedHome=strictQam&&request.menu==='main';
+      // Two instances can register the same full shortcut. Native verified
+      // the foreground host, plus another registration for a different PID.
+      // This second tuple is exclusion evidence only, never a key target.
+      const other=request.menuGameOtherBrowser;
+      if(other!==undefined&&(!strictQam||!shortcut||!exact||existingOnly||observationOnly||
+         request.operation!=='menu.button'||olderBrowser!==undefined||!other||typeof other!=='object'||
+         !uint32(other.gamePid)||!uint32(other.hostPid)||!uint32(other.browserId)||other.browserId===proof.browserId||
+         new Set([proof.hostPid,proof.gamePid,proof.steamPid,other.hostPid,other.gamePid]).size!==5))
+        fail('steam-menu-game-witness-invalid');
+      if(stoppedHome&&(!shortcut||!exact||existingOnly||observationOnly))
+        fail('steam-menu-game-witness-invalid');
       const heldShortcut=strictQam&&native&&(registered>>32n)===BigInt(proof.registeredAppid)&&
         (registered&0xffffffffn)===0x02000000n;
       if ((!shortcut&&!native)||(!exact&&!short&&!base&&!heldShortcut))fail('steam-menu-gameid-invalid');
@@ -2243,6 +2472,13 @@
       const displayRunning=diagnose=>{
         const value=overview?.local_per_client_data?.display_status;
         if([1,4].includes(value))return true;
+        if(diagnose&&value===11&&shortcut&&request.operation==='menu.button'&&request.menu==='main'&&!stoppedHome){
+          // Home checks the exact overview before its browser read. Preserve
+          // the refusal so Native can correlate it with the original inspect.
+          stage='menu-game-display-status';
+          recordGamePreflight({afterNativeBrowserRead:false,displayStatus:value});
+          fail('steam-menu-game-running-unpublished');
+        }
         if(diagnose&&strictQam){
           // Distinguish a missing field from explicit stopped or malformed data.
           displayStatusUnpublished=value==null;
@@ -2332,6 +2568,11 @@
             r.appID===olderAppid&&r.eBrowserType===0&&r.eUIMode===4));
           if(remaining.length===1){same=remaining;excludedOlder=true;}
         }
+        if(other!==undefined){
+          if(rows.length!==2||same.length!==2)return {reason:'steam-menu-game-registration-changed'};
+          same=same.filter(r=>!(r.unPID===other.hostPid&&r.nBrowserID===other.browserId&&
+            r.appID===proof.registeredAppid&&r.eBrowserType===0&&r.eUIMode===4));
+        }
         if(same.length!==1)return {reason:'steam-menu-game-registration-ambiguous'};
         const row=same[0];
         if(row.unPID!==proof.hostPid || row.nBrowserID!==proof.browserId || row.appID!==proof.registeredAppid || row.eBrowserType!==0 || row.eUIMode!==4)
@@ -2384,7 +2625,8 @@
           // A proved old row does not invalidate the selected row. The existing
           // receiver must still witness publication; its presence is not Running.
           const existingStatusPending=existingOnly&&contextFailure==='menu-game-display-status'&&displayStatusUnpublished;
-          if(!observationOnly&&observed?.row&&(existingStatusPending||restoreMissing&&
+          if(!observationOnly&&observed?.row&&(existingStatusPending||
+             stoppedHome&&contextFailure==='menu-game-display-status'&&trace.preflight?.displayStatus===11||restoreMissing&&
              (contextFailure==='menu-game-display-status'||unpublishedId||unpublishedRunning||unpublishedIdentity)))
             heldOverviewReadback={...observed,stage:contextFailure,identityField:unpublishedIdentity?unpublishedIdentityField:null};
           else{stage=contextFailure||'menu-game-ui-generation';refuseGameContext();}
@@ -2454,7 +2696,7 @@
       }
       let w=lookup==null?undefined:Reflect.apply(lookup,windows,[proof.hostPid]);
       let receiverPublished=false;
-      if(excludedOlder&&!w)fail('steam-menu-game-window-changed');
+      if((excludedOlder||other)&&!w)fail('steam-menu-game-window-changed');
       const lateRunningReceiver=w==null&&exact&&restoreMissing&&!existingOnly&&
         heldOverviewReadback?.stage==='menu-game-display-status'&&trace.preflight?.displayStatus===11;
       if(heldOverviewReadback&&(!sameWindowLookup()||(w==null&&!lateRunningReceiver)))refuseOverviewReadback();
@@ -2504,13 +2746,14 @@
           publishedDisplayRunning();
         if(!published){
           // After wake, Steam may retain the active shortcut overlay after
-          // dropping Running. Only its existing QAM receiver may handle this key.
-          if(!strictQam||!restoreMissing||existingOnly||observationOnly||!exact||!shortcut||
+          // dropping Running. Only its existing active receiver may handle this key.
+          if(!strictQam||(!restoreMissing&&!stoppedHome)||existingOnly||observationOnly||!exact||!shortcut||
              heldOverviewReadback.stage!=='menu-game-display-status'||trace.preflight?.displayStatus!==11)
             refuseOverviewReadback();
           // Preserve the first failed check on the existing per-gesture receipt.
           const rejectOverlay=reason=>{trace.wakeOverlayRefusal??=reason;return false;};
-          if(!w||olderBrowser!==undefined||rows.length!==1){
+          const excludedPair=rows.length===2&&(excludedOlder||other);
+          if(!w||!excludedPair&&(olderBrowser!==undefined||rows.length!==1)){
             rejectOverlay(!w?'receiver-missing':'ambiguous-browser');
             refuseOverviewReadback();
           }
@@ -2652,7 +2895,7 @@
         }
       }
       const p=w?.params,info=p?.browserInfo;
-      const lookupCurrent=(existingOnly||excludedOlder||heldShortcut&&receiverPublished||heldOverviewReadback)?
+      const lookupCurrent=(existingOnly||excludedOlder||other||heldShortcut&&receiverPublished||heldOverviewReadback)?
         ()=>sameWindowLookup()&&Reflect.apply(lookup,windows,[proof.hostPid])===w&&sameWindowLookup():
         ()=>windows.GetInstanceForPID(proof.hostPid)===w;
       const proofCurrent=()=>ownersCurrent() &&
@@ -2678,14 +2921,50 @@
       const current=guardShortAlias?()=>proofCurrent()&&aliasUncontested():proofCurrent;
       trace.version=3;trace.lookup='proven-game-overlay-selected';
       if(excludedOlder)trace.olderRegistration='excluded-proven-older-host';
+      if(other)trace.otherRegistration='excluded-other-game-pid';
       if(mapRepublished)trace.overviewPublication='same-store-map-confirmed';
       if(overviewRepublishedAtLookup||heldOverviewReadback)trace.overviewReceiverLookup='same-store-receiver-confirmed';
       if(receiverPublished)trace.receiverPublication='same-registered-receiver-confirmed';
       const overlayOnly=heldShortcut||!!stoppedReceiverCurrent;
       trace.identity=stoppedReceiverCurrent?'active-shortcut-overlay-only':existingOnly?'existing-exact-host-confirmed':heldShortcut?'native-tracker-shortcut-host':exact?'exact-gameid-confirmed':'native-registration-alias';
       const receiver={window:w,source:'steam-proven-game-overlay',game:{current,registrationUncontested:guardShortAlias?aliasUncontested:registrationUncontested,appid,registeredAppid:proof.registeredAppid,registered:proof.registeredGameid64,logical:proof.gameid64,
-        overlayOnly,homeHostHeld:nativeHome,qamCompositionCurrent:strictQam||nativeHome?()=>heldCompositionCurrent(w):null,qamDeadline,
+        // SetOverlayState addresses a GameID, shared by simultaneous copies.
+        // Keep the PID-specific button but never force display for a pair.
+        stoppedOverview:stoppedReceiverCurrent&&rows.length===1?overview:null,
+        // Win5 can lose Running while the first menu is open. A B/touch
+        // close has no second YMCC button request to observe the change.
+        runningOverview:!overlayOnly&&strictQam&&shortcut&&exact&&rows.length===1&&
+          !existingOnly&&!observationOnly&&request.operation==='menu.button'?overview:null,
+        overlayOnly,homeHostHeld:nativeHome||stoppedHome,qamCompositionCurrent:strictQam||nativeHome?()=>heldCompositionCurrent(w):null,qamDeadline,
         heldRunningListCurrent:heldRunningList?()=>ownRunningList()===heldRunningList&&validHeldRunningList(heldRunningList):null}};
+      // A manual refresh after opening can replace both the empty list and the
+      // overview. On close, match the live game and original browser again.
+      if(stoppedReceiverCurrent||receiver.game.runningOverview)receiver.game.displayReleaseBlock=(recheck=false)=>{
+        if(window.SteamUIStore!==ui||window.appStore!==appStore||ui.WindowStore!==windows)return 'store';
+        // Re-login may publish a fresh steamid for the same account. Only
+        // the delayed close can accept it, with the original held browser,
+        // exact host, matching focus and no intervening menu opening.
+        const active=window.settingsStore?.m_CMInterface?.steamid;
+        const accountId=active?.GetAccountID?.();
+        if(accountId==null||accountId===0)return 'account-pending';
+        if(accountId!==proof.account)return 'account';
+        if(active!==account&&!recheck)return 'account-republished';
+        const runs=ui.m_runningAppIDs;
+        if(!Array.isArray(runs))return 'list-pending';
+        if(runs.length)return 'running';
+        const live=lookupOverviewIn(appStore.m_mapApps);
+        if(!live)return 'overview-pending';
+        if(!isApp(live.appid)||live.gameid!==proof.gameid64)return 'game';
+        const status=live.local_per_client_data?.display_status;
+        if(status==null)return 'overview-pending';
+        if(status!==11)return 'status';
+        if(!lookupCurrent()||w.params!==p||p.browserInfo!==info||info.m_unPID!==proof.hostPid||
+           info.m_nBrowserID!==proof.browserId||info.m_gameID!==proof.gameid64||
+           info.m_unAppID!==proof.registeredAppid)return 'host';
+        if(w.IsGamepadUIOverlayWindow?.()!==true||w.IsAnyVRWindow?.()||w===windows.GamepadUIMainWindowInstance)
+          return 'window';
+        return null;
+      };
       if(strictQam&&restoreMissing&&!overlayOnly&&!observationOnly)receiver.game.finishMenuHandoff=()=>{
         // Awaiting this receiver can let Steam republish the logical Overview.
         // Check the same registered host before touching its menu or alias.
@@ -2883,6 +3162,210 @@
       const cachedAppid=ownInteger(focusCache,'m_unFocusedAppID',-0x80000000)??integer(originalCacheRead(focusCache,'GetFocusedAppID','GetFocusedAppID(){return this.m_unFocusedAppID}',false,'m_unFocusedAppID'),-0x80000000);
       const cachedWindow=appOnly?null:ownInteger(focusCache,'m_nFocusedWindowID',0,Number.MAX_SAFE_INTEGER)??integer(originalCacheRead(focusCache,'GetFocusedWindowID','GetFocusedWindowID(){return this.m_nFocusedWindowID}',false,'m_nFocusedWindowID'),0,Number.MAX_SAFE_INTEGER);
       return {focusCache,mainMode,cachedAppid,cachedWindow};
+    };
+    // A stopped shortcut can still own a live gamepad overlay. With an empty
+    // running list Steam's shared window may only compose 769, even after the
+    // menu opens. Repair that browser once, without changing Steam's app state.
+    const syncStoppedMenuDisplay=(receiver,held,m,menu)=>{
+      const {game,window:w}=receiver;
+      const result={compositionSubmitted:false,overlaySubmitted:false,documentVisible:null};
+      const finish=status=>Object.assign(result,{status});
+      let unsubscribe,watch;
+      const detach=()=>{
+        const off=unsubscribe;unsubscribe=null;
+        try{off?.();}catch{}
+        if(watch&&window.__ymccStoppedMenuWatch===watch)Reflect.deleteProperty(window,'__ymccStoppedMenuWatch');
+      };
+      try{
+        const {browser,client,api,set,doc}=held;
+        const info=w.params.browserInfo,cs=w.CompositionStateStore,overlay=SteamClient.Overlay,show=overlay?.SetOverlayState;
+        const sameBrowser=()=>w.BrowserWindow===browser&&browser?.closed===false&&browser.document===doc&&
+          browser.browserInfo===info&&browser.SteamClient===client&&client.Window===api&&api.SetComposition===set&&
+          SteamClient.Overlay===overlay&&overlay.SetOverlayState===show&&w.MenuStore===m&&w.CompositionStateStore===cs;
+        if(!held.known||!doc||!sameBrowser())return finish('browser-changed');
+        const visibility=doc.visibilityState;
+        if(visibility!=='visible'&&visibility!=='hidden')return finish('visibility-unknown');
+        // Running can disappear *between* an ordinary open and a verified
+        // close. Never display an already visible surface again. Observe only
+        // and let Steam finish the close before checking for stranded input.
+        const openedRunning=!!game.runningOverview;
+        result.documentVisible=visibility==='visible';
+        const passive=openedRunning||result.documentVisible;
+        const previous=window.__ymccStoppedMenuWatch;
+        if(previous?.menu.deref()===m&&previous.browser.deref()===browser)return finish('already-visible');
+        if(menu===0&&!passive)return finish('already-hidden');
+        const card=game.stoppedOverview??game.runningOverview,app=card.appid,override=card.shortcut_override_appid;
+        if(typeof show!=='function'||cs?.m_Instance!==w||override!=null&&override!==0&&
+           (!Number.isInteger(override)||(override>>>0)!==game.appid))
+          return finish('display-unavailable');
+        const windows=window.SteamUIStore.WindowStore,focused=windows.GetAppFocusedWindowID?.(app)??0;
+        if(!Number.isSafeInteger(focused)||focused<0)return finish('window-unknown');
+        const current=()=>game.current()&&sameBrowser()&&card.appid===app&&card.shortcut_override_appid===override;
+        // The shared /apprunning route asks for Opaque (3) if MainRunningApp
+        // is absent. Never push an opaque surface over the actual game.
+        const canShow=()=>{
+          const mode=cs.ComputeOverallMinimumRequestedComposition();
+          result.requestedMode=mode;
+          return (mode===2||mode===3&&w.MainRunningAppID===undefined&&w.LocationPathName==='/apprunning')&&
+            cs.GetOverridingComposition()==null&&!w.GetShowingGlobalModal?.()&&
+            !w.VirtualKeyboardManager?.IsShowingVirtualKeyboard?.Value&&current()&&
+            m.GetOpenSideMenu()===menu&&menuGameEdgeCurrent(game);
+        };
+        if(!passive&&!canShow())return finish('display-context-changed');
+        // Observe just this opening. Steam's B/back, touch and both hardware
+        // keys all close the same observable. No polling and no method patch.
+        const symbol=Object.getOwnPropertySymbols(m).find(key=>key.description==='mobx administration');
+        const admin=symbol&&m[symbol],value=admin?.target_===m&&admin.values_?.get('m_eOpenSideMenu');
+        if(typeof value?.observe_!=='function')return finish('close-signal-unavailable');
+        const submit=(fn,owner,...args)=>{
+          const reply=Reflect.apply(fn,owner,args);
+          if(reply&&typeof reply.then==='function')Promise.resolve(reply).catch(()=>{});
+        };
+        const queue=()=>[override||app,769];
+        // The side menu can close before the waking shared browser gives
+        // input back. Keep ownership only for this display and this close.
+        let pending=null;
+        const route=w.LocationPathName;
+        const ownerBlock=(recheck=false)=>{
+          if(w.LocationPathName!==route)return 'route';
+          if(!sameBrowser()||cs.m_Instance!==w)return 'browser';
+          const issue=game.displayReleaseBlock(recheck);
+          if(issue)return issue;
+          if(window.SteamUIStore.GetShowingLockScreen?.()!==false)return 'lock';
+          if(w.GetShowingGlobalModal?.())return 'modal';
+          if(w.VirtualKeyboardManager?.IsShowingVirtualKeyboard?.Value)return 'keyboard';
+          return cs.GetOverridingComposition()==null?null:'override';
+        };
+        const owner=()=>!ownerBlock();
+        const uniqueHost=()=>{
+          const map=window.overlayStore?.m_mapBrowserInfo;
+          if(!map||!map.size)return null;
+          if(map.size>16)return false;
+          let found=false;
+          for(const row of map.values()){
+            if(row?.m_gameID!==game.logical){if(row?.m_unPID===info.m_unPID)return false;continue;}
+            if(found||row.m_unPID!==info.m_unPID||row.m_nBrowserID!==info.m_nBrowserID)return false;
+            found=true;
+          }
+          return found||null;
+        };
+        const focusState=()=>{
+          const input=window.FocusedAppWindowStore,active=input?.GetFocusedAppID?.();
+          if(Number.isInteger(active)&&(active>>>0)===game.appid)return 'game';
+          if(active!==769)return 'unknown';
+          const target=input.GetFocusedOverlayAppID?.(),pid=input.GetFocusedOverlayPID?.();
+          return Number.isInteger(target)&&(target>>>0)===game.appid&&(pid===0||pid===info.m_unPID)?'steam':'unknown';
+        };
+        const stranded=()=>doc.visibilityState==='visible'&&w.LocationPathName==='/apprunning'&&
+          window.SteamUIStore.ActiveWindowInstance===w&&focusState()==='steam'&&uniqueHost()===true;
+        // A live shortcut owns its own display. Observe just the close, even
+        // when the first frame or Steam's focus notification is still pending.
+        // The only write allowed later requires a fresh stopped (11) proof.
+        const watchRunning=()=>route==='/apprunning'&&sameBrowser()&&
+          window.SteamUIStore.ActiveWindowInstance===w&&m.GetOpenSideMenu()===menu&&menuGameEdgeCurrent(game);
+        if(openedRunning){
+          if(!watchRunning())return finish('display-context-changed');
+        }else if(passive&&(!stranded()||!owner()||!current()||m.GetOpenSideMenu()!==menu||!menuGameEdgeCurrent(game)))
+          return finish('already-visible');
+        const release=close=>{
+          if(pending!==close)return;
+          const end=status=>{
+            if(pending!==close)return;
+            close.status=status;pending=null;detach();
+          };
+          try{
+            const delayed=passive||close.attempts>0||!!close.initialBlock;
+            const closed=()=>pending===close&&!ownerBlock(delayed)&&m.GetOpenSideMenu()===0&&pending===close;
+            if((!passive&&!result.compositionSubmitted)||m.GetOpenSideMenu()!==0)return end('menu-changed');
+            const block=ownerBlock(delayed);
+            if(pending!==close)return;
+            if(block){
+              if(openedRunning&&block==='running')return end('steam-managed');
+              // ROG: first close after resume can lose the owner before
+              // either submit. Give transient publications one chance to
+              // settle. This branch used to detach with attempts == 0.
+              if(!delayed&&['account-republished','account-pending','list-pending','overview-pending',
+                           'modal','keyboard','override'].includes(block)){
+                close.initialBlock=block;close.status='checking';
+                close.timer=setTimeout(()=>release(close),450);
+                return;
+              }
+              close.block=block;
+              return end('owner-changed');
+            }
+            if(delayed){
+              const age=performance.now()-close.start,wall=Date.now()-close.wall;
+              if(!(age>=350&&age<=2000&&wall>=0&&wall<=2000))return end('expired');
+              // No second request for an unrelated page, modal, other game,
+              // uncertain focus or a GameID now shared by multiple browsers.
+              if(doc.visibilityState==='hidden'&&focusState()==='game')return end('returned');
+              if(close.attempts>=(passive||close.initialBlock?1:2)||!stranded()||!closed())return end('unconfirmed');
+            }else if(uniqueHost()===false){
+              close.block='ambiguous-host';return end('owner-changed');
+            }
+            if(pending!==close||m.GetOpenSideMenu()!==0)return end('menu-changed');
+            ++close.attempts;
+            try{submit(set,api,0,queue(),focused);}catch{}
+            if((passive||result.overlaySubmitted)&&closed())try{submit(show,overlay,game.logical,0);}catch{}
+            if((!passive&&!result.overlaySubmitted)||!closed())return end('owner-changed');
+            if(doc.visibilityState==='hidden'){
+              const focus=focusState();
+              if(focus!=='steam')return end(focus==='game'?'returned':'unconfirmed');
+            }
+            // A final timeout only reads back the single corrective release.
+            close.status=delayed?'retry-submitted':'checking';
+            close.timer=setTimeout(()=>release(close),450);
+          }catch{end('unknown');}
+        };
+        const onMenu=change=>{
+          try{
+            if(change.newValue!==0){
+              // A quick reopen cancels even a queued microtask. When our
+              // surface is still up, observe the new menu's own close.
+              if(pending){
+                clearTimeout(pending.timer);pending.status='superseded';pending=null;
+                if(!owner()||doc.visibilityState!=='visible'||![1,2].includes(change.newValue))detach();
+              }
+              return;
+            }
+            if(pending)return;
+            const close=pending={start:performance.now(),wall:Date.now(),attempts:0,status:'pending'};
+            if(passive){
+              close.status='checking';
+              close.timer=setTimeout(()=>release(close),450);
+            }else Promise.resolve().then(()=>release(close));
+            // Store only the latest receipt weakly. The next manual key can
+            // report B/touch closes without a background IPC or focus write.
+            if(typeof WeakRef==='function')window.__ymccStoppedMenuRelease={menu:new WeakRef(m),close};
+          }catch{if(!pending)detach();}
+        };
+        unsubscribe=value.observe_(onMenu,false);
+        const stillCurrent=openedRunning?watchRunning():passive?owner()&&m.GetOpenSideMenu()===menu:canShow();
+        if(typeof unsubscribe!=='function'||!stillCurrent||doc.visibilityState!==visibility){
+          detach();return finish('display-context-changed');
+        }
+        if(typeof WeakRef==='function'){
+          watch={menu:new WeakRef(m),browser:new WeakRef(browser)};
+          window.__ymccStoppedMenuWatch=watch;
+        }
+        if(passive){
+          if(menu===0)onMenu({newValue:0});
+          return finish(openedRunning?'watching-running-close':menu===0?'close-observed':'already-visible');
+        }
+        result.compositionSubmitted=true;
+        submit(set,api,2,queue(),focused);
+        if(!canShow()){
+          if(!sameBrowser()||game.displayReleaseBlock()||window.SteamUIStore.ActiveWindowInstance!==w)detach();
+          return finish('display-changed-during-submit');
+        }
+        result.overlaySubmitted=true;
+        submit(show,overlay,game.logical,2);
+        result.documentVisible=sameBrowser()?doc.visibilityState==='visible':null;
+        return finish(result.documentVisible?'visible-after-submit':'display-submitted-unconfirmed');
+      }catch{
+        if(!result.compositionSubmitted)detach();
+        return finish('display-uncertain');
+      }
     };
     const syncMenuGameComposition = (receiver, browserBefore, focusCorrection, lateMenuCurrent=null, menuStoreCurrent=null, openingCurrent=null) => {
       const game=receiver?.game,w=receiver?.window;
@@ -4294,9 +4777,12 @@
       if(route!==undefined&&(request.operation!=='menu.button'||request.menu!=='quick-access'||
           !(strictGame&&request.menuGame||strictMain&&!request.menuGame)))fail('invalid-steam-qam-route');
       let qamDeadline=null;
-      if(strictGame||(strictMain&&request.qamEdge!==undefined)){
+      const homeEdge=request.homeOverlayEdge!==undefined;
+      if(homeEdge&&(request.operation!=='menu.button'||request.menu!=='main'||!request.menuGame||route!==undefined))
+        fail('steam-menu-game-witness-invalid');
+      if(homeEdge||strictGame||(strictMain&&request.qamEdge!==undefined)){
         menuTarget={buttonDispatch:'not-invoked'};
-        const {issuedAt,deadline}=request.qamEdge??{};
+        const {issuedAt,deadline}=(homeEdge?request.homeOverlayEdge:request.qamEdge)??{};
         if(!Number.isSafeInteger(issuedAt)||issuedAt<=0||!Number.isSafeInteger(deadline)||deadline<issuedAt||deadline-issuedAt>3000)
           fail(strictGame?'steam-qam-game-edge-invalid':'steam-qam-main-edge-invalid');
         // The Windows/CDP clock bridge never grants a fresh gesture at eval
@@ -4335,11 +4821,12 @@
         const slot=Object.getOwnPropertyDescriptor(w,'m_MenuStore');
         return slot&&Object.hasOwn(slot,'value')?slot.value:undefined;
       };
-      const heldMenuStoreBacking=strictGame&&m!=null&&menuStoreBacking()===m;
+      const heldRoute=strictGame||strictMain||homeEdge;
+      const heldMenuStoreBacking=heldRoute&&m!=null&&menuStoreBacking()===m;
       menuTarget = { source: receiver.source,
         windowType: Number.isInteger(w?.WindowType) ? w.WindowType : null, isGameOverlay: !!w?.IsOverlayWindow?.(),
         handler, keyboardFallback: false, runtimeAccepted: false,
-        routing:routeTrace,...(strictGame?{buttonDispatch:'not-invoked'}:{}) };
+        routing:routeTrace,...(request.menu==='quick-access'||homeEdge?{buttonDispatch:'not-invoked'}:{}) };
       if (!s || !w || typeof w[handler] !== 'function') fail('live-api-unavailable');
       // Keep Steam's lock/VR boundaries, but do not treat keyboard modifiers,
       // OS foreground ownership or a hidden main window as key-admission gates.
@@ -4416,11 +4903,89 @@
       // Menu observation is optional: a failed read-back is NOT a key gate.
       projectMenuGameInputTrace(receiver,menuTarget,'before');
       const before = readMenu(), menu = request.menu === 'main' ? 1 : 2;
+      let panelFront, panelSerial, panelRun;
+      if(menu===2&&before!==2)try{
+        panelFront=window.__YMCC_DECKY_FRONTEND__;
+        panelSerial=panelFront?.qamCommitSerial;
+        panelRun=window.__YMCC_DECKY_MIRROR__?.runId;
+      }catch{}
       checkAccount();
       observeMenuInputContext('before');
       if (request.operation === 'menu.inspect') {
         const gameState=syncMenuGameState(receiver);if(gameState)menuTarget.gameState=gameState;
         return {ok:true,mutated,before,menuTarget,via:'live'};
+      }
+      // Steam's current QAM handler drops the next press for 230 ms. Only
+      // defer a new opening after our own confirmed close on this same menu.
+      // This is a pre-dispatch wait, never a second key or a menu override.
+      if(strictMain&&before===0&&qamDeadline&&window.__YMCC_MAIN_QAM_CLOSED__){
+        const prior=window.__YMCC_MAIN_QAM_CLOSED__;
+        Reflect.deleteProperty(window,'__YMCC_MAIN_QAM_CLOSED__');
+        const handlerBefore=w[handler],bridge=window.__YMCC_DECKY_MIRROR__;
+        const stillCurrent=()=>mainCurrent()&&s.ActiveWindowInstance===w&&w.MenuStore===m&&
+          prior.menu?.deref?.()===m&&prior.stamp===w.m_flLastQuickAccessPressMS&&
+          prior.home===w.m_flLastHomePressMS&&prior.route===w.m_locationPathname&&
+          bridge?.runId===prior.runId&&bridge.revoked!==true&&window.__YMCC_DECKY_MIRROR__===bridge&&
+          window.__YMCC_DECKY_FRONTEND__?.active===true&&w[handler]===handlerBefore&&
+          s.GetShowingLockScreen?.()===false&&w.IsAnyVRWindow?.()===false&&
+          s.BHomeAndQuickAccessButtonsEnabled?.()===true&&s.WindowStore?.BHasStandaloneKeyboard?.()===false&&
+          m.m_cSuppressRequests===0&&m.GetQuickAccessTab?.()===prior.tab&&readMenu()===0;
+        const elapsed=performance.now()-prior.stamp;
+        const delay=Math.ceil(245-elapsed);
+        if(elapsed>=0&&elapsed<230&&qamDeadline()>delay&&stillCurrent()&&
+           typeof window.addEventListener==='function'&&typeof window.removeEventListener==='function'){
+          let timer,retire,retired=false;
+          try{
+            await new Promise(resolve=>{
+              retire=()=>{retired=true;resolve();};
+              window.addEventListener('pagehide',retire);
+              timer=setTimeout(resolve,delay);
+            });
+          }finally{
+            clearTimeout(timer);window.removeEventListener('pagehide',retire);
+          }
+          qamDeadline();
+          const age=performance.now()-prior.stamp;
+          if(retired||age<230||age>460||!stillCurrent())fail('steam-qam-main-unavailable');
+          menuTarget.reopenDelayMs=delay;
+        }
+      }
+      // A wake-time double press can hit Steam's per-key debounce even
+      // after a successful opening. Wait only for the unused part of that
+      // interval, before the single dispatch on the held game browser.
+      const gamePress=receiver.game?.stoppedOverview&&qamDeadline&&(strictGame||homeEdge);
+      const stampKey=menu===1?'m_flLastHomePressMS':'m_flLastQuickAccessPressMS';
+      const pressStamp=key=>{try{return Object.getOwnPropertyDescriptor(w,key)?.value;}catch{}};
+      if(gamePress&&before!==null){
+        const stamp=pressStamp(stampKey),interval=menu===1?300:230;
+        const age=Number.isFinite(stamp)&&stamp>0?performance.now()-stamp:Infinity;
+        const delay=Math.ceil(interval+15-age);
+        if(age>=0&&age<interval&&qamDeadline()>delay){
+          const other=menu===1?'m_flLastQuickAccessPressMS':'m_flLastHomePressMS';
+          const sibling=pressStamp(other),browser=w.BrowserWindow,doc=browser?.document,fn=w[handler];
+          const route=w.LocationPathName;
+          const symbol=Object.getOwnPropertySymbols(m).find(key=>key.description==='mobx administration');
+          const admin=symbol&&m[symbol],value=admin?.target_===m&&admin.values_?.get('m_eOpenSideMenu');
+          if(doc&&browser.closed===false&&typeof value?.observe_==='function'){
+            let changed=false,off,timer;
+            const retire=()=>{changed=true;};
+            try{
+              off=value.observe_(retire,false);
+              window.addEventListener?.('pagehide',retire);
+              await new Promise(resolve=>{timer=setTimeout(resolve,delay);});
+            }finally{
+              clearTimeout(timer);window.removeEventListener?.('pagehide',retire);off?.();
+            }
+            qamDeadline();
+            menuTarget.gameKeyDelayMs=delay;
+            const elapsed=performance.now()-stamp;
+            if(changed||elapsed<interval||elapsed>interval+250||w.MenuStore!==m||w[handler]!==fn||
+               w.BrowserWindow!==browser||browser.closed!==false||browser.document!==doc||w.LocationPathName!==route||
+               pressStamp(stampKey)!==stamp||pressStamp(other)!==sibling||readMenu()!==before||
+               w.GetShowingGlobalModal?.()||w.VirtualKeyboardManager?.IsShowingVirtualKeyboard?.Value||
+               !receiver.game.current())fail('steam-menu-game-window-changed');
+          }
+        }
       }
       const remainingGesture=qamDeadline?.();
       // Only a fresh main-window opening can race the first plugin registration.
@@ -4476,29 +5041,36 @@
       if(receiver.game){try{
         const browser=w.BrowserWindow,client=browser?.SteamClient,api=client?.Window,set=api?.SetComposition;
         compositionBrowserBefore={known:browser==null||!!client&&!!api&&typeof set==='function',browser,client,api,set};
+        if(receiver.game.stoppedOverview||receiver.game.runningOverview){
+          compositionBrowserBefore.doc=browser?.document;
+          const watch=window.__ymccStoppedMenuWatch;
+          compositionBrowserBefore.watched=watch?.menu.deref()===m&&watch.browser.deref()===browser;
+        }
       }catch{}}
       // A handler getter is observable; capture it before the last held-owner check.
-      const button=strictGame?w[handler]:null;
-      if(strictGame&&typeof button!=='function'){
-        stage='menu-game-handler-before-key';fail('live-api-unavailable');
+      const button=heldRoute?w[handler]:null;
+      if(heldRoute&&typeof button!=='function'){
+        stage=strictMain?'menu-main-handler-before-key':'menu-game-handler-before-key';fail('live-api-unavailable');
       }
-      const snapshotQamPress=()=>{
+      const snapshotMenuPress=()=>{
         try{
-          const stamp=Object.getOwnPropertyDescriptor(w,'m_flLastQuickAccessPressMS')?.value;
+          const stamp=pressStamp(stampKey);
           const enabled=Object.getOwnPropertyDescriptor(s,'m_bHomeAndQuickAccessButtonsEnabled')?.value;
           return Number.isFinite(stamp)&&stamp>=0?{stamp,enabled}:null;
         }catch{return null;}
       };
-      let pressBefore=null;
-      if(strictGame)try{
+      // A delivered button can be ignored by Steam. Capture only narrow
+      // evidence on the normal main-window path, including wrapped receivers.
+      let pressBefore=strictMain||gamePress?snapshotMenuPress():null;
+      if(strictGame&&!gamePress)try{
         // Source-bound diagnostic only; unknown Steam profiles keep the original behavior.
         if(Function.prototype.toString.call(button)==='OnQuickAccessButtonPressed(){if(!l.oy.BHomeAndQuickAccessButtonsEnabled()||l.oy.WindowStore.BHasStandaloneKeyboard())return;this.m_VirtualKeyboardManager.IsShowingVirtualKeyboard.Value&&this.m_VirtualKeyboardManager.SetVirtualKeyboardHidden();let C=performance.now();C-this.m_flLastQuickAccessPressMS<O||(this.m_flLastQuickAccessPressMS=C,this.m_MenuStore.ToggleSideMenu(u.Ez.QuickAccess))}')
-          pressBefore=snapshotQamPress();
+          pressBefore=snapshotMenuPress();
       }catch{}
       // Do not turn a late native open into a close (or vice versa). Read
       // once from the original store before the final ownership checks. An
       // unavailable state read retains the prior original-button behavior.
-      const commitMenu=strictGame&&before!==null?readMenu():null;
+      const commitMenu=heldRoute&&before!==null?readMenu():null;
       const menuBacking=()=>{
         // Match the shipped menu reader, then read its own data or the
         // shipped MobX value without reporting an observation to MobX.
@@ -4526,7 +5098,7 @@
         }catch{return null;}
       };
       const commitBacking=commitMenu!==null?menuBacking():null;
-      const storeChanged=strictGame&&w.MenuStore!==m;
+      const storeChanged=heldRoute&&w.MenuStore!==m;
       const alias=receiver.game?.entry;
       // An exact registration has no final alias check. Validate its held
       // host after the observable composition read, not before it.
@@ -4535,7 +5107,7 @@
         if(strictGame&&alias)alias.dispose(false);
         fail('steam-menu-game-window-changed');
       }
-      if(strictMain&&!mainCurrent())fail('steam-qam-main-unavailable');
+      if(strictMain&&(!mainCurrent()||w.MenuStore!==m))fail('steam-qam-main-unavailable');
       const compositionChanged=receiver.game?.qamCompositionCurrent?.()===false;
       if(checkHostAfterComposition&&!receiver.game.current())fail('steam-menu-game-window-changed');
       if(compositionChanged)fail('steam-qam-game-composition-unconfirmed');
@@ -4546,6 +5118,7 @@
       // The original QAM handler can toggle m_MenuStore directly. After the
       // final owner checks, compare its held data slot without another getter.
       if(storeChanged||heldMenuStoreBacking&&menuStoreBacking()!==m){
+        if(strictMain)fail('steam-qam-main-unavailable');
         stage='menu-game-store-before-key';fail('steam-qam-menu-store-changed-before-key');
       }
       const finalBacking=commitBacking&&menuBacking();
@@ -4555,6 +5128,7 @@
       if(commitMenu!==null&&(commitMenu!==before||backingChanged)){
         const observed=commitMenu!==before?commitMenu:finalBacking?.value;
         menuTarget.menuStateAtCommit={before,observed:[0,1,2].includes(observed)?observed:null};
+        if(strictMain)fail('steam-qam-main-unavailable');
         stage='menu-game-state-before-key';fail('steam-qam-menu-state-changed-before-key');
       }
       // A receiver lookup can edit the held array without replacing it.
@@ -4565,20 +5139,20 @@
       stage = 'button'; mutated = true;
       // These are Steam's actual Guide/QAM key receivers, including its own
       // debounce, suppression and navigation behavior. Do not set menu flags.
-      if(strictGame)menuTarget.buttonDispatch='invoked-unconfirmed';
+      if(menu===2||homeEdge)menuTarget.buttonDispatch='invoked-unconfirmed';
       retireUnsentQamAlias=null;
-      const dispatched=strictGame?Reflect.apply(button,w,[]):w[handler]();
-      const pressAfter=pressBefore&&snapshotQamPress();
+      const dispatched=heldRoute?Reflect.apply(button,w,[]):w[handler]();
+      const pressAfter=pressBefore&&snapshotMenuPress();
       await bounded(dispatched); keyDelivered = true;
-      if(strictGame)menuTarget.buttonDispatch='returned';
+      if(menu===2||homeEdge)menuTarget.buttonDispatch='returned';
       checkAccount();
       if(receiver.game?.qamCompositionCurrent?.()===false)fail('steam-qam-game-composition-changed-after-key');
       // A delivered key belongs to the old receiver even if Steam replaces its
       // menu store. Never use either a retired readback or the replacement.
       let menuStoreRevoked=false;
-      const postKeyMenuStoreCurrent=strictGame?()=>{
+      const postKeyMenuStoreCurrent=heldRoute?()=>{
         if(menuStoreRevoked)return false;
-        try{if(w.MenuStore===m&&(!heldMenuStoreBacking||menuStoreBacking()===m))return true;}catch{}
+        try{if((!strictMain||mainCurrent())&&w.MenuStore===m&&(!heldMenuStoreBacking||menuStoreBacking()===m))return true;}catch{}
         menuStoreRevoked=true;
         menuTarget.menuReadback='store-changed-after-key';
         return false;
@@ -4648,6 +5222,22 @@
           after=readPostKeyMenu();
         }
       }catch{} // An optional suffix must preserve the original delivered button.
+      if(receiver.game?.runningOverview&&before===0&&after===menu){
+        menuTarget.runningClose=syncStoppedMenuDisplay(receiver,compositionBrowserBefore,m,menu).status;
+      }else if(receiver.game?.stoppedOverview&&before===0&&after===menu){
+        menuTarget.stoppedDisplay=syncStoppedMenuDisplay(receiver,compositionBrowserBefore,m,menu);
+        after=readPostKeyMenu();
+      }else if(receiver.game?.stoppedOverview&&before===menu&&after===0&&!compositionBrowserBefore.watched){
+        menuTarget.stoppedDisplay=syncStoppedMenuDisplay(receiver,compositionBrowserBefore,m,0);
+        after=readPostKeyMenu();
+      }
+      if(receiver.game?.stoppedOverview||receiver.game?.runningOverview)try{
+        const last=window.__ymccStoppedMenuRelease;
+        if(last?.menu.deref()===m){
+          const {status,attempts,initialBlock,block}=last.close;
+          menuTarget.stoppedRelease={status,attempts,...(initialBlock?{initialBlock}:{}),...(block?{block}:{})};
+        }
+      }catch{}
       observeMenuInputContext('after');
       if(postKeyMenuStoreCurrent?.()===false)after=null;
       const known = before !== null && after !== null;
@@ -4656,9 +5246,42 @@
           stamp:pressAfter.stamp===pressBefore.stamp?'unchanged':'advanced',
           buttonsEnabled:typeof pressBefore.enabled==='boolean'&&pressBefore.enabled===pressAfter.enabled?pressBefore.enabled:null};
       }
+      if(strictMain&&known&&before===0&&after===0){
+        // Read back only on a missed opening. Unknown facts stay unknown.
+        // Never override a lock, virtual keyboard, controller test or debounce.
+        const fact=read=>{try{const v=read();return typeof v==='boolean'?v:null;}catch{return null;}};
+        const observed=menuTarget.nativeKeyNoToggle??={diagnosticOnly:true};
+        observed.buttonsEnabled??=fact(()=>s.BHomeAndQuickAccessButtonsEnabled?.());
+        observed.standaloneKeyboard=fact(()=>s.WindowStore?.BHasStandaloneKeyboard?.());
+        observed.menuSuppressed=fact(()=>Number.isSafeInteger(m.m_cSuppressRequests)?m.m_cSuppressRequests>0:null);
+        observed.mainActive=fact(()=>s.ActiveWindowInstance==null?null:s.ActiveWindowInstance===w);
+      }
       const expected = before === menu ? 0 : menu, confirmed = known && after === expected;
       projectMenuGameInputTrace(receiver,menuTarget,'after',confirmed&&after===menu);
       menuTarget.runtimeAccepted = confirmed;
+      if(menu===2){
+        menuTarget.qamOutcome=confirmed?(after===2?'opened':'closed'):'delivered-unconfirmed';
+        if(confirmed&&after===2){
+          menuTarget.panelCommit='unobserved';
+          try{
+            const tab=m.GetQuickAccessTab?.();
+            if(Number.isSafeInteger(tab))menuTarget.selectedTab=tab;
+            if(tab===100019&&panelRun&&panelRun===window.__YMCC_DECKY_MIRROR__?.runId&&
+               panelFront?.active===true&&window.__YMCC_DECKY_FRONTEND__===panelFront&&
+               Number.isSafeInteger(panelSerial)&&w.MenuStore===m){
+              const state=panelFront.qamCommitAfter?.(panelSerial);
+              if(state==='committed'||state==='native-ready-commit')menuTarget.panelCommit=state;
+            }
+          }catch{} // A slow commit remains unknown until the normal health read.
+        }
+      }
+      if(strictMain&&qamDeadline&&confirmed&&before===2&&after===0)try{
+        const bridge=window.__YMCC_DECKY_MIRROR__,tab=m.GetQuickAccessTab?.();
+        if(bridge?.runId&&bridge.revoked!==true&&s.ActiveWindowInstance===w&&Number.isSafeInteger(tab)&&
+           pressBefore&&pressAfter&&pressAfter.stamp>pressBefore.stamp&&typeof WeakRef==='function')
+          window.__YMCC_MAIN_QAM_CLOSED__={menu:new WeakRef(m),stamp:pressAfter.stamp,tab,runId:bridge.runId,
+            route:w.m_locationPathname,home:w.m_flLastHomePressMS};
+      }catch{} // Optional evidence never changes a completed close.
       // An explicit main QAM press can land between Loader startup and plugin
       // registration. Keep one weak, document-local observation for that open.
       if(strictMain&&confirmed&&before===0&&after===2)try{

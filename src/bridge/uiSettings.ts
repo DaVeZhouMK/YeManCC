@@ -10,6 +10,7 @@ export interface UiSettings {
   steamWallpaperPauseOnBattery: boolean;
   steamControllerCursorHide: boolean;
   steamMenuGameIdRepair: boolean;
+  steamOptiClientLink: boolean;
   steamWallpaperBackgroundDownload: boolean;
   steamWallpaperDownloadCpuThreshold: number;
   backgroundOpacity: number;
@@ -36,9 +37,10 @@ const DEFAULTS: UiSettings = {
   steamWallpaperPauseOnBattery: false,
   steamControllerCursorHide: true,
   steamMenuGameIdRepair: true,
+  steamOptiClientLink: true,
   steamWallpaperBackgroundDownload: true,
   steamWallpaperDownloadCpuThreshold: 15,
-  backgroundOpacity: 0.64,
+  backgroundOpacity: 1,
   backgroundBlur: 0,
   backgroundPositionX: 50,
   backgroundPositionY: 50,
@@ -66,7 +68,6 @@ function normalizeWallpaperDownloadCpuThreshold(value: unknown): number {
 function normalize(input: Partial<UiSettings>): UiSettings {
   const theme = input.theme === 'red-black' || input.theme === 'cyberpunk' ? input.theme : 'blue-black';
   const opacity = Number(input.backgroundOpacity);
-  const blur = Number(input.backgroundBlur);
   const position = normalizeBackgroundPosition({ x: input.backgroundPositionX, y: input.backgroundPositionY });
   return {
     theme,
@@ -75,10 +76,11 @@ function normalize(input: Partial<UiSettings>): UiSettings {
     steamWallpaperPauseOnBattery: input.steamWallpaperPauseOnBattery === true,
     steamControllerCursorHide: input.steamControllerCursorHide !== false,
     steamMenuGameIdRepair: input.steamMenuGameIdRepair !== false,
+    steamOptiClientLink: input.steamOptiClientLink !== false,
     steamWallpaperBackgroundDownload: input.steamWallpaperBackgroundDownload !== false,
     steamWallpaperDownloadCpuThreshold: normalizeWallpaperDownloadCpuThreshold(input.steamWallpaperDownloadCpuThreshold),
-    backgroundOpacity: Number.isFinite(opacity) ? Math.min(0.8, Math.max(0.2, Math.round(opacity * 100) / 100)) : DEFAULTS.backgroundOpacity,
-    backgroundBlur: Number.isFinite(blur) ? Math.min(24, Math.max(0, Math.round(blur))) : DEFAULTS.backgroundBlur,
+    backgroundOpacity: Number.isFinite(opacity) ? Math.min(1, Math.max(0.2, Math.round(opacity * 100) / 100)) : DEFAULTS.backgroundOpacity,
+    backgroundBlur: 0, // Ignore legacy wallpaper blur on load and reload.
     backgroundPositionX: position.x,
     backgroundPositionY: position.y,
     videoBatteryPause: input.videoBatteryPause !== false,
@@ -174,7 +176,7 @@ export function setUiSettings(patch: Partial<Omit<UiSettings, 'dynamicBackground
 }
 
 export type UiScopedSwitch = 'floatingSummonEnabled' | 'fxSoundAutoRepair' | 'radialTestingEnabled' | 'videoBatteryPause' | 'trainerAutoPrepare'
-  | 'steamControllerCursorHide' | 'steamMenuGameIdRepair' | 'steamWallpaperPauseOnBattery' | 'steamWallpaperBackgroundDownload' | 'steamDynamicWallpaperEnabled';
+  | 'steamControllerCursorHide' | 'steamMenuGameIdRepair' | 'steamOptiClientLink' | 'steamWallpaperPauseOnBattery' | 'steamWallpaperBackgroundDownload' | 'steamDynamicWallpaperEnabled';
 type UiScopedSwitchPermit = NonNullable<ReturnType<typeof import('./powerLifecycleState').captureSharedPowerPublicationPermit>>;
 
 type BootBackground = Pick<UiSettings, 'theme' | 'dynamicBackgroundEnabled' | 'backgroundOpacity' | 'backgroundBlur' | 'videoBatteryPause'>;

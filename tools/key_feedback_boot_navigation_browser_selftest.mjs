@@ -88,15 +88,14 @@ try {
       continue;
     }
     if(sharedAppsOnly){
-      await focus(open);
-      await action('confirm','ShowModal');
-      await workbench.locator('[data-boot-category="optimization"]').tap();
-      const entry=workbench.getByRole('button',{name:'管理全局快捷应用',exact:true});
+      const picker=page.locator('.launch .add:enabled');
+      await picker.click();
+      const entry=page.getByRole('button',{name:'添加本地应用',exact:true});
       const library=page.getByRole('dialog',{name:'全局快捷应用库',exact:true});
       const name=library.getByRole('textbox',{name:'应用名称'});
       const appPath=library.getByRole('textbox',{name:'应用路径'});
       const cancel=library.getByRole('button',{name:'返回',exact:true});
-      const add=library.getByRole('button',{name:'添加到全局应用库',exact:true});
+      const add=library.getByRole('button',{name:'添加应用',exact:true});
       const matches=value=>page.evaluate(value=>window.__bootMemory.apps.filter(app=>app.name===value).length,value);
       async function cover(){
         await page.evaluate(()=>{
@@ -122,7 +121,7 @@ try {
       assert.equal(await active(page.getByRole('button',{name:'Cover',exact:true})),true);
       await uncover();await focus(cancel);
       await action('nav-right','BasicNav');await action('confirm','DefaultOk');
-      assert.equal(await matches('From gamepad'),1);assert.equal(await library.count(),0);assert.equal(await active(entry),true);
+      assert.equal(await matches('From gamepad'),1);assert.equal(await library.count(),0);assert.equal(await active(picker),true);await picker.click();
 
       await expects(()=>entry.tap(),'ShowModal','touch opens');
       await name.fill('Late app');await appPath.fill('C:\\Fixture\\Late.exe');
@@ -140,7 +139,7 @@ try {
       await expects(()=>entry.tap(),'ShowModal','touch reopens');
       await name.fill('From touch');await appPath.fill('C:\\Fixture\\Touch.exe');
       await expects(()=>add.tap(),'DefaultOk','touch confirms exactly once');
-      assert.equal(await matches('From touch'),1);assert.equal(await library.count(),0);
+      assert.equal(await matches('From touch'),1);assert.equal(await library.count(),0);await picker.click();
 
       await expects(()=>entry.tap(),'ShowModal','opens before page deactivation');
       await name.fill('Before leave');await appPath.fill('C:\\Fixture\\Leave.exe');
@@ -166,9 +165,9 @@ try {
       const input=(action,expected,label=action,stamp=[2,0,0],uiSeq=++seq)=>expects(()=>page.evaluate(async detail=>{
         window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail}));
         while(window.__bootFeedback.pending())await new Promise(requestAnimationFrame);
-      },{action,uiSeq,repeat:false,provenance:{session:'boot-category-fixture',keyFeedbackPower:stamp}}),expected,label);
+      },{action,uiSeq,repeat:false,provenance:{session:'boot-category-fixture',inputPowerScope:[2,0,0],inputPowerPublicationRevision:1,keyFeedbackPower:stamp}}),expected,label);
       const rail=name=>workbench.locator(`[data-boot-category="${name}"]`);
-      const perf=rail('performance'), controller=rail('input');
+      const perf=rail('performance'), controller=rail('gyro');
       const inFields=()=>workbench.locator('[data-gp-pane="boot-mode-fields"]').evaluate(el=>el.contains(document.activeElement));
       await focus(open);
       await input('confirm','ShowModal');
@@ -184,7 +183,7 @@ try {
       await input('nav-right',null,'duplicate IPC cannot replay the cue',[2,0,0],seq);
       await input('nav-left','BasicNav');
       await input('nav-up','BasicNav');
-      assert.equal(await active(rail('optimization')),true);
+      assert.equal(await active(rail('input')),true);
       await input('nav-up','BasicNav');
       assert.equal(await active(perf),true);
       await input('nav-right',null,'a stale feedback stamp cannot make sound',[1,0,0]);
@@ -194,10 +193,10 @@ try {
       await expects(()=>controller.tap(),null,'touch reselect does not make sound');
       await focus(controller);
       await input('nav-up','BasicNav');
-      const optimization=rail('optimization');
-      assert.equal(await active(optimization),true);
+      const handpad=rail('input');
+      assert.equal(await active(handpad),true);
       await input('confirm','InnerTabs','A confirms a different category, not generic confirmation');
-      assert.equal(await optimization.getAttribute('aria-pressed'),'true');
+      assert.equal(await handpad.getAttribute('aria-pressed'),'true');
       assert.equal(await saves(),0);
       cases.push({height,path:'category navigation via Native UI input: switch, move, A, touch, duplicate, stale stamp; no save'});
 
@@ -318,10 +317,9 @@ try {
     await expects(()=>release('releaseEditorRead'),'ShowModal','workbench opens only after readback and presentation');
     await workbench.waitFor();
 
-    const restore=workbench.getByRole('button',{name:'恢复预设',exact:true});
     const dialog=page.getByRole('dialog',{name:'确认更改',exact:true});
     const close=workbench.locator('[data-boot-close]');
-    const save=workbench.getByRole('button',{name:'保存预设',exact:true});
+    const save=workbench.getByRole('button',{name:'保存配置',exact:true});
     const tdp=workbench.locator('[data-field="performance.controls.ac.tdp"] input');
     async function changeDraft() {
       const before=await tdp.inputValue();
@@ -331,25 +329,18 @@ try {
       await action('confirm','DefaultOk');
       assert.notEqual(await tdp.inputValue(),before);
     }
-    await focus(restore);
-    await action('confirm','ShowModal');
-    await action('back','HideModal');
-    assert.equal(await active(restore),true);
     await changeDraft();
     await action('back','ShowModal');
     assert.match(await dialog.textContent(),/放弃未保存/);
     await expects(()=>dialog.getByRole('button',{name:'继续编辑'}).tap(),'HideModal','touch cancels discard');
     assert.deepEqual(await saved(),baseline);
-    await focus(restore);
-    await action('confirm','ShowModal');
-    await focus(dialog.getByRole('button',{name:'确认',exact:true}));
+    await action('back','ShowModal');
+    await focus(dialog.getByRole('button',{name:'放弃并返回'}));
     await action('confirm','DefaultOk');
-    assert.equal(await dialog.count(),0);
-    assert.equal(await save.isDisabled(),true);
     assert.deepEqual(await saved(),baseline);
     assert.equal(await saves(),0);
-    cases.push({height,path:'workbench: held entry, restore, canceled discard, focus and draft-only confirmation'});
-
+    await focus(open);await action('confirm','ShowModal');
+    cases.push({height,path:'workbench: held entry, canceled discard, focus and draft-only confirmation'});
     await changeDraft();
     await fixture({holdNextSave:true,failNextSave:true});
     await focus(save);
@@ -364,13 +355,13 @@ try {
     assert.equal(await active(open),true);
     assert.deepEqual(await saved(),baseline);
     await action('confirm','ShowModal');
-    const minimize=workbench.getByRole('button',{name:'收回',exact:true});
+    const minimize=workbench.getByRole('button',{name:'收起',exact:true});
     await expects(()=>minimize.tap(),'HideModal','touch minimizes the workbench');
     assert.equal(await workbench.count(),0);
     assert.equal(await active(open),true);
     await action('confirm','ShowModal');
 
-    const gyro=workbench.locator('[data-boot-category="input"]');
+    const gyro=workbench.locator('[data-boot-category="gyro"]');
     await gyro.tap();
     const warning=workbench.locator('[data-boot-module="gyro"] .boot-support');
     const support=page.getByRole('dialog',{name:'设备兼容性',exact:true});
@@ -427,53 +418,45 @@ try {
     assert.deepEqual(await saved(),edited);
     cases.push({height, path:'AC/DC forward and reverse; A switches only the draft view'});
 
-    const mode = workbench.getByRole('button',{name:'调度模式',exact:true});
-    const modes = page.locator('[role="listbox"][data-gp-dropdown-menu]:not([inert])');
-    const manual = modes.getByRole('option',{name:'手动模式',exact:true});
-    const automatic = modes.getByRole('option',{name:'自动模式',exact:true});
+    const manual=workbench.getByRole('button',{name:'手动模式',exact:true});
+    const automatic=workbench.getByRole('button',{name:'自动模式',exact:true});
     const schemes = workbench.locator('[data-field="performance.powerSchemes.ac"]');
     const windowsScheme = schemes.getByRole('button',{name:'节能',exact:true});
     const yemanScheme = schemes.getByRole('button',{name:'野蛮系统电源',exact:true});
     const savesBeforeChoices = await saves();
-    if (await schemes.count()) {
-      await focus(mode); await action('confirm','DefaultOk');
-      await automatic.tap();
-      await schemes.waitFor({state:'detached'});
-    }
-    await focus(mode); await action('confirm','DefaultOk');
-    await action('nav-down','BasicNav'); assert.equal(await active(manual),true);
+    if(await schemes.count())await automatic.tap();
+    await focus(automatic);
+    await action('nav-right','BasicNav');assert.equal(await active(manual),true);
     await action('confirm','InnerTabs');
-    assert.equal(await active(mode),true);
     await schemes.waitFor();
-    await action('confirm','DefaultOk'); await action('back','DefaultOk');
-    assert.equal(await active(mode),true);
-    await action('confirm','DefaultOk'); await action('confirm',null);
-    assert.equal(await modes.count(),0,'Choosing the active mode closes without a cue');
+    await action('confirm',null);
     await focus(yemanScheme); await action('nav-right','BasicNav'); assert.equal(await active(windowsScheme),true);
     await action('confirm','DefaultOk');
     assert.equal(await windowsScheme.getAttribute('aria-pressed'),'true');
     await action('confirm',null);
     await expects(()=>yemanScheme.tap(),'DefaultOk','touch selects a different draft power scheme');
     await expects(()=>yemanScheme.tap(),null,'touch cannot reconfirm the current power scheme');
-    await focus(mode); await action('confirm','DefaultOk');
     await expects(()=>automatic.tap(),'InnerTabs','touch changes the draft mode with the same cue');
     await schemes.waitFor({state:'detached'});
     await page.evaluate(()=>window.__bootFeedback.sound(false));
-    await focus(mode); await action('confirm',null);
-    await action('nav-down',null); assert.equal(await active(manual),true);
+    await focus(automatic);await action('nav-right',null); assert.equal(await active(manual),true);
     await action('confirm',null); await schemes.waitFor();
     await expects(()=>windowsScheme.tap(),null,'mute does not block a power scheme change');
     assert.equal(await windowsScheme.getAttribute('aria-pressed'),'true');
     await expects(()=>yemanScheme.tap(),null,'restore the original draft scheme while muted');
-    await focus(mode); await action('confirm',null); await automatic.tap();
+    await automatic.tap();
     await schemes.waitFor({state:'detached'});
     await page.evaluate(()=>window.__bootFeedback.sound(true));
     assert.equal(await saves(),savesBeforeChoices,'Draft feedback cannot save or apply the preset');
     assert.deepEqual(await saved(),edited);
     cases.push({height,path:'draft mode and power scheme: real direction, A, touch, B, no-op, muted and no save'});
 
-    await category('optimization').tap();
-    const libraryEntry=workbench.getByRole('button',{name:'管理全局快捷应用',exact:true});
+    await changeDraft();
+    await action('back','ShowModal');
+    await focus(dialog.getByRole('button',{name:'放弃并返回'}));await action('confirm','DefaultOk');
+    const picker=page.locator('.launch .add:enabled');
+    await picker.click();
+    const libraryEntry=page.getByRole('button',{name:'添加本地应用',exact:true});
     const library=page.getByRole('dialog',{name:'全局快捷应用库',exact:true});
     await focus(libraryEntry);
     await action('confirm','ShowModal');
@@ -490,7 +473,7 @@ try {
 
     await action('confirm','ShowModal');
     const name=library.getByRole('textbox',{name:'应用名称'}), appPath=library.getByRole('textbox',{name:'应用路径'});
-    const add=library.getByRole('button',{name:'添加到全局应用库',exact:true});
+    const add=library.getByRole('button',{name:'添加应用',exact:true});
     await name.fill('Fixture App');
     await appPath.fill('C:\\Fixture\\Peer.exe');
     await page.evaluate(()=>window.__bootMemory.apps.push({name:'External Winner',path:'c:/fixture/peer.exe'}));
@@ -499,11 +482,8 @@ try {
     assert.match(await library.getByRole('alert').textContent(),/列表已在别处更新/);
     assert.equal(await page.evaluate(()=>window.__bootMemory.apps.filter(app=>app.name==='Fixture App').length),0);
     await action('back','HideModal');
-    await workbench.locator('[data-boot-close]').tap();
-    await workbench.waitFor({state:'detached'});
-    await focus(open);
-    await action('confirm','ShowModal');
-    await category('optimization').tap();
+    await page.evaluate(()=>window.__bootRemountPower());
+    await picker.click();
     await focus(libraryEntry);
     await action('confirm','ShowModal');
     await name.fill('Fixture App');
@@ -516,11 +496,11 @@ try {
     await action('confirm','DefaultOk');
     assert.equal(await library.count(),0);
     assert.equal(await page.evaluate(()=>window.__bootMemory.apps.filter(app=>app.name==='Fixture App').length),1);
-    assert.deepEqual(await saved(),edited,'Adding to the app library must not select a boot mode');
+    const listed=await saved();
+    assert.equal(listed.boot,edited.boot);assert.equal(listed.bootEnabled,edited.bootEnabled);
+    assert.deepEqual(listed.global.softwareLaunch.paths,edited.global.softwareLaunch.paths);
+    assert.deepEqual(listed.scenes,edited.scenes);
     cases.push({height,path:'shared app modal: trusted A and touch, silent programmatic path, conflict, matching success'});
-
-    await workbench.locator('[data-boot-close]').tap();
-    await workbench.waitFor({state:'detached'});
     const boot=page.getByRole('button',{name:'设为开机模式',exact:true});
     const writes=()=>page.evaluate(()=>window.__bootMemory.calls.filter(call=>call.op==='choose').length);
     const count=await writes();
@@ -576,7 +556,7 @@ try {
     await action('confirm','ShowModal');
     await expects(()=>workbench.locator('[data-preview-mode="xbox"]').tap(),'InnerTabs','Xbox editor tab');
     const row=workbench.locator('[data-boot-module="performance"] .boot-scope');
-    const own=row.getByRole('button',{name:'模式单独设置'}), inherit=row.getByRole('button',{name:'跟随全局'});
+    const own=row.getByRole('button',{name:'单独设置'}), inherit=row.getByRole('button',{name:'跟随全局'});
     const wasOwn=(await own.getAttribute('aria-pressed'))==='true';
     await focus(wasOwn?own:inherit);
     await action('confirm',null);

@@ -14,6 +14,17 @@ struct CompositorReadings {
 };
 inline unsigned asciiLower(unsigned c) noexcept {return c>='A'&&c<='Z'?c+('a'-'A'):c;}
 enum class TargetMatch { Foreign, Unknown, Exact };
+// Describe only the selected row, never its process name or reading. Used when
+// the normal export has no FPS packet and the detailed stream may be disabled.
+inline const char* missingRowStatus(bool game,bool healthy,bool present,TargetMatch match,double value) noexcept {
+    if(!game)return "no-game";
+    if(!healthy)return "producer-unavailable";
+    if(!present)return "no-accepted-row";
+    if(match==TargetMatch::Foreign)return "foreign-target";
+    if(match!=TargetMatch::Exact)return "target-unconfirmed";
+    if(value==0)return "matched-zero";
+    return value<1?"below-display-minimum":"matched-positive";
+}
 template<class Char>
 inline bool binImage(std::basic_string_view<Char> name) noexcept {
     const auto n=name.size();
@@ -71,6 +82,99 @@ inline TargetMatch match(std::string_view caption,std::wstring_view game,UINT an
 inline bool targetMatches(std::string_view caption, std::wstring_view game) noexcept {
     return match(caption, game) == TargetMatch::Exact;
 }
+// Record a small set of known competitors on a focus transition. No paths,
+// arbitrary process names or window titles are included in the export.
+inline const char* captureKind(std::string_view caption,std::wstring_view game) noexcept {
+    if(caption.empty())return "missing";
+    if(targetMatches(caption,game))return "game";
+    if(targetMatches(caption,L"dwm"))return "desktop";
+    if(targetMatches(caption,L"YeManCC"))return "ymcc";
+    if(targetMatches(caption,L"msedgewebview2"))return "webview";
+    if(targetMatches(caption,L"steamwebhelper")||targetMatches(caption,L"gameoverlayui64"))return "steam-ui";
+    if(targetMatches(caption,L"obs64")||targetMatches(caption,L"obs32"))return "recorder";
+    if(targetMatches(caption,L"JianyingPro")||targetMatches(caption,L"CapCut"))return "editor";
+    if(targetMatches(caption,L"wallpaper32")||targetMatches(caption,L"wallpaper64"))return "wallpaper";
+    if(targetMatches(caption,L"LosslessScaling"))return "lossless";
+    return "other-or-unknown";
+}
+
+// Only used by the display when the usual publication has no qualified FPS.
+// A second shared mapping has its own observations, period and deadlines.
+struct HudReading {
+    static constexpr uint32_t any = UINT32_MAX;
+    uint32_t source=any;
+    uint64_t poll=0, period=0;
+    double fps=-1,low=-1,ms=-1;
+    bool displayed=false, displayedLow=false;
+
+    template<class Hw>
+    bool select(const Hw& h,std::wstring_view game,uint32_t index) {
+        const bool p=h.fpsSensor && h.presentedGroupId==0xF0000FF0u && h.fps>=1 &&
+            targetMatches(h.fpsTargetCaption.data(),game);
+        const bool d=h.displayedSensorIndex!=UINT32_MAX && h.displayedGroupId==0xF0000FF0u && h.displayedFps>=1 &&
+            targetMatches(h.displayedTargetCaption.data(),game);
+        if(!p&&!d&&h.hudDisplayedCurrent<1)return false;
+        const double pLow=p?(h.fps1Exact?h.fps1:-1):d?h.presentedLowAtDisplayed:-1;
+        const double dLow=d?h.displayedFps1:p?h.displayedLowAtPresented:-1;
+        displayed=!p||(d&&h.displayedFps>h.fps);
+        displayedLow=dLow>pLow;
+        fps=!p&&!d?h.hudDisplayedCurrent:displayed?h.displayedFps:h.fps;
+        low=displayedLow?dLow:pLow;
+        ms=p?h.frametimeMs:-1;
+        source=index;poll=h.producerPollTime;period=h.periodKnown?h.producerPeriodMs:0;
+        return true;
+    }
+};
+
+struct Refocus {
+    static constexpr uint64_t intervalMs=10000;
+    DWORD pid=0;
+    uint64_t birth=0,started=0,checked=0,lastPoll=0;
+    uint32_t source=HudReading::any;
+    const char* lastStatus=nullptr;
+
+    // Runs only on missing primary packets. Probe all four names at most once
+    // per interval. While recovered, follow just the proved map at HUD cadence.
+    template<class Output,class Verify,class Read,class Report>
+    void missing(Output& output,DWORD gamePid,uint64_t created,const std::string& name,
+                 uint64_t tick,uint64_t now,uint64_t primaryPoll,std::string& text,
+                 Verify verify,Read read,Report report) {
+        if(pid!=gamePid||birth!=created||tick<checked||now<started||primaryPoll<lastPoll){
+            *this={};
+            pid=gamePid;birth=created;started=now;checked=tick;lastPoll=primaryPoll;
+            output.reset();
+            output.bind(pid,birth,now);
+            return;
+        }
+        const bool searching=source==HudReading::any;
+        if(searching&&(tick-checked<intervalMs||primaryPoll==lastPoll))return;
+        if(searching){checked=tick;lastPoll=primaryPoll;}
+        const auto status=[&](const char* reason){
+            if(!lastStatus||std::string_view(lastStatus)!=reason){lastStatus=reason;report(reason,source);}
+        };
+        const auto withdraw=[&](const char* reason){
+            if(!searching){
+                source=HudReading::any;checked=tick;lastPoll=primaryPoll;
+                output.reset();output.bind(pid,birth,now);
+            }
+            status(reason);
+        };
+        if(!verify()){withdraw("foreground-unconfirmed");return;}
+        HudReading match;
+        match.source=source;
+        if(!read(match)){withdraw("no-matching-row");return;}
+        if(!output.acceptsHardwarePoll(match.poll,now)){withdraw("sample-outside-game");return;}
+        if(!verify()){withdraw("foreground-changed");return;}
+        // No CPU/GPU readings from this independent mapping are used.
+        output.hardware(match.poll,match.fps,match.low,-1,-1,name,now,match.ms,
+                        match.period,match.displayed,match.displayedLow);
+        output.writePacketText(now,text);
+        if(text.empty()){withdraw("sample-expired");return;}
+        source=match.source;
+        status("recovered");
+    }
+};
+
 // Steam 646570 runs in its private JRE. A bare javaw caption cannot identify a game.
 template<class Game, class Foreground, class Identity>
 inline bool bindSpireDisplay(Game& game, std::string_view presented, std::string_view displayed,

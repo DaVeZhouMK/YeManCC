@@ -7,7 +7,7 @@
     "steamWallpaperPauseOnBattery": false,
     "steamControllerCursorHide": true,
     "steamMenuGameIdRepair": true,
-    "backgroundOpacity": 0.7,
+    "backgroundOpacity": 1,
     "backgroundBlur": 0,
     "backgroundPositionX": 50,
     "backgroundPositionY": 50,
@@ -114,6 +114,7 @@
   },
   "sleep": {
     "mode": "custom",
+    "sleepBluetooth": "temporary",
     "pauseGameOnSleep": true,
     "retryOnEntryFailure": true,
     "retryOnSleepTimeout": true,

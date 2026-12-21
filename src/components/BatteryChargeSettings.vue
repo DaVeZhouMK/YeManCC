@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import { health, checkingHealth, refreshHealth } from '@/bridge/batteryHealth';
+import { invoke } from '@/bridge/ipc';
 import Dropdown from './Dropdown.vue';
 import { getUiVisibilityState, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { confirmSharedPowerPublication, getSharedPowerLifecycle, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
@@ -41,6 +42,7 @@ const software = computed(() => state.value?.kind === 'software-bypass-threshold
 const canRecover = computed(() => state.value?.verification === 'unconfirmed' && !software.value && Boolean(state.value.choices.length));
 const canSelect = computed(() => Boolean(state.value?.supported || canRecover.value || mayRunSoftware.value));
 const canApply = computed(() => !powerPaused.value && retiredPublication.value === undefined && !busy.value && !loading.value && typeof selected.value === 'number' && selected.value >= 50 &&
+  !(state.value?.verification === 'probe-readback' && selected.value === state.value.currentLimit) &&
   Boolean((mayRunSoftware.value && selected.value === 100) ||
     ((state.value?.supported || canRecover.value) && state.value?.choices.includes(selected.value))));
 function accept(next: BatteryChargeState) {
@@ -189,6 +191,66 @@ async function apply(event: MouseEvent) {
     else scheduleRead();
   }
 }
+type DiskStats = Record<'reads' | 'writes' | 'hours' | 'readUnits' | 'writeUnits', string>;
+const disk = ref<DiskStats | null>(null);
+const diskLoading = ref(false);
+const disks = ref<{value: string; label: string}[]>([]);
+const selectedDisk = ref('');
+const diskMessage = ref('');
+function selectDisk(value: string | number) {
+  selectedDisk.value = String(value);
+  disk.value = null;
+  diskMessage.value = '';
+}
+function validCounter(value?: string): value is string {
+  return typeof value === 'string' && /^(0|[1-9]\d{0,38})$/.test(value) && BigInt(value) < (1n << 128n);
+}
+function formatCount(value?: string) {
+  return validCounter(value) ? value.replace(/\B(?=(\d{3})+(?!\d))/g, ',') : '—';
+}
+function formatDays(hours: string) {
+  return formatCount(String(BigInt(hours) / 24n));
+}
+function formatVolume(units?: string) {
+  if (!validCounter(units) || units === '0') return '—';
+  // NVMe reports thousands of 512-byte units. Keep integer precision until rounding.
+  const bytes = BigInt(units) * 512000n;
+  const tb = bytes >= 1000000000000n;
+  const divisor = tb ? 1000000000000n : 1000000000n;
+  const hundredths = (bytes * 100n + divisor / 2n) / divisor;
+  if (hundredths === 0n) return '<0.01 GB';
+  return (hundredths / 100n).toString() + '.' + String(hundredths % 100n).padStart(2, '0') + (tb ? ' TB' : ' GB');
+}
+// Only the explicit query button starts IO, including device discovery.
+async function queryDisk() {
+  if (!active || diskLoading.value || powerPaused.value) return;
+  const ticket = generation;
+  const previous = selectedDisk.value;
+  diskLoading.value = true;
+  disk.value = null;
+  diskMessage.value = '';
+  try {
+    const rows = await invoke<typeof disks.value | null>('disk.lifetime.list', {}, { timeoutMs: 8000 });
+    if (!active || ticket !== generation || previous !== selectedDisk.value) return;
+    if (!rows) throw new Error('disk-list-unavailable');
+    disks.value = rows;
+    const selected = previous ? rows.find(row => row.value === previous) : rows[0];
+    selectDisk(selected?.value ?? '');
+    if (!selected) {
+      diskMessage.value = rows.length ? '设备已变更，请重新选择' : '未找到可用设备';
+      return;
+    }
+    const token = selected.value;
+    const result = await invoke<DiskStats | null>('disk.lifetime.read', { token }, { timeoutMs: 8000 });
+    if (!active || ticket !== generation || token !== selectedDisk.value) return;
+    disk.value = result;
+    if (!result) diskMessage.value = '设备不支持统计或已移除';
+  } catch {
+    if (active && ticket === generation) diskMessage.value = '读取失败，请手动重试';
+  } finally {
+    diskLoading.value = false;
+  }
+}
 function activate() {
   const visibility = getUiVisibilityState();
   if (!inPage || !visibility.documentVisible || !visibility.nativeWindowVisible || powerPaused.value || active) return;
@@ -265,9 +327,8 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <section class="card battery-charge-card" aria-label="充电上限" data-testid="battery-charge-settings">
-    <h3 class="card-title"><InlineIcon name="battery" /> 充电上限</h3>
-    <p class="description">部分厂家理解的[旁路供电]</p>
+  <section class="card battery-charge-card" aria-label="电池与硬盘" data-testid="battery-charge-settings">
+    <h3 class="card-title"><InlineIcon name="battery" /> 电池与硬盘</h3>
     <div class="charge-controls">
       <Dropdown v-if="options.length" :model-value="selected" :options="options" :disabled="busy || loading || !canSelect" aria-label="充电上限档位" placeholder="请选择充电上限" @update:model-value="selected = $event; dirty = true" />
       <span class="charge-status" role="status" aria-live="polite">{{ error || (state ? batteryChargeStatus(state) : '当前读取中…') }}</span>
@@ -283,6 +344,25 @@ onBeforeUnmount(() => {
       <span v-else-if="!checkingHealth">尚未检测</span>
       <button type="button" :disabled="checkingHealth" @click="refreshHealth">{{ checkingHealth ? '检测中…' : health ? '刷新' : '开始检测' }}</button>
     </div>
+    <div class="health-row disk-heading">
+      <strong>硬盘统计</strong>
+    </div>
+    <div class="disk-picker">
+      <Dropdown :model-value="selectedDisk" :options="disks" :disabled="!disks.length || diskLoading || powerPaused"
+        aria-label="选择存储设备" :placeholder="disks.length ? '选择存储设备' : '选择硬盘'" @update:model-value="selectDisk" />
+      <button type="button" :disabled="diskLoading || powerPaused" @click="queryDisk">查询</button>
+    </div>
+    <p v-if="diskMessage || diskLoading" class="description" role="status">{{ diskLoading ? '检测中…' : diskMessage }}</p>
+    <dl class="disk-stats" aria-live="polite" :aria-busy="diskLoading">
+      <div><dt>累计读取量</dt><dd>{{ formatVolume(disk?.readUnits) }}<small v-if="validCounter(disk?.reads)" class="disk-count">{{ formatCount(disk?.reads) }} <span>次</span></small></dd></div>
+      <div><dt>累计写入量</dt><dd>{{ formatVolume(disk?.writeUnits) }}<small v-if="validCounter(disk?.writes)" class="disk-count">{{ formatCount(disk?.writes) }} <span>次</span></small></dd></div>
+      <div><dt>通电时间</dt><dd>
+        <template v-if="validCounter(disk?.hours)">{{ formatDays(disk.hours) }} <span>天</span>
+          <small class="disk-count">{{ formatCount(disk.hours) }} <span>小时</span></small>
+        </template>
+        <template v-else>—</template>
+      </dd></div>
+    </dl>
   </section>
 </template>
 <style scoped>
@@ -297,4 +377,12 @@ button:disabled { opacity: .45; cursor: default; }
 .health-row b { color: var(--accent); }
 .health-row span { color: var(--text-dim); font-size: 12px; }
 .health-row button { margin-left: auto; }
+.disk-heading { border-top: 1px solid color-mix(in srgb, var(--text-dim) 18%, transparent); padding-top: 10px; }
+.disk-picker { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin-top: 8px; }
+.disk-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(128px,100%), 1fr)); gap: 8px; margin: 8px 0 0; }
+.disk-stats div { padding: 10px 6px; text-align: center; border-radius: 12px; background: color-mix(in srgb, var(--accent) 9%, var(--bg-input)); }
+.disk-stats dt, .disk-stats small { color: var(--text-dim); font-size: 12px; font-weight: 400; }
+.disk-stats dd { margin: 4px 0 0; color: var(--accent); font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.disk-stats small { margin-left: 4px; }
+.disk-stats .disk-count { display: block; margin: 4px 0 0; }
 </style>

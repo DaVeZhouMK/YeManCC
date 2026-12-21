@@ -5,13 +5,19 @@ let mutedThisSession = false;
 <script setup lang="ts">
 import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import BootModePreview from './BootModePreview.vue';
+import { normalizeMonitorAlerts } from '@/bridge/monitorHudModel';
+import { readMonitorHudVisibility } from '@/bridge/monitorHudVisibility';
 import '@/styles/bootModeGlow.css';
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import InlineIcon from './InlineIcon.vue';
+import { dialog as filePicker } from '@/bridge/api';
+import { captureSharedPowerPublicationPermit } from '@/bridge/powerLifecycleState';
+import CommonStartupApps from './CommonStartupApps.vue';
+import { STEAM_ADDONS } from '@/bridge/yeman';
 import BootModeWorkbench from './BootModeWorkbench.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
-import { BOOT_MODE_IDS, BOOT_MODE_LABELS, BootSettingsVersionError, cloneBootValue, resolveBootMode, type BootModeDocument, type BootModeSnapshot, type BootModeId, type BootModeCategory, type BootDeviceCapabilities } from '@/bridge/bootModeModel';
+import { hasStoredBootOverview, BOOT_MODE_IDS, BOOT_MODE_LABELS, BootSettingsVersionError, cloneBootValue, resolveBootMode, type BootConfig, type BootModeDocument, type BootModeSnapshot, type BootModeId, type BootModeCategory, type BootDeviceCapabilities } from '@/bridge/bootModeModel';
 import { loadBootModes, readBootModeSupport, saveBootModes, chooseBootMode, bootModeConnections, addBootSharedApplication, type BootModeReceipt, type BootModeInitialSource } from '@/bridge/bootModes';
 
 const documentState = ref<BootModeDocument | null>(null), baseline = ref<BootModeSnapshot>();
@@ -32,6 +38,33 @@ type BootSelection = { id: BootModeId; document: BootModeDocument; source?: Boot
 let pendingSelection: BootSelection | undefined;
 // Only preflight reads can be abandoned. A dispatched save still owns busy.
 let checkingSelection: BootSelection | undefined;
+const addedApp = ref('');
+const commonError = ref('');
+async function saveCommon(module: 'audioOptimization' | 'softwareLaunch', value: BootConfig, confirmTiming = false) {
+  const source = documentState.value;
+  if (!source || busy.value || editorMounted.value || incompatible.value || !panelActive || disposed || modalOpen.value) return false;
+  const copy = cloneBootValue(source);
+  copy.global[module] = cloneBootValue(value);
+  // Editing a list must never re-enable a legacy launch schedule.
+  if (module === 'audioOptimization' || confirmTiming)
+    copy.unresolvedGlobal = copy.unresolvedGlobal?.filter(key=>key!==module);
+  if (!copy.unresolvedGlobal?.length) delete copy.unresolvedGlobal;
+  busy.value = true;
+  commonError.value = '';
+  try {
+    const saved = await saveBootModes(copy, source.revision, documentInitialSource, source);
+    if (disposed) return false;
+    documentState.value = saved;
+    requiresCapture.value = !hasStoredBootOverview(saved);
+    documentInitialSource = undefined;
+    if (module === 'audioOptimization') window.dispatchEvent(new Event('boot-audio:changed'));
+    return true;
+  } catch (error) {
+    commonError.value = message(error);
+    overviewError('保存通用启动项失败',error);
+    return false;
+  } finally { if (!disposed) busy.value = false; }
+}
 const appDialog = ref(false), appName = ref(''), appPath = ref(''), dialogError = ref('');
 const dialog = ref<HTMLElement | null>(null);
 const modalOpen = computed(() => !!connections.value || appDialog.value);
@@ -39,6 +72,7 @@ const noticeFeedback = createPopupKeyFeedback();
 let noticeOrigin: KeyFeedbackScope | null = null;
 let noticeOpener: HTMLElement | null = null;
 const snapshot = computed(() => !incompatible.value && documentState.value ? resolveBootMode(documentState.value, selected.value) : null);
+const compactNames = {global:'全局', xbox:'Xbox', steam:'Steam 大屏', 'xbox-steam':'Steam · Xbox全屏'};
 const personaLabels: Record<string, string> = { disabled: '关闭', elite: 'Xbox', steamdeck: 'SteamDeck', 'dualsense-edge': 'PS5' };
 const mouseLabels: Record<string, string> = { off: '关闭', auto: '自动', ymcc: 'YMCC 鼠标', microsoft: 'YMCC 鼠标', joyxoff: 'JoyXoff', steamdeck: 'SteamDeck 鼠标' };
 let disposed = false, returnFocus: HTMLElement | null = null;
@@ -48,11 +82,17 @@ const editorSupportReads = new Map<BootModeCategory, Promise<BootDeviceCapabilit
 async function readEditorCategory(category: BootModeCategory) {
   if (disposed || !editorMounted.value) return;
   const epoch = editorSupportEpoch;
-  let request = editorSupportReads.get(category);
-  if (!request) { request = readBootModeSupport(category); editorSupportReads.set(category, request); }
+  if (editorSupportReads.has(category)) return;
+  const request = readBootModeSupport(category);
+  editorSupportReads.set(category, request);
   try {
     const value = await request;
-    if (!disposed && editorMounted.value && epoch === editorSupportEpoch) support.value = { ...support.value, ...value };
+    if (disposed || !editorMounted.value || epoch !== editorSupportEpoch) return;
+    support.value = { ...support.value, ...value };
+    // CPU probes resolve to unknown during a power transition, not a rejected
+    // promise. Retry only on re-entry, never poll or cache that as unsupported.
+    if (category === 'performance' && [value.hybridCores, value.smt, value.performance].some(item => item?.state === 'unknown'))
+      editorSupportReads.delete(category);
   } catch {
     // A missing observation stays unknown. Re-entry may retry, never fabricate support.
     if (editorSupportReads.get(category) === request) editorSupportReads.delete(category);
@@ -71,7 +111,7 @@ async function load(): Promise<boolean> {
   try {
     const state = await loadBootModes({ overviewOnly: true });
     if (disposed) return false;
-    incompatible.value = false;
+    incompatible.value = false; commonError.value = '';
     documentState.value = state.document; documentInitialSource = state.initialSource;
     requiresCapture.value = state.requiresCapture === true;
     // Keep the initial capture stable across saves and mode switches.
@@ -131,9 +171,11 @@ async function save(value: BootModeDocument, draftSource: BootModeDocument) {
   if (busy.value) return;
   busy.value = true; editorError.value = '';
   try {
-    const saved = await saveBootModes(value, value.revision, editorInitialSource, draftSource);
+    const openingTiming = readMonitorHudVisibility(baseline.value?.monitor?.preferences) ?? 'always';
+    const saved = await saveBootModes(value, value.revision, editorInitialSource, draftSource, openingTiming, undefined, normalizeMonitorAlerts(baseline.value?.monitor?.preferences));
     if (disposed) return;
     incompatible.value = false; reloadAvailable.value = false;
+    requiresCapture.value = !hasStoredBootOverview(saved);
     documentState.value = saved; documentInitialSource = undefined; editorInitialSource = undefined; retainedDirty.value = false; saveReceipt.value++;
   } catch (e) {
     if (!disposed) editorError.value = message(e);
@@ -175,6 +217,18 @@ async function refreshStartupDocument() {
     refreshRunning = false;
     if (!disposed && !busy.value && refreshPending) void refreshStartupDocument();
   }
+}
+function resetOverview() {
+  if(disposed)return;
+  closeEditor();
+  selectedByUser=false;
+  selected.value='global';
+  refreshPending=true;
+  void refreshStartupDocument();
+}
+function refreshBootAudio() {
+  refreshPending = true;
+  void refreshStartupDocument();
 }
 function bootModeChanged(event: Event) {
   const receipt = (event as CustomEvent<BootModeReceipt>).detail;
@@ -262,10 +316,27 @@ function toggleMute(event: MouseEvent) {
   const next = (event.currentTarget as HTMLInputElement).checked;
   return feedbackOnSwitch(event, next, () => mute.value, (value, accepted) => { mute.value = value; accepted(); });
 }
+async function browseLocal(event:MouseEvent) {
+  const owner=dialog.value, epoch=noticeEpoch, permit=captureSharedPowerPublicationPermit();
+  if (!appDialog.value || !ownsNotice(owner,epoch) || busy.value || !permit?.current()) return;
+  const confirm=captureKeyFeedbackAction(event);
+  busy.value=true;
+  dialogError.value='';
+  try {
+    const path=await filePicker.openFile([{name:'应用或快捷方式',extensions:['exe','lnk','bat','cmd','ps1']},
+      {name:'所有文件',extensions:['*']}],undefined,permit.wire);
+    if (!path || !permit.current() || !ownsNotice(owner,epoch)) return;
+    appPath.value=path;
+    if (!appName.value.trim()) appName.value=(path.split(/[\\/]/).pop()||'').replace(/\.[^.]+$/,'');
+    confirm?.();
+  } catch (error) {
+    if (permit.current() && ownsNotice(owner,epoch)) dialogError.value=message(error);
+  } finally {if (!disposed) busy.value=false;}
+}
 async function addApp(event: MouseEvent) {
   const owner = dialog.value, epoch = noticeEpoch;
   const target = event.currentTarget as HTMLElement;
-  const ownsAdd = () => appDialog.value && editor.value && ownsNotice(owner, epoch);
+  const ownsAdd = () => appDialog.value && !editorMounted.value && ownsNotice(owner, epoch);
   if (!ownsAdd() || !gamepadTargetInCurrentLayer(target, owner) || !isControlAvailable(target) || busy.value) return;
   const origin = captureKeyFeedbackPopupActivation(event);
   const expected = apps.value;
@@ -275,6 +346,7 @@ async function addApp(event: MouseEvent) {
     if (!saved || disposed) return;
     apps.value = saved;
     if (!ownsAdd()) return;
+    addedApp.value=appPath.value.trim();
     sendKeyFeedback('DefaultOk', owner, origin);
     noticeFeedback.close(false);
     appDialog.value = false; appName.value = ''; appPath.value = '';
@@ -283,11 +355,11 @@ async function addApp(event: MouseEvent) {
 }
 function sharedApps(event: MouseEvent) {
   const opener = event.currentTarget as HTMLElement;
-  if (!panelActive || disposed || !editor.value || modalOpen.value || busy.value ||
+  if (!panelActive || disposed || editorMounted.value || modalOpen.value || busy.value ||
       !isControlAvailable(opener) || !gamepadTargetInCurrentLayer(opener)) return;
   noticeOrigin = captureKeyFeedbackPopupActivation(event);
   noticeOpener = opener;
-  dialogError.value = ''; appDialog.value = true;
+  addedApp.value=''; dialogError.value = ''; appDialog.value = true;
 }
 const focusable = 'button:not(:disabled), input:not(:disabled), [tabindex="0"]';
 function ownsNotice(owner = dialog.value, epoch = noticeEpoch) {
@@ -339,8 +411,8 @@ function keydown(event: KeyboardEvent) {
     event.preventDefault(); focusGamepadElement(controls[event.shiftKey ? controls.length - 1 : 0]);
   }
 }
-onMounted(() => { window.addEventListener('boot-mode:changed', bootModeChanged); void load(); window.addEventListener('ipc:gamepad-back', back); window.addEventListener('keydown', keydown); });
-onBeforeUnmount(() => { disposed = true; noticeFeedback.close(false); editorSupportEpoch++; editorSupportReads.clear(); window.removeEventListener('boot-mode:changed', bootModeChanged); window.removeEventListener('ipc:gamepad-back', back); window.removeEventListener('keydown', keydown); });
+onMounted(() => { window.addEventListener('boot-audio:committed',refreshBootAudio); window.addEventListener('boot-mode:reset',resetOverview); window.addEventListener('boot-mode:changed', bootModeChanged); void load(); window.addEventListener('ipc:gamepad-back', back); window.addEventListener('keydown', keydown); });
+onBeforeUnmount(() => { window.removeEventListener('boot-audio:committed',refreshBootAudio); window.removeEventListener('boot-mode:reset',resetOverview); disposed = true; noticeFeedback.close(false); editorSupportEpoch++; editorSupportReads.clear(); window.removeEventListener('boot-mode:changed', bootModeChanged); window.removeEventListener('ipc:gamepad-back', back); window.removeEventListener('keydown', keydown); });
 // The shared app-content may still carry the previous page's scroll offset.
 // Restore only on route activation, never while a user is editing or scrolling.
 onActivated(() => { panelActive = true; const content = panel.value?.closest<HTMLElement>('.app-content'); if (content) content.scrollTop = 0; });
@@ -358,8 +430,11 @@ onDeactivated(() => {
     appDialog.value = false; appName.value = ''; appPath.value = '';
   }
 });
-function selectMode(id: BootModeId) { selectedByUser = true; selected.value = id; }
-function revealOverviewTop() {
+function selectMode(id: BootModeId) { selectedByUser = true; selected.value = id; revealOverviewTop(); }
+function revealOverviewTop(event?: FocusEvent) {
+  // Pointer focus precedes click. Moving the card before release loses the
+  // click; reveal after selection instead. Gamepad focus still scrolls now.
+  if (event?.target instanceof HTMLElement && event.target.matches(':active')) return;
   // The top mode row has no actionable title above it. Returning here must also
   // reveal its cover/title, rather than leave them unreachable above the row.
   const content = panel.value?.closest<HTMLElement>('.app-content');
@@ -379,27 +454,40 @@ function revealOverviewTop() {
         </div>
         <div class="boot-main-image"><BootModePreview :mode="selected" :active="!editor && !modalOpen"/><header class="boot-mode-caption"><strong>{{selected==='steam'?'Steam 大屏':selected==='xbox-steam'?'Steam 大屏 · Xbox全屏':BOOT_MODE_LABELS[selected]}}</strong></header></div>
         <div class="boot-panel-actions">
-          <button :disabled="busy || incompatible || !documentState" data-key-feedback-own-cue @click="openEditor">{{ retainedDirty ? '继续编辑' : '编辑配置' }}</button>
-          <button class="primary" :disabled="busy || incompatible || !documentState" data-key-feedback-own-cue @click="requestBoot">设为开机模式</button>
+          <button :disabled="busy || incompatible || !documentState" data-key-feedback-own-cue @click="openEditor"><InlineIcon name="edit"/>{{ retainedDirty ? '继续编辑' : '编辑配置' }}</button>
+          <button class="primary" aria-label="设为开机模式" :disabled="busy || incompatible || !documentState" data-key-feedback-own-cue @click="requestBoot"><InlineIcon name="power"/>{{documentState?.bootEnabled && documentState.boot===selected && !documentState.bootNotice ? '已设为开机模式':'设为开机模式'}}</button>
           
         </div>
-        <div class="boot-summary">
-          <div class="boot-current"><template v-if="documentState && !incompatible"><div>当前：{{ BOOT_MODE_LABELS[documentState.current] }}</div><div>开机：{{ BOOT_MODE_LABELS[documentState.bootEnabled ? documentState.boot : 'global'] }}</div></template></div>
-          <span>手柄<b>{{ personaLabels[String(snapshot?.input.persona)] || snapshot?.input.persona || '未读取' }}</b></span><span>鼠标<b>{{ mouseLabels[String(snapshot?.input.mouse)] || snapshot?.input.mouse || '未读取' }}</b></span><span>联动<b>{{ (snapshot?.softwareLaunch.paths as any[])?.length || 0 }} 个</b></span>
+        <div v-if="documentState && !incompatible" class="boot-current">
+          <span>正在使用 <b>{{compactNames[documentState.current]}}</b></span>
+          <span>下次开机 <b>{{compactNames[documentState.bootEnabled ? documentState.boot : 'global']}}</b></span>
         </div>
+        <div v-else-if="!documentState && busy && !incompatible" class="boot-current-pending" aria-hidden="true"></div>
         <button v-if="retryingOverview || (!busy && (!documentState || reloadAvailable))" type="button" class="boot-panel-reload" :title="retryHint" :aria-description="retryHint" data-key-feedback-own-cue :disabled="busy || retryingOverview" @click="retryOverview">重新读取</button>
     </div>
-    <BootModeWorkbench v-if="editorMounted && documentState" :document="documentState" :baseline="baseline" :active="editor" :initial-mode="selected" :return-focus="editorOpener" :open-feedback="editorFeedback" :support="support" :apps="apps" :saving="busy" :save-receipt="saveReceipt" :error="editorError" :external-modal="appDialog" @category-change="readEditorCategory" @save="save" @close="closeEditor" @minimize="minimize" @shared-apps="sharedApps"/>
+    <slot/>
+    <section v-if="!incompatible && (documentState || busy)" class="settings-section-panel addon-card" data-boot-startup-group="programs" :aria-busy="!documentState">
+      <header><h2>通用启动项</h2><span>所有模式共用</span></header>
+      <CommonStartupApps v-if="documentState" :snapshot="documentState.global" :unresolved="documentState.unresolvedGlobal" :apps="apps" :added="addedApp"
+        :disabled="busy || editorMounted || modalOpen" :save="saveCommon" @browse="sharedApps"/>
+      <!-- Reserve only the toolbar and fixed rows. Do not mount readers or present guessed settings. -->
+      <div v-else class="startup-pending" aria-hidden="true" inert>
+        <div></div><span v-for="n in STEAM_ADDONS.length + 1" :key="n"></span>
+      </div>
+    </section>
+    <p v-if="commonError || retainedDirty" class="common-error" role="status">{{commonError || '请先完成已收起的编辑，再修改通用启动项。'}}</p>
+    <BootModeWorkbench v-if="editorMounted && documentState" :document="documentState" :baseline="baseline" :active="editor" :initial-mode="selected" :return-focus="editorOpener" :open-feedback="editorFeedback" :support="support" :saving="busy" :save-receipt="saveReceipt" :error="editorError" :external-modal="appDialog" @category-change="readEditorCategory" @save="save" @close="closeEditor" @minimize="minimize"/>
     <Teleport to="body">
       <div v-if="modalOpen" ref="dialog" class="boot-notice-overlay" :data-gp-modal="appDialog ? 'boot-mode-apps' : 'boot-mode-connection'" data-gp-scope="boot-mode-notice" data-gp-spatial="nearest" role="dialog" aria-modal="true" :aria-label="appDialog ? '全局快捷应用库' : '连接状态'">
         <div v-if="connections"><h2>Steam 高级启动不可用</h2><p>仍可保存此模式。开机时会跳过 Steam 高级启动，其他设置照常应用。</p><div v-for="row in connections" :key="row.label" class="boot-connection"><strong>{{ row.label }}</strong><span>{{ row.detail || (row.connected ? '已连接' : '未连接或尚未确认') }}</span></div><label class="boot-mute"><input :checked="mute" type="checkbox" data-key-feedback-own-cue @click="toggleMute">本次不再提示</label><div class="boot-dialog-actions"><button :disabled="busy" data-key-feedback-own-cue @click="cancelNotice">返回</button><button class="primary" :disabled="busy" data-key-feedback-own-cue @click="continueConnection">仍保存开机模式</button></div></div>
-        <div v-else><h2>全局快捷应用库</h2><p>添加后全部模式可见，各模式分别选择是否联动启动。</p><p v-if="dialogError" class="boot-error" role="alert">{{ dialogError }}</p><div class="boot-library"><div v-for="app in apps" :key="app.path"><b>{{ app.name }}</b><small>{{ app.path }}</small></div><p v-if="!apps.length">尚未添加快捷应用</p></div><label>应用名称<input v-model="appName" :disabled="busy" aria-label="应用名称"></label><label>应用路径<input v-model="appPath" :disabled="busy" aria-label="应用路径"></label><div class="boot-dialog-actions"><button :disabled="busy" data-key-feedback-own-cue @click="cancelNotice">返回</button><button class="primary" :disabled="busy || !appName.trim() || !appPath.trim()" data-key-feedback-own-cue @click="addApp">添加到全局应用库</button></div></div>
+        <div v-else><h2>添加本地应用</h2><p>同时保存到快捷应用库。</p><p v-if="dialogError" class="boot-error" role="alert">{{ dialogError }}</p><label>应用名称<input v-model="appName" :disabled="busy" aria-label="应用名称"></label><label>应用路径<input v-model="appPath" :disabled="busy" aria-label="应用路径"></label><div class="boot-dialog-actions"><button :disabled="busy" data-key-feedback-own-cue @click="browseLocal">浏览文件</button><button :disabled="busy" data-key-feedback-own-cue @click="cancelNotice">返回</button><button class="primary" :disabled="busy || !appName.trim() || !appPath.trim()" data-key-feedback-own-cue @click="addApp">添加应用</button></div></div>
       </div>
     </Teleport>
   </section>
 </template>
 
 <style scoped>
+.common-error{font-size:13px;color:#ffce8c;margin:0}
 .boot-modes-panel,.boot-panel-content{display:flex;flex-direction:column;gap:6px;min-height:0;color:var(--text);font-size:14px}.boot-modes-panel{padding-bottom:6px}.boot-heading{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}.boot-heading h1{font-size:22px;margin:0}.boot-heading>span{color:var(--text-dim)}button,input{font:inherit;color:var(--text);border:1px solid var(--border);background:var(--bg-input);border-radius:6px;padding:8px 10px;min-height:36px;min-width:0}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button[aria-pressed=true],.primary{background:color-mix(in srgb,var(--accent) 25%,var(--bg-input));border-color:var(--accent)}.boot-current{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;color:var(--text-dim)}.boot-mode-cards{display:grid;grid-template-columns:1fr 1fr;gap:6px}.boot-mode-cards button{display:flex;align-items:center;gap:8px;text-align:left;position:relative;min-height:56px;padding:18px 8px 6px;line-height:1.2}.boot-mode-cards strong{text-wrap:balance;font-size:14px;font-weight:500}.boot-mode-cards .inline-icon{font-size:24px;flex-shrink:0}.boot-xbox-icon{width:24px;height:24px;flex-shrink:0}.boot-mode-cards small{position:absolute;right:5px;top:3px;font-size:14px;color:var(--text-dim)}.boot-main-image{position:relative;height:110px;min-height:110px;flex-shrink:0;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:#0d2134}.boot-main-image>img{position:absolute;width:100%;height:100%;object-fit:cover}.boot-main-image>div{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:16px;background:radial-gradient(ellipse,#165d98,#081b2a);color:#d9efff}.boot-main-image>div>.inline-icon{font-size:42px}.boot-main-image>div>span{font-size:20px;display:grid;gap:3px}.boot-main-image small{font-size:14px;color:#a6c5dd}.boot-main-image>button{position:absolute;bottom:6px;right:7px;background:#102f48ed}.boot-summary{display:grid;grid-template-columns:1fr 1fr;gap:5px 12px;color:var(--text-dim)}.boot-summary span{display:flex;align-items:baseline;justify-content:space-between;gap:6px;min-width:0}.boot-summary b{font-size:14px;color:var(--text);font-weight:500}.boot-panel-actions{display:grid;grid-template-columns:1fr 1fr;gap:6px}.boot-panel-actions>button{padding:6px 8px;min-height:36px}.boot-restart-note{display:flex;align-items:center;justify-content:center;gap:7px;min-height:36px;color:var(--text-dim);font-size:14px}.boot-error{padding:8px 10px;border:1px solid var(--border);border-radius:6px;font-size:14px;overflow-wrap:anywhere;margin:0}.boot-error{color:#ffb5c1;border-color:#a45368}.boot-loading{padding:24px;text-align:center;color:var(--text-dim)}.boot-notice-overlay{position:fixed;inset:0;z-index:1500;display:grid;place-items:center;background:#0009;color:var(--text);padding:20px;font-size:14px}.boot-notice-overlay>div{width:min(510px,100%);max-height:calc(100vh - 40px);overflow:auto;padding:22px;border:1px solid var(--border);border-radius:12px;background:var(--bg-panel)}.boot-notice-overlay h2{font-size:20px;margin:0 0 12px}.boot-notice-overlay p{color:var(--text-dim);line-height:1.6}.boot-connection{display:flex;justify-content:space-between;gap:12px;padding:12px;border:1px solid #6b5639;border-radius:6px;margin:8px 0}.boot-connection span{color:#e4b56d}.boot-mute{display:flex;align-items:center;gap:7px;margin-top:12px}.boot-mute input{min-height:0}.boot-dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}.boot-notice-overlay label:not(.boot-mute){display:grid;gap:6px;margin:8px 0}.boot-library{max-height:170px;overflow:auto}.boot-library>div{display:grid;gap:3px;padding:7px;border-bottom:1px solid var(--border)}.boot-library small{font-size:14px;color:var(--text-dim);overflow-wrap:anywhere}
 .inline-icon.boot-windows-icon{display:inline-flex;align-items:center;justify-content:center;vertical-align:-0.18em;width:1.1em;height:1.1em;line-height:1;flex-shrink:0}
 
@@ -408,4 +496,20 @@ function revealOverviewTop() {
 
 .boot-summary .boot-current{grid-column:1/-1;order:0;line-height:1.4;min-height:1.4em}
 .boot-panel-reload{order:6}
+.addon-card{--startup-row-height:47px;container-type:inline-size;min-width:0;margin:4px 0;padding:11px;border-radius:10px;border:1px solid var(--border);background:#141e2b}
+.addon-card header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:11px}
+.addon-card h2{font-size:16px;margin:0}
+.addon-card header span{color:var(--text-dim);font-size:13px}
+.startup-pending{display:grid;gap:7px;font-size:14px}
+.startup-pending div{height:calc(1.25em + 32px);box-sizing:content-box;border-bottom:1px solid #ffffff18}
+.startup-pending span{height:var(--startup-row-height);border-radius:8px;background:#101924}
+@container (max-width:370px){.startup-pending div{padding-top:45px}}
+.boot-current-pending{order:4;height:calc(1.4em + 7px);font-size:14px}
+.boot-panel-content .boot-current{order:4;padding:6px 3px 1px;align-items:center;line-height:1.4}
+.boot-current b{font-weight:600;margin-left:5px;color:var(--text)}
+.boot-current span:last-child b{color:var(--accent)}
+.boot-panel-content .boot-panel-actions{order:5;grid-template-columns:1fr 1.25fr;gap:8px}
+.boot-panel-actions button{min-height:45px;font-weight:600;font-size:15px;border-radius:8px;display:flex;align-items:center;justify-content:center;gap:9px}
+.boot-panel-actions button.primary{background:var(--accent);color:#061828}
+.boot-panel-actions button.primary:enabled:hover{background:color-mix(in srgb,var(--accent) 80%,white)}
 </style>

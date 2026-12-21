@@ -89,7 +89,7 @@ export function extract(text, symbol, kind = 'function') {
     let end = endBody(text, open);
     if (kind === 'struct' || kind === 'class') { assert.equal(text[end], ';'); ++end; }
     const code = text.slice(match.index, end);
-    found.push({symbol, kind, code, sha256: sha(code),
+    found.push({symbol, kind, code, bodyOffset:open-match.index, sha256: sha(code),
       startLine: text.slice(0, match.index).split('\n').length,
       endLine: text.slice(0, end).split('\n').length,
       startUtf8Byte: Buffer.byteLength(text.slice(0, match.index)),
@@ -109,7 +109,7 @@ function extractWmInput(text) {
     endLine:text.slice(0,end).split('\n').length,startUtf8Byte:Buffer.byteLength(text.slice(0,start)),endUtf8ByteExclusive:Buffer.byteLength(text.slice(0,end))};
 }
 export function freeze(repo, out, options = {}) {
-  const bytes = fs.readFileSync(path.join(repo, 'native/main.cpp')), text = bytes.toString('utf8');
+  const bytes = fs.readFileSync(options.mainFile ?? path.join(repo, 'native/main.cpp')), text = bytes.toString('utf8');
   const selectedFunctions = options.functions || functions;
   const entries = [...functions.map(s => extract(text, s)), ...structures.map(s => extract(text, s, 'struct')), ...classes.map(s => extract(text, s, 'class'))];
   const pidPattern = /^static const USHORT kLegionBackPids\[\] = \{[^}]+\};/gm;
@@ -238,11 +238,17 @@ export function freeze(repo, out, options = {}) {
   });
   const types = entries.filter(e => e.symbol === 'PowerWriteAdmissionRejected').map(e => e.code).join('\n\n')+'\n\n'+powerPrototypes.join('\n')+'\n\nclass PowerPolicyWriteScope;\n\n'+entries.filter(e => e.kind === 'struct' && !e.symbol.endsWith('Scope') && !['PowerWriteAdmissionRejected','ControllerCalibrationRequest'].includes(e.symbol)).map(e => e.code).join('\n\n');
   const scopes = entries.filter(e => e.kind !== 'class' && e.symbol.endsWith('Scope')).map(e => e.code).join('\n\n');
+  // Unified consumers compile both guards; bind them to this exact main
+  // image and include them in the same post-run verification as the rest.
+  const guards = options.unifiedMotion
+    ? ['inputHostFrameSharedPowerCurrent','inputCaptureLegionBankWorkCurrent'].map(name => extract(text, name))
+    : [];
+  entries.push(...guards);
   const motionBinding=snapshotControllerMotionFixture(repo,path.join(out,'controller-motion'));
   const powerPolicy=entries.find(e=>e.symbol==='PowerPolicyWriteScope').code;
   const calibrationRequestType=entries.find(e=>e.symbol==='ControllerCalibrationRequest').code;
-  const generated = motionBinding.preamble + powerPolicy + '\n\n' + calibrationRequestType + '\n\n' + registry + '\n'+abortDeclaration[0]+'\n' + epochDeclaration[0] + '\n' + timer[0] + '\n' + sPid[0] + '\n' + pidCode + '\n' + side[0] + '\n\n' + selectedFunctions.map(s => get(s)).join('\n\n') + '\n';
-  fs.writeFileSync(path.join(out, 'main.cpp.snapshot'), bytes);
+  const generated = motionBinding.preamble + powerPolicy + '\n\n' + calibrationRequestType + '\n\n' + registry + '\n'+abortDeclaration[0]+'\n' + epochDeclaration[0] + '\n' + timer[0] + '\n' + sPid[0] + '\n' + pidCode + '\n' + side[0] + '\n\n' + selectedFunctions.map(s => get(s)).join('\n\n') + '\n' + (guards.length ? '\n' + guards.map(e => e.code).join('\n') + '\n' : '');
+  if(!options.memoryMain)fs.writeFileSync(path.join(out, 'main.cpp.snapshot'), bytes);
   fs.writeFileSync(path.join(out, 'production_types.generated.h'), types + '\n');
   fs.writeFileSync(path.join(out, 'production_scopes.generated.h'), scopes + '\n');
   fs.writeFileSync(path.join(out, 'production_functions.generated.h'), generated);
@@ -252,7 +258,7 @@ export function freeze(repo, out, options = {}) {
     functionsAndTypes: entries.map(({code, ...e}) => e), anchors: anchors.map(({code, ...e}) => e), checks,
     scope: 'Verbatim listed functions/types including queue clock wrapper and cutover predicates executed with controlled globals, effects, clocks and actual JSON files. Wrapper-to-Sample timestamp transfer is fixture orchestration. Whole WM_INPUT, physicalHidCaptureRawInput, onGamepad, Host, setters, resolver and shutdown functions are source-only anchors.'};
   fs.writeFileSync(path.join(out, 'main-source-bindings.json'), JSON.stringify(binding, null, 2) + '\n');
-  return {binding, entries, anchors, generated, motionBinding};
+  return {binding, entries, anchors, generated, motionBinding, ...(options.memoryMain ? {mainText:text} : {})};
 }
 export function verify(repo, before) {
   const bytes = fs.readFileSync(path.join(repo, 'native/main.cpp')), text = bytes.toString('utf8');

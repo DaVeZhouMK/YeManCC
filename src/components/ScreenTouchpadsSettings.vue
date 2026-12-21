@@ -399,7 +399,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .screen-touchpads-bubble{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px;margin-top:10px;padding:10px;border:1px solid rgba(255,255,255,.07);border-radius:var(--radius-ctrl);background:color-mix(in srgb,var(--bg-input) 88%,transparent)}
 .screen-touchpad-field{min-width:0;display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:4px}
-.screen-touchpad-field label{font-size:11px;line-height:14px;color:var(--text-dim);white-space:nowrap}
+.screen-touchpad-field label{font-size:14px;line-height:1.3;color:var(--text-dim);white-space:nowrap}
 .screen-touchpad-field :deep(.dd){min-width:0;max-width:100%}
 .screen-touchpad-field :deep(.dd-trigger){min-width:0;min-height:34px;padding:0 8px;gap:6px;font-size:12px}
 .screen-touchpad-field :deep(.dd-selected-label){min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis}

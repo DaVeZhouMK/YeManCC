@@ -306,7 +306,7 @@ export async function invoke(cmd:string,args:any={}){
   if(cmd==='customSteamLibrary.setIntegrationSession'||cmd==='window.minimize'||cmd==='window.show'){
    library.calls.push({cmd,args:structuredClone(args)});return true;
   }
-  if(cmd==='customSteamLibrary.status')return {present:true,compatible:true,inputOwner:'parent',pid:431};
+  if(cmd==='customSteamLibrary.status')return {present:true,compatible:true,inputOwner:'parent',pid:431,foreground:library.foreground===true};
   if(cmd==='shell.hidden'&&String(args.program).endsWith('\\CustomSteamLibrary.exe')){
    library.calls.push({cmd,args:structuredClone(args)});
    return await new Promise(resolve=>{library.release=(ok:boolean)=>{delete library.release;resolve(ok?{ok:true,pid:431}:{ok:false});};});

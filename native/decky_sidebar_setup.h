@@ -91,9 +91,8 @@ inline std::string readManagedContract(const std::filesystem::path& home,Json& r
         // A previous updater can leave its receipt behind after installing the new
         // files. Only a well-formed previous receipt may defer to the program's
         // own manifest. Explicit migration reads can resolve known v3 records only. The package read has no fallback.
-        if(stale&&(bundledManifest.empty()||receipt==bundledManifest||
-            version!="v3.3.1"||pin!="8b7a36146591a3d3b54ba69c986dc508e2aea21f56652520b21e1126deebe65b"))
-            return "resource-upgrade-required";
+        const bool previous=version=="v3.3.1"&&pin=="8b7a36146591a3d3b54ba69c986dc508e2aea21f56652520b21e1126deebe65b";
+        if(stale&&!previous)return "resource-upgrade-required";
         std::array<bool,managedFiles.size()> seen{};
         for(const auto& entry:manifest["files"]){
             const auto& name=entry.at("path").get_ref<const std::string&>();
@@ -110,13 +109,26 @@ inline std::string readManagedContract(const std::filesystem::path& home,Json& r
             if(expected.size()!=64||expected.find_first_not_of("0123456789abcdef")!=std::string::npos||!entry.contains("bytes")||!entry["bytes"].is_number_integer()||entry["bytes"]<=0||entry["bytes"]>134217728)return "resource-package-invalid";
             if(name=="PluginLoader_noconsole.exe"&&expected!=pin)return "resource-package-invalid";
         }
+        if(stale&&(bundledManifest.empty()||receipt==bundledManifest)){
+            result["previousManifestValidated"]=true;
+            return "resource-upgrade-required";
+        }
         // The Loader can stay unchanged while the sidebar changes. Check the
         // program contract before selecting a cache generation, including when
         // inspection stopped early on a missing live file.
         if(!bundledManifest.empty()&&receipt!=bundledManifest&&(explicitReceipt.empty()||stale)){
             Json current,description;
             const auto failure=readManagedContract(home,description,current,{},bundledManifest);
-            if(!failure.empty())return failure;
+            if(!failure.empty()){
+                // An old updater can leave the v3 program manifest next to
+                // a current v4 receipt. Allow only a read-only verification
+                // of the entire current set. Never seed or repair from it.
+                if(!stale&&explicitReceipt.empty()&&receipt==home/L".ymcc-managed.receipt"&&
+                   failure=="resource-upgrade-required"&&description.value("previousManifestValidated",false))
+                    result["managedPackageSource"]="receipt-after-stale-package";
+                else return failure;
+                return {};
+            }
             if(current!=manifest){
                 manifest=std::move(current);
                 result["managedPackageSource"]="package-after-stale-receipt";
@@ -153,9 +165,10 @@ inline std::string inspectManagedPackage(const std::filesystem::path& home,const
     // means it was absent or refused; neither authorizes cache maintenance.
     if(inspectedContract)inspectedContract->emplace();
     Json manifest;const auto failure=readManagedContract(home,result,manifest,bundledManifest);
-    if(managedContractValidated)*managedContractValidated=failure.empty()&&!manifest.is_null();
+    const bool verifyOnly=result.value("managedPackageSource",std::string{})=="receipt-after-stale-package";
+    if(managedContractValidated)*managedContractValidated=!verifyOnly&&failure.empty()&&!manifest.is_null();
     if(!failure.empty()||manifest.is_null())return failure;
-    const auto& contract=inspectedContract?inspectedContract->emplace(std::move(manifest)):manifest;
+    const auto& contract=inspectedContract&&!verifyOnly?inspectedContract->emplace(std::move(manifest)):manifest;
     try{
         for(const auto& entry:contract.at("files")){
             if(readCurrent&&!readCurrent())return "environment-power-expired";
@@ -243,7 +256,7 @@ inline Json prepare(const std::filesystem::path& steam, const std::filesystem::p
         Json contract,description;
         const auto invalid=readManagedContract(home,description,contract,bundledManifest);
         if(!invalid.empty()){result["ready"]=false;result["reason"]=invalid;}
-        else if(!contract.is_null()){
+        else if(!contract.is_null()&&description.value("managedPackageSource",std::string{})!="receipt-after-stale-package"){
             const ymcc::deckyresources::SafePath safe=[](const auto& path){return safeManagedPath(path);};
             try{maintenance=ymcc::deckyresources::Cache(home,contract,digest,safe,mayPrepare,resourceOptions).run();}
             catch(...){maintenance={{"resourceCacheAvailable",false},{"resourcesRepaired",0u},{"resourceRepairReason","resource-cache-unavailable"}};}

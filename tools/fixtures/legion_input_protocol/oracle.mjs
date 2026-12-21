@@ -4,17 +4,29 @@ import { createHash } from 'node:crypto';
 export const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 export function derivePrimary(workspace, fixtures) {
   const pinsPath = path.join(fixtures, 'source-pins.json'), pins = JSON.parse(fs.readFileSync(pinsPath, 'utf8'));
-  const recovery = path.join(workspace, 'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/ProtocolRecovery');
-  const treePath = path.join(recovery, 'historical-tree.json'), acquisitionPath = path.join(recovery, 'acquisition-historical.json');
-  const tree = JSON.parse(fs.readFileSync(treePath, 'utf8')), acquired = JSON.parse(fs.readFileSync(acquisitionPath, 'utf8'));
-  if (tree.sha !== pins.historicalCommit || acquired.reference !== pins.historicalCommit) throw Error('Historical primary commit mismatch');
-  const files = pins.files.map(pin => {
-    const file = path.join(recovery, 'historical-source', pin.path), bytes = fs.readFileSync(file);
-    const blob = createHash('sha1').update(Buffer.from(`blob ${bytes.length}\0`)).update(bytes).digest('hex');
-    const entry = tree.tree.find(entry => entry.path === pin.path), acquisition = acquired.files.find(entry => entry.path === pin.path);
-    if (!entry || entry.sha !== pin.gitBlob || blob !== pin.gitBlob || sha(bytes) !== pin.sha256 || !acquisition || acquisition.gitBlob !== blob || acquisition.sha256 !== pin.sha256)
-      throw Error(`Primary source SHA256/blob/acquisition mismatch: ${pin.path}`);
-    return { path: file, primaryPath: pin.path, sha256: pin.sha256, gitBlob: blob, text: bytes.toString('utf8') };
+  // Use the existing tracked tree and source bytes, not disposable build receipts.
+  const treePath=path.resolve(fixtures,'../controller_motion_calibration/reference/historical-tree.json');
+  const treeBytes=fs.readFileSync(treePath);
+  if(sha(treeBytes)!=='01759f37346995b3f981d4b9aa5f648520e6e87f2d396dff863e300d153f71fe')
+    throw Error('Historical tree pin mismatch');
+  const tree=JSON.parse(treeBytes);
+  if(tree.truncated||tree.sha!=='06c0b9544db2b1f39abf9cd3796225ccfb096103'||tree.sha!==pins.historicalCommit)
+    throw Error('Historical primary commit mismatch');
+  const names=['LegionController.cs','LegionControllerS.cs'];
+  if(pins.files.length!==names.length)throw Error('Historical primary file count mismatch');
+  const files=names.map(name=>{
+    const relative='Controllers/Lenovo/'+name,primaryPath='HandheldCompanion/'+relative;
+    const matches=pins.files.filter(row=>row.path===primaryPath);
+    const entries=tree.tree.filter(row=>row.path===primaryPath);
+    if(matches.length!==1||entries.length!==1)throw Error('Ambiguous historical primary '+name);
+    const file=path.join(workspace,'Mainline/YeManCC-source/YeManCC/deps/handheldcompanion-runtime/source',relative);
+    const raw=fs.readFileSync(file);
+    const bytes=sha(raw)===matches[0].sha256?raw:Buffer.from(raw.toString('utf8').replaceAll('\r\n','\n'));
+    const blob=createHash('sha1').update(Buffer.from('blob '+bytes.length+'\0')).update(bytes).digest('hex');
+    if(blob!==entries[0].sha||blob!==matches[0].gitBlob||sha(bytes)!==matches[0].sha256)
+      throw Error('Primary source SHA256/blob mismatch: '+primaryPath);
+    return {path:file,primaryPath,sha256:sha(bytes),checkoutSha256:sha(raw),gitBlob:blob,
+      normalization:bytes===raw?'none':'CRLF-to-LF',text:bytes.toString('utf8')};
   });
   const tablet = files[0].text, gos = files[1].text;
   const constants = {};
@@ -42,7 +54,7 @@ export function derivePrimary(workspace, fixtures) {
   const goSMinimum = Math.max(...[...single.join('\n').matchAll(/BitConverter\.ToInt16\(data,\s*(\d+)\)/g)].map(m => Number(m[1]) + 2));
   const minOffsets = { tabletLeft: tabletMinimum(left), tabletRight: tabletMinimum(right), goS: goSMinimum };
   if (minOffsets.tabletLeft !== 47 || minOffsets.tabletRight !== 60 || minOffsets.goS !== 26) throw Error('Actual source field coverage changed');
-  return { pins, pinsPath, files, treePath, acquisitionPath, constants, left, right, single, attachment, tabletSwitch, minOffsets };
+  return { pins, pinsPath, files, treePath, constants, left, right, single, attachment, tabletSwitch, minOffsets };
 }
 export function csharpOracle(primary) {
   const constants = Object.entries(primary.constants).map(([name, value]) => `int ${name}=${value};`).join('\n');

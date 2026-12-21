@@ -415,6 +415,7 @@ struct HostInspection {
     std::shared_ptr<OverlayHostLease> hostLease;
     // Exclusion only: an older process cannot acquire an OverlayHostLease.
     std::shared_ptr<const detail::Handle> olderInstance;
+    std::shared_ptr<const detail::Handle> otherInstance;
 };
 
 inline HostInspection ProcessLease::inspectHost(DWORD hostPid, const TrackerIdentity& tracker,
@@ -457,7 +458,15 @@ inline HostInspection ProcessLease::inspectHost(DWORD hostPid, const TrackerIden
     out.parsedArguments = arguments(*out.rawCommandLine);
     if (!out.parsedArguments) return reject(HostRejection::ArgumentsInvalid);
     out.fact = registrationFact(*out.parsedArguments, game.pid, steam.pid, tracker, reported, lockedForegroundQam);
-    if (out.fact == RegistrationFact::Unknown) return reject(HostRejection::RegistrationUnknown);
+    if (out.fact == RegistrationFact::Unknown) {
+        // Keep the already-open handle only for exclusion against a different
+        // PID on the same shortcut. It can never serve as the game receiver.
+        if (pinOlderInstance && reported && out.parsedArguments->gamePid != game.pid &&
+            out.parsedArguments->steamPid == steam.pid && out.parsedArguments->gameId == reported->gameId &&
+            reported->gameId == tracker.fullGameId && reported->appid == tracker.appid && current())
+            out.otherInstance = std::make_shared<const detail::Handle>(std::move(host));
+        return reject(HostRejection::RegistrationUnknown);
+    }
     if (!current() || !detail::alive(host.value)) return reject(HostRejection::RequestNotCurrent);
     out.hostLease = std::shared_ptr<OverlayHostLease>(new OverlayHostLease(request_, out.hostWitness, std::move(host)));
     if (!out.hostLease->current()) {

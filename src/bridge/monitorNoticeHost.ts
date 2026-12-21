@@ -434,6 +434,14 @@ export function startMonitorNoticeHost(){
   resumeRetirement();
  }
  return {
+  cpuAlert(alert:import('./monitorCpuAlerts').CpuAlert){
+   if(!desired())return false;
+   const now=Date.now(), id='cpu-alert-'+crypto.randomUUID();
+   if(!acceptLocalFeedback({schemaVersion:1,id,actionId:'monitor.cpuAlert',origin:'monitor',state:'applied',
+     ...alert,occurredAtUnixMs:now,expiresAtUnixMs:now+5000,presentation:{fullscreen:true,leftMonitor:true}}))return false;
+   pendingFeedbackId=id;flushPendingFeedback();if(pendingFeedbackId)void prepare(true);
+   return true;
+  },
   ready(prefs:MonitorOutputPreferences){
    if(ended)return;
    const enable=!preferences?.popupEnabled&&prefs.popupEnabled;ready=true;preferences=prefs;observeMouseMode();

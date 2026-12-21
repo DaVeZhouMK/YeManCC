@@ -511,6 +511,12 @@ static int queueFixtureWorker(int argc, wchar_t** argv) {
     if(has(L"--metadata-only")) {
         const auto retryControl=bytes(data/L"state"/L"network-retry-fixture.txt");
         if(!retryControl.empty()) {
+            if(retryControl=="startup-wave"){
+                const auto begin=GetTickCount64();
+                Sleep(1100);
+                text(data/L"state"/L"wave"/(exe.filename().wstring()+L".json"),
+                    json{{"start",begin},{"end",GetTickCount64()}}.dump());
+            }
             const auto id=std::string(64,'a');
             if(retryControl=="unconfirmed") std::cout<<"NETWORK_RETRY_QUEUE_UNAVAILABLE: "<<id<<'\n';
             else std::cout<<"NETWORK_RETRY_JOB: "<<id<<'\n';
@@ -601,6 +607,13 @@ static void runQueueFixture(const fs::path& root,bool manual,bool cooldown,bool 
             {"gameDirectory",toUtf8(exe.parent_path().wstring())},{"directoryName",toUtf8(exe.parent_path().filename().wstring())},
             {"status","ready"},{"contentType","game"}});
         std::vector<fs::path> localPrograms;
+        if(retryControl=="startup-wave")for(int index=1;index<8;++index){
+            const auto name=L"QueueGame"+std::to_wstring(index);
+            const auto exe=root/L"Games"/name/(name+L".exe");
+            text(exe,"owned inert file");
+            games.push_back({{"primaryExecutable",toUtf8(exe.wstring())},{"gameDirectory",toUtf8(exe.parent_path().wstring())},
+                {"directoryName",toUtf8(name)},{"status","ready"},{"contentType","game"}});
+        }
         if(cachedPrograms&&!manual)for(const auto* name:{L"PPSSPPWindows64.exe",L"snes9x.exe",L"NsEmuTools.exe"}){
             const auto exe=root/L"Games"/L"RetainedApplications"/fs::path(name).stem()/name;text(exe,"owned inert application, never executed");localPrograms.push_back(exe);
             games.push_back({{"primaryExecutable",toUtf8(exe.wstring())},{"gameDirectory",toUtf8(exe.parent_path().wstring())},{"directoryName",toUtf8(exe.parent_path().filename().wstring())},{"status","ready"},{"contentType","game"}});
@@ -621,6 +634,12 @@ static void runQueueFixture(const fs::path& root,bool manual,bool cooldown,bool 
         for(const auto& exe:localPrograms)plan["items"].push_back({{"primaryExecutable",toUtf8(exe.wstring())},{"gameDirectory",toUtf8(exe.parent_path().wstring())},{"status","waiting-steam-verification"},{"artwork",{{"minimumComplete",true},{"long",true},{"automaticSlotsComplete",true}}}});
         if(!retryControl.empty()){
             text(g_dataRoot/L"state"/L"network-retry-fixture.txt",retryControl);
+            if(retryControl=="startup-wave")for(size_t i=2;i<games.size();++i){
+                auto item=games[i];
+                item["status"]="needs-identity-and-artwork";
+                item["artwork"]={{"minimumComplete",true},{"long",true},{"automaticSlotsComplete",true}};
+                plan["items"].push_back(item);
+            }
             if(retryControl!="artwork")plan["items"][1]["artwork"]={{"minimumComplete",true},{"long",true},{"automaticSlotsComplete",true}};
         }
         writeJsonWithLocalBackup(workspacePlanPath(),plan,false);writeJsonWithLocalBackup(g_dataRoot/L"state"/L"fixture-plan.json",plan,false);
@@ -711,6 +730,24 @@ static void runQueueFixture(const fs::path& root,bool manual,bool cooldown,bool 
             writeJsonWithLocalBackup(root/L"local-program-queue-observations.json",{{"applicationWorkerRuns",applicationRuns},{"total",history["summary"]["total"]},{"running",g_scrapeQueueRunning.load()},{"pendingJobs",g_scrapeQueueJobs.size()}},false);
             check(applicationRuns==0,"Cached emulator applications entered automatic identity workers");
         }
+        if(retryControl=="startup-wave"){
+            check(history["summary"]["total"]==8&&history["summary"]["completed"]==8&&history["status"]=="completed",
+                  "Startup wave lost queued work");
+            check(history["queue"]["artworkConcurrency"]==2&&history["dispatch"]["identityLanes"]==4&&
+                history["dispatch"]["initialSpacingMs"]==250,"Automatic limits not applied");
+            std::vector<std::pair<uint64_t,int>> events;
+            for(const auto& file:fs::directory_iterator(g_dataRoot/L"state"/L"wave")){
+                const auto timing=readJson(file.path(),json::object());
+                events.emplace_back(timing.at("start").get<uint64_t>(),1);
+                events.emplace_back(timing.at("end").get<uint64_t>(),-1);
+            }
+            std::sort(events.begin(),events.end());
+            int live=0,peak=0;
+            for(const auto& [at,change]:events){live+=change;peak=(std::max)(peak,live);}
+            check(events.size()==16&&peak>0&&peak<=4&&live==0,"Unexpected first-pass child concurrency");
+            writeJsonWithLocalBackup(root/L"wave.json",{{"peak",peak},{"events",events},{"dispatch",history["dispatch"]}},false);
+            restore();return;
+        }
         check(history["status"]=="completed"&&history["summary"]["total"]==1&&history["summary"]["completed"]==1,"No-ID queue did not complete or scraped joined game");
         const auto runs=jsonArrayOr(history,"workerRuns");
         if(!retryControl.empty()&&retryControl!="artwork"){
@@ -759,7 +796,14 @@ static void runQueueRemovalFixture(const fs::path& root,bool artworkOnly,bool re
         const auto entry=readJson(g_dataRoot/L"state"/L"removal-entered"/(removed.filename().wstring()+L".json"),json::object());check(entry.value("metadata",false)!=artworkOnly,"Artwork-only control incorrectly performed identity work");
         const auto reserveVideo=[](const fs::path& exe){return beginBackgroundJob("artwork",g_artworkJobs,g_artworkGenerations,consoleDownloadJobKey(backgroundExecutableKey(toUtf8(exe.wstring()))),true);};
         const auto removedVideo=reserveVideo(removed),childVideo=reserveVideo(child),peerVideo=reserveVideo(peer);
-        bool commandRejected=false;std::string detail;try{executeWorkspaceCommand("removeGame",{{"gameDirectory",toUtf8(removed.parent_path().wstring())}},nullptr,nullptr,{},[]{return true;},"fixture-remove",[]{return true;});}catch(const std::exception& error){commandRejected=true;detail=error.what();}
+        bool commandRejected=false,stale=false;
+        std::string detail;
+        try{
+            const auto reply=executeWorkspaceCommand("removeGame",{{"gameDirectory",toUtf8(removed.parent_path().wstring())}},
+                nullptr,nullptr,{},[]{return true;},"fixture-remove",[]{return true;});
+            stale=jsonBoolOr(reply,"steamRemovalViewStale",false);
+            detail=jsonStringOr(reply,"steamPlanError");
+        }catch(const std::exception& error){commandRejected=true;detail=error.what();}
         const bool removedVideoCancelled=removedVideo->cancelRequested.load(),childVideoCancelled=childVideo->cancelRequested.load(),peerVideoCancelled=peerVideo->cancelRequested.load();
         for(const auto& job:{removedVideo,childVideo,peerVideo})finishBackgroundJob(g_artworkJobs,job);
         const bool itemCancelled=item->cancelRequested.load(),parentCancelled=owner->cancelRequested.load();SetEvent(release);
@@ -767,7 +811,11 @@ static void runQueueRemovalFixture(const fs::path& root,bool artworkOnly,bool re
         DWORD workerExit=STILL_ACTIVE;check(WaitForSingleObject(held,0)==WAIT_OBJECT_0&&GetExitCodeProcess(held,&workerExit),"Removed queue Worker is still live");
         auto actual=readJson(overridesPath,json::object());size_t removedRuns=0,peerRuns=0;json histories=json::array();
         for(const auto& file:fs::directory_iterator(custom_steam_library::ioPath(scrapeHistoryRoot())))if(file.path().filename().wstring().starts_with(L"round-")&&file.path().extension()==L".json"){auto history=readJson(file.path(),json::object());histories.push_back(history);for(const auto& run:jsonArrayOr(history,"workerRuns")){if(jsonStringOr(run,"executable")==toUtf8(removed.wstring()))++removedRuns;else ++peerRuns;}}
-        bool passed=commandRejected&&detail.find(reject?"owned queue removal rejected":"owned queue rescan failure")!=std::string::npos&&!parentCancelled&&itemCancelled!=reject&&g_scrapeQueueJobs.empty()&&g_hostThreads.empty();
+        // Once removal commits, failed reconciliation returns a stale view.
+        // Only a failure before commit may reject the removal itself.
+        bool passed=commandRejected==reject&&stale!=reject&&
+            detail.find(reject?"owned queue removal rejected":"owned queue rescan failure")!=std::string::npos&&
+            !parentCancelled&&itemCancelled!=reject&&g_scrapeQueueJobs.empty()&&g_hostThreads.empty();
         for(const auto& exe:{child,peer}){const auto k=toUtf8(normalizedPathKey(exe));passed=passed&&actual["items"][k]["futureField"]==42&&jsonStringOr(actual["items"][k],"automaticIdentityLastStatus")=="completed"&&fs::exists(custom_steam_library::ioPath(g_dataRoot/L"artwork"/exe.filename()/L"manifest.json"));}
         if(reject)passed=passed&&workerExit==0&&removedRuns==(artworkOnly?1:2);
         else passed=passed&&workerExit==ERROR_CANCELLED&&removedRuns==1&&!actual["items"].contains(key)&&bytes(cache)==cacheBefore;
@@ -1615,7 +1663,7 @@ int wmain(int argc,wchar_t** argv) {
         if(queueChoicePresent){
             check(argc==2&&queueChoiceSize>0&&queueChoiceSize<256,"Unsupported/empty default queue case selection");
             queueCase=toUtf8(queueChoice);
-            check(queueCase=="scrape-owned-worker-queue-power"||queueCase=="automatic-no-id-queue-applies-pictures-without-retrying-identity"||
+            check(queueCase=="automatic-scrape-startup-wave"||queueCase=="scrape-owned-worker-queue-power"||queueCase=="automatic-no-id-queue-applies-pictures-without-retrying-identity"||
                 queueCase=="identity-cooldown-does-not-block-no-id-artwork"||
                 queueCase=="automatic-identity-repeated-failure-cooldown"||
                 queueCase=="manual-refresh-still-excludes-already-added-shortcuts"||
@@ -4024,6 +4072,9 @@ int wmain(int argc,wchar_t** argv) {
         test("host-json-and-image-copy-beyond-max-path",[](const auto& p){auto dir=p;for(int i=0;i<8;++i)dir/=L"long-config-artwork-fixture-012345";const auto config=dir/L"config.json";check(config.wstring().size()>300,"Long-path fixture too short");writeJsonWithLocalBackup(config,{{"id",1}},false);writeJsonWithLocalBackup(config,{{"id",2}},false);check(readJson(config,json::object())["id"]==2,"Long-path Host JSON failed");const auto copy=dir/L"local-artwork.png";copyHostFileAtomic(config,copy);check(bytes(copy)==bytes(config),"Long-path artwork copy failed");});
         if(queueCase=="scrape-owned-worker-queue-power")
             test("scrape-owned-worker-queue-power",[](const auto& p){runQueueFixture(p,false,false);});
+        test("automatic-scrape-startup-wave",[](const auto& p){
+            runQueueFixture(p,false,false,false,"startup-wave");
+        });
         test("automatic-no-id-queue-applies-pictures-without-retrying-identity",[](const auto& p){
             wchar_t retry[32]{};const auto count=GetEnvironmentVariableW(L"YMCC_QUEUE_NETWORK_RETRY_CONTROL",retry,32);
             if(count){

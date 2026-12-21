@@ -66,7 +66,7 @@ if($MenuPopupContinuationOnly){
             'page-edge.inc'=(Source-Span '    // The existing common transport retains' '    const auto actionStarted=GetTickCount64();')
             'page-deadline.inc'=($signalMax[0].Value+"`n")
             'page-wait.inc'=($wait[0].Value+"`n")
-            'page-origin.inc'=(Source-Span '    using Source=NativeSteamQamOrigin::Source;' '    const auto original=')
+            'page-origin.inc'=(Source-Span '    using Source=NativeSteamQamOrigin::Source;' '    const auto original=[&]{')
             'page-route.inc'=('    if(origin){' + "`n" + (Source-Span '        if(mustKeepGame||request.value(' '    if(!enabled.load()||g_aiFanMockSession.isolated)'))
             'page-script-target.inc'=($scriptTarget[0].Value+"`n")
             'page-scan-verdict.inc'=(Source-Span '    if(!targetCurrent())return origin?earlyRefusal("steam-menu-game-origin-changed")' '    if(scriptMenuTarget(selected.path))')
@@ -74,6 +74,7 @@ if($MenuPopupContinuationOnly){
             'page-first-read.inc'=(Source-Span '    json readRequest={{"operation","menu.inspect"}' '    // Fresh UI account stays independent')
             'page-publication.inc'=(Source-Span '    bool publicationPending=false;' '    // A missing log row can only qualify')
             'page-negative-facts.inc'=(Source-Span 'static bool noTrackedMenuPid(' 'static json run(')
+            'page-contact-refresh.inc'=(Source-Span 'static const char* refreshCapturedShortcut(' 'static bool noTrackedMenuPid(')
             'page-negative.inc'=(Source-Span '    const bool existingOnly=negative&&origin' '    const bool freshAssociation=')
             'page-existing-wire.inc'=(Source-Span '    if(existingOnly){' '    // Copy only already-qualified scalar identity,')
             'page-older-wire.inc'=(Source-Span '    // Hold the excluded process object until this action finishes' '    if(existingOnly){')
@@ -83,6 +84,7 @@ if($MenuPopupContinuationOnly){
             'page-browser-recheck.inc'=(Source-Span '    // A cold foreground game can be in the tracker' '    if(matches!=1||!host)')
             'page-host-select.inc'=(Source-Span '    std::optional<facts::HostInspection> host;' '    // A cold foreground game can be in the tracker')
             'page-gate.inc'=(Source-Span '    const bool lockedNativeQam=' '    std::optional<facts::HostInspection> host;')
+            'page-no-host.inc'=(Source-Span '    if(matches!=1||!host){' '    const auto& steam=process->steamWitness();')
             'page-focus.inc'=(Source-Span $gates[0].Value '    // The existing common transport retains')
         }
         foreach($name in $spans.Keys){$file=Join-Path $ValidationRoot $name;Write-New $file ($utf8.GetBytes($spans[$name]));$generated+=$file}

@@ -139,6 +139,20 @@ static json steadyWork(){
  }
  return rows;
 }
+static void checkFpsGapPublication() {
+    const auto current=lane(true);
+    install(current,initial(true,64),true,true);
+    std::string top="{}",fps;
+    after::monitorSnapshotPublish(100,true,true,true,epoch+1,top,fps,fixtureLivePower,{"foreign-target","matched-zero"});
+    const auto exported=after::monitorSnapshotServeFn(false,true);
+    check(!exported.contains("fps") && exported.at("fpsGap").at("presented")=="foreign-target" &&
+          exported.at("fpsGap").at("displayed")=="matched-zero","gap belongs to the newly published empty frame");
+    after::monitorSnapshotOnModeChange(false,true,false,true,false);
+    after::monitorSnapshotOnModeChange(false,true,true,true,true);
+    fps.clear();
+    after::monitorSnapshotPublish(100,true,true,true,epoch+2,top,fps,fixtureLivePower,{"no-game","no-game"});
+    check(!after::monitorSnapshotServeFn(false,true).contains("fpsGap"),"restart rejects previous generation gap tags");
+}
 static void checkPowerReceipt() {
     const auto original = fixtureLivePower;
     const auto currentLane = lane(true);
@@ -198,6 +212,7 @@ static void checkDiagnosticQueuePowerReceipt() {
 }
 int main(int argc,char**argv){
  checkDiagnosticQueuePowerReceipt();
+ checkFpsGapPublication();
  checkPowerReceipt();
  const std::array<Change,5> changes{{{"stop-top",true,true,true,false,false,false},{"stop-fps",true,true,false,true,false,false},{"stop-both",true,true,true,true,false,false},{"start-top",false,true,true,false,true,false},{"start-and-publish",false,false,true,true,true,true}}};
  json races=json::array();unsigned beforeMixed=0,afterMixed=0;

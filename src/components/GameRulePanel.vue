@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { dialog, keyboard } from '@/bridge/api';
 import AppIcon from '@/components/AppIcon.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
 import { editGameRule, gameRuleNameFromPath, getGameRules, type GameRuleList, type GameRulesSnapshot } from '@/bridge/gameRules';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
@@ -254,6 +254,11 @@ function restoreRulesEntry(origin: BackOrigin | null): void {
   });
 }
 
+function outsidePanel(event:PointerEvent){
+  if(props.open && !editing.value && !panel.value?.contains(event.target as Node)) emit('close')
+}
+onMounted(()=>document.addEventListener('pointerdown',outsidePanel,true))
+onBeforeUnmount(()=>document.removeEventListener('pointerdown',outsidePanel,true))
 function disableLeavingBody(el: Element): void {
   if (!(el instanceof HTMLElement)) return;
   el.inert = true;
@@ -261,7 +266,7 @@ function disableLeavingBody(el: Element): void {
 }
 
 function onBack(): void {
-  if (!props.open || !panel.value || !visibleOwner(panel.value)) return;
+  if (!props.open || !panel.value || topGamepadModal(document) !== panel.value) return;
   const origin = backOrigin();
   if (editorOpen.value) {
     ++ownerEpoch;
@@ -322,6 +327,8 @@ onBeforeUnmount(() => {
     class="game-rules-panel game-submenu-bubble"
     :class="{ expanded: open }"
     data-gp-game-rules
+    :data-gp-modal="open ? 'game-rules' : undefined"
+    :data-gp-menu-list="open && !editorOpen ? '' : undefined"
     :data-gp-expanded="open"
   >
     <button
@@ -330,7 +337,7 @@ onBeforeUnmount(() => {
       :class="{ active: open }"
       data-gp-game-rules-entry
       data-gp-game-row="rules-entry"
-      tabindex="0"
+      :tabindex="open ? -1 : 0"
       :aria-expanded="open"
       data-key-feedback-own-cue
       @click.stop="changePanel($event)"
@@ -348,19 +355,19 @@ onBeforeUnmount(() => {
       <div v-if="open" class="game-rules-body" data-gp-game-rules-body :aria-busy="reading || editing">
       <div v-if="currentRule" class="game-rule-actions game-rule-current-actions" data-gp-group="game-rule-current-actions">
         <button type="button" class="danger" data-gp-game-row="rules-current" data-gp-rule-focus="current-blacklist" data-key-feedback-own-cue @click="toggleRule('blacklist', currentRule, true, $event)">
-          <AppIcon name="close" />排除到黑名单
+          <AppIcon name="close" />加入黑名单<small>当前游戏</small>
         </button>
         <button type="button" class="allow" data-gp-game-row="rules-current" data-gp-rule-focus="current-whitelist" data-key-feedback-own-cue @click="toggleRule('whitelist', currentRule, true, $event)">
-          <AppIcon name="check" />添加到白名单
+          <AppIcon name="check" />加入白名单<small>当前游戏</small>
         </button>
       </div>
 
       <div class="game-rule-actions game-rule-editor-actions" data-gp-group="game-rule-editor-actions">
         <button type="button" data-gp-game-row="rules-editor" data-gp-rule-focus="editor-blacklist" data-key-feedback-own-cue :class="{ active: editorOpen === 'blacklist' }" @click="openEditor('blacklist', $event)">
-          <AppIcon name="list" />编辑黑名单
+          <AppIcon name="list" />编辑黑名单<small>{{ rules.blacklist.length }} 项</small>
         </button>
         <button type="button" data-gp-game-row="rules-editor" data-gp-rule-focus="editor-whitelist" data-key-feedback-own-cue :class="{ active: editorOpen === 'whitelist' }" @click="openEditor('whitelist', $event)">
-          <AppIcon name="list" />编辑白名单
+          <AppIcon name="list" />编辑白名单<small>{{ rules.whitelist.length }} 项</small>
         </button>
       </div>
 

@@ -13,7 +13,17 @@ import {captureSharedPowerPublicationPermit, getSharedPowerLifecycle, onSharedPo
 import { captureTaskBatchPower, executePowerScoped, type TaskPower } from './yeman';
 
 export type LosslessPermit = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>;
-type LosslessCheckpoint = (() => void) & { signal?: AbortSignal; permit?: LosslessPermit };
+// Only the Y menu supplies settings. Other launchers retain their existing defaults.
+export interface YLosslessOptions {
+  frame: 'NONE'|'LSFG3'|'LSFG4';
+  multiplier: 2|3|4;
+  flow: number;
+  scaling: 'OFF'|'LS1'|'SGSR';
+  hdr: 'auto'|'on'|'off';
+  // Older saved templates without this field default to WGC on creation.
+  captureApi?: 'WGC'|'DXGI';
+}
+type LosslessCheckpoint = (() => void) & { yOptions?: YLosslessOptions; signal?: AbortSignal; permit?: LosslessPermit };
 
 function bindLosslessCheckpoint(original: LosslessCheckpoint): LosslessCheckpoint & { permit: LosslessPermit } {
   const permit = original.permit ?? captureSharedPowerPublicationPermit();
@@ -21,7 +31,7 @@ function bindLosslessCheckpoint(original: LosslessCheckpoint): LosslessCheckpoin
   return Object.assign(() => {
     original();
     if (!permit.current()) throw new Error('电源状态已变化，小黄鸭操作已结束，请重试');
-  }, { signal: original.signal, permit });
+  }, { signal: original.signal, permit, yOptions:original.yOptions });
 }
 
 // Only read-only waits can retire early. A submitted write or control keeps
@@ -107,10 +117,10 @@ export interface LsResolve {
   exe: string;
   source: 'primary' | 'steam' | 'runtime' | 'none';
   activation?: LosslessActivation;
-  alreadyHadProfile?: boolean; // 已有此 exe 的 Profile，跳过写入
+  alreadyHadProfile?: boolean; // 已有此 exe 的启用配置，允许原位升级 LSFG3
 }
 
-// HDR is a creation default only. Never re-evaluate or patch an existing profile.
+// Automatic HDR for creation and explicit Y requests only.
 async function initialLsHdr(check: LosslessCheckpoint, gamePath?: string, target?: LosslessReturnTarget): Promise<boolean> {
   check();
   if (gamePath !== undefined && (!target || !gamePath || !Number.isSafeInteger(target.pid) ||
@@ -126,8 +136,42 @@ async function initialLsHdr(check: LosslessCheckpoint, gamePath?: string, target
   }
 }
 
-async function initializeLsSettings(file: string, check: LosslessCheckpoint, gamePath?: string, target?: LosslessReturnTarget) {
-  const {default: seed} = await import('../assets/apps/lossless-default.xml?raw');
+// Probe the selected LS executable when creating or upgrading a profile. Older or
+// unreadable installations retain the compatible LSFG3 template.
+async function initialFrameGeneration(exe: string, check: LosslessCheckpoint): Promise<'LSFG3'|'LSFG4'> {
+  check();
+  if (!exe) return 'LSFG3';
+  try {
+    const supported = await waitForLosslessRead(check, () => losslessRuntime.supportsLsfg4(exe));
+    check();
+    return supported === true ? 'LSFG4' : 'LSFG3';
+  } catch {
+    check();
+    return 'LSFG3';
+  }
+}
+
+// Apply 3.3 defaults only to newly generated XML, never a user's saved document.
+function applyLsCreationDefaults(template: string, generation: 'LSFG3'|'LSFG4'): string {
+  if (generation !== 'LSFG4') return template;
+  return template
+    .replace(/<FrameGeneration>LSFG3<\/FrameGeneration>/g, '<FrameGeneration>LSFG4</FrameGeneration>')
+    .replace(/<QueueTarget>2<\/QueueTarget>/g, '<QueueTarget>0</QueueTarget>');
+}
+
+function validateYOptions(options: YLosslessOptions): void {
+  const { frame, multiplier, flow, scaling, captureApi } = options;
+  if (!['NONE','LSFG3','LSFG4'].includes(frame) || ![2,3,4].includes(multiplier) ||
+      !Number.isInteger(flow) || flow < 25 || flow > 100 || flow % 5 ||
+      !['OFF','LS1','SGSR'].includes(scaling) || !['auto','on','off'].includes(options.hdr) ||
+      (captureApi !== undefined && captureApi !== 'WGC' && captureApi !== 'DXGI') ||
+      (frame === 'NONE' && scaling === 'OFF')) throw new Error('小黄鸭设置无效');
+}
+
+async function initializeLsSettings(file: string, check: LosslessCheckpoint, exe: string, gamePath?: string, target?: LosslessReturnTarget) {
+  const {default: template} = await import('../assets/apps/lossless-default.xml?raw');
+  const generation = await initialFrameGeneration(exe, check);
+  const seed = applyLsCreationDefaults(template, generation);
   check();
   // Only the unbound default may be initialized; named presets are user choices.
   const [first] = validateLsSettingsText(seed);
@@ -140,7 +184,7 @@ async function initializeLsSettings(file: string, check: LosslessCheckpoint, gam
   const defaults = hdr ? seed.slice(0, first.start) + first.block.replace(field, '<HdrSupport>true</HdrSupport>') +
     seed.slice(first.end) : seed;
   const xml = gamePath ? defaults.replace('</GameProfiles>', () =>
-    buildProfileXml(basename(gamePath), gamePath, hdr) + '\n  </GameProfiles>') : defaults;
+    buildProfileXml(basename(gamePath), gamePath, hdr, generation, check.yOptions) + '\n  </GameProfiles>') : defaults;
   const profiles = validateLsSettingsText(xml);
   if (gamePath && !matchLsProfile(profiles, gamePath)?.enabled) throw new Error('小黄鸭初始游戏配置未确认');
   const runtime = await waitForLosslessRead(check, readLosslessRuntime);
@@ -155,10 +199,10 @@ async function initializeLsSettings(file: string, check: LosslessCheckpoint, gam
   if (saved !== xml) throw new Error('小黄鸭配置回读不一致');
 }
 
-async function canInitializeSteamLs(file: string, check: LosslessCheckpoint): Promise<boolean> {
-  if (await waitForLosslessRead(check, () => fs.exists(file + '.ymccbak'))) return false;
+async function initialSteamLsExe(file: string, check: LosslessCheckpoint): Promise<string> {
+  if (await waitForLosslessRead(check, () => fs.exists(file + '.ymccbak'))) return '';
   const ls = await waitForLosslessRead(check, () => resolveLs(check));
-  return ls.source === 'steam';
+  return ls.source === 'steam' ? ls.exe : '';
 }
 
 export function launchStandaloneLossless(original: LosslessCheckpoint): Promise<string> {
@@ -169,11 +213,12 @@ export function launchStandaloneLossless(original: LosslessCheckpoint): Promise<
     if (!runtime.known) throw new Error('无法确认小黄鸭运行状态');
     if (runtime.running) return '小黄鸭已在运行，已保留当前配置';
     const root = await waitForLosslessRead(check, getSteamPath);
-    if (!root || !await findSteamLs(root, check)) throw new Error('未找到 Steam 版小黄鸭，请先在 Steam 安装');
+    const exe = root ? await findSteamLs(root, check) : '';
+    if (!exe) throw new Error('未找到 Steam 版小黄鸭，请先在 Steam 安装');
     await prepareLsSettingsAccess(check);
     const file = await waitForLosslessRead(check, getLsSettingsPath);
     const seed = !await waitForLosslessRead(check, () => fs.exists(file));
-    if (seed) await initializeLsSettings(file, check);
+    if (seed) await initializeLsSettings(file, check, exe);
     check();
     if (!await shell.open('steam://run/' + LS_APPID, check.permit)) throw new Error('Steam 启动请求失败');
     return (seed ? '已初始化内置配置' : '已保留本地配置') + '，已请求 Steam 启动小黄鸭';
@@ -435,9 +480,13 @@ async function writeLsSettingsTransaction(file: string, original: string, next: 
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(file)) !== next) throw new Error('小黄鸭配置写入后的回读不一致，未宣称保存成功');
 }
 
-// 用户提供的 LS 优质模板（LSFG3 / 1.5x / FIXED 等），精确缩进对齐 LS 原生 Settings.xml
-// 只改 Title 与 Path，其他字段一字不动
-function buildProfileXml(title: string, path: string, hdr = false): string {
+// 用户提供的 LS 优质模板（LSFG3 或 LSFG4 / 1.5x / FIXED 等），精确缩进对齐 LS 原生 Settings.xml
+// 新建 EXE 档默认 WGC，帧生成和队列沿用小黄鸭版本对应的默认值。
+function buildProfileXml(title: string, path: string, hdr: boolean, generation: 'LSFG3'|'LSFG4', options?: YLosslessOptions): string {
+  if (options) validateYOptions(options);
+  const frame = options && options.frame !== 'LSFG4' ? options.frame : generation;
+  const fg = frame === 'NONE' ? undefined : options;
+  const enableHdr = options && options.hdr !== 'auto' ? options.hdr === 'on' : hdr;
   const t = xmlEscape(title);
   const p = xmlEscape(path);
   return `    <Profile>
@@ -450,20 +499,20 @@ function buildProfileXml(title: string, path: string, hdr = false): string {
       <ScaleFactor>1.5</ScaleFactor>
       <ResizeBeforeScaling>false</ResizeBeforeScaling>
       <WindowedMode>false</WindowedMode>
-      <ScalingType>SGSR</ScalingType>
+      <ScalingType>${options?.scaling ?? 'SGSR'}</ScalingType>
       <FSRType>ORIGINAL</FSRType>
       <LS1Type>PERFORMANCE</LS1Type>
       <LSFG2Mode>X2</LSFG2Mode>
       <LSFG3Mode1>FIXED</LSFG3Mode1>
-      <LSFG3Multiplier>2</LSFG3Multiplier>
+      <LSFG3Multiplier>${fg?.multiplier ?? 2}</LSFG3Multiplier>
       <LSFG3Target>60</LSFG3Target>
-      <LSFGFlowScale>75</LSFGFlowScale>
+      <LSFGFlowScale>${fg?.flow ?? 75}</LSFGFlowScale>
       <LSFGSize>PERFORMANCE</LSFGSize>
       <Anime4kType>VL</Anime4kType>
       <Sharpness>10</Sharpness>
       <LS1Sharpness>0</LS1Sharpness>
       <VRS>false</VRS>
-      <FrameGeneration>LSFG3</FrameGeneration>
+      <FrameGeneration>${frame}</FrameGeneration>
       <ClipCursor>true</ClipCursor>
       <AdjustCursorSpeed>false</AdjustCursorSpeed>
       <HideCursor>false</HideCursor>
@@ -471,10 +520,10 @@ function buildProfileXml(title: string, path: string, hdr = false): string {
       <SyncMode>DEFAULT</SyncMode>
       <MaxFrameLatency>5</MaxFrameLatency>
       <GsyncSupport>true</GsyncSupport>
-      <HdrSupport>${hdr}</HdrSupport>
+      <HdrSupport>${enableHdr}</HdrSupport>
       <DrawFps>true</DrawFps>
-      <CaptureApi>DXGI</CaptureApi>
-      <QueueTarget>2</QueueTarget>
+      <CaptureApi>${options?.captureApi ?? 'WGC'}</CaptureApi>
+      <QueueTarget>${generation === 'LSFG4' ? 0 : 2}</QueueTarget>
       <PreferredGpuId>0</PreferredGpuId>
       <OutputDisplayId>0</OutputDisplayId>
       <CropInput>false</CropInput>
@@ -496,15 +545,16 @@ export async function ensureLsProfile(gamePath: string, original: LosslessCheckp
     // Validate first; a malformed document is never a reason to close LS.
     const file = await waitForLosslessRead(checkpoint, getLsSettingsPath);
     if (!await waitForLosslessRead(checkpoint, () => fs.exists(file))) {
-      if (await canInitializeSteamLs(file, checkpoint)) {
-        await initializeLsSettings(file, checkpoint, gamePath, target);
+      const steamExe = await initialSteamLsExe(file, checkpoint);
+      if (steamExe) {
+        await initializeLsSettings(file, checkpoint, steamExe, gamePath, target);
         notifyLosslessScalingChanged();
         return;
       }
       throw new Error('未找到 Lossless Scaling 配置文件，请先手动启动一次小黄鸭');
     }
-    const before = await waitForLosslessRead(checkpoint, () => readLsSettingsText(file));
-    parseLsProfiles(before);
+    const before = await waitForLosslessRead(checkpoint, () => readLsSettingsDocument(file));
+    if (matchLsProfile(before.profiles, gamePath)?.enabled) return;
     const ls = await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint));
     const running = ls.source !== 'none' ? await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe)) : {found:false,pid:0}; checkpoint();
     // LS retains Settings.xml in memory (and may hold the file). Close it
@@ -516,7 +566,7 @@ export async function ensureLsProfile(gamePath: string, original: LosslessCheckp
         await closeOriginalLossless(ls.exe, running.pid, checkpoint);
         closedByUs = true;
       }
-      await ensureLsProfileUnlocked(gamePath, 0, checkpoint, target);
+      await ensureLsProfileUnlocked(gamePath, ls.exe, 0, checkpoint, target);
     }
     finally {
       try {
@@ -526,7 +576,7 @@ export async function ensureLsProfile(gamePath: string, original: LosslessCheckp
     }
   });
 }
-async function ensureLsProfileUnlocked(gamePath: string, attempt = 0, checkpoint: LosslessCheckpoint = () => {}, target?: LosslessReturnTarget): Promise<void> {
+async function ensureLsProfileUnlocked(gamePath: string, exe: string, attempt = 0, checkpoint: LosslessCheckpoint = () => {}, target?: LosslessReturnTarget): Promise<void> {
   checkpoint();
   const localAppData = await waitForLosslessRead(checkpoint, getLocalAppData);
   const settingsPath = joinPath(
@@ -543,8 +593,7 @@ async function ensureLsProfileUnlocked(gamePath: string, attempt = 0, checkpoint
     );
   }
 
-  const original = await waitForLosslessRead(checkpoint, () => readLsSettingsText(settingsPath)); checkpoint();
-  parseLsProfiles(original);
+  const {xml: original, profiles} = await waitForLosslessRead(checkpoint, () => readLsSettingsDocument(settingsPath)); checkpoint();
 
   if (!original.includes('</Settings>') || !original.includes('</GameProfiles>'))
     throw new Error('Settings.xml 格式异常，已保留原文件和备份');
@@ -555,10 +604,11 @@ async function ensureLsProfileUnlocked(gamePath: string, attempt = 0, checkpoint
 
   let xml = original;
   const title = basename(gamePath);
-  const existing = matchLsProfile(parseLsProfiles(original), gamePath);
+  const existing = matchLsProfile(profiles, gamePath);
   if (existing) {
     // Re-enable only this game's setting. Preserve its custom scaling options
     // and the rest of the document when the switch is turned on again.
+    if (existing.enabled) return;
     const block = existing.block.replace(/<AutoScale>\s*(?:true|false)\s*<\/AutoScale>/,
       '<AutoScale>true</AutoScale>').replace(/<Path>[\s\S]*?<\/Path>/,
       () => `<Path>${xmlEscape(gamePath)}</Path>`);
@@ -569,9 +619,10 @@ async function ensureLsProfileUnlocked(gamePath: string, attempt = 0, checkpoint
     const ending = /(?:\r?\n[ \t]*)?<\/GameProfiles>/.exec(xml);
     if (!ending) throw new Error('Settings.xml 格式异常：找不到 </GameProfiles>');
     const newline=xml.includes('\r\n')?'\r\n':'\n';
+    const generation = await initialFrameGeneration(exe, checkpoint);
     const hdr = await initialLsHdr(checkpoint, gamePath, target);
     checkpoint();
-    xml = xml.slice(0, ending.index) + newline + buildProfileXml(title, gamePath, hdr).replace(/\n/g,newline) +
+    xml = xml.slice(0, ending.index) + newline + buildProfileXml(title, gamePath, hdr, generation, checkpoint.yOptions).replace(/\n/g,newline) +
       (ending[0].startsWith('<')?newline:'') + xml.slice(ending.index);
   }
   if (xml === original) return;
@@ -579,7 +630,7 @@ async function ensureLsProfileUnlocked(gamePath: string, attempt = 0, checkpoint
   // newer document instead of intentionally overwriting an observed change.
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(settingsPath)) !== original) {
     if (attempt >= 2) throw new Error('Lossless Scaling 配置正在变化，请稍后重试');
-    return ensureLsProfileUnlocked(gamePath, attempt + 1, checkpoint, target);
+    return ensureLsProfileUnlocked(gamePath, exe, attempt + 1, checkpoint, target);
   }
   await writeLsSettingsTransaction(settingsPath, original, xml, checkpoint);
 }
@@ -610,7 +661,7 @@ export async function oneClickFrameGen(
 ): Promise<LsResolve> {
   const deadline=Date.now()+40000;
   const check=bindLosslessCheckpoint(Object.assign(()=>{checkpoint();if(Date.now()>=deadline)throw new Error('小黄鸭自愈总预算已到，未追加重试');},
-    {signal:checkpoint.signal,permit:checkpoint.permit}));
+    {signal:checkpoint.signal,permit:checkpoint.permit,yOptions:checkpoint.yOptions}));
   let result=await oneClickFrameGenAttempt(gamePath,check,gameTarget,0);check();
   // Exactly one recovery retry, only after exit of the failed exact instance.
   if(result.activation?.ok!==true&&result.activation?.scalingTimedOut===true&&result.activation.failureResetClosed){
@@ -624,18 +675,12 @@ async function oneClickFrameGenAttempt(
 ):Promise<LsResolve> {
   checkpoint();
   await prepareLsSettingsAccess(checkpoint);
-  // 1. 已有 Profile 则跳过写入，直接最小化启动
-  let already = false;
-  try {
-    const file = await waitForLosslessRead(checkpoint, getLsSettingsPath);
-    if (await waitForLosslessRead(checkpoint, () => fs.exists(file))) {
-      const document = await waitForLosslessRead(checkpoint, () => readLsSettingsDocument(file));
-      already = matchLsProfile(document.profiles, gamePath)?.enabled === true;
-    }
-  } catch {
-    /* 检测失败视为不存在，正常写入 */
-  }
-  checkpoint();
+  // Templates only seed new EXEs. A failed read is not a missing profile.
+  const file = await waitForLosslessRead(checkpoint, getLsSettingsPath);
+  const existing = await waitForLosslessRead(checkpoint, () => fs.exists(file))
+    ? matchLsProfile((await waitForLosslessRead(checkpoint, () => readLsSettingsDocument(file))).profiles, gamePath)
+    : null;
+  const already = existing?.enabled === true;
   if (!already) {
     const runtime=await waitForLosslessRead(checkpoint, readLosslessRuntime);checkpoint();
     if(!runtime.known)throw new Error('小黄鸭运行实例未确认，未写配置');
@@ -913,7 +958,7 @@ export async function oneClickOptiScaler(
   gamePath: string,
   uninstall: boolean,
   backend: OptiBackend | 'auto' = 'auto',
-  options: { acknowledgeAntiCheatRisk?: boolean; power?: TaskPower } = {},
+  options: { acknowledgeAntiCheatRisk?: boolean; power?: TaskPower; linkClient?: boolean } = {},
 ): Promise<OptiResult> {
   const gameDir = dirnameOf(gamePath);
   const sub = uninstall ? 'uninstall' : 'install';
@@ -922,8 +967,11 @@ export async function oneClickOptiScaler(
     power.check();
     if (power.publicationRevision === undefined) throw new Error('电源状态未确认，未提交 OPT 文件操作');
     const args = ['optiscaler', sub, gameDir];
+    // Snapshot the UI preference for this transaction. Unlinked installs use the
+    // existing local backup path, never a new OPT card. Restore still needs the EXE.
+    const linkClient = options.linkClient !== false;
     let sharedBackup = false;
-    if (!uninstall) {
+    if (!uninstall && linkClient) {
       // Only the confirmed import reaches this step. The native owner resolves
       // the selected EXE to the same card the custom game library uses.
       const receipt = await optiClient.prepareCatalog(power.powerScope, power.publicationRevision, gamePath);
@@ -934,13 +982,15 @@ export async function oneClickOptiScaler(
           receipt.status === 'busy' ? 'OPT 游戏列表正忙，请稍后重试' : '未能确认 OPT 游戏卡片，请检查游戏路径或重复卡片';
         return { ok: false, msgs: [message + '；游戏文件未修改。'] };
       }
+    }
+    if (!uninstall) {
       args.push('--backend', backend);
       if (options.acknowledgeAntiCheatRisk === true) args.push('--acknowledge-anticheat-risk');
     }
-    if (sharedBackup || uninstall) {
+    if (sharedBackup || uninstall || !linkClient) {
       const state = await proc.running(['OptiscalerClient']);
       if (state?.OptiscalerClient !== false) return { ok: false, msgs: ['请先确认 OPT 客户端已退出；游戏文件未修改。'] };
-      args.push('--game-exe', gamePath);
+      if (sharedBackup || uninstall) args.push('--game-exe', gamePath);
     }
     const controller = await resolveOptiCtlExe();
     power.check();
@@ -975,6 +1025,10 @@ export async function oneClickOptiScaler(
       warnings: Array.isArray(obj?.warnings) ? obj.warnings.map(String) : [],
     };
     if (result.ok) {
+      if (!linkClient) {
+        result.clientSyncMessage = 'OPT 客户端联动已关闭，未同步游戏。';
+        return result;
+      }
       if (!sharedBackup && !uninstall) {
         result.clientSyncMessage = '未找到 OPT 客户端，本次使用 YMCC 备份。';
         return result;
@@ -1246,7 +1300,7 @@ async function readLosslessGameState(gamePath: string, waitForEnabled: boolean |
   const exists = await fs.exists(settingsPath);
   check();
   if (!exists) {
-    const available = await canInitializeSteamLs(settingsPath, check);
+    const available = !!await initialSteamLsExe(settingsPath, check);
     return {settingsPath,xml:'',profile:null,enabled:false,running:false,configuredEnabled:false,
       controlAvailable:available,reason:available?'':'未找到小黄鸭 Settings.xml；请先手动启动一次'};
   }
@@ -1358,7 +1412,7 @@ function queueLosslessAction(gamePath:string,action:LosslessAction,checkpoint:Lo
     run:(check:LosslessCheckpoint)=>Promise<LosslessToggleResult>):Promise<LosslessToggleResult>{
   const permit=checkpoint.permit??captureSharedPowerPublicationPermit();
   if(!permit?.current())return Promise.reject(new Error('系统电源状态尚未就绪，请在恢复后重试小黄鸭操作'));
-  const key=JSON.stringify([normalizeLsPath(gamePath),action,gameTarget?.pid,gameTarget?.processCreated,permit.operationKey,permit.wire.powerPublicationRevision]);
+  const key=JSON.stringify([normalizeLsPath(gamePath),action,gameTarget?.pid,gameTarget?.processCreated,checkpoint.yOptions,permit.operationKey,permit.wire.powerPublicationRevision]);
   if(losslessAction?.key===key&&!losslessAction.signal.aborted)return losslessAction.task;
   const serial=++losslessActionSerial;
   const owner=new AbortController();
@@ -1374,6 +1428,7 @@ function queueLosslessAction(gamePath:string,action:LosslessAction,checkpoint:Lo
   };
   check.signal=owner.signal;
   check.permit=permit;
+  check.yOptions=checkpoint.yOptions;
   const task=losslessActionQueue.catch(()=>{}).then(()=>{check();notifyLosslessScalingChanged();return run(check);});
   losslessAction={key,action,signal:owner.signal,task};losslessActionQueue=task;
   void task.finally(()=>{stop();if(losslessAction?.task===task){losslessAction=null;notifyLosslessScalingChanged();}}).catch(()=>{});

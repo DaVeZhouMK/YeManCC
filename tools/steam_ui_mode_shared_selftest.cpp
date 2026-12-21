@@ -573,6 +573,128 @@ static int __cdecl readPassivePower(sleeppower::SharedPowerV1* out, std::uint32_
 }
 static std::atomic<unsigned long long> qamPeerRevision{1};
 static void qamCloseHealthRead(Case& c) {
+    // First authenticated probe after a sampled empty document can move the
+    // shared read once. It cannot consume wake credit or certify the UI.
+    for (const std::string_view variant : {"first", "merged", "no-peer", "old-peer", "not-probe", "loaded", "unknown", "power-changed"}) {
+        passiveGeneration=1; qamPeerRevision=variant=="old-peer"?1:0;
+        const auto session=syntheticSession();
+        std::atomic<unsigned> calls{0};
+        steamui::ModeObserver observer;
+        steamui::ModeObserverConfig config;
+        config.debounceMs=60;config.minimumGapMs=1200;config.failureGapMs=2500;
+        config.admissionPowerReader=readPassivePower;
+        config.readDeckyPeerRevision=[] { return qamPeerRevision.load(); };
+        config.readOwned=[&](const Session& s,const auto&) {
+            const auto n=++calls;
+            auto value=sample(s);
+            value["deckyFrontendLoaded"]=variant=="loaded";
+            if(variant!="unknown")value["deckyBackendProbeGap"]="loader-not-present";
+            if(n==7)qamPeerRevision=0;
+            return value;
+        };
+        if (!c.check("startup-reader",observer.initialize(std::move(config)),{{"variant",variant}}))return;
+        observer.setDemand(steamui::ModeConsumer::Decky,true);observer.observeSteam(session);
+        auto published=[&](std::uint64_t target){
+            const auto end=GetTickCount64()+waitLimit;
+            do{std::uint64_t n=0;observer.snapshot(session,nullptr,nullptr,&n);if(n==target)return true;Sleep(2);}while(GetTickCount64()<end);
+            return false;
+        };
+        if (!c.check("empty-publication",published(1),{{"variant",variant}}))return;
+        // Consume the existing six startup reads before measuring the
+        // ordinary gap. Short startup credit is not a production cold handoff.
+        for(unsigned i=2;i<=6;++i){
+            if(!c.check("startup-slots-consumed",observer.requestRefresh(session)&&published(i),{{"number",i}}))return;
+        }
+        const auto proof=passivePower(1);
+        if(variant=="power-changed")++passiveGeneration;
+        if(variant=="merged")c.check("window-invalidated-before-first-probe",observer.requestWindowRefresh(session));
+        if(variant!="no-peer")qamPeerRevision=2;
+        steamui::ConnectionRefreshQueue receipt;
+        const auto accepted=observer.requestConnectionRefresh(session,std::source_location::current(),&receipt,variant!="not-probe",false,&proof);
+        const bool ok=variant=="power-changed"?!accepted:accepted&&((variant=="first"||variant=="merged")?receipt.slotWaitMs<=60:receipt.slotWaitMs>500);
+        c.check("only-new-peer-advances-existing-read",ok,{{"variant",variant},{"slotMs",receipt.slotWaitMs}});
+        if(variant=="first"||variant=="merged"){
+            c.check("pending-recheck-coalesces-with-window",receipt.coalesced==(variant=="merged"));
+            for(unsigned i=0;i<32;++i)observer.requestConnectionRefresh(session,std::source_location::current(),nullptr,true,false,&proof);
+            const bool done=published(7);
+            c.check("burst-shares-one-check",done&&calls==7,{{"calls",calls.load()}});
+            observer.requestConnectionRefresh(session,std::source_location::current(),&receipt,true,false,&proof);
+            c.check("repeat-does-not-renew-credit",receipt.slotWaitMs>500&&!receipt.reusedHealthy,{{"slotMs",receipt.slotWaitMs}});
+        }
+        observer.shutdown();
+    }
+    // An ordinary debounce can already cover the rebuild. Its first empty
+    // document read still owns exactly one recheck after a window invalidation.
+    {
+        const auto session=syntheticSession();
+        passiveGeneration=1;
+        const auto power=passivePower(1);
+        std::atomic<unsigned> calls{0};
+        steamui::ModeObserver observer;steamui::ModeObserverConfig config;
+        config.debounceMs=180;config.minimumGapMs=1350;config.admissionPowerReader=readPassivePower;
+        config.readOwned=[&](const Session& s,const auto&){
+            const auto n=++calls;
+            if(n==7)observer.requestWindowRefresh(s);
+            auto value=sample(s,"bigpicture",n<=6?"prior:1":"new:1");
+            value["deckyFrontendLoaded"]=false;value["deckyBackendProbeGap"]="loader-not-present";
+            return value;
+        };
+        if(!c.check("ordinary-rebuild-reader",observer.initialize(std::move(config))))return;
+        observer.setDemand(steamui::ModeConsumer::Decky,true);observer.observeSteam(session);
+        const auto published=[&](std::uint64_t target){
+            const auto end=GetTickCount64()+waitLimit;
+            do{std::uint64_t n=0;observer.snapshot(session,nullptr,nullptr,&n);if(n==target)return true;Sleep(2);}while(GetTickCount64()<end);
+            return false;
+        };
+        if(!c.check("ordinary-initial-read",published(1)))return;
+        for(unsigned i=2;i<=6;++i)if(!c.check("ordinary-startup-slots",observer.requestRefresh(session)&&published(i)))return;
+        Sleep(1400);
+        const auto begin=GetTickCount64();
+        const bool refreshed=observer.requestDeckyRebuildRefresh(session,power,"prior:1")&&published(7);
+        const auto elapsed=GetTickCount64()-begin;
+        c.check("ordinary-rebuild-single-invalidated-read",refreshed&&calls==8&&elapsed<950,{{"elapsed",elapsed},{"calls",calls.load()}});
+        observer.shutdown();
+    }
+    // Window event arriving just after the first accepted post-rebuild
+    // publication. Each later hint must retain the ordinary shared deadline.
+    {
+        const auto session=syntheticSession();
+        passiveGeneration=1;
+        const auto power=passivePower(1);
+        std::atomic<unsigned> calls{0};
+        steamui::ModeObserver observer;
+        steamui::ModeObserverConfig config;
+        config.debounceMs=180;config.minimumGapMs=1350;
+        config.admissionPowerReader=readPassivePower;
+        config.readOwned=[&](const Session& s,const auto&) {
+            const auto n=++calls;
+            auto value=sample(s,"bigpicture",n<=6?"retired:1":"live:1");
+            value["deckyFrontendLoaded"]=false;value["deckyBackendProbeGap"]="loader-not-present";
+            return value;
+        };
+        if(!c.check("rebuild-late-window-reader",observer.initialize(std::move(config))))return;
+        observer.setDemand(steamui::ModeConsumer::Decky,true);
+        observer.setDemand(steamui::ModeConsumer::Css,true);observer.observeSteam(session);
+        const auto published=[&](std::uint64_t target){
+            const auto end=GetTickCount64()+waitLimit;
+            do{std::uint64_t n=0;observer.snapshot(session,nullptr,nullptr,&n);if(n==target)return true;Sleep(2);}while(GetTickCount64()<end);
+            return false;
+        };
+        if(!c.check("late-window-initial-read",published(1)))return;
+        for(unsigned i=2;i<=6;++i)if(!c.check("late-window-startup-slots",observer.requestRefresh(session)&&published(i)))return;
+        if(!c.check("new-empty-document-published",observer.requestDeckyRebuildRefresh(session,power,"retired:1")&&published(7)))return;
+        auto begin=GetTickCount64();
+        auto original=observer.observedSource(session);
+        const bool requested=observer.requestWindowRefresh(session);
+        c.check("late-window-invalidates-first-source",requested&&!original.current());
+        for(int burst=0;burst<15;++burst)observer.requestWindowRefresh(session);
+        const bool moved=published(8);const auto first=GetTickCount64()-begin;
+        c.check("late-window-uses-only-one-follow-up",moved&&calls==8&&first<700,{{"elapsed",first}});
+        begin=GetTickCount64();const bool repeated=observer.requestWindowRefresh(session)&&published(9);
+        const auto later=GetTickCount64()-begin;
+        c.check("late-window-no-renewal",repeated&&calls==9&&later>=1200,{{"elapsed",later}});
+        observer.shutdown();
+    }
     constexpr DWORD debounce=600;
     for (const auto* variant : {"fresh", "opening", "stale", "new-peer", "new-power", "backend-down"}) {
         const std::string_view kind=variant;

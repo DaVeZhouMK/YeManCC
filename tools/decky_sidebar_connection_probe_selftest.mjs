@@ -157,17 +157,38 @@ function nativeCodeTokens(source){
 }
 await check('transport recovery nudge wakes the owning worker without joining it or granting Steam startup',()=>{
  const signature='bool requestTransportRecovery()';
+ // Older runtimes had a distinct pendingSafetyStop_ latch. The current
+ // runtime publishes OFF and increments intent under the same state lock.
+ const pending=/\bpendingSafetyStop_\b/.test(runtime);
+ if(!pending){
+  const setEnabled=nativeCodeTokens(runtimeMember(runtime,'const std::function<void()>& requireEnableCurrent = {})'));
+  const validateStop=code=>{
+   const publish=code.indexOf('constautopublishIntent=[&]{{std::lock_guardstateLock(stateMutex_);');
+   const off=code.indexOf('state_.enabled=enabled;',publish);
+   const intent=code.indexOf('++intent_;',off);
+   const end=code.indexOf('if(withOwner)withOwner(publishIntent);elsepublishIntent();');
+   assert.ok(publish>=0&&off>publish&&intent>off&&end>intent);
+   assert.ok(code.includes('if(!enabled){{std::lock_guardstateLock(stateMutex_);stopping_=true;}cancelPending();'));
+  };
+  validateStop(setEnabled);
+  for(const mutation of ['state_.enabled=enabled;','++intent_;','stopping_=true;'])
+   assert.throws(()=>validateStop(setEnabled.replace(mutation,'')),assert.AssertionError);
+ }
  const safe=method=>{
   const code=nativeCodeTokens(method);
   assert.doesNotMatch(code,/lifecycleMutex_|startOwned\(/);
   for(const expected of [
    'if(exitFenced_.load(std::memory_order_acquire))return false;',
-   'if(pendingSafetyStop_.active(intent_) || stopping_||!state_.enabled||!state_.steamKnown||!state_.steamRunning)return false;',
+   'std::lock_guard stateLock(stateMutex_);',
+   pending?'if(pendingSafetyStop_.active(intent_) || stopping_||!state_.enabled||!state_.steamKnown||!state_.steamRunning)return false;'
+          :'if(stopping_||!state_.enabled||!state_.steamKnown||!state_.steamRunning)return false;',
    'if(!transportRecoveryNudge_.request(intent_,config_.healthPowerReader,nullptr,&changed))return false;',
    'if(changed)notifyListenerFacts();',
   ])assert.ok(code.includes(nativeCodeTokens(expected)),expected);
  };
  const method=runtimeMember(runtime,signature);safe(method);
+ for(const gate of ['stopping_||','!state_.enabled||','!state_.steamKnown||','||!state_.steamRunning'])
+  assert.throws(()=>safe(method.replace(gate,'')),assert.AssertionError);
  for(const injected of ['std::lock_guard lock(lifecycleMutex_);','startOwned(0);'])assert.throws(()=>safe(method.replace(signature+' {',signature+' { '+injected)),assert.AssertionError);
  assert.throws(()=>safe(method.replace('if(changed)notifyListenerFacts();','notifyListenerFacts();')),assert.AssertionError);
  assert.throws(()=>runtimeMember(runtime+signature+' {}',signature),/ambiguous/);

@@ -1063,6 +1063,29 @@ class LogZipDeltaTests(unittest.TestCase):
                 self.assertEqual(row['rotationRecovery'], status)
                 self.assertNotIn('rotatedSuffix', row)
 
+    def test_periodic_shared_prefix_requires_bounded_lines_and_writer_birth(self):
+        def row(birth):
+            return json.dumps(dict(writerPid=37,writerEnvelopeSchema=1,
+                                   writerProcessCreation100ns=birth)).encode()+b'\r\n'
+        prefix = row('92')+row('91')+b'bad\n{}\n'
+        for name in ('gyro-motion-samples.log','virtual-gamepad-samples.log'):
+            self.archive(self.a,12,1,[(name,prefix)])
+            for active,rotated in ((prefix,None),(prefix+row('92'),None),(row('92'),prefix+row('92'))):
+                members = [(name,active)]
+                if rotated:
+                    members.append((name+'.1',rotated))
+                self.archive(self.b,21,2,members)
+                result, = measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+                shared = result['samplePrefixOverlapV1']
+                self.assertEqual(shared['laterMember'],name+'.1' if rotated else name)
+                self.assertEqual([shared[k] for k in ('sharedRows','exportWriterRows','otherWriterRows','unresolvedRows')],
+                                 [4,1,1,2])
+            self.archive(self.b,21,2,[(name,row('92')),(name+'.1',row('91'))])
+            result, = measure(self.a,self.b,[name],recover_first_rotation=True)['members']
+            self.assertNotIn('samplePrefixOverlapV1',result)
+        self.assertEqual(measurement._sample_prefix_overlap(b'\n'*65537,name,name,('37','92'))[
+            'samplePrefixOverlapV1']['state'],'row-budget-exceeded')
+
     def test_first_rotation_separates_volumes_and_frequency(self):
         n = 'virtual-gamepad.log'
         def row(event, birth='92'):

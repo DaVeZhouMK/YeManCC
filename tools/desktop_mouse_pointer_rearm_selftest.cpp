@@ -44,7 +44,7 @@ static struct Takeover {
     static bool owned(){return false;}
 } g_desktopMouseTakeover;
 enum class RouteFact { FeedSafety,FeedDeckProof,FeedRelease,FeedSilence,FeedOverflow,ConsumerLeaseRejected,
-    StaleFrame,SourceChanged,ConsumerFrames,ConsumerPointerFrames,MapperReset };
+    StaleFrame,SourceChanged,ConsumerFrames,ConsumerPointerFrames,MapperReset,ActivationWakeDeferred };
 static struct {
     static void recordProducerQueue(bool){}
     static void record(RouteFact){}
@@ -72,7 +72,9 @@ static bool desktopMouseDisarm(){
     return g_desktopMouseMapper.reset(desktopMouseSend);
 }
 static int desktopMouseDispatch(const Event& e,const Frame&){return desktopMouseSend(e);}
-static int desktopMouseDispatchUnbound(const Event& e,const Frame&){return desktopMouseSend(e);}
+static bool desktopMouseActivationCurrent(){return false;}
+static bool desktopMousePrimeCursor(const Frame&){return false;}
+static int desktopMouseDispatchUnbound(const Event& e,const Frame&,bool=false){return desktopMouseSend(e);}
 static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD&,Source,bool,ULONGLONG,std::uint64_t,bool=false) noexcept;
 #include "desktop_mouse_pointer_rearm_consumer.inc"
 

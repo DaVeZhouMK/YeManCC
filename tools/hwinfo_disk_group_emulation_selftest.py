@@ -5,7 +5,10 @@ from pathlib import Path
 import sys, struct, hashlib, json
 ROOT=Path(__file__).resolve().parent.parent
 BASE=ROOT/"../../../Build/Tasks/YMCC-Steam-HUD-Probe"
-OUT=(BASE/"hwinfo-group-plan-20261016").resolve()
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from hwinfo_emulation_fixture import emulation_output, save_receipt
+receipt_dir=emulation_output()
 sys.path.insert(0,str((BASE/"hwinfo-unused-clock-20261016/python-libs").resolve()))
 import pefile
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_64, UC_HOOK_CODE
@@ -94,5 +97,5 @@ def run(name,value=0,status=0,instance=0):
 cases=[run("enabled-source",1),run("disabled-source",0),run("legacy-nonzero-remains-enabled",2),run("absent-entry-retains-enabled",0,2),run("query-error-retains-enabled",0,5)]
 for instance in [1,7,31]:cases.append(run(f"disabled-instance-{instance}",0,0,instance))
 receipt={"ok":True,"checks":len(cases),"cases":cases,"imageSha256":hashlib.sha256(image.read_bytes()).hexdigest(),"blockHashes":{name:hashlib.sha256(blob[start-IB:end-IB]).hexdigest() for name,start,end in [("loader",0x1403b1a04,0x1403b1a98),("pollGate",0x14035a26b,0x14035a2b9),("diskPoll",0x1402998d8,0x140299977)]},"nativeHwinfoRan":False,"registryWrites":False,"hardwareCalls":False,"cpuPercentageMeasured":False}
-(OUT/"DISK-GROUP-EMULATION-RESULT.json").write_text(json.dumps(receipt,indent=2)+"\n",encoding="utf-8")
+save_receipt(receipt_dir,'DISK-GROUP-EMULATION-RESULT.json',receipt)
 print(json.dumps({"ok":True,"checks":len(cases),"beforeQueries":cases[0]["diskSourceQueries"],"afterQueries":cases[1]["diskSourceQueries"]},indent=2))

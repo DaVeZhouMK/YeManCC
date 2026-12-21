@@ -9,6 +9,16 @@ $ErrorActionPreference='Stop'
 $sourceRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
 . "$PSScriptRoot/steamdeck_pad_fixture_storage.ps1"
+if ($FrameReplayPath) {
+ $workspace='G:\YeManCC-Work'
+ $FrameReplayPath=[IO.Path]::GetFullPath($FrameReplayPath)
+ if (!$FrameReplayPath.StartsWith($workspace+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Replay input outside workspace' }
+ for ($item=Get-Item -LiteralPath $FrameReplayPath; $null -ne $item; $item=$item.Parent) {
+  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected replay path' }
+  if ($item -is [IO.FileInfo]) { $item=$item.Directory; if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected replay parent' } }
+ }
+ if (!(Test-Path -LiteralPath $FrameReplayPath -PathType Leaf)) { throw 'Expected replay file' }
+}
 Invoke-SteamDeckFixtureEvidence $OutputDirectory {
 $receipt=[ordered]@{ok=$false;contract='HIDMaestro-2.0.0-shared-input-v4';startedAtUtc=[DateTime]::UtcNow.ToString('o');phase='freeze';inputs=@();failures=@();fieldFlickerVerified=$false;socketPayloadObserved=$false}
 $probe=$null
@@ -26,8 +36,8 @@ try{
  if((Get-FileHash -LiteralPath $sdk -Algorithm SHA256).Hash -ne $approved -or (Get-Item -LiteralPath $sdk).Length -ne 63076352 -or $entry.Count -ne 1 -or $entry[0].sha256 -ne $approved -or $entry[0].bytes -ne 63076352){throw 'Locked 2.0 SDK hash/size mismatch'}
  $compileFiles=@('steamdeck_sdk_memory_selftest.cs');$replayFrozen='';$replayDefine=''
  if($FrameReplayPath){
-  $fixturePython=if($env:YMCC_FIXTURE_PYTHON){$env:YMCC_FIXTURE_PYTHON}else{'C:\Users\DaVe\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe'}
-  & $fixturePython (Join-Path $sourceRoot 'tools/fixtures/rog_rawinput_host_replay.py') --frames $FrameReplayPath --out $OutputDirectory *> (Join-Path $OutputDirectory 'replay-generation.log')
+  $fixturePython=if($env:YMCC_FIXTURE_PYTHON){$env:YMCC_FIXTURE_PYTHON}else{Join-Path $workspace 'Environment/Toolchains/python-embed/3.13.17/python.exe'}
+  & $fixturePython -I -B (Join-Path $sourceRoot 'tools/fixtures/rog_rawinput_host_replay.py') --frames $FrameReplayPath --out $OutputDirectory *> (Join-Path $OutputDirectory 'replay-generation.log')
   if($LASTEXITCODE -ne 0){throw 'Recorded Host replay preparation failed; replay-generation.log retained'}
   $replay=Get-Content -LiteralPath (Join-Path $OutputDirectory 'replay-source-extraction.json') -Raw|ConvertFrom-Json
   $receipt.inputs+=@($replay.inputs);$receipt.replayExtraction=$replay

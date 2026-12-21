@@ -55,9 +55,13 @@ function latestIn(directory){
 }
 const evidenceRetained=out!==null;
 import {withCalibrationRun} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
-await withCalibrationRun(workspace,!evidenceRetained,async scratch=>{
-if(evidenceRetained){out=checkedOutput(out);latestIn(out);}
-else out=scratch;
+import {withFrameOutput} from './fixtures/hwinfo_fixture_output.mjs';
+const allocate=run=>evidenceRetained
+ ? withFrameOutput(checkedOutput(out),dir=>run(path.resolve(dir)))
+ : withCalibrationRun(workspace,true,run);
+await allocate(async scratch=>{
+out=scratch;
+if(evidenceRetained)latestIn(out);
 if(commonHidRuntimeOnly){
  const {runCommonHidRuntime,win5KeptWakeCase}=await import(new URL('./lib/common_hid_runtime_fixture.mjs',import.meta.url).href);
  assert(commonHidRuntimeCase!==win5KeptWakeCase||!seenArguments.has('--MainFile'),'WIN5_KEPT_WAKE_DOES_NOT_CONSUME_MAIN_FILE');
@@ -90,7 +94,7 @@ const identity=p=>({path:fs.realpathSync(p),bytes:fs.statSync(p).size,sha256:sha
 let phase='freeze';
 try{
 const headerNames=['native/neptune_gamepad.h','native/neptune_input_protocol.h','native/input_frame_submission.h','native/touch_haptic_dispatch.h','native/game_feedback_receipt.h','native/controller_hid_source_lane.h',
-  'native/input_host_recovery_health.h','native/controller_axis_calibration.h',
+  'native/input_host_recovery_health.h','native/controller_axis_calibration.h','native/win5_menu_shortcut_policy.h',
   'native/windows_motion_submission.h','native/legion_motion_source.h','native/virtual_output_status.h',
   'native/controller_persona.h','native/canonical_frame_fingerprint_memo.h','native/msi_virtual_report_diagnostic.h','native/input_host_shared_power.h','native/input_host_compact_frame_reply.h','native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h','deps/json/json.hpp'];
 const names=['tools/fixtures/unified_controller_input/before.json','tools/fixtures/unified_controller_input/fixture.inc',

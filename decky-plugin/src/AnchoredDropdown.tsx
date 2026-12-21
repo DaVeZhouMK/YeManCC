@@ -5,7 +5,7 @@ import type { Choice } from './mirrorClient';
 declare const SP_REACT: any;
 declare const DFL: any;
 const React = SP_REACT;
-export function AnchoredDropdown(props:{fallbackFocus?:any; label: any; selectedOption: string; rgOptions: Choice[]; disabled: boolean;
+export function AnchoredDropdown(props:{fallbackFocus?:any; label: any; selectedOption: string; selectedLabel?: string; rgOptions: Choice[]; disabled: boolean;
   opened: boolean; onMenuWillOpen: (show: () => void) => boolean; onCancel: () => void; onChange: (choice: Choice) => void }) {
   const Focusable=DFL.Focusable??props.fallbackFocus;
   const root = React.useRef(null), trigger = React.useRef(null), wasOpen = React.useRef(false);
@@ -53,9 +53,19 @@ export function AnchoredDropdown(props:{fallbackFocus?:any; label: any; selected
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : (current + (event.key === 'ArrowUp' ? -1 : 1) + options.length) % options.length;
     options[next]?.focus(); event.preventDefault(); event.stopPropagation();
   };
+  // A status (e.g. no speed session) may have no corresponding menu action.
+  // Only the native trigger sees that label; focus and selection use rgOptions.
+  let triggerOptions = props.rgOptions;
+  if (props.selectedLabel) {
+    const selected = { data: props.selectedOption, label: props.selectedLabel };
+    const index = triggerOptions.findIndex(option => option.data === selected.data);
+    triggerOptions = triggerOptions.slice();
+    if (index < 0) triggerOptions.push(selected);
+    else triggerOptions[index] = { ...triggerOptions[index], label: selected.label };
+  }
   return <Focusable ref={root} className="ymcc-anchored-dropdown" data-ymcc-menu-owner="native-scope"
     focusable={false} flow-children="column" onCancel={nativeCancel.current} onKeyDownCapture={keys}>
-    <DFL.DropdownItem label={props.label} selectedOption={props.selectedOption} rgOptions={props.rgOptions}
+    <DFL.DropdownItem label={props.label} selectedOption={props.selectedOption} rgOptions={triggerOptions}
       // The native dropdown already highlights its trigger. Avoid a second
       // focus background around the label and trigger, especially in core pairs.
       highlightOnFocus={false}

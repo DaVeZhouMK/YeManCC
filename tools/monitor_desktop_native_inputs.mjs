@@ -1,4 +1,5 @@
 // Emit in memory only. The owning PowerShell run controls all file creation.
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import path from 'node:path';
@@ -26,8 +27,11 @@ assert.equal(admitDesktopHudFrame(probe,1,nonce,6001,0),null);
 const page=await build({...options,entryPoints:['src/monitorHudOutputEntry.ts'],
   platform:'browser',format:'iife',outfile:'hud.js',plugins:[monitorHudVuePlugin(root)],
   define:{'process.env.NODE_ENV':'"production"','import.meta.env.DEV':'false'}});
+// The standalone WebView must admit the same bundled fonts as the editor.
+const policy=fs.readFileSync(path.join(root,'hud-output.html'),'utf8').match(/<meta http-equiv="Content-Security-Policy"[^>]+>/i)?.[0];
+assert(policy?.includes('font-src data:;')&&policy.includes("connect-src 'none'"));
 const assets={'frame.json':JSON.stringify(frame),
-  'hud-output.html':'<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="hud.css"><div id="hud"></div><script src="hud.js"></script>'};
+  'hud-output.html':'<!doctype html><meta charset="utf-8">'+policy+'<link rel="stylesheet" href="hud.css"><div id="hud"></div><script src="hud.js"></script>'};
 for(const output of page.outputFiles){
   const name=path.basename(output.path);
   assert(['hud.js','hud.css'].includes(name)&&output.contents.length>0);
@@ -90,6 +94,14 @@ async function verifyPage(){
     await tab.waitForFunction(()=>window.calls.some(c=>c.cmd==='desktopHud.layout'&&c.args.seq===1&&c.args.width>0&&c.args.height>0));
     const rendered=await tab.locator('#hud').innerText();
     for(const key of ['cpuPower','gpuPower'])assert(rendered.includes(frame.data.values[key]+'W'),key);
+    await tab.evaluate(f=>window.sendFrame({...f,seq:2,expiresAt:Date.now()+6000,
+      preferences:{...f.preferences,ymcc:{...f.preferences.ymcc,layout:'steamOs',scale:1}}}),probe);
+    const fps=tab.locator('[data-hud-layout="steamOs"] [data-hud-metric="fps"] text').first();
+    assert.equal(await fps.evaluate(async el=>{
+      const family=getComputedStyle(el).fontFamily;
+      const fonts=await document.fonts.load('700 24px "YMCC Unispace"','FPS 0123456789');
+      return family.includes('YMCC Unispace')&&fonts.some(font=>font.status==='loaded');
+    }),true,'dedicated HUD can load the embedded Unispace face under production CSP');
     assert.deepEqual(errors,[]);
   }finally{await run.close();}
 }

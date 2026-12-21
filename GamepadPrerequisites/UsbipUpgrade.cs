@@ -223,6 +223,10 @@ internal static class UsbipUpgrade
         // locked HIDM 2.0 source, not a guess from Windows DriverVer numbers.
         private static readonly Dictionary<string, string> Legacy = new(StringComparer.OrdinalIgnoreCase)
         {
+            // HIDM 2.0.0: x64 / arm64 embedded UDE. The strict installed <
+            // target check keeps today's product ineligible until a newer SDK.
+            ["abd4fc43dce40e027e4acc884cbfe92433e026206f6565c5ee5284a39441169a"] = "0.9.8.1",
+            ["38c64546938ea99b6c3ec69f3e5169ad79afc47a59faceb51cfb35d038e249a2"] = "0.9.8.1",
             ["51db440065393e588a6b2585508c50eb3e1510b7b06d9afa6c5bde583751ea7d"] = "0.9.7.7",
             ["db9d6a97a043deab8e34122dcf429eaabb4af0d10279c8fea1248976a368c1d4"] = "0.9.7.5",
             ["2a969ba59b3ffe33227ca1de17759a189d085d51c4f4e0f34df0b244ee558ab8"] = "0.9.7.5",
@@ -474,6 +478,12 @@ internal static class UsbipUpgrade
         {
             try {
                 if (!YeManCC.UsbipMaintenanceState.RecordStructure(record)) return true;
+                // Older writers omitted installedVersion. Do not interpret
+                // missing fields as permission within the same Windows boot.
+                // A proved later boot expires the retry budget, not pending.json.
+                if (record.TryGetProperty("bootSessionIdentity", out _) &&
+                    !YeManCC.UsbipMaintenanceState.RecordRequiresReboot(record,boot,sequence,Environment.TickCount64,bootSession))
+                    return false;
                 if (record.GetProperty("coreSha256").GetString() != core ||
                     record.GetProperty("installedVersion").GetString() != (installed?.ToString() ?? "absent") ||
                     record.GetProperty("targetVersion").GetString() != target.ToString()) return false;

@@ -14,6 +14,7 @@ import Dropdown from '@/components/Dropdown.vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { invoke } from '@/bridge/ipc';
 import { wakePassword } from '@/bridge/api';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
@@ -56,8 +57,14 @@ const sleepSections=[{id:'protection',title:'睡眠保护',description:'',icon:'
 let staticWakeFeedbackEpoch = 0;
 const powerButtonOptions=[{value:0,label:'睡眠'},{value:1,label:'休眠'},{value:2,label:'不操作'},{value:3,label:'关闭屏幕'}];
 const timeoutRows=[{key:'screen',label:'关闭屏幕',icon:'monitor'},{key:'sleep',label:'进入睡眠',icon:'sleep'},{key:'hibernate',label:'进入休眠',icon:'power'}] as const;
-type SleepGuardOption = 'pauseGameOnSleep' | 'retryOnEntryFailure' | 'retryOnSleepTimeout' | 'retryOnNonUserWake';
+const bluetoothOptions = [
+  { label: '暂时关闭', value: 'temporary' },
+  { label: '关闭并保持', value: 'off' },
+  { label: '不干预', value: 'keep' },
+];
+type SleepGuardOption = 'sleepBluetooth' | 'pauseGameOnSleep' | 'retryOnEntryFailure' | 'retryOnSleepTimeout' | 'retryOnNonUserWake';
 const cfg = reactive<Pick<SleepGuardStatus, SleepGuardOption>>({
+  sleepBluetooth: 'temporary',
   pauseGameOnSleep: true,
   retryOnEntryFailure: true,
   retryOnSleepTimeout: true,
@@ -211,12 +218,13 @@ const staticWakeRestorePending = computed(() => {
   const s = staticWakeStatus.value;
   return !!s && (s.phase === 'restore-pending' || (!s.enabled && s.restorePending > 0));
 });
-const blockedCount = computed(() => {
-  const state = staticWakeStatus.value
-  if (!state || staticWakeStatusReadFailed.value || staticWakePendingRequest.value || staticWakeAction.value) return ''
-  return '已成功屏蔽 ' + (state.devices + state.software + state.timers) + ' 项'
-})
+// Failed, pending and protected items are not additional blocked records.
 const staticWakeSummary = computed(() => {
+  const s = staticWakeStatus.value;
+  if (!s || staticWakeStatusReadFailed.value || staticWakePendingRequest.value) return '已屏蔽 — 项';
+  return '已屏蔽 ' + (s.devices + s.software + s.timers) + ' 项';
+});
+const staticWakeDiagnostic = computed(() => {
   if (staticWakeAction.value) return staticWakeAction.value === 'scan' ? '正在扫描并屏蔽支持项…' : '正在恢复本功能修改项…';
   const pending = staticWakePendingRequest.value;
   if (pending) {
@@ -237,17 +245,20 @@ const staticWakeSummary = computed(() => {
     return staticWakeAutoScanEnabled.value === null ? '自动扫描设置未知' :
       staticWakeAutoScanEnabled.value ? '自动扫描已开启 · 当前未屏蔽' :
       s.lastScanEpoch > 0 ? '本功能修改项已恢复' : '自动扫描已关闭';
-  if(s.phase==='applied' && !staticWakeRestorePending.value && !s.failed && !s.restorePending && !s.lastError)
-    return '已屏蔽 '+(s.devices+s.software+s.timers)+' 项';
-  const hasBlockedItems = s.devices > 0 || s.software > 0 || s.timers > 0;
-  const phase = staticWakeRestorePending.value ? '恢复待完成' :
-    s.phase === 'partial' || s.restorePending > 0 || s.failed > 0 || s.lastError ? '部分完成' :
-    s.phase === 'applied' && s.lastScanEpoch > 0 ? (hasBlockedItems ? '已应用支持项' : '扫描完成 · 无已屏蔽项') : '尚未应用';
-  // Diagnostic source health belongs to retry repair; it does not decide static coverage.
-  const warnings = [s.failed ? '失败 ' + s.failed : '',
-    s.restorePending ? (staticWakeRestorePending.value ? '待恢复 ' : '未确认 ') + s.restorePending : ''].filter(Boolean);
-  return [phase, ...warnings, `保留的屏蔽记录：设备 ${s.devices}、软件 ${s.software}、定时器 ${s.timers}`,
-    s.protectedDevices ? '保护 ' + s.protectedDevices : ''].filter(Boolean).join(' · ');
+  if (staticWakeRestorePending.value) return '恢复待完成';
+  if (s.phase === 'partial' || s.failed || s.restorePending || s.lastError) return '部分完成';
+  return '';
+});
+watch(() => {
+  if (staticWakeLoading.value || staticWakeAction.value) return '';
+  const s = staticWakeStatus.value;
+  if (!staticWakeError.value && !staticWakeStatusReadFailed.value && !staticWakePendingRequest.value &&
+      (!s || (!staticWakeRestorePending.value && s.phase !== 'partial' && !s.failed && !s.restorePending && !s.lastError))) return '';
+  return JSON.stringify({ reason: staticWakeDiagnostic.value, phase: s?.phase, failed: s?.failed,
+    pending: s?.restorePending, lastError: s?.lastError, devices: s?.devices, software: s?.software, timers: s?.timers });
+}, (detail) => {
+  if (detail) void invoke('log.write', { level: 'warn', message: '[sleep.staticWake] ' + detail },
+    { timeoutMs: 1000 }).catch(() => {});
 });
 // Do not read/apply Windows indices until a user toggles it.
 // Reuse the existing sleepGuard snapshot for the remembered UI choice only.
@@ -391,13 +402,6 @@ const sleepCapabilityLabel = computed(() => {
   if (caps.classic) return 'S3 传统睡眠';
   return '未报告支持 S0 或 S3';
 });
-// A plan readback describes the two configured supplies, not the current supply or a transition.
-function powerButtonHintSupply(action: PowerBtnIdx) {
-  if (powerButtonReadbackPending.value || powerButtonApplyUnconfirmed.value || !isYemanScheme.value) return '';
-  const ac = acBtnIdx.value === action;
-  const dc = dcBtnIdx.value === action;
-  return ac && dc ? '插电（AC）和电池（DC）' : ac ? '插电（AC）' : dc ? '电池（DC）' : '';
-}
 // Read only the existing plan receipt. These labels describe configuration
 // prerequisites, not the current supply, a runtime sleep event or permission.
 const s0RepairButtonScopeId = 'sleep-repair-button-scope';
@@ -414,28 +418,6 @@ const s0RepairButtonScope = computed(() => {
   };
   return [explain('插电（AC）', acBtnIdx.value), explain('电池（DC）', dcBtnIdx.value),
     '以上是电源计划保存值，不是当前供电或 Windows 生效动作。本轮须由实体电源键发起睡眠，人工唤醒优先。'];
-});
-const powerButtonSleepHint = computed(() => {
-  if (sleepCapabilityPending.value) return '';
-  const supply = powerButtonHintSupply(0);
-  if (!supply) return '';
-  const { modern, classic } = sleepCapabilities.value ?? { modern: null, classic: null };
-  let status: string;
-  if (modern === true && classic === true) status = '系统报告支持 S0 和 S3；仅凭按键设置不能确定使用哪一种。';
-  else if (modern === true) status = classic === false ? '系统报告支持 S0 现代待机，未报告支持 S3。' : '系统报告支持 S0 现代待机，S3 支持情况未知。';
-  else if (classic === true) status = modern === false ? '系统报告支持 S3 传统睡眠，未报告支持 S0。' : '系统报告支持 S3 传统睡眠，S0 支持情况未知。';
-  else if (modern === false && classic === false) status = '系统未报告支持 S0 或 S3，不能将此设置视为可用的睡眠。';
-  else status = '系统未确认 S0 或 S3 支持，不能判断按键将使用哪种睡眠。';
-  return `${supply}配置为「睡眠」，由 Windows 决定。${status}这不是本次已入睡的证明。`;
-});
-// These actions describe the confirmed plan only, even when sleep capability is unknown.
-const powerButtonScreenOffHint = computed(() => {
-  const supply = powerButtonHintSupply(3);
-  return supply ? `${supply}配置为「关闭屏幕」。这不是睡眠或休眠设置；实际表现以系统为准。` : '';
-});
-const powerButtonNoActionHint = computed(() => {
-  const supply = powerButtonHintSupply(2);
-  return supply ? `${supply}配置为「不操作」。此项不配置按键发起睡眠或休眠。` : '';
 });
 // File presence and the registry switch cannot replace a positive S4 capability receipt.
 const canUseHibernate = computed(() => hibernateSupported.value === true &&
@@ -501,6 +483,9 @@ function retireHibernateConfirmation(): void {
 onDeactivated(() => { retireHibernateConfirmation(); retireHibernateSizeDraft(); });
 onDeactivated(() => { staticWakeFeedbackEpoch++; retireWakePrompt(); });
 function onSleepSectionChange(id: string): void {
+  // Share the S0/S3/S4 receipt with initial load and any pending write checks.
+  if (id === 'power' && !busy.value && !hibLoading.value && hibSizePending.value === null)
+    void reconcileHibernateState(true);
   if (id !== 'power') { retireHibernateConfirmation(); retireHibernateSizeDraft(); }
   if (id !== 'protection') { staticWakeFeedbackEpoch++; retireWakePrompt(); }
 }
@@ -1112,6 +1097,7 @@ async function refreshSleepGuardConfig(recoveringWrite = false, ownsRead = () =>
       if (!recoveringWrite) void reconcileSleepGuardConfig();
       return;
     }
+    cfg.sleepBluetooth = s.sleepBluetooth;
     cfg.pauseGameOnSleep = s.pauseGameOnSleep;
     cfg.retryOnEntryFailure = s.retryOnEntryFailure;
     cfg.retryOnSleepTimeout = s.retryOnSleepTimeout;
@@ -1426,9 +1412,13 @@ function ownsSleepProtectionFeedback(epoch: number) {
   return staticWakeViewActive && staticWakeFeedbackEpoch === epoch && isUiVisible();
 }
 
-async function setSleepGuardOption(option: SleepGuardOption, value: boolean, accepted: () => void) {
+function setSleepBluetooth(value: string | number, accepted: () => void) {
+  if (value === 'temporary' || value === 'off' || value === 'keep')
+    return setSleepGuardOption('sleepBluetooth', value, accepted);
+}
+async function setSleepGuardOption<K extends SleepGuardOption>(option: K, value: (typeof cfg)[K], accepted: () => void) {
   if (!staticWakeViewActive || busy.value || !sleepGuardReady.value || cfg[option] === value) return;
-  if (value && option !== 'pauseGameOnSleep' && !canEnableS0Repairs.value) return;
+  if (value === true && option !== 'pauseGameOnSleep' && !canEnableS0Repairs.value) return;
   const epoch = staticWakeFeedbackEpoch;
   const submitted = getSharedPowerLifecycle();
   const key = staticWakeReadbackKey(submitted);
@@ -1449,12 +1439,17 @@ async function setSleepGuardOption(option: SleepGuardOption, value: boolean, acc
     void reconcileSleepGuardConfig();
     return;
   }
-  if (value && option !== 'pauseGameOnSleep' &&
+  if (value === true && option !== 'pauseGameOnSleep' &&
       (sleepCapabilities.value?.key !== key || sleepCapabilities.value?.publication !== publication)) {
     observeHibernateScope(key);
     void reconcileHibernateState(true);
     return;
   }
+  // Busy temporarily disables the switches. Remember only a real controller
+  // focus and never take it back from a newer page, dialog or user action.
+  const origin = document.activeElement;
+  const restore = origin instanceof HTMLElement && origin.matches('.guard-option .ymcc-switch.focused')
+    ? origin : null;
   sleepGuardWriting = true;
   busy.value = true;
   msg.value = '';
@@ -1474,6 +1469,18 @@ async function setSleepGuardOption(option: SleepGuardOption, value: boolean, acc
     sleepGuardWriting = false;
     busy.value = false;
     void reconcileSleepGuardConfig();
+    if (restore) void nextTick(() => {
+      if (!ownsReceipt() || !ownsSleepProtectionFeedback(epoch) || !restore.isConnected ||
+          document.activeElement !== document.body || topGamepadModal(document)) return;
+      const group = restore.closest('.guard-option')?.parentElement;
+      const rows = Array.from(group?.querySelectorAll<HTMLElement>('.guard-option .ymcc-switch') ?? []);
+      const index = rows.indexOf(restore);
+      if (index < 0) return;
+      // On S3 a previously enabled S0-only row becomes unavailable after turning it off.
+      const target = rows.slice(index).find(el => isControlAvailable(el)) ??
+        rows.slice(0, index).reverse().find(el => isControlAvailable(el));
+      if (target) focusGamepadElement(target);
+    });
   }
 }
 
@@ -2398,22 +2405,18 @@ const s4AvailabilityLabel = computed(() => {
 const hibernateStateNeedsRead = computed(() => hibReadbackPending.value || (!hibLoading.value &&
   (hibernateSupported.value === null || (hibernateSupported.value === true &&
     (hibernateOn.value === null || (hibernateOn.value === true && fullS4Available.value === null))))));
-const powerButtonHibernateHint = computed(() => {
-  if (hibLoading.value || hibReadbackPending.value) return '';
-  const supply = powerButtonHintSupply(1);
-  return supply ? `${supply}配置为「休眠」。${s4AvailabilityLabel.value}；这不是本次已进入 S4 的证明。` : '';
+const fileEstimateGB = computed(() => {
+  const size = displayedHibSize.value;
+  const ram = memGB.value;
+  if (hibSizeReadbackPending.value || size === null || ram === null || !Number.isFinite(ram) || ram <= 0) return null;
+  return (ram * size / 100).toFixed(1);
 });
-
 const hibDesc = computed(() => {
   if (hibReadbackPending.value) return '状态待确认';
   if (hibLoading.value) return '检测中…';
   if (hibernateSupported.value === false) return '此设备不支持休眠';
   if (hibernateOn.value === null) return '开关状态未知';
   if (hibernateOn.value && fullS4Available.value !== true) return '完整 S4 休眠不可用或未确认';
-  if (canUseHibernate.value && !hibSizeReadbackPending.value && memGB.value !== null && hibSize.value !== null) {
-    const est = (memGB.value * hibSize.value) / 100;
-    return `预计占用 ${est.toFixed(1)} GB`;
-  }
   return hibernateOn.value ? '休眠已开启' : '休眠已关闭';
 });
 
@@ -2435,6 +2438,15 @@ refresh();
      <SleepBattery/>
      <div class="guard-option"><InlineIcon name="pause"/>
       <Toggle description="暂停正在运行的游戏进程" :model-value="cfg.pauseGameOnSleep" label="睡眠暂停游戏" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('pauseGameOnSleep', value,accepted)" />
+     </div>
+     <div class="guard-option sleep-bluetooth">
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="round"><path d="M5 5l13 12-6 5V2l6 5L5 19"/></svg>
+      <div class="bt-label">睡眠蓝牙管理
+       <div v-if="cfg.sleepBluetooth==='temporary'">断开蓝牙外设，唤醒后恢复原状态</div>
+       <div v-else-if="cfg.sleepBluetooth==='off'">断开蓝牙外设，唤醒后需手动开启</div>
+       <div v-else>保持系统蓝牙状态</div>
+      </div>
+      <Dropdown :model-value="sleepGuardReady ? cfg.sleepBluetooth : ''" placeholder="待确认" :options="bluetoothOptions" width="100%" aria-label="睡眠蓝牙管理" :disabled="busy||!sleepGuardReady" :commit="setSleepBluetooth"/>
      </div>
       <div v-if="sleepGuardReadbackPending" class="sleep-static-action">
        <button type="button" :disabled="busy||!!sleepGuardReadbackInFlight" @click="reconcileSleepGuardConfig()">重新读取睡眠保护设置</button>
@@ -2468,7 +2480,7 @@ refresh();
       <Toggle description="接通电源唤醒时，自动回到睡眠" :model-value="cfg.retryOnNonUserWake" label="插电唤醒后重睡" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnNonUserWake)" :commit="(value,accepted)=>setSleepGuardOption('retryOnNonUserWake', value,accepted)" />
      </div>
      <div class="guard-option"><InlineIcon name="bolt"/>
-      <Toggle class="wake-auto-toggle" :description="blockedCount" :model-value="staticWakeAutoScanEnabled === true" label="自动屏蔽唤醒源" :disabled="busy||!timeoutReadPowerKey||staticWakeAutoScanEnabled===null||staticWakePreferenceLoading||!!staticWakePendingRequest" :commit="onStaticWakeAutoScan" />
+      <Toggle class="wake-auto-toggle" :description="staticWakeSummary" :model-value="staticWakeAutoScanEnabled === true" label="自动屏蔽唤醒源" :disabled="busy||!timeoutReadPowerKey||staticWakeAutoScanEnabled===null||staticWakePreferenceLoading||!!staticWakePendingRequest" :commit="onStaticWakeAutoScan" />
       <Teleport to="body">
        <div v-if="wakePrompt" class="wake-shade" @click.self="decideWakeOff(false,$event)" @keydown.esc.stop="decideWakeOff(false,$event)">
         <section ref="wakePanel" class="sleep-confirm wake-dialog" role="alertdialog" aria-modal="true" aria-labelledby="wake-title" aria-describedby="wake-detail" data-gp-modal data-gp-page-lock>
@@ -2506,14 +2518,9 @@ refresh();
        <button type="button" :disabled="busy||powerButtonActivationPending||powerButtonReadbackPending||powerButtonReadbackIncomplete||!isYemanScheme" @click="retryPowerButtonActivation">重新应用电源键设置</button>
       </div>
       <p v-if="!powerButtonReadbackPending && !isYemanScheme" class="sleep-warning">{{activeSchemeGuid ? '使用野蛮电源计划后可修改按键' : '当前电源计划待确认，暂不能修改按键。'}}</p>
-      <div class="sleep-static-action">
+      <div v-if="!powerButtonReadbackPending && (powerButtonReadbackIncomplete || !activeSchemeGuid)" class="sleep-static-action">
        <button type="button" :disabled="busy||!powerButtonReadKey||powerButtonReadbackInFlight!==null||powerButtonActivationPending" @click="retryPowerButtonReadback">重新读取电源键设置</button>
       </div>
-      <p v-if="powerButtonSleepHint" class="sleep-capability" role="status" aria-label="电源键睡眠说明">{{powerButtonSleepHint}}</p>
-      <p v-if="powerButtonHibernateHint" class="sleep-capability" role="status" aria-label="电源键休眠说明">{{powerButtonHibernateHint}}</p>
-      <p v-if="powerButtonScreenOffHint" class="sleep-capability" role="status" aria-label="电源键关屏说明">{{powerButtonScreenOffHint}}</p>
-      <p v-if="powerButtonNoActionHint" class="sleep-capability" role="status" aria-label="电源键不操作说明">{{powerButtonNoActionHint}}</p>
-      <p v-if="powerButtonSleepHint && sleepCapabilities?.modern === true" class="sleep-warning">S0 现代待机：USB4 电源变动可能触发唤醒</p>
      </div>
      <div ref="hibernateControls" class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="sleep"/>系统休眠</h3><span>保存会话到硬盘</span></div>
@@ -2531,7 +2538,7 @@ refresh();
       </div>
       <div ref="hibernateSizePanel" class="sleep-hibernate-size" data-gp-slider-draft @gp:slider-edit-start="beginHibernateSizeDraft" @gp:slider-edit-cancel="cancelHibernateSizeDraft">
         <Slider :edit-scope="hibernateSizeSliderScope" :model-value="displayedHibSize ?? 50" :value-text="displayedHibSize === null ? '未读取' : undefined" :min="30" :max="100" :step="5" :step-base="30" label="休眠文件大小" unit="%" :disabled="!canUseHibernate || busy || confirmOff || hibSizeReadbackPending" @update:model-value="updateHibernateSizeDraft" @commit="onHibSize"/>
-        <div class="sleep-scale"><span>30%</span><span v-if="memGB">物理内存 {{memGB.toFixed(0)}} GB</span><span>100%</span></div>
+        <div class="sleep-scale"><span>30%</span><span v-if="memGB" class="sleep-file-estimate"><span>物理内存</span> {{memGB.toFixed(1)}} GB<template v-if="fileEstimateGB"> · <strong>≈ {{fileEstimateGB}} GB</strong></template></span><span>100%</span></div>
         <div v-if="canUseHibernate && hibSizeReadbackPending" class="sleep-static-action">
          <p class="sleep-warning" role="status">当前休眠文件大小尚未确认。</p>
          <button type="button" :disabled="busy||hibSizeReadbackInFlight!==null" @click="reconcileHibernateSize()">重新读取休眠文件大小</button>
@@ -2575,6 +2582,8 @@ refresh();
 .sleep-confirm.wake-dialog button{min-height:44px}
 .sleep-console{min-width:0;font-size:15px}
 .guard-option{display:grid;grid-template-columns:20px minmax(0,1fr);align-items:center;gap:8px}
+.guard-option.sleep-bluetooth{grid-template-columns:20px minmax(0,1fr) min(38%,138px);min-height:46px;font-size:15px;line-height:20px}
+.bt-label>div{font-size:12px;line-height:16px;color:var(--muted)}
 .guard-option>.inline-icon{color:var(--accent);pointer-events:none}
 .sleep-console .guard-option :deep(.toggle-row){min-height:46px;padding:4px 0;gap:6px}
 .sleep-console .guard-option :deep(.toggle-desc){margin-top:0;font-size:12px;line-height:16px}
@@ -2617,7 +2626,7 @@ refresh();
 .sleep-capability{font-size:12.5px;line-height:1.55;color:var(--text-dim);margin:8px 0 0;overflow-wrap:anywhere}
 .sleep-repair-button-scope p{margin:0}
 .sleep-hibernate-size{padding-top:14px;margin-top:6px;border-top:1px solid var(--console-line)}
-.sleep-hibernate-size :deep(.slider-label){font-size:15px}.sleep-scale{display:flex;justify-content:space-between;gap:8px;color:var(--text-dim);font-size:12px;margin-top:5px}
+.sleep-hibernate-size :deep(.slider-label){font-size:15px}.sleep-file-estimate{white-space:nowrap;font-variant-numeric:tabular-nums}.sleep-file-estimate strong{color:var(--text)}.sleep-scale{display:flex;justify-content:space-between;gap:8px;color:var(--text-dim);font-size:12px;margin-top:5px}
 .sleep-time-table{min-width:0;margin-top:10px}
 .sleep-time-head,.sleep-time-row{display:grid;grid-template-columns:minmax(90px,.88fr) repeat(2,minmax(0,1fr));align-items:center;gap:10px}
 .sleep-time-head{font-size:13px;color:var(--text-dim);padding:8px 0 12px}

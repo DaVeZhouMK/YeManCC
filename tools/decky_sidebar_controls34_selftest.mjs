@@ -406,33 +406,74 @@ for(const dedicated of [false,true])await check('the original input action lock 
  }finally{held.resolve(true);await flush();f.stop();assert.equal(f.timers.size,0);}
 });
 
-function renderFxToggle({enabled=false,known=true,connected=true,busy=false}={}) {
+function renderControls({controller=false,nativeOrder,enabled=false,known=true,connected=true,busy=false,pad,locked=false}={}) {
  const require=createRequire(path.join(root,'package.json')),{transformSync}=require('esbuild');
  const source=fs.readFileSync(path.join(root,'decky-plugin/src/index.tsx'),'utf8');
  const start=source.indexOf('const fieldLabels:'),end=source.indexOf('// Steam can reload its shared page before Loader calls onDismount.');
  assert(start>0&&end>start);
  const state={connected,busy,snapshot:{runId:'f'.repeat(32),generation:1,revision:1,ready:true,game:null,fan:{enabled:false,preset:'off',choices:[]},audioOptimization:{known,installed:true,running:enabled,enabled,selected:true,preset:'移动端通用音频优化',output:'fixture',reason:''},actions:{audioOptimization:true,fan:false,game:false}}};
+ if(pad){
+  state.snapshot.global={fields:{padPersona:{value:pad,supported:true,choices:[]}}};
+  state.snapshot.virtualController={locked,text:'',detail:''};
+ }
  const sends=[],module={exports:{}},intents={performance:{snapshot:()=>null,hasWork:()=>false,cancel(){}},fan:{snapshot:()=>null,hasWork:()=>false,cancel(){}}};
  const React={createElement:(type,props,...children)=>({type,props:props??{},children:children.flat(Infinity)}),useRef:value=>({current:value}),useState:value=>[typeof value==='function'?value():value,()=>{}],useEffect(){}};
  React.useLayoutEffect=React.useEffect;
- const globals={module,exports:module.exports,window:{__YMCC_DECKY_MIRROR__:{runId:state.snapshot.runId}},React,SP_REACT:React,client:{snapshot:()=>state,mutate:async(command,args)=>{sends.push({command,args});return {};}},createContentIntents:()=>intents,useQuickAccessVisible:()=>true,PanelSection:'section',PanelSectionRow:'row',ToggleField:'toggle',ButtonItem:'button',SliderField:'slider',DropdownItem:'dropdown',AnchoredDropdown:'anchored',PerformanceControls:'performance',GameProfileControls:'profile',panelStyle:'grouped',FRAME_RATE_CEILINGS:[],FAN_CHOICES:[{data:'off',label:'关闭'}],DECKY_GYRO_CHOICES:[],...load(fs.readFileSync(path.join(root,'src/bridge/losslessProgramState.ts'),'utf8')),activeContentIntents:new Set()};
+ const globals={placement:{controllerActive:true},module,exports:module.exports,window:{__YMCC_DECKY_MIRROR__:{runId:state.snapshot.runId}},React,SP_REACT:React,client:{snapshot:()=>state,mutate:async(command,args)=>{sends.push({command,args});return {};}},createContentIntents:()=>intents,useQuickAccessVisible:()=>true,fallbackFocus:'focusable',PanelSection:'section',PanelSectionRow:'row',ToggleField:'toggle',ButtonItem:'button',SliderField:'slider',DropdownItem:'dropdown',AnchoredDropdown:'anchored',PerformanceControls:'performance',GameProfileControls:'profile',panelStyle:'grouped',FRAME_RATE_CEILINGS:[],FAN_CHOICES:[{data:'off',label:'关闭'}],DECKY_GYRO_CHOICES:[],...load(fs.readFileSync(path.join(root,'src/bridge/losslessProgramState.ts'),'utf8')),activeContentIntents:new Set()};
  vm.runInNewContext(transformSync(source.slice(start,end)+'\nmodule.exports={Content};',{loader:'tsx',format:'cjs',jsxFactory:'React.createElement'}).code,globals);
- const tree=module.exports.Content(),nodes=[];function visit(node){if(!node||typeof node!=='object')return;nodes.push(node);for(const child of node.children??[])visit(child);}visit(tree);
+ const tree=module.exports.Content({controller,nativeOrder}),nodes=[];function visit(node){if(!node||typeof node!=='object')return;nodes.push(node);for(const child of node.children??[])visit(child);}visit(tree);
  const label=node=>node.props?.label?.children?.join('')??'';
- const audio=nodes.find(node=>node.type==='toggle'&&label(node)==='掌机专用低音强化');assert(audio,'production TSX must render FxSound ToggleField');
- return {audio,nodes,sends,label};
+ return {nodes,sends,label};
 }
-await check('actual Decky TSX places FxSound at software top and sends exactly the toggle boolean',async()=>{
- const f=renderFxToggle();assert.equal(f.audio.props.checked,false);assert.equal(f.audio.props.disabled,false);
- const heading=f.nodes.findIndex(n=>n.props.className==='ymcc-section-heading'&&n.children[0]==='监控/软件'),audio=f.nodes.indexOf(f.audio);
- assert(heading>=0&&heading<audio);const preceding=f.nodes.slice(heading,audio).filter(n=>['toggle','button','slider','dropdown'].includes(n.type));assert.equal(preceding.length,1,'Current requested software group keeps monitor directly above audio');assert.equal(f.label(preceding[0]),'监控总开关');
- f.audio.props.onChange(true);await flush();assert.equal(f.sends.length,1);assert.equal(f.sends[0].command,'audioOptimization.setEnabled');assert.equal(f.sends[0].args.enabled,true);
+await check('Y has no duplicate monitor, audio or controller controls; touchpads stay in Y',()=>{
+ const f=renderControls();
+ const headings=f.nodes.filter(n=>n.props?.className==='ymcc-section-heading').map(n=>n.children[0]);
+ assert(headings.includes('屏幕触控')&&headings.includes('性能调度'));
+ assert(!headings.includes('手柄与陀螺仪')&&!headings.includes('监控/软件'));
+ assert(!f.nodes.some(n=>['掌机专用低音强化','监控总开关','虚拟手柄','陀螺仪','陀螺仪预设'].includes(f.label(n))));
+ assert.equal(f.sends.length,0);
 });
-await check('actual FxSound TSX reflects ON and remains disabled for unknown or disconnected state',()=>{
- assert.equal(renderFxToggle({enabled:true}).audio.props.checked,true);
- assert.equal(renderFxToggle({known:false}).audio.props.disabled,true);
- assert.equal(renderFxToggle({connected:false}).audio.props.disabled,true);
- assert.equal(renderFxToggle({busy:true}).audio.props.disabled,true);
+await check('native reorder goes above every pad field and never depends on virtual pad mode or a mirror write',()=>{
+ const nativeOrder={type:'native-order'}
+ for(const connected of [false,true]){
+  const f=renderControls({controller:true,nativeOrder,pad:'disabled',connected})
+  assert.equal(f.nodes.find(n=>n.type==='section').children[0],nativeOrder)
+  assert.equal(f.nodes.filter(n=>n===nativeOrder).length,1);assert.equal(f.sends.length,0)
+ }
+ assert(!renderControls({nativeOrder}).nodes.includes(nativeOrder))
+})
+await check('controller hint requires a confirmed disabled virtual pad; never auto enables it',()=>{
+ for(const [pad,locked,connected,shown] of [['disabled',false,true,true],['disabled',true,true,false],['elite',false,true,false],['disabled',false,false,false],[undefined,false,true,false]]){
+  const f=renderControls({controller:true,pad,locked,connected});
+  assert.equal(f.nodes.some(n=>n.children?.includes('请先开启虚拟手柄')),shown);assert.equal(f.sends.length,0);
+ }
+});
+await check('controller panel on a legacy snapshot retains the three base controls and cannot claim TDP',()=>{
+ const f=renderControls({controller:true});
+ assert.deepEqual(f.nodes.map(f.label).filter(Boolean),['虚拟手柄','陀螺仪','陀螺仪预设']);
+ assert(!f.nodes.some(n=>n.type==='performance'||n.type==='slider'||n.props?.className==='ymcc-decky-sidebar'));
+ assert.equal(f.sends.length,0);
+});
+for(const withGame of [false,true])await check('gyro parameter edits through the real mirror keep a single saved owner; game='+withGame,async()=>{
+ const f=await fixture({withGame});
+ try{
+  const command=withGame?'game.setField':'global.setField';
+  const edit=async(field,value)=>{
+   const op=f.client.mutate(command,{field,value},f.client.snapshot().snapshot);
+   await flush();const result=await op;assert.equal(result.saved,true);await flush();
+  };
+  await edit('gyroEnabled','on');
+  const before=f.client.snapshot().snapshot;
+  assert.equal(before.global.tuning.values.motionTrigger,'LT');
+  await edit('gyro.gyroWeight','1.7');
+  assert.equal(f.host.state.input.gyroMotion.gyroWeight,1.7);
+  assert.equal(f.client.snapshot().snapshot.global.tuning.values.gyroWeight,'1.7');
+  await edit('gyro.aimingSightsTrigger','RB');
+  await edit('gyro.aimingSightsTrigger','');
+  assert.equal(f.host.state.input.gyroMotion.aimingSightsTrigger,null);
+  assert.equal(f.host.counts.inputSaves,4);assert.equal(f.host.counts.shortcutClears,4);
+  assert.equal(f.host.memory.stats().fakeWrites,0);
+ }finally{f.stop()}
 });
 if(selectedCase)assert.deepEqual(results,[selectedCase],'Unknown Controls34 case');
 if(!audioOnly)fs.writeFileSync(path.join(task,frameOnly?'validation/CONTROLS34-FRAME-ONLY.json':'validation/CONTROLS34-CLIENT-HOST.json'),JSON.stringify({status:'passed',cases:results.length,results,actualProductionClientHostRelay:true,memoryIOOnly:true,realFanOrGyroWrites:0,realConfigurationWrites:0},null,2));console.log('Controls34 client/host PASS '+results.length);

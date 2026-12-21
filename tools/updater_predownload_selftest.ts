@@ -77,6 +77,12 @@ function fixture(initial: Partial<PredownloadPolicy> = {}) {
     },
   };
 }
+for (const key of ['nextCheckAt','cacheQuietUntil']) {
+  const f=fixture({[key]:Number.MAX_SAFE_INTEGER});
+  await f.scheduler.run();
+  check('obsolete deadline cannot postpone discovery '+key,()=>assert.equal(f.calls.check,1));
+  f.scheduler.stop();
+}
 const idleTimersOnly=process.argv.includes('--idle-timers');
 if (!idleTimersOnly) {
   const f = fixture();

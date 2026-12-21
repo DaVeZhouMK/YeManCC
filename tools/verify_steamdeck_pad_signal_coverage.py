@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline production-decoder regressions and mutation controls; never starts Host/SDK.
 
-python tools/verify_steamdeck_pad_signal_coverage.py --output-dir <fresh directory>
+Default output is disposable. Use --output-dir for a fresh managed evidence directory.
 Optional --baseline-dir points to this run's frozen before/ tree. Its approved
 1.12.0 observer is compiled against FakeSdk; no dependency DLL is loaded.
 """
@@ -13,8 +13,12 @@ import json
 import os
 import re
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE = ROOT.parents[2]
+DOTNET = str(WORKSPACE / 'Environment/Toolchains/dotnet-sdk/10.0.400/dotnet.exe')
 SUB = 'InputHost/SteamDeckPadSubmissionEvidence.cs'
 CACHE = 'InputHost/SteamDeckPadReportObservation.cs'
 OBSERVER = 'InputHost/UsbipTransportObservation.cs'
@@ -57,13 +61,13 @@ def run_probe(out, name, kind, frozen, mutation=None, observer=None):
     (work / 'NuGet.Config').write_text('<configuration><packageSources><clear /></packageSources></configuration>\n', encoding='utf-8')
     env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT='1', DOTNET_NOLOGO='1',
                DOTNET_GENERATE_ASPNET_CERTIFICATE='false')
-    build = subprocess.run(['dotnet', 'build', 'Probe.csproj', '-c', 'Release', '--nologo'],
+    build = subprocess.run([DOTNET, 'build', 'Probe.csproj', '-c', 'Release', '--nologo'],
         cwd=work, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
     (work / 'build.log').write_text(build.stdout + build.stderr, encoding='utf-8')
     if build.returncode:
-        raise RuntimeError(f'{name}: compilation failed, not an accepted negative control; see {work / "build.log"}')
+        raise RuntimeError(f'{name}: compilation failed: {(build.stdout + build.stderr)[-1200:]}')
     result_path = work / 'result.json'
-    run = subprocess.run(['dotnet', str(work / 'bin/Release/net10.0-windows/Probe.dll'), str(result_path)],
+    run = subprocess.run([DOTNET, str(work / 'bin/Release/net10.0-windows/Probe.dll'), str(result_path)],
         cwd=work, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
     (work / 'run.log').write_text(run.stdout + run.stderr, encoding='utf-8')
     result = json.loads(result_path.read_text(encoding='utf-8-sig'))
@@ -88,8 +92,9 @@ def gate_audit(out, frozen):
             'ScreenPadSubmissionEvidence.Record(observePadData, report,'],
         'InputHost/Program.cs': [
             'private bool _costFlagEnabled = CostLoggingRequestedByFlag();',
-            'SubmitSteamDeckWithScreenPads(_controller, profile, envelope, _costFlagEnabled)',
-            'SubmitSteamDeckWithScreenPads(_controller, profile, neutral, _costFlagEnabled, isNeutralCommand: true)',
+            'SubmitSteamDeckWithScreenPads(_controller, profile, envelope, _costFlagEnabled, signalSession: this, signalCause: envelope)',
+            'SubmitSteamDeckWithScreenPads(_controller, profile, neutral, _costFlagEnabled, isNeutralCommand: true,',
+            'signalSession: this, signalCause: diagnosticEnvelope, signalReason: diagnosticReason)',
             'if (!File.Exists(flag)) return false;',
             'if (_msiCostDeferredRequested) MaybeEmitCostWindow();',
             'if (windowMs < 1000) return;',
@@ -107,7 +112,7 @@ def gate_audit(out, frozen):
             'if (g_domainLogEnabled[1].load(std::memory_order_acquire)) {',
             'const bool unifiedEnabled = logSettingExplicitlyEnabled(section, "virtual");',
             'inputHostCostFlagSync();',
-            'addRotated(dataDir + L"\\\\input-host-cost.log");']}
+            'addFile(dataDir + L"\\\\input-host-cost.log");']}
     evidence = []
     for rel, anchors in patterns.items():
         text = frozen[rel].decode('utf-8-sig')
@@ -120,7 +125,9 @@ def gate_audit(out, frozen):
             hits.append({'line': line, 'source': anchor})
         evidence.append({'path': rel, 'sha256': sha(frozen[rel]), 'anchors': hits})
     program = frozen['InputHost/Program.cs'].decode('utf-8-sig')
-    off = re.search(r'if \(!_costFlagEnabled\)\s*\{\s*// MSI.*?if \(_msiCostDeferredRequested\) MaybeEmitCostWindow\(\);\s*return;', program, re.S)
+    off = re.search(r'private void RecordCostFrame\(long submitUs, bool rejected\)\s*\{\s*'
+                    r'if \(!_costFlagEnabled\)\s*\{\s*(?://[^\n]*\n\s*)*'
+                    r'if \(_msiCostDeferredRequested\) MaybeEmitCostWindow\(\);\s*return;\s*\}', program)
     if not off:
         raise RuntimeError('Off-gate refresh branch changed; re-audit manually')
     screen = frozen['InputHost/ScreenTouchpadReport.cs'].decode('utf-8-sig')
@@ -144,17 +151,33 @@ def gate_audit(out, frozen):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--baseline-dir', type=Path)
     args = parser.parse_args()
-    out = args.output_dir.resolve()
-    out.mkdir(parents=True, exist_ok=False)
+    node = WORKSPACE / 'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+    baseline = args.baseline_dir.resolve(strict=True) if args.baseline_dir else None
+    if baseline and not baseline.is_relative_to(WORKSPACE):
+        parser.error('Baseline must be in the workspace')
+    return subprocess.call([node, ROOT / 'tools/steamdeck_signal_coverage_fixture.mjs',
+                            sys.executable, str(args.output_dir.absolute()) if args.output_dir else '',
+                            str(baseline or '')], cwd=ROOT)
+
+
+def verify(out, baseline, *, retain=True):
+    def probe(name, kind, *args, **kwargs):
+        if retain:
+            return run_probe(out, name, kind, frozen, *args, **kwargs)
+        with TemporaryDirectory(dir=out, prefix='case-') as temp:
+            receipt = run_probe(Path(temp), name, kind, frozen, *args, **kwargs)
+            size = sum(p.stat().st_size for p in Path(temp).rglob('*') if p.is_file())
+        print(f'{name} reclaimedCaseBytes={size}', flush=True)
+        return receipt
     rels = [SUB, CACHE, SUB_TEST, CACHE_TEST, OBSERVER, 'InputHost/ScreenTouchpadReport.cs',
             'InputHost/Program.cs', 'InputHost/MsiCostWindowDiagnostics.cs', 'native/main.cpp',
             'InputHost/YeManInputHost.csproj', 'deps/hidmaestro/dependency-lock.json',
             'tools/verify_steamdeck_pad_signal_coverage.py']
     frozen = {rel: (ROOT / rel).read_bytes() for rel in rels}
-    for rel, data in frozen.items():
+    for rel, data in (frozen.items() if retain else ()):
         dst = out / 'source' / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(data)
@@ -164,11 +187,14 @@ def main():
     try:
         audit = gate_audit(out, frozen)
         result['defaultNormalUseCollectsHostSignalHistory'] = audit['defaultNormalUseCollectsHostSignalHistory']
-        result['profiles'].append(run_probe(out, 'submission-release', 'submission', frozen))
-        result['profiles'].append(run_probe(out, 'cached-current-observer', 'cached', frozen))
-        if args.baseline_dir:
-            original_observer = (args.baseline_dir / OBSERVER).read_bytes()
-            result['profiles'].append(run_probe(out, 'cached-frozen-1.12-observer', 'cached', frozen, observer=original_observer))
+        result['profiles'].append(probe('submission-release', 'submission'))
+        result['profiles'].append(probe('cached-current-observer', 'cached'))
+        if baseline:
+            observer = (baseline / OBSERVER).resolve(strict=True)
+            if not observer.is_relative_to(baseline):
+                raise ValueError('Redirected baseline observer')
+            original_observer = observer.read_bytes()
+            result['profiles'].append(probe('cached-frozen-1.12-observer', 'cached', observer=original_observer))
         mutants = [
             ('no-button-word-edge', 'submission', lambda s: changed(s, 'bits != _previous.ButtonBits || ', '')),
             ('no-stick-class-edge', 'submission', lambda s: changed(s, 'row.StickClassBits != _previous.StickClassBits || ', '')),
@@ -184,7 +210,7 @@ def main():
             ('cached-wrong-trigger-bit', 'cached', lambda s: changed(s, 'LeftTriggerButton => ButtonBits is ulong b ? (b & (1UL << 1))', 'LeftTriggerButton => ButtonBits is ulong b ? (b & (1UL << 0))')),
         ]
         for name, kind, mutate in mutants:
-            result['negativeControls'].append(run_probe(out, name, kind, frozen, mutate))
+            result['negativeControls'].append(probe(name, kind, mutate))
         # Changes made by a concurrent task are never silently accepted into a receipt.
         stable = [{'path': rel, 'sha256': sha(data), 'unchangedDuringRun': (ROOT / rel).read_bytes() == data}
                   for rel, data in frozen.items()]

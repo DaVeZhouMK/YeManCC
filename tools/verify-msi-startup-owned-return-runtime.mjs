@@ -60,6 +60,7 @@ const sources = [
   'native/msi_crash_recovery_journal.h',
   'native/xinput_identity_refresh_policy.h',
   'native/touch_haptic_dispatch.h',
+  'native/controller_hid_source_lane.h', 'native/neptune_input_protocol.h', 'native/neptune_gamepad.h',
   'deps/json/json.hpp',
   'tools/msi_owned_return_runtime_selftest.cpp',
   'native/msi_crash_recovery_runtime.h',
@@ -117,7 +118,12 @@ const debt = [
   ['function', 'msiTerminalReturnMissingTransport'],
   ['function', 'xinputNonVirtualConnectedMask'], ['function', 'xinputPhysicalConnectedMask'],
 ].map(([kind, name]) => extract(kind, name)).join('\n\n');
-fs.writeFileSync(path.join(snapshot, 'tools/production_types.h'), '#pragma once\n#include "../native/touch_haptic_dispatch.h"\n' + types + '\n');
+// Keep the offline Win32 substitutes. Only the sample field type is needed.
+main=frozen.get('native/controller_hid_source_lane.h').toString('utf8');
+extractionSource='native/controller_hid_source_lane.h';
+const triggerFallback=extract('struct','CombinedTriggerFallback');
+main=mainOriginal;extractionSource='native/main.cpp';
+fs.writeFileSync(path.join(snapshot, 'tools/production_types.h'), '#pragma once\n#include "../native/touch_haptic_dispatch.h"\nnamespace ymcc::commonhid {\n' + triggerFallback + '\n}\n#include "../native/neptune_gamepad.h"\n' + types + '\n');
 fs.writeFileSync(path.join(snapshot, 'tools/production_debt_helpers.h'), '#pragma once\n' + debt + '\n');
 
 let sourceHelpers='',rebindFragments=null;
@@ -146,6 +152,11 @@ const gates = ['msiModeReadbackFacts','msiMode1TerminalReason','msiMode1Writebac
 const restore = ['msiClawFinishXinputRestore','msiClawRestoreXInputMode'].map(name=>extract('function',name)).join('\n\n');
 main=frozen.get('native/virtual_controller_stop_runtime.h').toString('utf8');
 extractionSource='native/virtual_controller_stop_runtime.h';
+// Exercise the actual Stop decision with a failed visibility restore and no runtime target.
+const decisionStart=main.indexOf('        if (!visibilityRestored || !knownRuntimeSettled) {');
+const decisionEnd=main.indexOf('        else g_inputHostReleaseQuarantined = false;',decisionStart);
+assert(decisionStart>=0 && decisionEnd>decisionStart);
+const stopDecision=main.slice(decisionStart,main.indexOf(';',decisionEnd)+1);
 const cleanup=['inputHostOwnedCleanupProvenLocked','inputHostDisabledCleanupProvenLocked']
   .map(name=>extract('function',name)).join('\n\n');
 fs.writeFileSync(path.join(snapshot,'tools/production_restore_helpers.h'),'#pragma once\n'+cleanup+'\n');
@@ -156,7 +167,7 @@ const crashGlobals=crash.slice(globalStart,globalEnd).replace('namespace msiReco
 main=crash;extractionSource='native/msi_crash_recovery_runtime.h';
 const crashNames=['msiCrashHasDuty','msiCrashDecision','msiCrashStoreLocked','msiCrashPhysicalXinputSnapshotEligible',
   'msiCrashPrepareOwner','msiCrashRecoveryBeforeModeWrite','msiCrashRecoveryAfterOwnedRestore',
-  'msiCrashRecoveryAfterModeDischarge','msiCrashRetireStartupJournal','msiCrashRetryOwnedRecordLoad','msiCrashRecoveryMaintenance'];
+  'msiCrashRecoveryAfterModeDischarge','msiCrashExactStartupJournalLocked','msiCrashStartupOwnsUnboundOffLocked','msiCrashRetireStartupJournal','msiCrashRetryOwnedRecordLoad','msiCrashRecoveryMaintenance'];
 if(crash.includes('static bool msiCrashAdoptStartupModeDuty('))crashNames.splice(crashNames.indexOf('msiCrashRecoveryMaintenance'),0,'msiCrashAdoptStartupModeDuty');
 const crashBodies=new Map(crashNames.map(name=>[name,extract('function',name)]));
 main=mainOriginal;extractionSource='native/main.cpp';
@@ -193,20 +204,27 @@ replaceOnce('static std::mutex g_msiCrashMx, g_gamepadReadMx, g_inputCaptureGame
 const mockDischarge=test.match(/^static (?:bool|void) msiCrashRecoveryAfterModeDischarge\((?:const std::function<bool\(\)>& proofCurrent = \{\})?\) \{[\s\S]*?^\}/m);
 assert(mockDischarge,'Missing original discharge boundary');
 replaceOnce(mockDischarge[0],extractDecl(crashBodies.get('msiCrashRecoveryAfterModeDischarge')));
-replaceOnce('#include "production_debt_helpers.h"', '#include "startup_boundaries.inc"\n'+realDecls+'\n'+crashDecls+'\n'+gates+'\n'+[...crashBodies].filter(([name])=>!['msiCrashRecoveryMaintenance','msiCrashRetireStartupJournal'].includes(name)).map(([,body])=>body).join('\n\n')+'\n#include "production_debt_helpers.h"');
+replaceOnce('#include "production_debt_helpers.h"', '#include "startup_boundaries.inc"\n'+realDecls+'\n'+crashDecls+'\n'+gates+'\n'+[...crashBodies].filter(([name])=>!['msiCrashRecoveryMaintenance','msiCrashRetireStartupJournal','msiCrashStartupOwnsUnboundOffLocked'].includes(name)).map(([,body])=>body).join('\n\n')+'\n#include "production_debt_helpers.h"');
 replaceOnce('int main() {','int ownedRuntimeBaselineMain() {');
 replaceOnce('    if (outcome.write.attempted) ++g_count.physicalWriteAttempts;',
   '    if (!msiCrashRecoveryBeforeModeWrite(mode,diag,ownedReturnRetry) || (contextCurrent && !contextCurrent())) { outcome={}; outcome.diag=diag; }\n    if (outcome.write.attempted) ++g_count.physicalWriteAttempts;');
 // Forward declaration is required by the inert writer before it includes the actual gate.
 replaceOnce('static MsiClawCommandOutcome msiClawSwitchModeOnHandle(',
   'static bool msiCrashRecoveryBeforeModeWrite(BYTE,const MsiClawHidDiag&,bool);\nstatic MsiClawCommandOutcome msiClawSwitchModeOnHandle(');
-const append=restore+'\n'+crashBodies.get('msiCrashRetireStartupJournal')+'\n'+crashBodies.get('msiCrashRecoveryMaintenance')+'\n'+fixtureBytes.get('cases.inc').toString('utf8');
+const noHostStop = `[[maybe_unused]] static bool startupNoHostStop(const char* stopReason="virtual-target-disabled",
+        bool hadProcess=false,bool targetMayExist=false,bool knownRuntimeSettled=true, bool visibilityRestored=false) {
+    const char* visibilityDecision="restore-failed";
+    bool g_inputHostStartBlocked=false;
+    ${stopDecision}
+    return !g_inputHostReleaseQuarantined && !g_inputHostStartBlocked && std::string_view(visibilityDecision)=="msi-startup-return-pending";
+}`;
+const append='static unsigned long long g_inputHostEpoch=0;\nstatic std::string g_inputHostRunId,g_inputHostHostInstanceId;\n'+restore+'\n'+crashBodies.get('msiCrashStartupOwnsUnboundOffLocked')+'\n'+crashBodies.get('msiCrashRetireStartupJournal')+'\n'+crashBodies.get('msiCrashRecoveryMaintenance')+'\n'+noHostStop+'\n'+fixtureBytes.get('cases.inc').toString('utf8');
 fs.writeFileSync(path.join(snapshot,'tools/startup_integration.cpp'),test+'\n'+append);
 fs.writeFileSync(path.join(snapshot,'tools/startup_boundaries.inc'),fixtureBytes.get('boundaries.inc'));
 fs.writeFileSync(path.join(snapshot,'tools/startup_actual.inc'),append);
 const receipt = {mode:'actual-startup-owner-transfer-mode-gates-restore-owned-observer-offline-integration',createdAt:new Date().toISOString(),
   output:run,noInputHost:true,noDeviceIo:true,noSdkDeviceIo:true,wholeMainCompiled:false,
-  extractedDefinitions:ranges,actualCrashNames:crashNames,
+  extractedDefinitions:ranges,actualCrashNames:crashNames,stopDecisionSha256:sha(stopDecision),
   sourceHashes:Object.fromEntries([...frozen].map(([name,bytes])=>[name,sha(bytes)])),
   fixtureHashes:Object.fromEntries([...fixtureBytes].map(([name,bytes])=>[name,sha(bytes)])),
   seams:['clock/process liveness and board/power/Host context','seeded already-loaded in-memory journal and atomic persistence',

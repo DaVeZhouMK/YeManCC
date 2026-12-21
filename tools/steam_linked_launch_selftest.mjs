@@ -108,6 +108,7 @@ function evaluate(file,imports={},rtssIoState=null) {
   });
   if(defaultLinkedLaunch){
     Object.assign(globals,{queueMicrotask,AbortController});
+    actualPaths['./pcieLinkSavings']='src/bridge/pcieLinkSavings.ts';
     actualPaths['./powerLifecycleState']=actualPaths['./bridge/powerLifecycleState']='src/bridge/powerLifecycleState.ts';
   }
   const loadActual=relative=>{
@@ -125,6 +126,7 @@ function evaluate(file,imports={},rtssIoState=null) {
     return loaded.exports;
   };
   function requireActual(name){
+    if(defaultLinkedLaunch && name==='./startupTaskPower')return {withStartupTaskPower(){throw Error('Unexpected startup task in manual launch');}};
     // This launch fixture has no telemetry transport. Fail if the disabled port is used.
     if(name==='../bug-report/availability')return {BUG_REPORTING_AVAILABLE:false};
     if(name==='../bug-report/client')return {captureBug(){throw Error('Unexpected bug capture in launch fixture');},observeTdpCapability(){throw Error('Unexpected TDP diagnostic in launch fixture');}};
@@ -168,8 +170,9 @@ function fixture(){
   const state={subscriptions:new Map(),calls:[],powerReads:[],running:false,result:{ok:true},startup:{known:true,enabled:false,conflict:false},service:{ok:true,known:true,installed:true,automatic:true,running:true},error:null};
   const invoke=async(cmd,args,ipcOptions)=>{
     if(defaultLinkedLaunch&&cmd==='power.lifecycle'){
-      assert.deepEqual(Object.keys(args),[]);
+      assert.deepEqual({...args},{includeHibernate:false});
       assert.equal(ipcOptions.timeoutMs,3000);
+      if(!ipcOptions.signal && state.startupReady)return {generation:2,phase:'ready',known:true,hardwareWritesAllowed:true,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1};
       assert(ipcOptions.signal instanceof AbortSignal);
       state.powerReads.push(cmd);
       // This hidden fixture exercises Steam routing, not TDP hardware admission.
@@ -474,9 +477,19 @@ await check('actual bridge rejects implicit startup',async()=>{const {state,brid
 await check('actual bridge uses native launch exclusively without VBS dependency',async()=>{const {state,bridge}=fixture();await bridge.launchSteam({userInitiated:true});assert.deepEqual(state.calls.map(x=>x.cmd),['steam.ui.launch']);assert.deepEqual(state.calls[0].args,{userInitiated:true});});
 await check('existing Steam cannot get startup flags or mode switch',async()=>{const {state,bridge}=fixture();state.running=true;await bridge.launchSteam({userInitiated:true});assert.deepEqual(state.calls,[{cmd:'steam.ui.launch',args:{userInitiated:true}}])});
 await check('old EXE error never falls back to BAT or VBS',async()=>{const {state,bridge}=fixture();state.error='unknown native command';await assert.rejects(bridge.launchSteam({userInitiated:true}),/unknown native/);assert(!state.calls.some(x=>x.cmd.startsWith('shell.')||x.cmd.startsWith('fs.')))});
-await check('startup read is native observation only',async()=>{const {state,bridge}=fixture();assert.equal(await bridge.steamMasterOn(),false);assert.deepEqual(state.calls,[{cmd:'steam.startup.get',args:{}}])});
-await check('startup enable and disable never start Steam',async()=>{const {state,bridge}=fixture();await bridge.steamMasterSet(true);await bridge.steamMasterSet(false);assert.deepEqual(state.calls,[{cmd:'steam.startup.set',args:{enabled:true}},{cmd:'steam.startup.set',args:{enabled:false}}])});
-await check('startup enable requires current native EarlyStart confirmation and never falls back to launch',async()=>{for(const service of [null,{ok:false,known:false,installed:false,automatic:false,running:false,reason:'service-missing'}]){const {state,bridge}=fixture();state.service=service;await assert.rejects(bridge.steamMasterSet(true),/EarlyStart Service/);assert.deepEqual(state.calls,[{cmd:'steam.startup.set',args:{enabled:true}}])}});
+const permit={current:()=>true,wire:{powerScope:[2,0,0],powerPublicationRevision:1}};
+await check('startup enable and disable never start Steam',async()=>{
+  const {state,bridge}=fixture();state.startupReady=true;
+  for(const enabled of [true,false])await bridge.steamMasterSet(enabled,false,{},permit);
+  assert.deepEqual(state.calls,[true,false].map(enabled=>({cmd:'steam.startup.set',args:{enabled,...permit.wire}})));
+});
+await check('startup enable requires current native EarlyStart confirmation and never falls back to launch',async()=>{
+  for(const service of [null,{ok:false,known:false,installed:false,automatic:false,running:false,reason:'service-missing'}]){
+    const {state,bridge}=fixture();state.service=service;state.startupReady=true;
+    await assert.rejects(bridge.steamMasterSet(true,false,{},permit),/EarlyStart Service/);
+    assert.deepEqual(state.calls,[{cmd:'steam.startup.set',args:{enabled:true,...permit.wire}}]);
+  }
+});
 await check('unknown startup cannot be displayed as confirmed off',async()=>{const {state,bridge}=fixture();state.startup.known=false;await assert.rejects(bridge.steamMasterOn(),/读取失败/)});
 await check('unrelated earlystart entry produces conflict without overwrite',async()=>{const {state,bridge}=fixture();state.startup.conflict=true;await assert.rejects(bridge.steamMasterOn(),/其他自定义命令/);assert.equal(state.calls.length,1)});
 await check('standalone VBS and BAT remain available but outside product calls',()=>{
@@ -491,9 +504,15 @@ await check('standalone VBS and BAT remain available but outside product calls',
   const receiptBody=core.slice(begin,end);
   const manual=/origin\s*==\s*Origin::Manual\s*\?\s*io\.spawnManualSteam\(executable,\s*selectedExecutable\.empty\(\)\s*\?\s*startupArguments\s*:\s*L""\)/.exec(receiptBody);
   assert(manual,'manual launch keeps defaults only when no executable was explicitly selected');
-  const skipLinks=receiptBody.indexOf('if(advanced||origin==Origin::BootSelected||!selectedExecutable.empty())return result;');
-  const addons=receiptBody.indexOf('const auto addons=io.addons()');
-  assert(manual.index<skipLinks&&skipLinks<addons,'launch and explicit-selection early return precede addon discovery');
+  assert(!receiptBody.includes('io.addons('),'Steam never dispatches common startup apps');
+  assert(!view.includes('steam-addon-list'));
+  assert(fs.readFileSync('src/components/CommonStartupApps.vue','utf8').includes('steam-addon-list'));
+  const power=fs.readFileSync('src/views/PowerView.vue','utf8');
+  const panel=fs.readFileSync('src/components/BootModesPanel.vue','utf8');
+  assert.equal((power.match(/<BootModesPanel\b/g)||[]).length,1);
+  assert(!/<CommonStartupApps\b/.test(power+view),'do not mount a second startup list outside the mode panel');
+  assert.equal((panel.match(/<CommonStartupApps\b/g)||[]).length,1);
+  assert.match(panel,/<CommonStartupApps\b[^>]*:snapshot="documentState\.global"/);
   assert.equal((native.match(/ShellExecuteExW\(&request\)/g)||[]).length,1);
   const shellStart=native.indexOf('bool spawnSteamShell('),shellEnd=native.indexOf('bool spawnManualSteam(',shellStart);
   assert(shellStart>=0&&shellEnd>shellStart);

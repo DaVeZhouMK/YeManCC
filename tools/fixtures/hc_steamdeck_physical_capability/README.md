@@ -7,9 +7,15 @@ node tools/hc_steamdeck_physical_capability_audit.mjs
 node tools/hc_steamdeck_physical_capability_audit.mjs --selftest-only
 ```
 
-The normal command writes a fresh run below
-`G:/YeManCC-Work/Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/SteamDeck/`.
-`--out` must name an empty child directory in that authorized evidence area.
+The default historical audit models a missing reader. Changed historical
+roots stop the run before output allocation or compilation. Its old query
+harness does not compile against the expanded OEM catalog. For current offline OEM
+query, packet and simulated HID checks use
+`node tools/hc_steamdeck_physical_capability_audit.mjs --current`. This also runs
+the pinned HC reference mapping and classification checks. To isolate those
+checks use `--reference-only`.
+Default scratch is automatically reclaimed. Only explicit `--out` to a fresh
+managed Sim evidence directory retains results.
 The default command fails if the real query lacks the explicit missing-reader
 contract. `--allow-query-gap` preserves a known pre-fix query difference while
 still recording `queryContract: false`; it never marks physical capture present.

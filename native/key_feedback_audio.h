@@ -53,13 +53,13 @@ constexpr std::array cues{
     Cue{17,L"ToggleOff",L"deck_ui_switch_toggle_off.wav",CueIngress::Page},
     Cue{18,L"SliderUp",L"deck_ui_slider_up.wav",CueIngress::Page,true},
     Cue{19,L"SliderDown",L"deck_ui_slider_down.wav",CueIngress::Page,true},
-    Cue{20,L"ChangeTabs",L"deck_ui_tab_transition_01.wav",CueIngress::Page},
-    Cue{21,L"DefaultOk",L"deck_ui_default_activation.wav",CueIngress::Page},
-    Cue{22,L"OpenSideMenu",L"deck_ui_side_menu_fly_in.wav",CueIngress::Page},
-    Cue{23,L"CloseSideMenu",L"deck_ui_side_menu_fly_out.wav",CueIngress::Page},
-    Cue{24,L"BasicNav",L"deck_ui_misc_10.wav",CueIngress::Page},
+    Cue{20,L"ChangeTabs",L"deck_ui_tab_transition_01.wav",CueIngress::Page,true},
+    Cue{21,L"DefaultOk",L"deck_ui_default_activation.wav",CueIngress::Page,true},
+    Cue{22,L"OpenSideMenu",L"deck_ui_side_menu_fly_in.wav",CueIngress::Page,true},
+    Cue{23,L"CloseSideMenu",L"deck_ui_side_menu_fly_out.wav",CueIngress::Page,true},
+    Cue{24,L"BasicNav",L"deck_ui_misc_10.wav",CueIngress::Page,true},
     Cue{25,L"FailedNav",L"deck_ui_bumper_end_02.wav",CueIngress::Page},
-    Cue{20,L"InnerTabs",L"deck_ui_misc_08.wav",CueIngress::Page}
+    Cue{20,L"InnerTabs",L"deck_ui_misc_08.wav",CueIngress::Page,true}
 };
 constexpr unsigned channels = 2, rate = 44100, frameBytes = 4;
 constexpr size_t maxAssetBytes = 384 * 1024;
@@ -203,6 +203,10 @@ class Endpoint {
     size_t count_{};
     Time stalledAt_{};
 
+    static constexpr UINT32 coldLead(bool protectAttack) noexcept {
+        return protectAttack ? rate*18/1000 : 0;
+    }
+
     HRESULT open(int volume, bool protectAttack) {
         gate_ = CreateMutexW(nullptr, FALSE, L"Local\\YeManCC.KeyFeedback.NativePlayback");
         if (!gate_) return HRESULT_FROM_WIN32(GetLastError());
@@ -247,8 +251,8 @@ class Endpoint {
         if (SUCCEEDED(hr)) {
             pcmGain_ = (std::max)(100, volume);
             opened_ = true; ++r_.opens;
-            // New shared streams can lose the attack of these two front-loaded clips.
-            leadFrames_ = protectAttack ? rate*18/1000 : 0;
+            // Prime a newly opened stream once. Warm submissions keep their original timing.
+            leadFrames_ = coldLead(protectAttack);
         }
         return hr;
     }

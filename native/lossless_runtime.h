@@ -161,9 +161,17 @@ class RuntimeMonitor {
             if(r.known&&r.running&&automation&&identityValid){
                 const auto main=scaleMainWindow(bound.pid);
                 if(!current()){releaseScope();continue;}
-                if(main!=window||!events){automation->unlisten();window=main;handler=Microsoft::WRL::Make<RuntimePropertyHandler>(signal_);events=window&&automation->listen(window,handler.Get());}
+                ScaleSnapshot s;
+                if(main!=window||!events){
+                    // Keep the original two independent reads on first attachment and after a window change.
+                    const bool retry=main&&main==window;
+                    automation->unlisten();window=main;handler=Microsoft::WRL::Make<RuntimePropertyHandler>(signal_);
+                    events=window&&automation->listen(window,handler.Get(),current,retry?&s:nullptr);
+                }
                 if(!current()){releaseScope();continue;}
-                const auto s=window?automation->observe(window,L"",current):ScaleSnapshot{};
+                // A successful subscription, a UIA error or a missing button
+                // still needs the original fresh read after the binding attempt.
+                if(window&&!s.readable)s=automation->observe(window,L"",current);
                 r.readable=s.readable;r.button=s.button;r.status=s.status;
             }
             if(!current()){releaseScope();continue;}

@@ -1,0 +1,267 @@
+// Sleep policy consumes admitted native events only. No display hints or polling.
+namespace sleepBluetoothPolicy {
+static std::atomic<uint64_t> cycle{0}, interactiveCycle{0}, queuedRestore{0};
+// An admitted interactive wake and a writable Ready publication may arrive
+// in either order. Never carry the wake across a different power scope.
+static std::atomic<uint64_t> interactiveGeneration{0},interactiveSerial{0};
+// Prepare only a cross-apartment reference to one Bluetooth adapter. Its
+// state and write authorization are always checked at the actual operation.
+// Device-change ingress already advances g_cpuPolicyTopologyEpoch.
+using BluetoothRadio=winrt::Windows::Devices::Radios::Radio;
+struct PreparedRadio {
+    uint64_t topology,forCycle,publishedTick;
+    winrt::agile_ref<BluetoothRadio> device;
+};
+static std::atomic<std::shared_ptr<const PreparedRadio>> prepared;
+static std::atomic<bool> preparing{false};
+// Export accumulated consumer activity even when no worker reached the
+// per-operation journal. These counters never grant a power transition.
+static std::atomic<uint64_t> preparationStarts{0},preparationPublishes{0};
+static std::atomic<uint64_t> disableQueueFailures{0},restoreQueueFailures{0};
+static json snapshot() {
+    return {{"schemaVersion",1},{"scope","current-process"},{"snapshotAtomic",false},
+        {"powerActionAuthorized",false},{"modeAtExport",sleepBluetoothName()},
+        {"preparationStarts",preparationStarts.load()},{"preparationPublishes",preparationPublishes.load()},
+        {"admittedCycles",cycle.load()},{"disableQueueFailures",disableQueueFailures.load()},
+        {"restoreQueueFailures",restoreQueueFailures.load()}};
+}
+static void prepare() noexcept {
+    // Coalesce PnP and Ready notifications. The only work here is an
+    // asynchronous lookup of the local radio, never a scan of paired devices.
+    if(!g_guardEnabled||g_sleepBluetooth.load()==SleepBluetooth::Keep||g_aiFanMockSession.isolated||
+       g_exitRequested.load()||g_poolCancel.load()||!hardwareWriteAllowed())return;
+    if(preparing.exchange(true))return;
+    const auto topology=g_cpuPolicyTopologyEpoch.load();
+    const auto token=cycle.load();
+    static uint64_t lastTopology=0,lastCycle=0,lastOffer=0;
+    // preparing serializes the offer and its worker. A failed lookup or
+    // revoked Ready can consume one later offer from the existing events.
+    static bool published=false,retried=false;
+    const auto now=GetTickCount64();
+    const bool same=lastTopology==topology&&lastCycle==token;
+    if((same&&(published||retried))||
+       (lastOffer&&lastCycle==token&&now-lastOffer<1500)){
+        preparing.store(false);
+        return;
+    }
+    const auto generation=currentPowerGeneration();
+    const auto serial=g_sharedPowerSuspendSerial.load();
+    try{
+        if(poolSubmit([=]{
+            struct Complete { ~Complete(){preparing.store(false);} } done;
+            // Pool rejection consumes no lookup attempt.
+            published=false;
+            retried=same;
+            lastTopology=topology;
+            lastCycle=token;
+            lastOffer=now;
+            ++preparationStarts;
+            const auto valid=[&]{
+                return !g_exitRequested.load()&&!g_poolCancel.load()&&cycle.load()==token&&
+                    currentPowerGeneration()==generation&&g_sharedPowerSuspendSerial.load()==serial&&
+                    topology==g_cpuPolicyTopologyEpoch.load()&&g_sleepBluetooth.load()!=SleepBluetooth::Keep&&
+                    hardwareWriteAllowed();
+            };
+            if(!valid()||FAILED(RoInitialize(RO_INIT_MULTITHREADED)))return;
+            struct End { ~End(){RoUninitialize();} } end;
+            try{
+                BluetoothRadio device{nullptr};
+                auto selected=gameMenuTools::selectRadio(false,true,device);
+                if(!selected.value("ok",false)||!valid())return;
+                auto item=std::make_shared<const PreparedRadio>(PreparedRadio{
+                    topology,token+1,GetTickCount64(),winrt::agile_ref<BluetoothRadio>(device)});
+                if(valid()){
+                    prepared.store(std::move(item));
+                    published=true;
+                    ++preparationPublishes;
+                }
+            }catch(...){ /* Cold selection remains available at confirmed suspend. */ }
+        }))return;
+    }catch(...){}
+    preparing.store(false);
+}
+static void releaseQueued(uint64_t token) noexcept {
+    queuedRestore.compare_exchange_strong(token,0);
+}
+// Observe only this pending disable. A delayed event owns just its own tick,
+// never a stack pointer, radio reference, permission or recovery action.
+struct OffObservation {
+    std::shared_ptr<std::atomic<ULONGLONG>> eventTick;
+    ULONGLONG sampleTick=0;
+    bool subscribed=false,sampleFailed=false;
+    void arm(const BluetoothRadio& radio,uint64_t sequence,BluetoothRadio::StateChanged_revoker& revoker) noexcept {
+        using winrt::Windows::Devices::Radios::RadioState;
+        try{
+            eventTick=std::make_shared<std::atomic<ULONGLONG>>(0);
+            revoker=radio.StateChanged(winrt::auto_revoke,[stamp=eventTick,sequence](const BluetoothRadio& sender,const auto&) noexcept {
+                try{
+                    if(stamp->load()||g_sleepPowerDispatch.observedSequence()!=sequence||
+                       sender.State()!=RadioState::Off)return;
+                    const auto tick=GetTickCount64();
+                    ULONGLONG empty=0;
+                    if(g_sleepPowerDispatch.observedSequence()==sequence)stamp->compare_exchange_strong(empty,tick);
+                }catch(...){}
+            });
+            subscribed=true;
+        }catch(...){}
+        // The state may already have changed before subscription. One sample,
+        // no waiting for an event and no retries on failure.
+        try{
+            if(g_sleepPowerDispatch.observedSequence()==sequence&&radio.State()==RadioState::Off){
+                const auto tick=GetTickCount64();
+                if(g_sleepPowerDispatch.observedSequence()==sequence)sampleTick=tick;
+            }
+        }catch(...){sampleFailed=true;}
+    }
+};
+static void run(bool restore,uint64_t token,uint64_t generation,uint64_t serial,
+                uint64_t sequence,ULONGLONG started,ULONGLONG receiptTick,SleepBluetooth mode) {
+    using namespace gameMenuTools;
+    const auto topology=g_cpuPolicyTopologyEpoch.load();
+    const auto current=[&]{
+        if(g_exitRequested.load()||g_poolCancel.load()||g_aiFanMockSession.isolated||
+           cycle.load()!=token||currentPowerGeneration()!=generation||
+           g_sharedPowerSuspendSerial.load()!=serial||mode!=g_sleepBluetooth.load())return false;
+        if(restore)return interactiveCycle.load()==token&&hardwareWriteAllowed();
+        const auto phase=g_powerLifecycle.load();
+        // The one-second budget starts at receipt ingress, including time
+        // queued behind the window thread and any suspension of this worker.
+        return topology==g_cpuPolicyTopologyEpoch.load()&&interactiveCycle.load()!=token&&GetTickCount64()-receiptTick<1000&&
+            (phase==PowerLifecycle::Suspending||phase==PowerLifecycle::Suspended)&&
+            g_sleepPowerDispatch.observedSequence()==sequence;
+    };
+    const auto workerTick=GetTickCount64();
+    ULONGLONG powerCallTick=0;
+    RadioWriteEvidence evidence;
+    OffObservation off;
+    const char* selection=restore?"restore-live":"not-reached";
+    uint64_t cachedTopology=0,cachedCycle=0,publishedTick=0;
+    bool restoreOwned=false,preparedHit=false,preparedResolveFailed=false;
+    ULONGLONG selectTick=0,selectedTick=0;
+    const auto operate=[&]()->json{
+        std::unique_lock guard(wirelessLock,std::defer_lock);
+        if(!(restore?guard.try_lock_for(std::chrono::seconds(9)):guard.try_lock()))return fail("wireless-busy");
+        if(!current())return fail("expired");
+        restoreOwned=sleepDisabledRadio.has_value();
+        if(restore&&!restoreOwned)return {{"ok",true},{"changed",false},{"skipped","no-owned-disable"}};
+        if(FAILED(RoInitialize(RO_INIT_MULTITHREADED)))return fail("radio-unavailable");
+        struct End{~End(){RoUninitialize();}} end;
+        Radio device{nullptr};
+        selectTick=GetTickCount64();
+        if(!restore){
+            const auto item=prepared.load();
+            if(item){
+                cachedTopology=item->topology;
+                cachedCycle=item->forCycle;
+                publishedTick=item->publishedTick;
+            }
+            if(!item)selection="no-reference";
+            else if(cachedCycle!=token)selection="cycle-mismatch";
+            else if(cachedTopology!=topology)selection="topology-changed";
+            else{
+                // A stale cross-thread reference can throw before any write.
+                // Allow the same guarded live lookup as a cache miss.
+                try{device=item->device.get();}catch(...){device=nullptr;}
+                preparedHit=bool(device);
+                preparedResolveFailed=!preparedHit;
+                selection=preparedHit?"prepared":"resolve-failed";
+            }
+        }
+        if(!device){
+            if(!current())return fail("expired");
+            auto selected=selectRadio(false,true,device);
+            if(!selected.value("ok",false))return selected;
+        }
+        selectedTick=GetTickCount64();
+        if(!current())return nullptr; // No write. A later Ready can still deliver this restore.
+        powerCallTick=GetTickCount64();
+        BluetoothRadio::StateChanged_revoker revoker;
+        return setRadioPower(device,restore?RadioState::On:RadioState::Off,
+            restore?RadioAction::Restore:RadioAction::Suspend,current,mode==SleepBluetooth::Temporary,&evidence,
+            [&]() noexcept {if(!restore&&current())off.arm(device,sequence,revoker);});
+    };
+    json result;
+    try{result=operate();}catch(...){result=fail("radio-operation-failed");}
+    // Only a retired admission before a confirmed write can wait for another
+    // Ready. Do not replay permission errors or repeat a device write on refresh.
+    if(restore && (result.is_null() || (result.is_object()&&result.value("error","")=="expired")))
+        releaseQueued(token);
+    try{
+        using winrt::Windows::Devices::Radios::RadioState;
+        const auto stateName=[](RadioState s){
+            return s==RadioState::On?"on":s==RadioState::Off?"off":s==RadioState::Disabled?"disabled":"unknown";
+        };
+        const auto observed=g_sleepPowerDispatch.observedSequence();
+        const auto eventTick=off.eventTick?off.eventTick->load():0;
+        const bool checkedOff=!restore&&evidence.readbackTick&&evidence.readbackState==RadioState::Off;
+        // A changed sequence is a conservative cutoff, even for a duplicate.
+        // Never infer a physical transition time from a delayed readback.
+        const auto beforeNext=eventTick||off.sampleTick||(checkedOff&&observed==sequence);
+        const char* timing=restore||!evidence.requestTick?"not-applicable":
+            beforeNext?"off-observed-before-next-receipt":"unknown";
+        sgRecordFact("sleep-bluetooth",{{"generation",generation},{"cycle",token},
+        {"timingSchema",2},{"selectionPath",selection},{"selectionTopology",topology},
+        {"preparedTopology",cachedTopology},{"preparedForCycle",cachedCycle},{"preparedPublishedTickMs",publishedTick},
+        {"initialState",stateName(evidence.initialState)},{"initialStateTickMs",evidence.initialTick},
+        {"setStateSubmittedTickMs",evidence.submittedTick},{"readbackTickMs",evidence.readbackTick},
+        {"readbackState",stateName(evidence.readbackState)},{"sequenceAtLog",observed},
+        {"offObservation",timing},{"offEventSubscribed",off.subscribed},{"offEventTickMs",eventTick},
+        {"offSampleTickMs",off.sampleTick},{"offSampleFailed",off.sampleFailed},
+        {"action",restore?"restore":"disable"},{"temporary",mode==SleepBluetooth::Temporary},
+        {"suspendSerial",serial},{"sequenceAtAdmission",sequence},{"queuedTickMs",started},
+        {"workerTickMs",workerTick},{"radioHelperTickMs",powerCallTick},{"completedTickMs",GetTickCount64()},
+        {"suspendReceiptTickMs",receiptTick},{"setStateStartedTickMs",evidence.requestTick},
+        {"setStateReturnedTickMs",evidence.returnedTick},{"setStateAllowed",evidence.allowed},
+        {"preparedRadio",preparedHit},{"preparedResolveFailed",preparedResolveFailed},
+        {"selectionStartedTickMs",selectTick},{"selectionFinishedTickMs",selectedTick},
+        {"accessStartedTickMs",evidence.accessTick},{"accessReturnedTickMs",evidence.accessReturnTick},
+        {"ownedBeforeOperation",restoreOwned},{"currentOnReturn",current()},
+        {"result",result.is_null()?fail("superseded"):result}});}catch(...){}
+}
+static void schedule(bool restore,uint64_t token,uint64_t sequence,uint64_t generation,uint64_t serial,
+                     ULONGLONG receiptTick=0) {
+    const auto started=GetTickCount64();
+    const auto mode=g_sleepBluetooth.load();
+    if(mode!=SleepBluetooth::Keep&&(!restore||mode==SleepBluetooth::Temporary)){
+        try{
+            if(poolSubmit([=]{run(restore,token,generation,serial,sequence,started,receiptTick,mode);}))return;
+        }catch(...){}
+        if(restore)++restoreQueueFailures;
+        else ++disableQueueFailures;
+    }
+    if(restore)releaseQueued(token);
+}
+}
+static void sgBluetoothSuspend(uint64_t generation,uint64_t sequence) noexcept {
+    using namespace sleepBluetoothPolicy;
+    if(generation!=currentPowerGeneration()||!g_guardEnabled||g_aiFanMockSession.isolated||
+       g_sleepBluetooth.load()==SleepBluetooth::Keep||g_exitRequested.load())return;
+    try{
+        const auto receipt=g_sleepPowerDispatch.latestActualSuspend();
+        if(!sequence||receipt.sequence!=sequence||!receipt.tick)return;
+        const auto serial=g_sharedPowerSuspendSerial.load();
+        // A ModernJoin may be delivered twice. Only a new admitted power
+        // scope starts a new radio cycle. All suspend calls are window-owned.
+        static uint64_t lastGeneration=0,lastSerial=0;
+        if(lastGeneration==generation&&lastSerial==serial)return;
+        lastGeneration=generation;
+        lastSerial=serial;
+        schedule(false,++cycle,sequence,generation,serial,receipt.tick);
+    }catch(...){}
+}
+static void sgBluetoothWake(bool interactive) noexcept {
+    using namespace sleepBluetoothPolicy;
+    const auto token=cycle.load();
+    if(!token||g_sleepBluetooth.load()!=SleepBluetooth::Temporary)return;
+    const auto generation=currentPowerGeneration();
+    const auto serial=g_sharedPowerSuspendSerial.load();
+    if(interactive){
+        interactiveGeneration.store(generation);
+        interactiveSerial.store(serial);
+        interactiveCycle.store(token);
+    }
+    if(interactiveCycle.load()!=token||interactiveGeneration.load()!=generation||interactiveSerial.load()!=serial||
+       queuedRestore.load()==token||!hardwareWriteAllowed()||queuedRestore.exchange(token)==token)return;
+    try{schedule(true,token,g_sleepPowerDispatch.observedSequence(),generation,serial);}
+    catch(...){releaseQueued(token);}
+}

@@ -1,5 +1,6 @@
 import {captureBootPreferenceWrite,type BootPreferenceWrite} from './bootModeGlobalPreferences';
 import { subscribeMonitorCpuName } from './monitorHardwareMetadata';
+import { createCpuAlerts } from './monitorCpuAlerts';
 import { startMonitorNoticeHost } from './monitorNoticeHost';
 import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication, onSharedPowerLifecycle, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, requestSharedPowerLifecycleReadyConfirmation, requestSharedPowerLifecycleReconcile, sharedPowerWriteScope, sharedPowerOperationKey } from './powerLifecycleState';
 import { monitorHudAdmissionArgs } from './monitorOutputCoordinator';
@@ -14,7 +15,7 @@ import { createHudCarrierRouter } from './monitorHudCarrierRouter';
 import { createHudSampleSource } from './monitorHudSampleSource';
 import { createHudClock } from './monitorHudClock';
 import { acquireMonitorDemand, readMonitorSnapshot, subscribeMonitorHudSnapshot, subscribeMonitorTdpState, acceptPublishedMonitorSnapshot, isOwnedMonitorDisplaySnapshot } from './monitorData';
-import { hudNativeDemand, normalizeMonitorOutput, type MonitorOutputPreferences } from './monitorHudModel';
+import { hudLayoutFields, hudNativeDemand, normalizeMonitorOutput, type MonitorOutputPreferences } from './monitorHudModel';
 import { readPersistedMonitorOutput, readSettingsSection, type UnifiedSettings } from './settingsRepository';
 import { monitorOutputCoordinator, publishMonitorHudAvailability, onMonitorOutputPreferencesChanged, onMonitorOutputApplied,
   MonitorOutputPublicationUnconfirmed, readMonitorOutputPreferences, saveMonitorGamepadStatusPlacement, saveMonitorHudPlacement, saveMonitorHudTemplate, onMonitorOutputApplying, registerYmccHudOutputAdapter } from './monitorOutput';
@@ -22,10 +23,23 @@ let gamepadPlacementOwnerSerial=0;
 
 export function startMonitorHudHost() {
   const noticeHost=startMonitorNoticeHost();
+  const alerts=createCpuAlerts(alert=>noticeHost.cpuAlert(alert));
+  let releaseAlerts:(()=>void)|undefined;
+  function syncCpuAlerts(prefs?:MonitorOutputPreferences) {
+    if (!prefs || !alerts.configure(prefs)) {
+      releaseAlerts?.(); releaseAlerts=undefined;
+    } else if (!releaseAlerts) {
+      // Keep the shared publication clock alive even when the visual HUD is hidden.
+      const releaseClock=clock.acquire();
+      const release=acquireMonitorDemand('ymcc-cpu-alerts',{top:true,fileSystem:false});
+      const unsubscribe=subscribeMonitorHudSnapshot(snapshot=>alerts.sample(snapshot));
+      releaseAlerts=()=>{unsubscribe();release();releaseClock();};
+    }
+  }
   let cpuName='';
   let ready=false,ended=false,restoring=false,queued=false,version=0,availabilityVersion=0,lastAttemptKey='';
   let activePreferences:MonitorOutputPreferences|null=null;
-  let desktopCloseSerial=0,applying=false,applyRevision=0;
+  let applying=false,applyRevision=0;
   let recoveryWrite:BootPreferenceWrite={},latestIntent=0,preferenceRevision=0,intentPreferenceRevision=0;
   // Only failed startup/control operations retain this temporary wake lease.
   // Native pulses drive the deadline while the main WebView is hidden; the
@@ -88,10 +102,10 @@ export function startMonitorHudHost() {
     if (!debt || !permit || ended || applying || router.active() !== 'desktop') return;
     const attempt = `${permit.key}:${permit.powerPublicationRevision}`;
     if (debt.attempt === attempt) return;
-    const preferencesAt=preferenceRevision,applyAt=applyRevision,carrierAt=desktop.retirementRevision,closedAt=desktopCloseSerial;
+    const preferencesAt=preferenceRevision,applyAt=applyRevision,carrierAt=desktop.retirementRevision;
     const current=()=>!ended&&desktopReadback===debt&&debt.attempt===attempt&&desktopGestureCurrent(permit)&&
       preferencesAt===preferenceRevision&&applyAt===applyRevision&&carrierAt===desktop.retirementRevision&&
-      closedAt===desktopCloseSerial&&!applying&&router.active()==='desktop';
+      !applying&&router.active()==='desktop';
     debt.attempt = attempt;
     // Read the current persisted bank; never give the retired gesture a new permit.
     void readPersistedMonitorOutput({ ...permit, check: () => { if (!current()) throw Error('MONITOR_DESKTOP_READBACK_RETIRED'); } }).then(async output=>{
@@ -257,7 +271,7 @@ export function startMonitorHudHost() {
     invoke:(command,args,signal)=>invoke(command,args,signal?{signal}:undefined),
     setTimer:(fn,ms)=>window.setTimeout(fn,ms),clearTimer:id=>window.clearTimeout(id as number),
     pulse(snapshot,current){
-      if(source.users()>0)acceptPublishedMonitorSnapshot(snapshot,current);
+      if(releaseAlerts || source.users()>0)acceptPublishedMonitorSnapshot(snapshot,current);
       if(current())relay.advance();
       if(current())desktop.advance();
       if(current())advanceRecovery();
@@ -300,7 +314,7 @@ export function startMonitorHudHost() {
     confirmRepairPower:confirmSharedPowerPublication,
     reconcileFramePower:()=>requestSharedPowerLifecycleReconcile('desktop-hud-frame-power-changed'),
     sample:source.sample,acquire:source.acquire,invoke:(cmd,args,signal)=>invoke(cmd,args as Record<string,unknown>,signal?{signal}:undefined),
-    observe(listener){const stops=['desktopHud.ready','desktopHud.painted','desktopHud.prepared','desktopHud.visibility','desktopHud.closed','desktopHud.unavailable','desktopHud.expired','desktopHud.placement','desktopHud.template'].map(name=>on<DesktopHudEvent>(name,event=>{if(name==='desktopHud.closed')++desktopCloseSerial;listener(name,event);}));return()=>{for(const stop of stops)stop();};},
+    observe(listener){const stops=['desktopHud.ready','desktopHud.painted','desktopHud.prepared','desktopHud.visibility','desktopHud.closed','desktopHud.unavailable','desktopHud.expired','desktopHud.placement','desktopHud.template'].map(name=>on<DesktopHudEvent>(name,event=>listener(name,event)));return()=>{for(const stop of stops)stop();};},
     placementChanged:(value,prior,admit,power)=>{
       const at=applyRevision;
       return saveMonitorHudPlacement(value,prior,saved=>
@@ -395,9 +409,9 @@ export function startMonitorHudHost() {
     if(settingsPending)void loadStartupPreferences(confirmed);else invalidate();
   }
   function configureSource(prefs:MonitorOutputPreferences){
-    if(prefs.output==='ymcc')source.setDemand(hudNativeDemand(prefs.ymcc.fields));
-    source.setClockEnabled(prefs.output==='ymcc'&&prefs.enabled&&prefs.ymcc.fields.clock===true);
-    source.setGameLogoEnabled(prefs.output==='ymcc'&&prefs.enabled&&prefs.ymcc.underlay==='game-logo');
+    if(prefs.output==='ymcc')source.setDemand(hudNativeDemand(hudLayoutFields(prefs.ymcc)));
+    source.setClockEnabled(prefs.output==='ymcc'&&prefs.enabled&&hudLayoutFields(prefs.ymcc).clock===true,prefs.ymcc.layout==='rtssClassic');
+    source.setGameLogoEnabled(prefs.output==='ymcc'&&prefs.enabled&&prefs.ymcc.layout!=='rtssClassic' && prefs.ymcc.layout!=='steamOs'&&prefs.ymcc.underlay==='game-logo');
   }
   function continueFinalSettingsRead(confirmed=false){
     if(ended||!settingsPending||settingsAttempts!==maxAttempts||finalSettingsReadContinued&&!confirmed)return false;
@@ -433,7 +447,7 @@ export function startMonitorHudHost() {
         // A superseded last read settled without applying any HUD settings.
         if(committedAt===settingsCommittedScope&&
           (powerAt!==settingsPowerRevision||confirmed&&!powerHeld))continueFinalSettingsRead(confirmed&&!powerHeld&&powerAt===settingsPowerRevision);
-        if(activePreferences){configureSource(activePreferences);noticeHost.ready(activePreferences);syncGamepadStatus(activePreferences);}
+        if(activePreferences){configureSource(activePreferences);noticeHost.ready(activePreferences);syncCpuAlerts(activePreferences);syncGamepadStatus(activePreferences);}
         const first=!ready;ready=true;if(first)relay.preferencesReady();note('preferences-loaded');
         // The repository may share or repair the document. Revalidate only
         // after that read settles; only a new Ready boundary resets attempts.
@@ -454,7 +468,9 @@ export function startMonitorHudHost() {
     ++version;syncVisibilityLease();if(!ready||ended)return;reconcileDesktopGestures();void refreshAvailability();
     if(queued)return;queued=true;queueMicrotask(()=>{queued=false;void reconcile();});
   }
-  const contextKey=(route:string|null)=>route+'|'+(route==='steam'?relay.recoveryGameKey():'')+'|'+desktopCloseSerial+'|'+(route==='desktop'?desktop.retirementRevision:0);
+  // Only the desktop owner can match a close to the current id and nonce.
+  // A late event from the previous window must not invalidate its successor.
+  const contextKey=(route:string|null)=>route+'|'+(route==='steam'?relay.recoveryGameKey():'')+'|'+(route==='desktop'?desktop.retirementRevision:0);
   async function reconcile(){
     if(deferredGameWakeRevision!==undefined&&!desktop.hasOwnedWindow){
       const revision=deferredGameWakeRevision;
@@ -506,13 +522,13 @@ export function startMonitorHudHost() {
   });
   const offClock=on<{nonce:string;snapshot:unknown;expired?:boolean}>('monitor.hudPulse',event=>clock.accept(event));
   const offExtension=registerDeckyMirrorExtension({prefix:'hud.',connected:peer=>relay.connected(peer),request:event=>relay.request(event)});
-  const offAdapter=registerYmccHudOutputAdapter({global:true,globalFor:async prefs=>await router.kind(prefs)==='desktop',async available(prefs){return ready&&await router.available(prefs??activePreferences??undefined);},async visible(){return router.visible();},async state(){return router.active()==='desktop'&&desktop.waiting()?'armed':router.state();},setVisible:async(show,prefs,current)=>{if(current&&!await current())throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');if(show)source.setDemand(hudNativeDemand(prefs.ymcc.fields));return router.setVisible(show,prefs,current);}});
+  const offAdapter=registerYmccHudOutputAdapter({global:true,globalFor:async prefs=>await router.kind(prefs)==='desktop',async available(prefs){return ready&&await router.available(prefs??activePreferences??undefined);},async visible(){return router.visible();},async state(){return router.active()==='desktop'&&desktop.waiting()?'armed':router.state();},setVisible:async(show,prefs,current)=>{if(current&&!await current())throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');if(show)source.setDemand(hudNativeDemand(hudLayoutFields(prefs.ymcc)));return router.setVisible(show,prefs,current);}});
   const offPreferences=onMonitorOutputPreferencesChanged((prefs,write)=>{
     ++preferenceRevision;++requestRevision;preferenceDraft=normalizeMonitorOutput(prefs);recoveryWrite=captureBootPreferenceWrite(write??{});
-    noticeHost.update(prefs);syncGamepadStatus(prefs);
-    if(prefs.output==='ymcc')source.setDemand(hudNativeDemand(prefs.ymcc.fields));
-    source.setClockEnabled(prefs.output==='ymcc' && prefs.enabled && prefs.ymcc.fields.clock === true);
-    source.setGameLogoEnabled(prefs.output==='ymcc' && prefs.enabled && prefs.ymcc.underlay==='game-logo');
+    noticeHost.update(prefs);syncCpuAlerts(prefs);syncGamepadStatus(prefs);
+    if(prefs.output==='ymcc')source.setDemand(hudNativeDemand(hudLayoutFields(prefs.ymcc)));
+    source.setClockEnabled(prefs.output==='ymcc' && prefs.enabled && hudLayoutFields(prefs.ymcc).clock === true,prefs.ymcc.layout==='rtssClassic');
+    source.setGameLogoEnabled(prefs.output==='ymcc' && prefs.enabled && prefs.ymcc.layout!=='rtssClassic' && prefs.ymcc.layout!=='steamOs'&&prefs.ymcc.underlay==='game-logo');
     relay.updateAppearance(prefs);desktop.updateAppearance(prefs);
     // Retire obsolete custom recovery while the existing save/apply queue runs.
     // Saving the new target alone still does not start or migrate any output.
@@ -650,7 +666,7 @@ export function startMonitorHudHost() {
       if(!readyTask){if(!activePreferences&&latestIntent===0)settingsPending=true;readyTask=loadStartupPreferences();}
       await readyTask;
     },
-    stop(){if(ended)return;ended=true;++requestRevision;availabilityScope.abort();cancelRetry();syncVisibilityLease();offPower();offGamepadPlacement();syncGamepadStatus();noticeHost.stop();ready=false;publishMonitorHudAvailability(false);offApplied();offApplying();offPreferences();offExtension();offSteamPresence();
+    stop(){if(ended)return;ended=true;++requestRevision;availabilityScope.abort();cancelRetry();syncVisibilityLease();offPower();offGamepadPlacement();syncGamepadStatus();syncCpuAlerts();noticeHost.stop();ready=false;publishMonitorHudAvailability(false);offApplied();offApplying();offPreferences();offExtension();offSteamPresence();
       relay.dispose();void desktop.dispose().finally(()=>{offClock();clock.dispose();});offAdapter();},
     inspect:()=>({steam:relay.inspect(),desktop:desktop.inspect(),carrier:router.active(),sampleUsers:source.users(),clock:clock.inspect(),restoring,
       recovery:{settingsPending,settingsAttempts,restoreAttempts,retryAt,powerHeld,powerGeneration,visibilityLease:!!visibilityLease}}),

@@ -111,6 +111,9 @@ int wmain(int argc,wchar_t** argv){try{
     for(const auto* host:{"store.steampowered.com","steamstore-a.akamaihd.net","api.steampowered.com","shared.steamstatic.com","cdn.cloudflare.steamstatic.com"})g_steamAcceleratorStatus.localHostCache[host]=false;
     json cases=json::array();
     auto test=[&](const char* name,const std::function<void(const fs::path&)>& action){if(titleOnly&&!titleCases.count(name))return;if(videoCatalogOnly&&!std::string_view(name).starts_with("wallpaper-video-catalog-"))return;if(identityReceiptOnly&&std::string_view(name)!="weak-mixed-search-success-and-verification-timeout-remains-retryable")return;if(identityLookupStageOnly&&!std::string_view(name).starts_with("identity-lookup-stage-"))return;if(queueOnly&&std::string(name).find("queuecfg-")!=0)return;wchar_t selected[256]{};if(queueOnly&&GetEnvironmentVariableW(L"YMCC_NETWORK_QUEUE_CASE",selected,256)>0){auto pick=toUtf8(selected);if(pick.ends_with("*")){pick.pop_back();if(!std::string(name).starts_with(pick))return;}else if(std::string(name)!=pick)return;}const auto p=root/std::to_wstring(cases.size());fs::create_directories(p);g_workerDataRoot=p/L"data";g_fastMetadataMode=false;g_identityNetworkDeadline=0;g_metadataBackoffs.clear();artworkTestTransport={};selftestMoveFault={};
+        // Catalog searches call the worker entry point in-process. The next case
+        // must start with the default retry policy of a fresh worker.
+        g_wallpaperCatalogRequest=false;
         SetEnvironmentVariableW(L"YEMAN_SYSTEM_BLACKLIST_PATH",(p/L"system-blacklist.txt").c_str());SetEnvironmentVariableW(L"YEMAN_PLAYER_BLACKLIST_PATH",(p/L"player-blacklist.txt").c_str());
         try{action(p);cases.push_back({{"name",name},{"passed",true}});}catch(const std::exception& e){cases.push_back({{"name",name},{"passed",false},{"error",e.what()}});}artworkTestTransport={};selftestMoveFault={};};
 
@@ -542,6 +545,40 @@ int wmain(int argc,wchar_t** argv){try{
         json match={{"appId",620},{"storefrontAppId",620},{"primaryProvider","steam"},{"identityStatus","verified"},{"steamVerificationStatus","steam-verified"},{"resolverVersion",STEAM_RESOLVER_VERSION},{"source","local-install-metadata-offline"}};
         check(!custom_steam_library::verifiedSteamIdentityMatch(match),"Local title inherited official verification");
         match["source"]="local-steam-appid";check(custom_steam_library::verifiedSteamIdentityMatch(match),"Officially checked local AppID was discarded");
+    });
+    test("media-identity-uses-only-direct-verified-dlc-and-base-pairs",[](const auto&){
+        ResolvedGame g;
+        g.appId=g.baseGameAppId=75777;
+        g.storefrontAppId=g.steamIdCandidate=g.matchedContentAppId=74777;
+        g.identityKind="steam-base-game-with-explicit-content";
+        g.contentRelation="explicit-folder-title-match-with-verified-fullgame";
+        g.confident=true;g.identityStatus="verified";g.steamVerificationStatus="steam-verified";
+        g.contentType=g.matchedContentType="dlc";
+        g.details={{"type","dlc"},{"steam_appid",74777},{"fullgame",{{"appid","75777"}}}};
+        g.baseGameDetails={{"type","game"},{"steam_appid",75777}};
+        check(mediaIdentityStorefront(g)==75777&&g.storefrontAppId==74777&&g.matchedContentAppId==74777,
+            "Media lost the original explicit content or imported the DLC as the game");
+        g.details["fullgame"]["appid"]=75777;
+        check(mediaIdentityStorefront(g)==75777,"Numeric fullgame link not recognized");
+        auto reject=[&](auto change){
+            auto bad=g;change(bad);check(mediaIdentityStorefront(bad)==bad.storefrontAppId,
+                "Inconsistent, manual-review or alias evidence promoted a new storefront");
+        };
+        reject([](auto& x){x.confident=false;});
+        reject([](auto& x){x.primaryProvider="playnite-igdb";});
+        reject([](auto& x){x.steamVerificationStatus="candidate";});
+        reject([](auto& x){x.identityStatus="needs-confirmation";});
+        reject([](auto& x){x.identityKind="steam-base-game";});
+        reject([](auto& x){x.contentRelation.clear();});
+        reject([](auto& x){x.baseGameAppId++;});
+        reject([](auto& x){x.steamIdCandidate++;});
+        reject([](auto& x){x.matchedContentAppId++;});
+        reject([](auto& x){x.details["steam_appid"]=74778;});
+        reject([](auto& x){x.baseGameDetails["steam_appid"]=75778;});
+        reject([](auto& x){x.baseGameDetails["type"]="dlc";});
+        reject([](auto& x){x.details.erase("fullgame");});
+        for(const auto& id:json::array({nullptr,true,75777.0,"75777junk","075777",75778}))
+            reject([&](auto& x){x.details["fullgame"]["appid"]=id;});
     });
     test("optional-icon-deadline-restores-required-slot-budget",[](const auto&){
         check(g_optionalArtworkDeadline==0,"Test started inside optional scope");

@@ -1,5 +1,6 @@
 """Index identical invalid line bytes in a multi-ZIP log_lane_audit report."""
 import argparse
+from zipfile import BadZipFile
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
@@ -76,14 +77,63 @@ def warning_overlap(report, *, max_groups=64, max_witnesses=8):
                 fingerprintsNotListed=max(0, len(groups) - max_groups), groups=summary)
 
 
+def verify_prefixes(result, paths):
+    """Verify only displayed line witnesses. No archive paths are taken from reports."""
+    import hashlib
+    from zipfile import ZipFile
+    from measure_log_zip_delta import verified_zip_stream
+    from ai_log_reader import MAX_MEMBERS
+    pending = defaultdict(list)
+    for group in result['groups']:
+        for row in group['witnesses']:
+            pending[row['zipSha256']].append((group,row))
+    for path in paths:
+        with verified_zip_stream(path) as (stream,digest):
+            wanted = pending.pop(digest,[])
+            if not wanted:
+                continue
+            with ZipFile(stream) as archive:
+                if len(archive.infolist()) > MAX_MEMBERS:
+                    raise ValueError('ZIP member count exceeds budget')
+                for group,row in wanted:
+                    matches = [m for m in archive.infolist() if m.filename == row['file']]
+                    offset, line = row['byteOffset'], row['line']
+                    if (len(matches) != 1 or type(row['archiveEntryOccurrence']) is not int
+                            or row['archiveEntryOccurrence'] != 0):
+                        raise ValueError('missing or ambiguous ZIP member')
+                    if type(offset) is not int or offset < 0 or type(line) is not int or line < 1:
+                        raise ValueError('invalid row locator')
+                    end = offset + group['byteLength']
+                    stop = end + int(group['terminatedByLf'])
+                    if stop > min(matches[0].file_size,16*1024*1024):
+                        raise ValueError('prefix exceeds member or verification budget')
+                    with archive.open(matches[0]) as source:
+                        prefix = source.read(stop)
+                    if (len(prefix) != stop or (offset and prefix[offset-1] != 10)
+                            or prefix.count(b'\n',0,offset) != line-1
+                            or prefix.find(b'\n',offset,end) != -1
+                            or (prefix[end:] != b'\n' if group['terminatedByLf'] else end != matches[0].file_size)
+                            or hashlib.sha256(prefix[offset:end]).hexdigest() != group['rawLineSha256']):
+                        raise ValueError('invalid line witness disagrees with ZIP')
+                    row['prefixThroughLineSha256'] = hashlib.sha256(prefix).hexdigest()
+    if pending:
+        raise ValueError('missing original ZIP for listed witnesses')
+    for group in result['groups']:
+        group['distinctListedPrefixes'] = len({r['prefixThroughLineSha256'] for r in group['witnesses']})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('audit', type=Path)
+    parser.add_argument('--zip', type=Path, action='append',
+                        help='verify listed line prefixes against original archives, repeat per archive')
     args = parser.parse_args()
     try:
         report = evidence_json_loads(args.audit.read_bytes())
         result = warning_overlap(report)
-    except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+        if args.zip:
+            verify_prefixes(result,args.zip)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, BadZipFile) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2, ensure_ascii=True))
 

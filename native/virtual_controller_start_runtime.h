@@ -1603,11 +1603,23 @@ static bool inputHostStart() {
     // 批131（照挖掘回函 §C-③"开·呈递"拍）：呈递行带 targetLabel + vid/pid（与 CT `now presenting …` 对表）。
     const char* builtTargetLabel = nullptr; const char* builtVidPid = nullptr;
     inputHostSwitchAuditTargetIds(builtPersonaNow, &builtTargetLabel, &builtVidPid);
+    const auto rogStartBoundary=g_sleepPowerDispatch.observedSleepBoundarySequence();
     if(!startPower->current())return false;
     msiExplicitRearmStarted(msiStartSettingSequence);
-    if(g_coldFseBootPending.exchange(false,std::memory_order_acq_rel) &&
-       builtPersonaNow==g_coldFseBootPersona && livePersonaNow==builtPersonaNow &&
-       g_coldFseReaderBoundary.load(std::memory_order_relaxed)==g_sleepPowerDispatch.observedSleepBoundarySequence()) {
+    const bool coldFseStart=g_coldFseBootPending.exchange(false,std::memory_order_acq_rel) &&
+        builtPersonaNow==g_coldFseBootPersona && livePersonaNow==builtPersonaNow &&
+        g_coldFseReaderBoundary.load(std::memory_order_relaxed)==g_sleepPowerDispatch.observedSleepBoundarySequence();
+    const bool rogSdStart=g_machineIdentity.family==YmccFamily::AsusRogAllyX &&
+        g_machineIdentity.deviceClass=="HandheldCompanion.Devices.XboxROGAllyX" &&
+        g_inputHostBoundPersona=="steamdeck" && livePersonaNow==builtPersonaNow;
+    if(coldFseStart || rogSdStart) {
+        // Revoke the previous publication before replacing its fields. The read
+        // path separately proves current FSE, physical slot, MI05 and USB root.
+        g_coldFseReaderHost.store(0,std::memory_order_release);
+        if(rogSdStart) {
+            g_coldFseReaderBoundary.store(rogStartBoundary,std::memory_order_relaxed);
+            g_rogFseReaderHost.store(g_inputHostEpoch,std::memory_order_relaxed);
+        }
         g_coldFseReaderPower.store(currentPowerGeneration(),std::memory_order_relaxed);
         g_coldFseReaderIntent.store(g_inputHostRecoveryIntent.revision(),std::memory_order_relaxed);
         g_coldFseReaderHost.store(g_inputHostEpoch,std::memory_order_release);

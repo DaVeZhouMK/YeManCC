@@ -5,10 +5,14 @@
 #include <set>
 #include <functional>
 #include "sleep_residency_evidence.h"
+static void sgBluetoothSuspend(ULONGLONG,ULONGLONG) noexcept {}
 // The replay has no battery history writer.
 namespace sleepBatteryHistory {
 static void outcome(const char*, ULONGLONG) noexcept {}
-static void completed(const nlohmann::json&, ULONGLONG) noexcept {}
+static void retry(ULONGLONG,const char*,bool,ULONGLONG=0,ULONGLONG=0) noexcept {}
+static void noteReturn(ULONGLONG,ULONGLONG,ULONGLONG,ULONGLONG) noexcept {}
+static void classicWake(ULONGLONG,ULONGLONG,int,int) noexcept {}
+template<class Latest> static void completed(const nlohmann::json&,ULONGLONG,bool,const Latest&,ULONGLONG,ULONGLONG,ULONGLONG) noexcept {}
 }
 #include "sleep_power_observation.h"
 static std::vector<std::string> timeoutSourceEvents;

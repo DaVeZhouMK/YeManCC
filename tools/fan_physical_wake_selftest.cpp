@@ -171,7 +171,7 @@ static void sgAbortSleepIntent(const char*,ULONGLONG){
  sleepRetry=false;
  if(s4IngressDuringAbort)g_sleepPowerDispatch.boundary=s4IngressDuringAbort;
 }
-static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem* = nullptr){++s4CommonWake;}
+static void handlePowerResumeNotification(SgWork,const char*,SgWorkItem* = nullptr,bool=false,ULONGLONG=0){++s4CommonWake;}
 struct FanCriticalReceipt { ULONGLONG sequence,fileTime100ns; };
 template<class F> static void powerConsumer(const char*,F&& f){f();}
 static void sleepRecoveryAutoArm(ULONGLONG){}
@@ -211,7 +211,8 @@ static int __cdecl readSharedSystemPower(::ymcc::sleeppower::SharedPowerV1* outp
 static bool captureSharedPowerLifecycle(::ymcc::sleeppower::SharedPowerV1& power){
  return ::ymcc::sleeppower::capturePowerObservation(readSharedSystemPower,power);
 }
-static bool sgHibernateAvailable(){return false;}
+static unsigned hibernateQueries=0;
+static bool sgHibernateAvailable(){++hibernateQueries;return false;}
 static ::std::uint64_t GetTickCount64(){return fakeTick;}
 static const char* powerLifecycleName(PowerLifecycle p){switch(p){case PowerLifecycle::Ready:return "ready";case PowerLifecycle::Suspended:return "suspended";case PowerLifecycle::Resuming:return "resuming";default:return "suspending";}}
 // Boundary-only commit substitute: observe the shared generation requested by
@@ -495,6 +496,14 @@ static void testDisplayOnlyKeepsFanControl(){
  }
 }
 static void testColdStartupGrant(){
+ {
+  reset();
+  const auto before=hibernateQueries;
+  auto full=sharedPowerLifecycleSnapshot();
+  const auto shortView=sharedPowerLifecycleSnapshot(false);
+  check("admission-only projection skips the capability read and preserves all other fields",
+        hibernateQueries==before+1&&full.erase("hibernateAvailable")==1&&shortView==full);
+ }
  const auto setup=[] {
   reset();sharedGeneration=4;hardwareGate=false;g_powerLifecycle=PowerLifecycle::Suspended;
   g_sgLatestSleepEntryFileTime=100;dispatchFact(506,100);
@@ -1300,6 +1309,58 @@ static void testCoordinatorS0FanDelivery(){
  check("Fan consumes original receipt only after the public policy releases retry",resumes.size()==1);
 }
 static void testCoordinatorReadbackS4FanDelivery(){
+ // RC73XA W2: both kernel facts were captured before the PBT advanced
+ // the public generation, but window delivery followed that advance.
+ for(int variant=0;variant<8;++variant){
+  const bool missed=variant==0||variant==6;
+  reset();active=true;useKernelControlEvidence=true;sharedGeneration=137570880;
+  constexpr ULONGLONG s4=134421525596711804ULL,entry=134421526543745081ULL,exitAt=134421526547133568ULL;
+  fakeTick=exitAt+10000000;
+  const auto owner=currentPowerGeneration();
+  g_sleepPowerDispatch.boundary={s4-1,3};
+  g_sgOriginalHibernateIngress={owner,s4,WM_SG_S4_WAKE,owner};
+  g_powerLifecycle=PowerLifecycle::Suspended;
+  fanHostQueueSuspend("suspend-confirmed",g_fanPhysicalWake.confirmedSuspend(owner,s4-1));
+  drain();fanSharedS4(owner,s4);
+  g_powerLifecycle=PowerLifecycle::Resuming;
+  (void)recordPowerResumeReady(owner,capturePowerResumeBoundary(s4),true);
+  g_powerLifecycle=PowerLifecycle::Ready;
+  (void)fanHostScheduleEmergencyResume(owner);
+  check("ROG first S4 recovery issued",resumes.size()==1&&closes.size()==1);
+  g_sgLatestSleepEntryFileTime=entry;
+  g_sgKernelCycles.record(506,{entry,owner,variant==1?12:20,0,false,false,0});
+  g_sgKernelCycles.record(507,{exitAt,owner,8,338848,false,true,0});
+  if(variant==2){fanKernelPowerFact(entry);drain();}
+  sharedGeneration+=variant==3?2:1;
+  (void)currentFanPowerGeneration();
+  if(variant==4)active=false;
+  if(variant==5)sleepRetry=true;
+  const auto before=closes.size();
+  fanKernelPowerFact(entry);
+  if(variant==6){
+   (void)fanHostScheduleEmergencyResume(sharedGeneration);
+   check("ROG Ready alone before 507 cannot resume",resumes.size()==1&&workers.empty());
+  }
+  if(variant==7)g_sgLatestSleepEntryFileTime=entry+1;
+  const auto offers=sharedWakeOffers;
+  (void)fanSharedS0(8,exitAt);
+  if(missed){
+   check("ROG write gate held before Ready redelivery",!fanHostPowerMayWrite()&&!fanHostPowerMayResume());
+   check("ROG late exit reoffers public delivery",sharedWakeOffers>offers);
+   fanHostObserveKernelExit(sharedGeneration,exitAt+1,true);
+   check("ROG another exit cannot mint private wake or startup",
+       !g_fanPhysicalWake.physical(currentFanPowerGeneration(),entry)&&
+       !g_fanPhysicalWake.startupCandidate(currentFanPowerGeneration(),entry,GetTickCount64()));
+  }
+  (void)fanHostScheduleEmergencyResume(sharedGeneration);
+  if(missed)check("ROG adjacent Ready waits for missed post-S4 suspend",resumes.size()==1&&workers.size()==1);
+  (void)fanHostScheduleEmergencyResume(sharedGeneration);
+  drain();
+  check("ROG catch-up only once for missed control entry",closes.size()==before+unsigned(missed));
+  (void)fanHostScheduleEmergencyResume(sharedGeneration);
+  if(missed)check("ROG serialized recovery targets new generation",
+      closes.back()==sharedGeneration&&resumes.back()==sharedGeneration&&resumes.size()==2);
+ }
  // Win5 2026-12-06 15:49 export, sleep-facts.log 180, 186 and 184:
  // the writer's later journal time is not the original 107 time.
  constexpr ULONGLONG original107=134409617125185552ULL;

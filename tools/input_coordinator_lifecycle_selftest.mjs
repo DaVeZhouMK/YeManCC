@@ -15,7 +15,7 @@ function extract(text,symbol,kind='function'){
    const result=originalExtract(view,symbol,kind),actual=prefix+result.code;
    if(text.split(actual).length!==2||view.length+prefix.length!==text.length)
     throw Error('ATTRIBUTE_PARSE_VIEW_CHANGED_ACTUAL_BODY:'+symbol);
-   return {...result,code:actual,sha256:crypto.createHash('sha256').update(actual).digest('hex'),
+   return {...result,code:actual,bodyOffset:prefix.length+result.bodyOffset,sha256:crypto.createHash('sha256').update(actual).digest('hex'),
     endUtf8ByteExclusive:result.endUtf8ByteExclusive+Buffer.byteLength(prefix),
     parseOnlyLeadingAttributeMask:true,actualAttribute:prefix,compiledSourceModified:false};
   }
@@ -721,7 +721,7 @@ if(gpdPersonaMutexSelected){
 // creates a real Windows boot registry session. Keep the real application
 // receipt and startup-policy consumers, with one fixed private boot observation.
 {
- const original=extract(inert,'bootModeStartupObservation').code;
+ const {code:original,bodyOffset:opening}=extract(inert,'bootModeStartupObservation');
  const body=applicationMatrixRows?String.raw`
  static const ymcc::bootModeIdentity::Observation value=[](){
   char boot[1024]{};const auto count=GetEnvironmentVariableA("YMCC_FIXTURE_INPUT_BOOT",boot,1024);
@@ -729,7 +729,7 @@ if(gpdPersonaMutexSelected){
   return ymcc::bootModeIdentity::Observation{std::string(boot),ERROR_SUCCESS,false};
  }();return value;
 }`:'\n static const ymcc::bootModeIdentity::Observation value{"fixture-private-boot",ERROR_SUCCESS,false};return value;\n}';
- const controlled=original.slice(0,original.indexOf('{')+1)+body;
+ const controlled=original.slice(0,opening+1)+body;
  inert=replaceUniqueSourceText(inert,original,controlled,'private boot observation OS boundary');
  substitutions.push({symbol:'bootModeStartupObservation',beforeSha256:sha(original),afterSha256:sha(controlled),scope:'Only kernel boot identity read is controlled; real settings/apply receipt policy is unchanged; no registry or installed global mutex access.'});
 }
@@ -782,11 +782,13 @@ for(const[name,body]of [
  let observedBody=body.replaceAll('++forbiddenIo;', '++forbiddenIo;std::cerr<<"fixture-forbidden-io: '+name+'\\n";');
  if(oemAfterOffSelected&&name==='appendNativeLifecycleLog')observedBody='std::lock_guard<std::recursive_mutex> fixtureLogLock(fixtureOemLogMx);'+observedBody;
  if(name==='appendNativeLifecycleLog')observedBody='if(fixtureRuntimeReturnSettled&&event&&std::strcmp(event,"input-host-target-return-record")==0&&observed.value("phase","")=="target-settled"&&observed.value("reason","")=="exact-runtime-Host-exit-and-complete-target-absence"){auto callback=std::move(fixtureRuntimeReturnSettled);fixtureRuntimeReturnSettled={};callback();}'+observedBody;
- const old=extract(source,name).code,start=old.indexOf('{'),replacement=old.slice(0,start+1)+'\n'+observedBody+'\n}';if(inert.split(old).length!==2)throw Error('nonunique boundary '+name);inert=inert.replace(old,replacement);substitutions.push({symbol:name,beforeSha256:sha(old),afterSha256:sha(replacement),scope:'Explicit external device/discovery/process/log boundary only'});
+ const {code:old,bodyOffset:start}=extract(source,name);
+ if(old[start]!=='{')throw Error('Missing function body boundary '+name);
+ const replacement=old.slice(0,start+1)+'\n'+observedBody+'\n}';if(inert.split(old).length!==2)throw Error('nonunique boundary '+name);inert=inert.replace(old,replacement);substitutions.push({symbol:name,beforeSha256:sha(old),afterSha256:sha(replacement),scope:'Explicit external device/discovery/process/log boundary only'});
 }
 if(oemAfterOffSelected){
  for(const [name,body]of [['openTouchKeyboard','++fixtureOemKeyboardActions;fixtureOemActionTid=GetCurrentThreadId();'],['returnToDesktop','++fixtureOemDesktopActions;fixtureOemActionTid=GetCurrentThreadId();return true;']]){
-  const original=extract(inert,name).code,controlled=original.slice(0,original.indexOf('{')+1)+'\n'+body+'\n}';
+  const {code:original,bodyOffset:opening}=extract(inert,name),controlled=original.slice(0,opening+1)+'\n'+body+'\n}';
   inert=replaceUniqueSourceText(inert,original,controlled,'OEM after OFF OS action leaf');substitutions.push({symbol:name,beforeSha256:sha(original),afterSha256:sha(controlled),scope:'Final desktop/keyboard OS effect only; no physical input injection or shell launch'});
  }
  for(const [name,changes]of [['oemBackMappingReconcileOnUi',[['SetWindowsHookExW(','fixtureOemSetHook('],['UnhookWindowsHookEx(','fixtureOemUnhook(']]],['oemBackHookProc',[['CallNextHookEx(','fixtureOemCallNextHook(']]]]){
@@ -797,8 +799,8 @@ if(oemAfterOffSelected){
 }
 // Explicit PS-only complete root census OS leaf. The real parser remains in the controlled reader.
 if(source.includes('static ymcc::targetReturn::pnpAbsence::Result inputHostTargetReturnPsProfileAbsence(')){
- const original=extract(source,'inputHostTargetReturnPsProfileAbsence').code;
- const replacement=original.slice(0,original.indexOf('{')+1)+'\n return fixturePsProfileAbsence();\n}';
+ const {code:original,bodyOffset:opening}=extract(source,'inputHostTargetReturnPsProfileAbsence');
+ const replacement=original.slice(0,opening+1)+'\n return fixturePsProfileAbsence();\n}';
  inert=replaceUniqueSourceText(inert,original,replacement,'PS profile complete census OS leaf');
  substitutions.push({symbol:'inputHostTargetReturnPsProfileAbsence',beforeSha256:sha(original),afterSha256:sha(replacement),scope:'Only broad-present OS leaf is controlled; actual PS profile parser, no-pin consumer, lifecycle and durable settlement remain production.'});
 }
@@ -813,8 +815,8 @@ for(const [name,body] of [
  ['inputHostOneXResolveSelectedChildren','return fixtureOneXResolveSelectedChildren(children,complete);'],
  ['inputHostOneXVisibility','return fixtureOneXVisibility(snapshot);']
 ]){
- const original=extract(source,name).code;
- const replacement=original.slice(0,original.indexOf('{')+1)+'\n if(!fixtureOneXEnabled){++forbiddenIo;throw std::logic_error("unadmitted-OneX-OS-leaf");}\n '+body+'\n}';
+ const {code:original,bodyOffset:opening}=extract(source,name);
+ const replacement=original.slice(0,opening+1)+'\n if(!fixtureOneXEnabled){++forbiddenIo;throw std::logic_error("unadmitted-OneX-OS-leaf");}\n '+body+'\n}';
  inert=replaceUniqueSourceText(inert,original,replacement,name+' explicit OS leaf');
  substitutions.push({symbol:name,beforeSha256:sha(original),afterSha256:sha(replacement),scope:'Only explicit OneX OS observation leaf; disabled by default. No source-ready or final outcome substitution.'});
 }
@@ -823,8 +825,8 @@ for(const [name,body] of [
 // controller refresh and all assertions real; isolate only this unrelated
 // post-commit external notification, never admit the media/global mutex.
 {
- const original=extract(source,'steamWallpaperForegroundPreference').code;
- const altered=original.slice(0,original.indexOf('{')+1)+'\n fixtureObserveWallpaperNotification();\n}';
+ const {code:original,bodyOffset:opening}=extract(source,'steamWallpaperForegroundPreference');
+ const altered=original.slice(0,opening+1)+'\n fixtureObserveWallpaperNotification();\n}';
  inert=replaceUniqueSourceText(inert,original,altered,'separate-wallpaper-postcommit-notification');
  substitutions.push({symbol:'steamWallpaperForegroundPreference',beforeSha256:sha(original),afterSha256:sha(altered),scope:'Separate Steam wallpaper media queue notification only; not controller settings commit/admission/refresh/verification/recovery. Original named media mutex remains forbidden. Counter records excluded notifications; no media files/downloads/workers/Steam operations.'});
 }
@@ -834,15 +836,20 @@ for(const [name,body] of [
 {
  const relative='native/external_controller_priority_runtime.h';
  const originalHeader=fs.readFileSync(path.join(snapshot,relative),'utf8');
- const original=extract(originalHeader,'externalPriorityUsbPortKind').code;
- const changed=original.slice(0,original.indexOf('{')+1)+'\n return fixtureRogDeferredUsbPortKind(root);\n}';
+ const shared=originalHeader.includes('externalPriorityUsbPortKindWithEvidence');
+ const symbol=shared?'externalPriorityUsbPortKindWithEvidence':'externalPriorityUsbPortKind';
+ const {code:original,bodyOffset:opening}=extract(originalHeader,symbol);
+ const guard=shared?'\n if(evidence || (desiredAccess!=0 && desiredAccess!=GENERIC_WRITE)){fixtureCountForbiddenIo("unexpected-USB-topology-query-form");throw std::logic_error("unexpected-USB-topology-query-form");}':'';
+ const changed=original.slice(0,opening+1)+guard+'\n return fixtureRogDeferredUsbPortKind(root);\n}';
  const adapted=replaceUniqueSourceText(originalHeader,original,changed,'explicit USB topology OS leaf');
+ if(shared && (adapted.match(/\bexternalPriorityUsbHopKind\s*\(/g)||[]).length!==1)
+  throw Error('Unisolated USB topology hop in private header');
  inert=replaceUniqueSourceText(inert,'#include "external_controller_priority_runtime.h"',adapted.replace(/^#pragma once/m,'// pragma once: private TU inline header'),'frozen topology header in private TU');
- substitutions.push({symbol:'externalPriorityUsbPortKind',source:relative,sourceSha256:sha(originalHeader),beforeSha256:sha(original),afterSha256:sha(changed),scope:'Only existing read-only OS topology leaf is inert, default forbidden and opt-in portKind=0. Remainder of frozen header inlined unchanged.'});
+ substitutions.push({symbol,source:relative,sourceSha256:sha(originalHeader),beforeSha256:sha(original),afterSha256:sha(changed),scope:'USB topology port is forbidden by default. Only explicit fixture observations use the controlled port. Other header bodies unchanged.'});
 }
 // Conditional adapters are fixture-only process/transport/hide/diagnostic endpoints. Actual
 // inputHostStart/Stop/queue/clear/request/Win32 pipe implementations stay unchanged.
-for(const [name,body]of [['ymStartSeamTrace','if(fixtureSwitchOwnedHideSeed && entry=="ensure:main"){auto callback=fixtureSwitchSourceAtEnsure;if(callback)callback();}if(entry=="ensure:main"&&fixtureGpdTransferSourceAtEnsure){auto callback=std::move(fixtureGpdTransferSourceAtEnsure);callback();}'],['ymStartPipeSeamServe','if(fixtureFullPipe)return false;if(fixtureRuntimeRecoveryOsEnabled && command && std::strcmp(command,"HELLO")==0)g_inputHostHostInstanceId="fixture-native-event-"+std::to_string(g_inputHostEpoch)+"-"+g_inputHostRunId;if(fixtureFrameFirstAck && command && std::string(command)=="SUBMIT_FRAME"){if(responseOut)*responseOut=json{{"status",expectedStatus?expectedStatus:""},{"detail",""},{"firstFrame",true}};return true;}if(fixtureStartupTransportError && command && std::string(command)==g_startEntrySeam.pipeFailCommand)g_inputHostSwitchRecoveryTransportError=fixtureStartupTransportError;'],['ymStartHostExitWait','if(fixtureFullPipe)return WaitForSingleObject(process,5000);'],['ymStartCreateProcessW','if(fixtureFullPipe)return fixtureCreateManagedProcess(si,pi);'],['hidHideResolvePhysicalIdentities','if(fixtureRogInitialIdentityEnabled){if(fixtureFullPipe&&g_machineIdentity.family==YmccFamily::Gpd){out={fixtureGpdPostHideSource()};if(complete)*complete=true;return true;}return fixtureRogInitialDiscovery(out,complete);}'],['hidHideRefreshPhysicalHide','if(fixtureWakeScenario){++fixtureWakeHideCalls;auto beforeReturn=std::move(fixtureWakeBeforeHideReturn);fixtureWakeBeforeHideReturn={};if(beforeReturn)beforeReturn();return fixtureWakeHideResult;}'],['hidHideApplyPhysicalTransaction','if(fixtureFullPipe && g_machineIdentity.family==YmccFamily::Gpd)return fixtureGpdPostHideApply(transactionId,powerCycle);'],['hidHideRestorePhysicalTransaction','if(fixtureOneXEnabled && ymStartSeamActive() && g_startEntrySeam.hidHideRestoreResult)g_hidHideVisibilityJournal=HidHideVisibilityJournal{};if(fixtureSwitchOwnedHideSeed && ymStartSeamActive() && g_startEntrySeam.hidHideRestoreResult)g_hidHideVisibilityJournal=HidHideVisibilityJournal{};if(fixtureFullPipe && fixtureGpdPostHideApplied){if(fixtureGpdPostHideFullStart&&!fixtureGpdHandoffSettleVisibility())return false;fixtureGpdPostHideApplied=false;g_hidHideVisibilityJournal=HidHideVisibilityJournal{};g_xinputPhysicalSourceLocked=false;g_xinputPhysicalSourceMask=0;g_xinputPreTargetSlots=0;g_xinputSourceReconfirmMask.store(0,std::memory_order_release);g_xinputReconfirmIdentity.clear();g_xinputReconfirmMsiGeneration=0;g_xinputReconfirmRejectLogged=false;g_xinputPreTargetBoundaryScanned.store(false,std::memory_order_relaxed);g_xinputSlotFullScanOnce.store(false,std::memory_order_relaxed);g_xinputSlotFullScanEpochStart.store(0,std::memory_order_release);g_xinputBoundaryScanEpoch.store(0,std::memory_order_release);g_xinputDiscoveryDirty=true;g_xinputAdmittedMask=0;g_xinputLoggedAdmittedMask=0;return g_startEntrySeam.hidHideRestoreResult;}'],['hidHideCaptureVisibilitySnapshot','if(fixtureOwnedCliBoundary){++fixtureOwnedCliFullQueries;snapshot={};snapshot.valid=true;snapshot.cloaking=true;snapshot.hidden=fixtureOwnedCliHidden;return true;}if(fixtureOneXEnabled)return inputHostOneXVisibility(snapshot);if(fixtureRogPartialEnabled || fixtureRogDeferredJournalSeed)return fixtureRogPartialSnapshot(snapshot);if(fixtureFullPipe && fixtureGpdPostHideApplied)return fixtureGpdPostHideSnapshot(snapshot);'],['hidHideGetPhysicalIdentities','if(fixtureOwnedCliBoundary){++fixtureOwnedCliPhysicalQueries;out=fixtureOwnedCliPhysical;return true;}if(fixtureOneXEnabled)return fixtureOneXReadPhysical(out);if(fixtureFullPipe && fixtureGpdPostHideApplied)return fixtureGpdPostHidePhysicalIdentities(out);'],['inputCaptureLogVisibilitySnapshotGated','if(fixtureWakeScenario){++fixtureWakeVisibilityExclusions;return;}']]){const original=extract(source,name).code;const brace=original.indexOf('{');const changed=original.slice(0,brace+1)+'\n'+body+'\n'+original.slice(brace+1);if(inert.split(original).length!==2)throw Error('adapter source not unique');inert=inert.replace(original,changed);substitutions.push({symbol:name,scope:'Explicit conditional fixture process/pipe/hide/diagnostic ends; existing behavior unchanged when scenario flags are off',beforeSha256:sha(original),afterSha256:sha(changed)});}
+for(const [name,body]of [['ymStartSeamTrace','if(fixtureSwitchOwnedHideSeed && entry=="ensure:main"){auto callback=fixtureSwitchSourceAtEnsure;if(callback)callback();}if(entry=="ensure:main"&&fixtureGpdTransferSourceAtEnsure){auto callback=std::move(fixtureGpdTransferSourceAtEnsure);callback();}'],['ymStartPipeSeamServe','if(fixtureFullPipe)return false;if(fixtureRuntimeRecoveryOsEnabled && command && std::strcmp(command,"HELLO")==0)g_inputHostHostInstanceId="fixture-native-event-"+std::to_string(g_inputHostEpoch)+"-"+g_inputHostRunId;if(fixtureFrameFirstAck && command && std::string(command)=="SUBMIT_FRAME"){if(responseOut)*responseOut=json{{"status",expectedStatus?expectedStatus:""},{"detail",""},{"firstFrame",true}};return true;}if(fixtureStartupTransportError && command && std::string(command)==g_startEntrySeam.pipeFailCommand)g_inputHostSwitchRecoveryTransportError=fixtureStartupTransportError;'],['ymStartHostExitWait','if(fixtureFullPipe)return WaitForSingleObject(process,5000);'],['ymStartCreateProcessW','if(fixtureFullPipe)return fixtureCreateManagedProcess(si,pi);'],['hidHideResolvePhysicalIdentities','if(fixtureRogInitialIdentityEnabled){if(fixtureFullPipe&&g_machineIdentity.family==YmccFamily::Gpd){out={fixtureGpdPostHideSource()};if(complete)*complete=true;return true;}return fixtureRogInitialDiscovery(out,complete);}'],['hidHideRefreshPhysicalHide','if(fixtureWakeScenario){++fixtureWakeHideCalls;auto beforeReturn=std::move(fixtureWakeBeforeHideReturn);fixtureWakeBeforeHideReturn={};if(beforeReturn)beforeReturn();return fixtureWakeHideResult;}'],['hidHideApplyPhysicalTransaction','if(fixtureFullPipe && g_machineIdentity.family==YmccFamily::Gpd)return fixtureGpdPostHideApply(transactionId,powerCycle);'],['hidHideRestorePhysicalTransaction','if(fixtureOneXEnabled && ymStartSeamActive() && g_startEntrySeam.hidHideRestoreResult)g_hidHideVisibilityJournal=HidHideVisibilityJournal{};if(fixtureSwitchOwnedHideSeed && ymStartSeamActive() && g_startEntrySeam.hidHideRestoreResult)g_hidHideVisibilityJournal=HidHideVisibilityJournal{};if(fixtureFullPipe && fixtureGpdPostHideApplied){if(fixtureGpdPostHideFullStart&&!fixtureGpdHandoffSettleVisibility())return false;fixtureGpdPostHideApplied=false;g_hidHideVisibilityJournal=HidHideVisibilityJournal{};g_xinputPhysicalSourceLocked=false;g_xinputPhysicalSourceMask=0;g_xinputPreTargetSlots=0;g_xinputSourceReconfirmMask.store(0,std::memory_order_release);g_xinputReconfirmIdentity.clear();g_xinputReconfirmMsiGeneration=0;g_xinputReconfirmRejectLogged=false;g_xinputPreTargetBoundaryScanned.store(false,std::memory_order_relaxed);g_xinputSlotFullScanOnce.store(false,std::memory_order_relaxed);g_xinputSlotFullScanEpochStart.store(0,std::memory_order_release);g_xinputBoundaryScanEpoch.store(0,std::memory_order_release);g_xinputDiscoveryDirty=true;g_xinputAdmittedMask=0;g_xinputLoggedAdmittedMask=0;return g_startEntrySeam.hidHideRestoreResult;}'],['hidHideCaptureVisibilitySnapshot','if(fixtureOwnedCliBoundary){++fixtureOwnedCliFullQueries;snapshot={};snapshot.valid=true;snapshot.cloaking=true;snapshot.hidden=fixtureOwnedCliHidden;return true;}if(fixtureOneXEnabled)return inputHostOneXVisibility(snapshot);if(fixtureRogPartialEnabled || fixtureRogDeferredJournalSeed)return fixtureRogPartialSnapshot(snapshot);if(fixtureFullPipe && fixtureGpdPostHideApplied)return fixtureGpdPostHideSnapshot(snapshot);'],['hidHideGetPhysicalIdentities','if(fixtureOwnedCliBoundary){++fixtureOwnedCliPhysicalQueries;out=fixtureOwnedCliPhysical;return true;}if(fixtureOneXEnabled)return fixtureOneXReadPhysical(out);if(fixtureFullPipe && fixtureGpdPostHideApplied)return fixtureGpdPostHidePhysicalIdentities(out);'],['inputCaptureLogVisibilitySnapshotGated','if(fixtureWakeScenario){++fixtureWakeVisibilityExclusions;return;}']]){const {code:original,bodyOffset:brace}=extract(source,name);const changed=original.slice(0,brace+1)+'\n'+body+'\n'+original.slice(brace+1);if(inert.split(original).length!==2)throw Error('adapter source not unique');inert=inert.replace(original,changed);substitutions.push({symbol:name,scope:'Explicit conditional fixture process/pipe/hide/diagnostic ends; existing behavior unchanged when scenario flags are off',beforeSha256:sha(original),afterSha256:sha(changed)});}
 
 // GPD_PRE_HIDE_ENDPOINTS_BEGIN
 function applyGpdPreHideEndpoints(text,extractFunction,_normalizedReplace,hash,changes){
@@ -853,7 +860,7 @@ function applyGpdPreHideEndpoints(text,extractFunction,_normalizedReplace,hash,c
   return source.replace(before,()=>after);
  };
  for(const [name,observer]of [['inputHostConfiguredPersona',' struct PreHideGetterObserver {~PreHideGetterObserver(){fixturePreHideGetterReturn();}} preHideGetterObserver;'],['ymStartPipeSeamServe',' fixturePreHidePipe(command);'],['hidHideApplyPhysicalTransaction',' if(fixturePreHideApply(transactionId,powerCycle))return true;']]){
-  const original=extractFunction(text,name).code,brace=original.indexOf('{');
+  const {code:original,bodyOffset:brace}=extractFunction(text,name);
   const changed=original.slice(0,brace+1)+'\n'+observer+'\n'+original.slice(brace+1);
   text=replaceUnique(text,original,changed,'GPD pre-hide test observer '+name);
   changes.push({symbol:name+'/pre-hide-observer',beforeSha256:hash(original),afterSha256:hash(changed),scope:'Selected fixture-only boundary observer; original function body retained'});
@@ -888,7 +895,7 @@ if(sdOffSourceLostSelected){
   ['inputHostTargetReturnVerifyPhysicalPath','if(fixtureSdOffSourceLostActive())return fixtureSdOffSourceLostPath(root,target);'],
   ['appendNativeLifecycleLog','if(fixtureSdOffSourceLostActive())fixtureSdOffSourceLostObserve(event,observed);']
  ]){
-  const original=extract(inert,name).code,brace=original.indexOf('{'),changed=original.slice(0,brace+1)+'\n'+body+'\n'+original.slice(brace+1);
+  const {code:original,bodyOffset:brace}=extract(inert,name),changed=original.slice(0,brace+1)+'\n'+body+'\n'+original.slice(brace+1);
   if(inert.split(original).length!==2)throw Error('OFF_ACTIVE_OS_LEAF_EXACT_EXTRACTED_BYTES_REQUIRED:'+name);
   const prior=inert;inert=inert.replace(original,()=>changed);
   if(inert.replace(changed,()=>original)!==prior)throw Error('OFF_ACTIVE_OS_LEAF_NOT_BYTE_REVERSIBLE:'+name);
@@ -917,7 +924,7 @@ for(const [name,body]of [
  ['inputHostWaitClientLocked','if(fixtureRuntimeRecoveryFaultEnabled && !fixtureRuntimeRecoveryFaultConsumed && !fixtureRuntimeRecoveryReadFaultOnly && (!fixtureRuntimeRecoveryFirstHelloOnly || g_inputHostSwitchRecoveryStartRequestId!=0)){fixtureRuntimeRecoveryFaultConsumed=true;++fixtureRuntimeRecoveryFaultCalls;if(contextRejectedOut)*contextRejectedOut=false;if(errorOut)*errorOut=fixtureStartupTransportError;return false;}'],
  ['inputHostPipeIo','if(fixtureRuntimeRecoveryFaultEnabled && !fixtureRuntimeRecoveryFaultConsumed && !fixtureRuntimeRecoveryFirstHelloOnly && (!fixtureRuntimeRecoveryReadFaultOnly || !write)){fixtureRuntimeRecoveryFaultConsumed=true;++fixtureRuntimeRecoveryFaultCalls;if(transferredOut)*transferredOut=0;if(contextRejectedOut)*contextRejectedOut=false;if(errorOut)*errorOut=fixtureStartupTransportError;return false;}']
 ]){
- const original=extract(inert,name).code,brace=original.indexOf('{');
+ const {code:original,bodyOffset:brace}=extract(inert,name);
  const changed=original.slice(0,brace+1)+'\n'+body+'\n'+original.slice(brace+1);
  if(!original.includes('bool* contextRejectedOut=nullptr')||!original.includes('if(contextRejectedOut)*contextRejectedOut=result.contextRejected;')||!original.includes('ymcc::inputHost::pipeTransport::processRuntime().run(')||!original.includes('ymcc::inputHost::pipeTransport::Cancellation{'))throw Error('ACTUAL_TRANSPORT_CANCELLATION_AND_REJECT_OUTPUT_REQUIRED:'+name);
  inert=replaceActualTransportSource(inert,original,changed,'runtime transport OS error leaf '+name);
@@ -926,7 +933,7 @@ for(const [name,body]of [
 // Read-only write-ahead evidence is observed immediately before the real OS
 // pipe primitive. No create/accept/settlement logic is replaced by this adapter.
 {
- const original=extract(inert,'inputHostPipeIo').code;const brace=original.indexOf('{');
+ const {code:original,bodyOffset:brace}=extract(inert,'inputHostPipeIo');
  const body='\n    if(fixtureFullPipe && write)fixtureTargetReturnWireObserve(buffer,size);\n';
  const changed=original.slice(0,brace+1)+body+original.slice(brace+1);
  inert=replaceActualTransportSource(inert,original,changed,'target-return-wire-observer');
@@ -1120,7 +1127,7 @@ if(mutation==='rollback-exit-final-sweep'){
 // Real Session/store, pipe consumer and all original assertions stay executed.
 if(['rollback-target-reservation','rollback-target-pin-store','rollback-target-settlement'].includes(mutation)){
  const symbol=mutation==='rollback-target-reservation'?'inputHostTargetReturnBeforeCreateLocked':mutation==='rollback-target-pin-store'?'inputHostTargetReturnAcceptPsLocked':'inputHostTargetReturnTargetExitedLocked';
- const original=extract(inert,symbol).code,brace=original.indexOf('{');
+ const {code:original,bodyOffset:brace}=extract(inert,symbol);
  const altered=original.slice(0,brace+1)+'\n    '+(mutation==='rollback-target-reservation'?'return true;':'return;')+' // explicit compiled semantic negative\n'+original.slice(brace+1);
  inert=replaceUniqueSourceText(inert,original,altered,mutation);
  substitutions.push({symbol,negativeControl:true,scope:'Only bypass this selected target duty hook in private compiled TU; actual IO/receipts/ownership and assertions unchanged',beforeSha256:sha(original),afterSha256:sha(altered)});

@@ -69,7 +69,7 @@ static BOOL WINAPI TestIconic(HWND){return FALSE;}
 static void failWebViewRecovery(const char*){++failures;g_webviewRecoveryInProgress=false;}
 static void finalizeWebViewRenderReady(unsigned long long,UINT64,const char*){++finishes;g_webviewRecoveryInProgress=false;}
 ${section('struct RuntimeWebViewDocumentWork {','enum class RuntimeRevealStep')}
-${section('static void reconcileRuntimeWebViewDocument() {','static void setupWebView(ICoreWebView2Controller* ctrl, unsigned long long generation) {')}
+${section('static void reconcileRuntimeWebViewDocument() {','static bool webViewConnectionLost(')}
 static void testCompletion(){g_webviewNavigationId=15;runtimeWebViewDocument(g_webviewGeneration,15).completed=true;reconcileRuntimeWebViewDocument();}
 static void expect(bool ok,const char* check){std::cout<<(ok?"PASS ":"FAIL ")<<check<<std::endl;if(!ok)std::exit(1);}
 static void nextDocument(){++g_webviewGeneration;g_webviewNavigationGeneration=g_webviewGeneration;g_webviewNavigationId=0;g_webviewNavigationReady=false;g_webviewRecoveryInProgress=true;}

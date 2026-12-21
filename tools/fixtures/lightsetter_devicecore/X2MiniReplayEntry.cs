@@ -69,8 +69,19 @@ internal static class X2MiniReplayEntry
         }
         else
         {
+            bool activate = includeBrightness && brightness > 0 && level == OracleLevel.Breathing;
+            if (activate) Check(oracle.SetLedBrightness(Math.Clamp(brightness, 0, 100)), "prepare zones before breathing");
             Check(oracle.SetLedColor(primary, second, level, speed), "source color accepted");
-            if (includeBrightness) Check(oracle.SetLedBrightness(Math.Clamp(brightness, 0, 100)), "source combined brightness accepted");
+            if (level == OracleLevel.Breathing)
+            {
+                var reports = oracle.Terminal.Reports;
+                foreach (var report in reports.Skip(reports.Count - 5))
+                {
+                    Check(report[4] == 0xF0, "HC emits breathing for all zones");
+                    if (report[5] is 1 or 2 or 7) report[4] = 0xFE;
+                }
+            }
+            if (includeBrightness && !activate) Check(oracle.SetLedBrightness(Math.Clamp(brightness, 0, 100)), "source combined brightness accepted");
         }
         Check(OracleThread.Delays.Count == oracle.Terminal.Reports.Count && OracleThread.Delays.All(x => x == 200), "fixed source delay after every zone including last");
         Check(oracle.Terminal.Reports.All(r => r.Length == 65 && r[0] == 0), "fixed source 1+64 reports");
@@ -216,6 +227,10 @@ internal static class X2MiniReplayEntry
             }
         });
         Add("helper-solid-secondary-and-brightness", "wire", () => Success("color",ColorArgs(brightness:"50"),Expected("color",includeBrightness:true)));
+        Add("helper-breathing-65", "wire", () => Success("color",ColorArgs("breathing","65"),Expected("color",65,OracleLevel.Breathing,includeBrightness:true)));
+        Add("helper-breathing-zero", "wire", () => Success("color",ColorArgs("breathing","0"),Expected("color",0,OracleLevel.Breathing,includeBrightness:true)));
+        Add("helper-breathing-first-error", "wire", () => Success("color",ColorArgs("breathing","65"),Expected("color",65,OracleLevel.Breathing,includeBrightness:true),"setLedBrightness-false","false:1"));
+        Add("helper-breathing-zone-error", "wire", () => Success("color",ColorArgs("breathing","65"),Expected("color",65,OracleLevel.Breathing,includeBrightness:true),"setLedColor-false","false:6"));
         Add("helper-breathing-secondary", "wire", () => Success("color",ColorArgs("BrEaThInG"),Expected("color",level:OracleLevel.Breathing)));
         Add("helper-default-red-and-secondary-fallback", "wire", () => Success("color",[],Expected("color",main:new(255,0,0),secondary:new(255,0,0))));
         Add("helper-secondary-per-channel-fallback", "wire", () => Success("color",["--r","10","--g","20","--b","30","--r2","99"],Expected("color",secondary:new(99,20,30))));

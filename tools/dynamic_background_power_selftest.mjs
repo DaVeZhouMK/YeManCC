@@ -309,7 +309,12 @@ for (const path of ['apply','retry','fallback']) for (const edge of ['normal','r
     setupBackgroundVideo(){++setups; ++c.backgroundMediaEpoch;}, reconcileBackgroundVideo(){},
   };
   vm.runInNewContext(queuedLoads,c);
-  const apply = url => c.applyBackgroundState({enabled:true,kind:'video',url});
+  c.wallMode=ref('video');
+  c.fixedMedia=ref(null);
+  const apply = url => {
+    c.fixedMedia.value={enabled:true,kind:'video',url};
+    c.applyBackgroundState(c.fixedMedia.value);
+  };
   if (path === 'apply') apply('first');
   else if (path === 'fallback') c.onBackgroundVideoError();
   else { c.scheduleBackgroundRetry('retry'); timer(); }

@@ -793,7 +793,7 @@ struct IsolationFakePort {
     using Key=ymcc::isolationhid::Key;
     using Frame=ymcc::controllerhid::Frame;
     using ReadResult=ymcc::isolationhid::ReadResult;
-    bool bindAllowed=true,beginAllowed=true;
+    bool bindAllowed=true,beginAllowed=true,serviceOnClose=false;
     bool boundState=false,pendingState=false,closingState=false;
     unsigned bindCalls=0,beginCalls=0,pollCalls=0,cancelCalls=0;
     unsigned deliveredFrames=0,discardedFrames=0;
@@ -851,6 +851,7 @@ struct IsolationFakePort {
         boundState=false;
         if(pendingState){if(!closingState)++cancelCalls;closingState=true;}
         else{closingState=false;completion=ReadResult::Waiting;incoming={};}
+        if(serviceOnClose)serviceClosing(); // Production Port::close services pending completions here.
     }
     void serviceClosing(){
         if(!closingState||completion==ReadResult::Waiting)return;
@@ -915,13 +916,14 @@ static std::atomic<bool> g_externalPriorityVirtualSuspended{false};
 static bool physicalReleaseWindowActive(){return returningPhysical;}
 #include "common-eligibility.inc"
 #else
+static std::wstring fixtureSlot=L"slot";
 static bool context(Epoch& epoch,std::wstring* path=nullptr){
     epoch={power,topology,4,5,0};
     if(path){
 #if defined(YMCC_ISOLATION_HID_PERMIT_PORT)
         *path=::isolationPortTest::key().slotPath;
 #else
-        *path=L"slot";
+        *path=fixtureSlot;
 #endif
     }
     return true;
@@ -936,6 +938,7 @@ static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){
     out.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
     return true;
 }
+static std::atomic<std::uint64_t> g_rogFseReaderHost{0};
 static std::uint64_t coldHost=0,coldDemand=0,coldPower=0,coldBoundary=0;
 // Stub only the startup ownership publication; reader selection is production code.
 static bool coldFseReaderCurrent(std::uint64_t generation,std::uint64_t& intent,std::uint64_t& host){
@@ -1055,9 +1058,95 @@ static std::atomic<bool> g_inputHostRequestedPersonaMatchesBound{false};
 namespace ymccCommonHid {
 using Sample=ymcc::commonhid::Sample;
 static std::uint64_t dispatchGeneration=0;
-namespace isolationDirect {static std::atomic<bool> backgroundRetirementPending{false};}
+namespace isolationDirect {
+static std::atomic<bool> backgroundRetirementPending{false};
+using ::pendingIsolationReader::key;
+using ::pendingIsolationReader::lane;
+using ::pendingIsolationReader::coldScene;
+using ::pendingIsolationReader::observe;
+using ::pendingIsolationReader::withdraw;
+using ::pendingIsolationReader::sampleReadAllowed;
+}
 }
 #include YMCC_ISOLATION_HID_RAW_FENCE_INCLUDE
+#if __has_include("rog-read.inc")
+namespace ymccCommonHid {
+struct CommonControllerHidRead {
+    std::uint64_t sequence=0,observedTick=0;
+    bool independentTriggers=false,completeBasic=false;
+    std::uint32_t combinedTriggerRaw=0;
+    bool isolationSharedRead=false;
+    unsigned nativeStickMask=0;
+    ymcc::sleeppower::SharedPowerV1 rawReportPower{};
+    ymcc::commonhid::CombinedTriggerFallback combinedTriggerFallback;
+};
+static ymcc::sleeppower::SharedPowerV1 rawReportPower;
+static std::atomic<bool> uiRetirementPending{false};
+enum class ReadObservation {OriginalSourceNotApplicable,ContextUnavailable,SessionInactive,Selected,AwaitingHid,OriginalRetained};
+struct EligibilityEvidence {};
+static bool eligible(EligibilityEvidence*){return ::pendingIsolationReader::eligible();}
+static bool domainLogEnabled(const char*){return true;}
+static void observeRead(ReadObservation,const Epoch&,bool,bool,bool,bool,const EligibilityEvidence*){}
+#include "rog-read.inc"
+#if __has_include("rog-capture.inc")
+// Simulate only the clock, cached MI05 descriptor, HidP data and callback.
+// The real capture path owns the queue, packet, decode and both publications.
+static Epoch cacheEpoch;
+static HANDLE boundDevice=nullptr;
+#include "rog-device.inc"
+static std::uint64_t sequence=0,registrationGeneration=1,epochStarted=0,registrationFloor=0;
+static ymcc::sleeppower::SharedPowerV1 rawCachePower;
+static Device inspect(HANDLE,const std::wstring&,unsigned){throw std::runtime_error("uncached MI05");}
+static bool eligible(){return ::pendingIsolationReader::eligible();}
+static NTSTATUS rogRawData(HIDP_REPORT_TYPE,PHIDP_DATA data,PULONG count,
+        PHIDP_PREPARSED_DATA,PCHAR report,ULONG bytes){
+    if(bytes!=16 || *count!=22)return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    for(USHORT i=0;i<6;++i){data[i]={};data[i].DataIndex=16+i;data[i].RawValue=i==5?0:32768;}
+    if(report[1]){data[6]={};data[6].DataIndex=0;data[6].On=TRUE;}
+    *count=report[1]?7:6;
+    return HIDP_STATUS_SUCCESS;
+}
+#define GetMessageTime backgroundUiTestMessageTime
+#define HidP_GetData rogRawData
+#include "rog-capture.inc"
+#undef HidP_GetData
+#undef GetMessageTime
+static bool deliverRogRaw(const Epoch& epoch,std::uint64_t queued,std::initializer_list<bool> downs){
+    if(!boundDevice){
+        boundDevice=reinterpret_cast<HANDLE>(std::uintptr_t{7});
+        auto& device=devices[boundDevice];
+        device.ready=true;device.maxData=22;
+        device.info.hid.dwVendorId=0x0b05;device.info.hid.dwProductId=0x1b4c;
+        device.caps.UsagePage=1;device.caps.Usage=5;device.caps.InputReportByteLength=16;
+        device.caps.NumberInputDataIndices=22;device.caps.NumberLinkCollectionNodes=4;
+        device.caps.NumberInputButtonCaps=1;device.caps.NumberInputValueCaps=6;
+        auto& button=device.buttons.emplace_back();
+        button.page=9;button.usageFirst=1;button.usageLast=16;button.dataFirst=0;button.dataLast=15;
+        button.isRange=button.isAbsolute=true;
+        constexpr unsigned usages[]={0x30,0x31,0x33,0x34,0x32,0x39};
+        for(unsigned i=0;i<6;++i){
+            auto& v=device.values.emplace_back();
+            v.page=1;v.usageFirst=v.usageLast=usages[i];v.dataFirst=v.dataLast=16+i;
+            v.linkCollection=i<2?1:i<4?2:i==4?3:0;
+            v.bitSize=i==5?4:16;v.reportCount=1;v.logicalMin=i==5?1:0;v.logicalMax=i==5?8:65535;
+            v.isAbsolute=true;
+        }
+        device.reportLayout=ymcc::controllerhid::PreparedLayout::prepare(device.descriptor());
+        check(device.reportLayout.profile()==ymcc::controllerhid::Profile::XusbCombinedZ16Buttons,"ROG Raw profile");
+    }
+    cacheEpoch=epoch;rawCachePower=g_inputCaptureGamepadSnapshot.sharedPower;
+    constexpr auto offset=offsetof(RAWINPUT,data)+offsetof(RAWHID,bRawData);
+    std::vector<BYTE> memory(offset+16*downs.size(),0);
+    auto* packet=reinterpret_cast<RAWINPUT*>(memory.data());
+    packet->header={RIM_TYPEHID,static_cast<DWORD>(memory.size()),boundDevice,0};
+    packet->data.hid.dwSizeHid=16;packet->data.hid.dwCount=static_cast<DWORD>(downs.size());
+    unsigned i=0;for(bool down:downs)packet->data.hid.bRawData[16*i++ + 1]=down?1:0;
+    backgroundUiMessageTick=static_cast<LONG>(queued);
+    return commonControllerHidCapture(packet,static_cast<UINT>(memory.size()));
+}
+#endif
+}
+#endif
 #endif
 #undef GetTickCount64
 static void observe(bool ui){
@@ -1453,6 +1542,223 @@ static void checkColdFseReader(){
     check(original.readColdPrimary(slot,{},clockTick,true,out)&&!out.pad.wButtons,"fresh Raw UP wins a cold handoff without replay");
     coldHost=0;g_hidHidePhysicalIdentity.vendorId=0x045e;g_hidHidePhysicalIdentity.productId=0x028e;
 }
+#if defined(YMCC_ISOLATION_HID_RAW_FENCE_INCLUDE) && __has_include("rog-read.inc")
+static void checkRogManualFseReader(){
+    // 022432: manual Steam Deck, native slot live, no new Raw reports after hide.
+    auto& port=reader.port();
+    g_realStickTest.virtualTargetEnabled=true;
+    g_inputHostRecoveryIntent.configure(json::object(),"",true,true,"steamdeck");
+    g_inputHostRequestedPersonaMatchesBound=true;
+    g_inputHostMatchedSteamDeck=true;
+    g_xinputPhysicalSourceLocked=true;
+    g_controllerIsolationHidPermit.store(nullptr);
+    g_win5WakeReaderHost=0;
+    fixtureFse=true;
+    port.serviceOnClose=true;
+    const auto prior=g_hidHidePhysicalIdentity;
+    g_hidHidePhysicalIdentity={true,0x0b05,0x1b4c,"USB\\VID_0B05&PID_1B4C\\test",
+        R"(\\?\hid#vid_0b05&pid_1b4c&mi_05&ig_00#test#{hid})"};
+    fixtureSlot=LR"(\\?\HID#VID_0B05&PID_1B4C&MI_05&IG_00#other#{xusb})";
+    const auto host=fixtureHost;
+    const auto before=port.bindCalls;
+    XINPUT_GAMEPAD pad{};
+    ymccCommonHid::CommonControllerHidRead receipt;
+    const auto read=[&](XINPUT_GAMEPAD native=XINPUT_GAMEPAD{},bool ui=true){
+        ++clockTick;receipt={};pad=native;
+        return ymccCommonHid::commonControllerHidRead(pad,receipt,true,ui);
+    };
+    check(!read()&&!port.bound(),"ROG no accepted Host, no direct bind");
+    coldHost=g_rogFseReaderHost=host;coldPower=power;
+    coldDemand=g_inputHostRecoveryIntent.revision();
+    coldBoundary=g_sleepPowerDispatch.observedSleepBoundarySequence();
+    check(!read()&&!port.bound(),"ROG identical model with a different physical instance is rejected");
+    fixtureSlot=LR"(\\?\HID#VID_0B05&PID_1B4C&MI_05&IG_00#test#{xusb})";
+    g_hidHidePhysicalIdentity.productId=0x1234;
+    check(!read()&&!port.bound(),"ROG wrong selected product cannot bind");
+    g_hidHidePhysicalIdentity.productId=0x1b4c;
+    fixtureFse=false;
+    check(!read()&&!port.bound(),"ROG desktop cannot use the SD reader");
+    fixtureFse=true;
+    check(!read() && port.pending() && key.rogFse && port.bindCalls==before+1,"manual ROG SD arms one read without a boot grant");
+    const auto report=[&](WORD mask,unsigned z=32768){
+        auto f=isolationFrame(mask);f.combinedTriggerRaw=z;port.complete(f);
+    };
+    report(0);
+    check(!read()&&!receipt.combinedTriggerFallback.host,"ROG neutral does not produce a button or trigger");
+    for(const WORD button:{0x1000,0x2000,0x4000,0x8000,0x100,0x200,0x20,0x10,0x40,0x80,1,2,4,8,9,10,5,6,0x1101}){
+        report(button);
+        check(read() && pad.wButtons==button && receipt.isolationSharedRead,"ROG single physical mask");
+        const auto seq=receipt.sequence;
+        clockTick+=2000;
+        check(read({},false)&&receipt.sequence==seq&&pad.wButtons==button,"BUS hold neither invents a new report nor drops the button");
+        report(0);
+        check(read()&&!pad.wButtons&&receipt.sequence>seq,"ROG release reaches original reader");
+        check(read({},false)&&!pad.wButtons,"ROG old DOWN is not replayed");
+    }
+    report(0,65535);
+    check(read()&&receipt.combinedTriggerFallback.apply(host,pad)&&pad.bLeftTrigger==255&&!pad.bRightTrigger,"ROG direct LT");
+    report(0,0);
+    check(read()&&!receipt.combinedTriggerFallback.apply(host+1,pad)&&receipt.combinedTriggerFallback.apply(host,pad)&&
+          !pad.bLeftTrigger&&pad.bRightTrigger==255,"ROG direct RT restricted to its Host");
+    XINPUT_GAMEPAD analog{};analog.bLeftTrigger=33;analog.bRightTrigger=99;analog.sThumbLX=17000;
+    report(XINPUT_GAMEPAD_A,65535);
+    check(read(analog)&&pad.wButtons==XINPUT_GAMEPAD_A&&pad.bLeftTrigger==33&&pad.bRightTrigger==99&&
+          !receipt.combinedTriggerFallback.host&&pad.sThumbLX==17000,"ROG preserves independent native analogs with digital HID");
+    check(port.bindCalls==before+1,"ROG all controls share one binding");
+    fixtureFse=false;check(!read()&&!pad.wButtons&&!port.bound(),"ROG departure drops held DOWN");
+    report(XINPUT_GAMEPAD_B);read();
+    check(port.returned(),"ROG departure settles late completion");
+    fixtureFse=true;check(!read()&&port.pending(),"ROG same live SD reenters FSE without stale state");
+    report(0,65535);
+    check(read()&&receipt.combinedTriggerFallback.host==host,"ROG trigger alone can select the fresh report");
+    report(XINPUT_GAMEPAD_A);check(read()&&pad.wButtons==XINPUT_GAMEPAD_A,"ROG fresh A");
+    Epoch epoch;context(epoch);
+    ymccCommonHid::rawReportPower=backgroundUiPower;
+    ymccCommonHid::lane.observe(epoch,{isolationFrame(XINPUT_GAMEPAD_A).pad,1,clockTick,false,true,32768,false,host});
+    XINPUT_GAMEPAD physical{};physical.wButtons=XINPUT_GAMEPAD_B;
+    check(!read(physical)&&pad.wButtons==XINPUT_GAMEPAD_B&&!port.bound(),"native button takes over as one mask without merging cached A");
+    report(XINPUT_GAMEPAD_A);
+    check(!read()&&!pad.wButtons&&port.returned(),"late direct DOWN cannot replay on native UP");
+    check(!ymccCommonHid::lane.hasSample(),"ROG native takeover retires Raw held before native UP");
+    ymccCommonHid::isolationDirect::backgroundRetirementPending=false;
+    ymccCommonHid::lane.observe(epoch,{isolationFrame(XINPUT_GAMEPAD_B).pad,2,clockTick,false,true,32768,false,host});
+    check(!read()&&!pad.wButtons&&!port.bound(),"ROG delayed Raw duplicate after native UP cannot synthesize a second press");
+    const bool rawUiRetired=ymccCommonHid::isolationDirect::backgroundRetirementPending.load();
+    const auto nativeUp=clockTick-1;
+    const auto evalAtUp=evaluations;
+    backgroundUiPower.generation=power;
+    g_inputCaptureGamepadSnapshot.sharedPower=backgroundUiPower;
+    ymccBackgroundUi::lane.clear();
+    clockTick+=8;
+    check(ymccCommonHid::deliverRogRaw(epoch,nativeUp-20,{true,false}) &&
+          evaluations==evalAtUp && !ymccBackgroundUi::lane.hasSample() && !ymccCommonHid::lane.hasSample(),
+          "ROG native UP rejects the late Raw batch before UI and BUS");
+    check(!read()&&!pad.wButtons&&port.pending(),"ROG direct read rearms after navigation without replacing Host");
+    // 18:59:17.668 in the returned MI05 trace: 93 ms from previous UP.
+    clockTick=nativeUp+93;
+    check(ymccCommonHid::deliverRogRaw(epoch,clockTick,{true})&&evaluations==evalAtUp+1&&
+          read()&&pad.wButtons==XINPUT_GAMEPAD_A&&!receipt.isolationSharedRead,
+          "ROG second tap inside one queue horizon is not suppressed");
+    report(XINPUT_GAMEPAD_B);
+    check(read()&&pad.wButtons==XINPUT_GAMEPAD_A&&port.returned(),"ROG returning direct read cannot replace a fresh tap");
+    clockTick+=77;
+    check(ymccCommonHid::deliverRogRaw(epoch,clockTick,{false})&&read()&&!pad.wButtons,
+          "ROG quick tap releases normally");
+    check(!read(physical)&&pad.wButtons==XINPUT_GAMEPAD_B,"ROG native direction retakes the mask");
+    check(!read()&&!pad.wButtons,"ROG native direction releases");
+    const auto nextUp=clockTick;
+    clockTick+=7;
+    check(!read({},false)&&!port.bound(),"BUS cannot rebind the closed port");
+    check(!read()&&port.pending(),"ROG UI can rearm with no Raw reports");
+    clockTick=nextUp+92;
+    report(XINPUT_GAMEPAD_B);
+    check(read()&&pad.wButtons==XINPUT_GAMEPAD_B&&receipt.isolationSharedRead,
+          "ROG same button can return via direct HID after 93ms");
+    report(0);check(read()&&!pad.wButtons,"ROG direct second tap releases");
+    check(!read(physical)&&pad.wButtons==XINPUT_GAMEPAD_B,"ROG last native takeover");
+    report(XINPUT_GAMEPAD_B);
+    check(!read()&&!pad.wButtons&&port.returned(),"ROG no final late replay");
+    ++fixtureHost;
+    check(!read()&&!port.bound(),"a replacement Host cannot borrow the SD grant");
+    coldHost=g_rogFseReaderHost=fixtureHost;
+    check(!read()&&port.pending(),"replacement starts with a new physical read");
+    g_realStickTest.virtualTargetEnabled=false;
+    check(!read()&&!port.bound(),"OFF revokes an in-flight ROG read");
+    report(XINPUT_GAMEPAD_A);
+    check(!read()&&!pad.wButtons&&port.returned(),"OFF discards the final late completion");
+    // The physical slot need not disappear between two SD incarnations.
+    // Simulate held OFF input, three full ON/OFF periods and a fresh Raw
+    // report that takes over from the direct reader in each period.
+    std::uint64_t rawSeq=10;
+    const auto raw=[&](WORD buttons,std::uint64_t publishedHost){
+        ymccCommonHid::rawReportPower=backgroundUiPower;
+        ymccCommonHid::lane.observe(epoch,{isolationFrame(buttons).pad,++rawSeq,clockTick,false,true,32768,false,publishedHost});
+    };
+    for(unsigned cycle=0;cycle<3;++cycle){
+        g_inputHostRecoveryIntent.configure(json::object(),"",true,false,"disabled");
+        fixtureHost=0;
+        read();
+        clockTick+=300;
+        raw(XINPUT_GAMEPAD_X,0);
+        check(read()&&pad.wButtons==XINPUT_GAMEPAD_X,"ordinary OFF Raw works between ROG sessions");
+        const auto beforeStart=clockTick;
+        g_realStickTest.virtualTargetEnabled=true;
+        g_inputHostRecoveryIntent.configure(json::object(),"",true,true,"steamdeck");
+        coldDemand=g_inputHostRecoveryIntent.revision();
+        coldHost=g_rogFseReaderHost=fixtureHost=host+10+cycle;
+        const auto binds=port.bindCalls;
+        check(!read()&&!pad.wButtons&&port.pending()&&port.bindCalls==binds+1,
+              "ROG reopening cannot inherit a held Raw button from OFF");
+        check(!ymccCommonHid::win5WakeRawAllowed(beforeStart),"ROG pending pre-start WM_INPUT is fenced");
+        report(XINPUT_GAMEPAD_A);
+        check(read()&&pad.wButtons==XINPUT_GAMEPAD_A&&receipt.isolationSharedRead,"ROG current direct input works after rearm");
+        const auto queuedDown=clockTick;
+        clockTick+=24;
+        report(0);
+        check(read()&&!pad.wButtons&&receipt.isolationSharedRead,"ROG direct UP before queued Raw delivery");
+        clockTick+=12;
+        const auto releasedAt=receipt.observedTick;
+        const auto duplicate=[&](WORD mask,std::uint64_t tick){
+            return key.rogFse && lane.staleRogRawButtons(epoch,fixtureHost,tick,mask);
+        };
+        check(ymccCommonHid::win5WakeRawAllowed(queuedDown),"delayed press passes the session fence");
+        ymccBackgroundUi::lane.clear();
+        const auto evalBefore=evaluations;
+        const auto observedBefore=ymccCommonHid::sequence;
+        if(!cycle){
+            // Model the previous generation even if test order changes.
+            g_inputCaptureGamepadSnapshot.sharedPower.generation=power+1;
+            check(!ymccCommonHid::deliverRogRaw(epoch,queuedDown,{true})&&evaluations==evalBefore,
+                  "ROG Raw rejects a stale power snapshot before handoff");
+            backgroundUiPower.generation=power;
+            g_inputCaptureGamepadSnapshot.sharedPower=backgroundUiPower;
+        }
+        const auto retiredBefore=ymccCommonHid::pipelineCounts[static_cast<unsigned>(ymccCommonHid::PipelineStage::RetiredBatch)].load();
+        check(ymccCommonHid::deliverRogRaw(epoch,queuedDown,{true})&&evaluations==evalBefore&&
+              observedBefore==ymccCommonHid::sequence&&!ymccCommonHid::lane.hasSample()&&!ymccBackgroundUi::lane.hasSample()&&
+              ymccCommonHid::pipelineCounts[static_cast<unsigned>(ymccCommonHid::PipelineStage::RetiredBatch)]==retiredBefore+1,
+              "ROG stale WM_INPUT reaches neither evaluator nor Raw/UI cache");
+        check(read()&&!pad.wButtons&&receipt.isolationSharedRead&&port.bound(),
+              "ROG delayed Raw DOWN must not repeat a press already released by direct HID");
+        auto other=epoch;++other.occupant;
+        check(!lane.staleRogRawButtons(epoch,fixtureHost+1,queuedDown,XINPUT_GAMEPAD_A)&&
+              !lane.staleRogRawButtons(other,fixtureHost,queuedDown,XINPUT_GAMEPAD_A),
+              "ROG release belongs to one Host and physical occupant");
+        check(!duplicate(0,queuedDown)&&!duplicate(XINPUT_GAMEPAD_B,queuedDown)&&
+              !duplicate(XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_B,queuedDown),"ROG preserves Raw UP and unseen chords");
+        check(!duplicate(XINPUT_GAMEPAD_A,releasedAt)&&!duplicate(XINPUT_GAMEPAD_A,clockTick),
+              "ROG same-tick and later presses stay eligible");
+        report(XINPUT_GAMEPAD_A);
+        check(read()&&pad.wButtons==XINPUT_GAMEPAD_A,"ROG following direct press remains usable");
+        ++clockTick;
+        check(ymccCommonHid::win5WakeRawAllowed(clockTick),"ROG fresh Raw input need not wait");
+        check(ymccCommonHid::deliverRogRaw(epoch,queuedDown,{true,false})&&evaluations==evalBefore&&
+              ymccCommonHid::sequence==observedBefore&&read()&&pad.wButtons==XINPUT_GAMEPAD_A&&
+              receipt.isolationSharedRead,"ROG queued UP from the old tap cannot release a second direct A");
+        check(!duplicate(0,releasedAt)&&!duplicate(0,clockTick),"ROG equal and later Raw UP remain eligible");
+        check(ymccCommonHid::deliverRogRaw(epoch,clockTick,{false})&&evaluations==evalBefore+1&&
+              ymccCommonHid::sequence==observedBefore+1,"ROG new UP hands off to Raw");
+        check(read()&&!pad.wButtons&&!receipt.isolationSharedRead&&!port.bound(),"ROG Raw release hands back the direct read");
+        check(ymccCommonHid::deliverRogRaw(epoch,clockTick,{true})&&evaluations==evalBefore+2&&
+              read()&&pad.wButtons==XINPUT_GAMEPAD_A,"ROG fresh Raw A is actionable after an old A");
+        check(ymccCommonHid::deliverRogRaw(epoch,clockTick,{false})&&read()&&!pad.wButtons,
+              "ROG fresh Raw release remains actionable");
+        report(XINPUT_GAMEPAD_B);
+        raw(XINPUT_GAMEPAD_Y,fixtureHost);
+        check(read()&&pad.wButtons==XINPUT_GAMEPAD_Y&&port.returned(),"ROG discards the late direct B after Raw takeover");
+        const auto beforeOff=clockTick;
+        g_realStickTest.virtualTargetEnabled=false;
+        fixtureHost=0;
+        check(!read()&&!pad.wButtons&&!ymccCommonHid::lane.hasSample()&&port.returned(),
+              "ROG OFF does not inherit the prior virtual period Raw Y");
+        check(!ymccCommonHid::win5WakeRawAllowed(beforeOff),"ROG queued pre-OFF Raw is retired");
+    }
+    check(rawUiRetired,"ROG duplicate Raw is retired in background UI as well as BUS");
+    g_rogFseReaderHost=0;coldHost=0;fixtureHost=host;
+    g_inputHostRequestedPersonaMatchesBound=false;g_inputHostMatchedSteamDeck=false;
+    port.serviceOnClose=false;g_hidHidePhysicalIdentity=prior;fixtureSlot=L"slot";
+}
+#endif
 static void checkWin5WakeReader(){
     auto& port=reader.port();
     g_realStickTest.virtualTargetEnabled=true;
@@ -2055,6 +2361,9 @@ int main(int argc,char** argv)try {
 #if defined(YMCC_ISOLATION_HID_RAW_FENCE_INCLUDE)
                 pendingIsolationReader::checkCombinedTriggers();
                 combinedSignalCases=pendingIsolationReader::checkCombinedSignalLayout();
+#if __has_include("rog-read.inc")
+                pendingIsolationReader::checkRogManualFseReader();
+#endif
 #endif
                 pendingIsolationReader::checkOriginalPermitSelection();
             }

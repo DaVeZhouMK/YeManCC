@@ -85,7 +85,7 @@ internal static class GpdChargeFixture
             Check(Policy.Resolve(Device(board))?.RouteId!=GpdChargeProvider.RouteId,"unlisted alias admitted");
         Check(Policy.Resolve(id with {Manufacturer="not GPD"}) is null,"foreign manufacturer admitted");
         Check(Policy.Resolve(id with {BoardProduct="unknown",SystemProduct="G1618-05"}) is null,"system product substituted for board");
-        using(var product=Providers.Open(route,"unused"))Check(product is GpdChargeProvider,"wrong product provider");
+        using(var product=Providers.Open(route,"unused",id))Check(product is GpdChargeProvider,"wrong product provider");
 
         var firmware=new Firmware();var saved=new MemoryStore();bool ready=true;
         var controller=new Controller(id,saved,r=>Open(r,firmware),()=> (true,true,75),()=>ready);

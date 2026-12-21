@@ -21,7 +21,7 @@ rejects('unowned loader process cannot pass',r=>r.cases[0].measurements.jobs=[])
 rejects('false ABI-only terminal is rejected',r=>r.assertions[4].measurements.event.bootstrapStage='synthetic');
 rejects('unconsumed CDP negative cannot pass',r=>r.contextExit.server.barriers=0);
 rejects('marker without actual readback cannot pass',r=>r.contextExit.server.readbacks=0);
-rejects('missing original teardown consumer cannot pass',r=>r.contextExit.server.teardowns=0);
+rejects('unexpected teardown cannot pass',r=>r.contextExit.server.teardowns=1);
 rejects('missing complete bootstrap/watch cannot pass',r=>r.contextExit.server.bootstraps=0);
 rejects('CDP source failure cannot pass',r=>r.contextExit.server.errors.push('unexpected'));
 rejects('missing actual peer reset control cannot pass',r=>delete r.contextExit.server.peerDisconnects);
@@ -45,15 +45,15 @@ rejects('retained frontend fatal handling must be proved',r=>r.retainedFrontendH
 rejects('retained frontend health cannot omit a case',r=>r.retainedFrontendHealth.cases.pop());
 rejects('retained frontend cannot launch an owned Loader',r=>r.retainedFrontendHealth.ordinaryLoaderStarted=true);
 rejects('retained foreign context protection is required',r=>r.retainedFrontendHealth.cases[2].passed=false);
-rejects('retained normal fatal off remains below1500ms',r=>r.retainedFrontendHealth.cases[4].detail.offMs=1500);
+rejects('retained explicit OFF remains below1500ms',r=>r.retainedFrontendHealth.cases[4].detail.offMs=1500);
 rejects('retained old-run rejection is required',r=>r.retainedFrontendHealth.cases[6].passed=false);
 
 rejects('queued fatal must survive a real1700ms owner delay',r=>r.retainedFrontendHealth.cases[3].detail.held.queuedWithoutUiPumpMs=1699);
-rejects('queued fatal forbids transport repair',r=>r.retainedFrontendHealth.cases[3].detail.held.transportRejected=false);
-rejects('queued fatal forbids committed Ready rebind',r=>r.retainedFrontendHealth.cases[3].detail.held.resumeRejected=false);
+rejects('verified fault must allow health checks',r=>r.retainedFrontendHealth.cases[3].detail.held.checkRequested=false);
+rejects('verified fault must keep worker alive',r=>r.retainedFrontendHealth.cases[3].detail.held.workerAlive=false);
 rejects('queued fatal retains its actual broker run',r=>r.retainedFrontendHealth.cases[3].detail.held.runAfter='f'.repeat(32));
 rejects('queued fatal cannot add a binding plan',r=>r.retainedFrontendHealth.cases[3].detail.held.plansAfter++);
-rejects('terminal owned binding must exit before owner dispatch',r=>r.retainedFrontendHealth.cases[3].detail.held.oldWorkerExitedBeforeOwner=false);
+rejects('automatic preference writes forbidden',r=>r.diagnostics.push({event:'safety-stop'}));
 rejects('new actual session must invalidate queued fatal',r=>r.retainedFrontendHealth.cases[8].passed=false);
 
 // Original actual receipt also binds each indirect watch-failure recovery proof.

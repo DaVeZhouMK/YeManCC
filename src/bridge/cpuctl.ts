@@ -127,6 +127,9 @@ function validCcdLease(value: unknown): CcdLease | null {
   if (!isRecord(value)) return null;
   if (!text(value.owner) || !finiteInt(value.generation) || value.generation < 0) return null;
   if (!finiteInt(value.mode) || value.mode < 0 || typeof value.active !== 'boolean') return null;
+  // Native keeps an active lease even for an explicit all-core selection.
+  // Only the initial empty lease may have generation zero.
+  if (value.active ? value.generation === 0 : value.mode !== 0 || value.generation !== 0) return null;
   return { owner: value.owner, generation: value.generation, mode: value.mode, active: value.active };
 }
 
@@ -137,6 +140,7 @@ export async function probeCcd(signal?: AbortSignal): Promise<CcdProbe> {
     if (!permit) return ccdUnavailable('power-transition');
     const r = await invoke<any>('cpu.topology', permit.wire, { signal });
     if (!permit.current()) return ccdUnavailable('power-transition');
+    if (!isRecord(r)) return ccdUnavailable('probe_failed');
     // Native owns runtime representability and availability. Valid-looking
     // masks must never override an explicit native refusal.
     if (r?.supported !== true || r?.available !== true || r?.singleGroupRepresentable === false)
@@ -174,7 +178,7 @@ export async function probeCcd(signal?: AbortSignal): Promise<CcdProbe> {
     const lease = validCcdLease(r?.lease);
     const supported = l3 >= 2 && operation === 'process_affinity' &&
       !!effectScope && !!mechanism && !!topologySource &&
-      domainsValid && lease !== null;
+      domainsValid && lease !== null && lease.mode <= l3;
     if (!supported) {
       const reason = l3 < 2
         ? 'fewer_than_two_domains'
@@ -216,7 +220,12 @@ export async function setCcdMode(mode: CcdMode, permit = captureSharedPowerPubli
     const affectedValid = isRecord(affected) &&
       ['attempted', 'verified', 'openFailed', 'setFailed', 'verifyFailed']
         .every(key => finiteInt(affected[key]) && affected[key] >= 0);
-    const accepted = result?.ok !== false && result?.accepted === true && result?.mode === mode &&
+    // Older replies may omit the lease. When supplied it must corroborate
+    // this particular operation, not a replacement from another writer.
+    const lease = validCcdLease(result?.lease);
+    const leaseMatches = result?.lease === undefined ||
+      (lease?.active === true && lease.mode === mode && lease.generation === result.generation);
+    const accepted = leaseMatches && result?.ok !== false && result?.accepted === true && result?.mode === mode &&
       text(result?.requestId) && finiteInt(result?.generation) && result.generation >= 1 &&
       result?.operation === 'process_affinity' && text(result?.effectScope) &&
       text(result?.mechanism) && result?.physicalCcdPowerOff === false &&
@@ -250,7 +259,7 @@ export async function setCcdMode(mode: CcdMode, permit = captureSharedPowerPubli
         ...(finiteInt(affected.staleAborted) ? { staleAborted: affected.staleAborted } : {}),
       },
       backgroundRefresh: result.backgroundRefresh === true,
-      lease: validCcdLease(result.lease),
+      lease,
       ...(text(result?.reason) ? { reason: result.reason } : {}),
     };
     const msg = state === 'applied'

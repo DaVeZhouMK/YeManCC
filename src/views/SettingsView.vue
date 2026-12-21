@@ -8,6 +8,7 @@ import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import DiagnosticLogPauseClearButton from '@/components/DiagnosticLogPauseClearButton.vue';
 import { BUG_REPORTING_AVAILABLE } from '@/bug-report/availability';
 import SettingsSections from '@/components/SettingsSections.vue';
+import ManualDebugSettings from '@/components/ManualDebugSettings.vue';
 import BatteryChargeSettings from '@/components/BatteryChargeSettings.vue';
 import CcdCard from '@/components/CcdCard.vue';
 import UndervoltCard from '@/components/UndervoltCard.vue';
@@ -24,6 +25,7 @@ const settingsRoute=useRoute();
 import { tdpDiagnosticDeliveryFailures, tdpDiagnosticDeliveryEvidence } from '@/bridge/tdpStaticDiagnostics';
 import { frontendDiagnosticDeliveryFailures, frontendDiagnosticDeliveryEvidence } from '@/robust/frontendDiagnostics';
 import { getBootModeStartupEvidence } from '@/bridge/bootModes';
+import { resetAllUserSettings } from '@/bridge/settingsRepository';
 import { captureSharedPowerPublicationPermit, getSharedPowerLifecycleDiagnostics } from '@/bridge/powerLifecycleState';
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey, sharedPowerPublicationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { ref, inject, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
@@ -31,7 +33,7 @@ import Toggle from '@/components/Toggle.vue';
 import { radialTestingEnabled } from '@/radial/testingState';
 import { setRadialTestingPreference } from '@/radial/testing';
 import SegButton from '@/components/SegButton.vue';
-import { msiControllerShieldGet, msiControllerShieldSet, updateAccelGet, updateAccelToggle, sleepFactsGet, sleepFactsSetEnabled, sleepFactsClearLog, sleepFactsExportLog, type MsiControllerShieldState, type UpdateAccelState, type SleepFactStatus } from '@/bridge/yeman';
+import { msiControllerShieldGet, msiControllerShieldSet, updateAccelGet, updateAccelToggle, sleepFactsSetEnabled, sleepFactsClearLog, sleepFactsExportLog, type MsiControllerShieldState, type UpdateAccelState, type SleepFactStatus } from '@/bridge/yeman';
 import { shell, fs, dialog, domainLogs } from '@/bridge/api';
 import { invoke } from '@/bridge/ipc';
 import { rememberOrdinaryExportReply, takeOrdinaryExportReplyEvidence, type OrdinaryExportOperation } from '@/bridge/ordinaryExportReplyEvidence';
@@ -41,8 +43,6 @@ import { getTheme, setTheme, type ThemeName } from '@/bridge/theme';
 import {
   BACKGROUND_OPACITY_MAX,
   BACKGROUND_OPACITY_MIN,
-  BACKGROUND_BLUR_MAX,
-  BACKGROUND_BLUR_MIN,
   backgroundReadSelection,
   backgroundInstall,
   backgroundClear,
@@ -52,8 +52,6 @@ import {
   setBackgroundPosition,
   notifyBackgroundChanged,
   previewBackgroundOpacity,
-  getBackgroundBlur,
-  previewBackgroundBlur,
   saveBackgroundTuning,
   refreshBackgroundTuning,
   type BackgroundState,
@@ -105,7 +103,31 @@ async function onRadialTestingChange(enabled: boolean, accepted: () => void): Pr
   catch (error) { if (current()) errMsg.value = (error as Error).message; }
   finally { radialTestingBusy.value = false; }
 }
-const settingsSections=[{id:'appearance',title:'外观',description:'',icon:'layers'},{id:'device',title:'设置',description:'',icon:'battery'},{id:'diagnostics',title:'日志修复',description:'',icon:'signal'},{id:'updates',title:'更新反馈',description:'',icon:'tools'}];
+import SwitchControl from '@/components/SwitchControl.vue';
+import { modes, wallMode, profile, fixedMedia, customMedia, receiveFixed, updateProfile, gameImage, wallSeconds, pauseImage, previewOpen } from '@/bridge/wallpaperModes';
+const wallChoices=['Steam 壁纸','动态视频','图片壁纸'];
+const wallSpeeds=[30,15,10,0];
+function editWall(change:Parameters<typeof updateProfile>[0], accepted?:()=>void) {
+  if(bgBusy.value || !settingsActive.value || settingsSection.value!=='wallpaper' || !isUiVisible()) return;
+  if(change.mode && change.mode!==wallMode.value) {
+    cancelBackgroundTuning();
+    if(bgPositionEditing)cancelPositionEdit();
+  }
+  if(!updateProfile(change)) { errMsg.value='壁纸设置未保存';return; }
+  accepted?.();
+}
+function chooseWallpaper(event:MouseEvent, change:Parameters<typeof updateProfile>[0]) {
+  const key=Object.keys(change)[0] as keyof typeof profile.value;
+  return feedbackOnChange(event,'InnerTabs',change[key],()=>profile.value[key],()=>editWall(change));
+}
+function saveImagePause(value:boolean,accepted:()=>void) {
+  editWall(wallMode.value==='steam'?{steamPause:value}:{imagePause:value},accepted);
+}
+const settingsSections=[{id:'appearance',title:'设置',description:'',icon:'layers'},{id:'wallpaper',title:'壁纸',description:'',icon:'monitor'},{id:'diagnostics',title:'日志',description:'',icon:'signal'},{id:'updates',title:'更新',description:'',icon:'tools'}];
+function onPredownloadClick(event: MouseEvent) {
+  if (updateCacheState.busy || !updatePredownloadState.available || updatePredownloadState.busy) return;
+  return feedbackOnSwitch(event, !updatePredownloadState.enabled, () => updatePredownloadState.enabled, onUpdatePredownloadChange);
+}
 async function onUpdatePredownloadChange(enabled:boolean,accepted:()=>void){
   const epoch = settingsFeedbackEpoch;
   const permit = captureSharedPowerPublicationPermit();
@@ -114,15 +136,18 @@ async function onUpdatePredownloadChange(enabled:boolean,accepted:()=>void){
   try { if (await setUpdatePredownloadEnabled(enabled, permit) && current()) accepted(); }
   catch (error) { if (current()) errMsg.value = (error as Error).message; }
 }
-const backgroundFileLabel=ref('未选择背景文件'),backgroundPreviewUrl=ref('');
+
+const wallTitle=computed(()=>wallMode.value==='steam'?'Steam 壁纸':
+  wallMode.value==='image' && profile.value.follow && gameImage.value?'当前游戏壁纸':
+  customMedia.value?.file || (wallMode.value==='video'?'Steam 壁纸':'图片壁纸'));
 
 import { prefs } from '../locale/render';
 const theme = ref<ThemeName>(getTheme());
-const bgEnabled = ref(false);
+
 const bgBusy = ref(false);
 let backgroundSelector = '', backgroundReadRevision = 0;
 let backgroundSelectionReadPending = false, backgroundNeedsReconcile = false, stopBackgroundPower: (() => void) | undefined;
-const bgKind = ref<'image' | 'video'>('image');
+
 const videoBatteryPauseBusy = ref(false);
 const videoBatteryPause = ref(getUiSetting('videoBatteryPause'));
 const windowPlacement = ref(getUiSetting('windowPlacement'));
@@ -134,7 +159,7 @@ async function onFloatingSummonChange(enabled: boolean, accepted: () => void): P
   await changeScopedUiSwitch('floatingSummonEnabled', enabled, accepted);
 }
 const scopedUiSwitches = {
-  videoBatteryPause: { busy: videoBatteryPauseBusy, value: videoBatteryPause, needsReadback: false, reading: false, section: 'appearance', label: '离电暂停视频' },
+  videoBatteryPause: { busy: videoBatteryPauseBusy, value: videoBatteryPause, needsReadback: false, reading: false, section: 'wallpaper', label: '离电暂停视频' },
   floatingSummonEnabled: { busy: floatingSummonBusy, value: floatingSummonEnabled, needsReadback: false, reading: false, section: 'appearance', label: '悬浮呼出' },
   fxSoundAutoRepair: { busy: fxSoundRepairBusy, value: fxSoundAutoRepair, needsReadback: false, reading: false, section: 'diagnostics', label: 'FxSound 修复' },
 };
@@ -218,7 +243,7 @@ async function savePosition(value: BackgroundPosition, accepted?: () => void) {
   const revision = bgPositionRevision, epoch = settingsFeedbackEpoch;
   const permit = bgPositionEditing ? bgPositionPower : capturePositionPower();
   const current = () => revision === bgPositionRevision && epoch === settingsFeedbackEpoch && settingsActive.value &&
-    settingsSection.value === 'appearance' && isUiVisible() && !!permit?.current();
+    settingsSection.value === 'wallpaper' && isUiVisible() && !!permit?.current();
   if (!permit || !current()) { cancelPositionEdit(); return; }
   bgPositionSaving.value = true;
   try {
@@ -237,10 +262,8 @@ async function savePosition(value: BackgroundPosition, accepted?: () => void) {
     if (revision === bgPositionRevision) { bgPositionEditing = false; bgPositionPower = null; }
   }
 }
-const bgBlurMin = BACKGROUND_BLUR_MIN;
-const bgBlurMax = BACKGROUND_BLUR_MAX;
 const dynamicEnabled = ref(getDynamicBackgroundConfig().enabled);
-// The fallback motion also previews visibility and blur without a video asset.
+// The fallback motion also previews visibility without a video asset.
 const backgroundControlEnabled = true;
 const dynamicStatus = ref('等待识别当前游戏');
 const readDynamicStatus = inject<() => string>('dynamicBackgroundSnapshot');
@@ -249,10 +272,10 @@ const onDynamicProgress = (event: Event) => {
   dynamicStatus.value = (event as CustomEvent<string>).detail || readDynamicStatus?.() || '正在处理动态背景';
 };
 
-function createBackgroundTuning(channel: 'opacity' | 'blur', read: () => number, publish: (value: number) => void, label: string) {
+function createBackgroundTuning(channel: 'opacity', read: () => number, publish: (value: number) => void, label: string) {
   const value = ref(read()), busy = ref(false);
   let draft: { input: HTMLInputElement; baseline: number; permit: NonNullable<ReturnType<typeof capturePositionPower>> } | undefined;
-  const visible = () => settingsActive.value && settingsSection.value === 'appearance' && isUiVisible();
+  const visible = () => settingsActive.value && settingsSection.value === 'wallpaper' && isUiVisible();
   const present = (next: number) => {
     if (value.value === next) return;
     value.value = next;
@@ -311,14 +334,12 @@ function createBackgroundTuning(channel: 'opacity' | 'blur', read: () => number,
 
 const opacityTuning = createBackgroundTuning(
   'opacity', () => Math.round(getBackgroundOpacity() * 100), value => previewBackgroundOpacity(value / 100), '背景可见度');
-const blurTuning = createBackgroundTuning('blur', getBackgroundBlur, previewBackgroundBlur, '背景模糊');
 const { value: bgOpacity, busy: opacitySaving } = opacityTuning;
-const { value: bgBlur, busy: blurSaving } = blurTuning;
-function cancelBackgroundTuning() { opacityTuning.cancel(); blurTuning.cancel(); }
+function cancelBackgroundTuning() { opacityTuning.cancel(); }
 let backgroundTuningNeedsRead = false, backgroundTuningReading = false;
 function reconcileBackgroundTuning() {
-  opacityTuning.observePower(); blurTuning.observePower();
-  if (!backgroundTuningNeedsRead || backgroundTuningReading || !settingsActive.value || opacitySaving.value || blurSaving.value) return;
+  opacityTuning.observePower();
+  if (!backgroundTuningNeedsRead || backgroundTuningReading || !settingsActive.value || opacitySaving.value) return;
   const permit = capturePositionPower();
   if (!permit) return;
   backgroundTuningReading = true;
@@ -333,10 +354,9 @@ function reconcileBackgroundTuning() {
 
 function applyBackgroundSelection(state: BackgroundState) {
   backgroundSelector = typeof state.selector === 'string' ? state.selector : '';
-  bgEnabled.value = state.enabled === true;
-  bgKind.value = state.kind === 'video' ? 'video' : 'image';
-  backgroundFileLabel.value = bgEnabled.value ? state.file?.split(/[\\/]/).pop() || '已选择背景' : '未选择背景文件';
-  backgroundPreviewUrl.value = bgEnabled.value ? state.url || '' : '';
+  receiveFixed(state,getDynamicBackgroundConfig().enabled);
+
+
 }
 
 async function loadBackgroundState() {
@@ -367,12 +387,13 @@ async function loadBackgroundState() {
 }
 
 async function changeBackground(event: MouseEvent, clearing = false) {
-  if (bgBusy.value || (clearing && !bgEnabled.value)) return;
+  if (bgBusy.value || wallMode.value==='steam' || (clearing && !customMedia.value)) return;
+  const kind=wallMode.value;
   const target = event.currentTarget as HTMLElement;
   const epoch = settingsFeedbackEpoch;
   const permit = capturePositionPower();
   if (!permit) return;
-  const current = () => permit.current() && settingsActive.value && settingsSection.value === 'appearance' && epoch === settingsFeedbackEpoch;
+  const current = () => permit.current() && settingsActive.value && settingsSection.value === 'wallpaper' && epoch === settingsFeedbackEpoch;
   const ownsPresentation = () => {
     const modal = topGamepadModal(document);
     return current() && isUiVisible() && target.isConnected && target.getClientRects().length > 0 &&
@@ -395,19 +416,20 @@ async function changeBackground(event: MouseEvent, clearing = false) {
     if (clearing) {
       if (!current()) return;
       submitted = true;
-      state = await backgroundClear(expected, permit.wire);
+      state = await backgroundClear(expected, permit.wire, kind);
     } else {
       const picked = await dialog.openFile([
-        { name: '背景文件', extensions: ['jpg', 'jpeg', 'png', 'mp4'] },
+        { name: kind==='video'?'动态视频':'图片壁纸', extensions: kind==='video'?['mp4']:['jpg','jpeg','png'] },
       ], undefined, permit.wire);
-      if (!picked || !ownsPresentation()) return;
+      if (!picked || !ownsPresentation() || wallMode.value!==kind) return;
+      if (!(kind==='video'?/\.mp4$/i:/\.(png|jpe?g)$/i).test(picked)) throw new Error('文件类型不匹配');
       submitted = true;
       state = await backgroundInstall(picked, expected, permit.wire);
     }
     if (!current()) return;
     if (typeof state?.selector !== 'string' || !state.selector || state.selector === expected ||
         (clearing ? state.enabled !== false || state.url !== '' : state.enabled !== true || !state.file || !state.url ||
-          (state.kind !== 'image' && state.kind !== 'video'))) throw new Error('BACKGROUND_RECEIPT_UNKNOWN');
+          state.kind !== kind)) throw new Error('BACKGROUND_RECEIPT_UNKNOWN');
     const fallback = clearing && document.activeElement === target ? target.parentElement?.querySelector('button') : null;
     ++backgroundReadRevision;
     backgroundSelectionReadPending = false;
@@ -675,12 +697,15 @@ function reconcileScopedUiPreferences() {
 watch([settingsActive, settingsSection], (_, __, onCleanup) => {
   ++settingsFeedbackEpoch;
   cancelBackgroundTuning();
-  if (settingsActive.value && settingsSection.value === 'appearance') {
+  if(bgPositionEditing)cancelPositionEdit();
+  previewOpen.value = settingsActive.value && settingsSection.value === 'wallpaper';
+  onCleanup(()=>{previewOpen.value=false;});
+  if (previewOpen.value) {
     window.addEventListener('dynamic-background:progress', onDynamicProgress);
     onCleanup(() => window.removeEventListener('dynamic-background:progress', onDynamicProgress));
     if (readDynamicStatus && getDynamicBackgroundConfig().enabled) dynamicStatus.value = readDynamicStatus();
   }
-  if (settingsActive.value && settingsSection.value === 'device') reconcileMsiShieldPower();
+  if (settingsActive.value && settingsSection.value === 'appearance') reconcileMsiShieldPower();
   reconcileScopedUiPreferences();
 }, { flush: 'sync' });
 
@@ -695,6 +720,7 @@ watch(settingsActive, (active, _, onCleanup) => {
   if (active) onCleanup(onUiVisibilityChange((state, source) => {
     if (source !== 'initial' && !state.visible) {
       ++settingsFeedbackEpoch;
+      closeMaintenance(false);
       cancelBackgroundTuning();
       retireMsiShieldPresentation();
     } else if (source !== 'initial' && state.visible) {
@@ -1007,7 +1033,7 @@ const appVersion = APP_VERSION;
 const updateBusy = computed(() => updateCacheState.busy || ['checking', 'downloading', 'validating', 'installing'].includes(updateSnapshot.phase));
 const updateCacheBlocked = computed(() => updateCacheState.busy || updateSnapshot.phase === 'installing' ||
   (!updateSnapshot.background && ['downloading', 'validating'].includes(updateSnapshot.phase)));
-function updateActionFeedback(event: MouseEvent, anchor?: HTMLElement | null): () => void {
+function updateActionFeedback(event: MouseEvent, anchor?: HTMLElement | null, section = 'updates'): () => void {
   const power = captureKeyFeedbackPopupActivation(event);
   const origin = event.currentTarget as HTMLElement;
   const target = anchor ?? origin;
@@ -1017,7 +1043,7 @@ function updateActionFeedback(event: MouseEvent, anchor?: HTMLElement | null): (
   return () => {
     if (!pending) return;
     pending = false;
-    if (settingsActive.value && settingsSection.value === 'updates' && epoch === settingsFeedbackEpoch &&
+    if (settingsActive.value && settingsSection.value === section && epoch === settingsFeedbackEpoch &&
         target.isConnected && target.getClientRects().length && getComputedStyle(target).visibility === 'visible' &&
         topGamepadModal(document) === modal) sendKeyFeedback('DefaultOk', target, power);
   };
@@ -1026,9 +1052,23 @@ async function onCheckUpdate(event: MouseEvent) {
   const accepted = updateActionFeedback(event);
   if (await checkForUpdate(appVersion) === true) accepted();
 }
+const cacheCleared = ref(false);
+let cacheNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+function resetCacheNotice() {
+  clearTimeout(cacheNoticeTimer);
+  cacheCleared.value = false;
+}
+onBeforeUnmount(resetCacheNotice);
 async function onClearUpdateCache(event: MouseEvent) {
+  resetCacheNotice();
   const accepted = updateActionFeedback(event);
-  if (await clearUpdateCache() === true) accepted();
+  if (await clearUpdateCache() === true) {
+    accepted();
+    if (settingsActive.value && settingsSection.value === 'updates') {
+      cacheCleared.value = true;
+      cacheNoticeTimer = setTimeout(resetCacheNotice, 1800);
+    }
+  }
 }
 function onInstallUpdate(event: MouseEvent) {
   // The install button is removed while progress is shown; the card still owns the request.
@@ -1257,15 +1297,6 @@ const gyroDomainLogEnabled = ref(false);
 const virtualDomainLogEnabled = ref(false);
 const domainLogBusy = ref(false);
 const domainLogStatus = ref<Record<'gyro' | 'virtual', string>>({ gyro: '', virtual: '' });
-async function refreshDomainLogStates(): Promise<void> {
-  try {
-    const state = await domainLogs.getEnabled();
-    gyroDomainLogEnabled.value = state.gyro;
-    virtualDomainLogEnabled.value = state.virtual;
-  } catch {
-    /* 读取失败保持默认 */
-  }
-}
 async function toggleDomainLog(domain: 'gyro' | 'virtual'): Promise<void> {
   if (domainLogBusy.value) return;
   const next = domain === 'gyro' ? !gyroDomainLogEnabled.value : !virtualDomainLogEnabled.value;
@@ -1312,14 +1343,6 @@ async function exportDomainLog(domain: 'gyro' | 'virtual'): Promise<void> {
   } catch (error) {
     domainLogStatus.value[domain] = `日志导出失败：${error instanceof Error ? error.message : String(error)}`;
   } finally { domainLogBusy.value = false; }
-}
-
-async function refreshSleepFacts(): Promise<void> {
-  try {
-    sleepFacts.value = await sleepFactsGet();
-  } catch {
-    // 睡眠日志是诊断项，读取失败不能阻塞设置页其它功能。
-  }
 }
 
 async function toggleSleepFactLogging(): Promise<void> {
@@ -1400,12 +1423,102 @@ function syncAppearanceSettings(): void {
   floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
   fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
   theme.value=getTheme();windowPlacement.value=getUiSetting('windowPlacement');
-  opacityTuning.sync();blurTuning.sync();
+  opacityTuning.sync();
   const saved = getBackgroundPosition();
   if (saved.x !== bgPositionSaved.value.x || saved.y !== bgPositionSaved.value.y) bgPositionSaved.value = saved;
   if (!bgPositionEditing) bgPosition.value = saved;
   videoBatteryPause.value=getUiSetting('videoBatteryPause');dynamicEnabled.value=getDynamicBackgroundConfig().enabled;
 }
+type MaintenanceAction = 'reset' | 'uninstall';
+const maintenanceDialog = ref<HTMLElement | null>(null);
+const maintenanceAction = ref<MaintenanceAction | null>(null);
+let maintenanceOrigin: HTMLElement | null = null;
+let maintenancePower: ReturnType<typeof capturePositionPower> = null;
+const resetWarningKey = 'ymcc.reset-result';
+const resetMessage = ref('');
+onMounted(() => {
+  try {
+    resetMessage.value = sessionStorage.getItem(resetWarningKey) || '';
+    sessionStorage.removeItem(resetWarningKey);
+  } catch { /* optional one-shot receipt */ }
+});
+function closeMaintenance(restore = true) {
+  const origin = maintenanceOrigin;
+  maintenanceOrigin = null;
+  maintenancePower = null;
+  maintenanceAction.value = null;
+  if (restore) void nextTick(() => {
+    if (origin?.isConnected && origin.getClientRects().length && !topGamepadModal(document) &&
+        settingsActive.value && settingsSection.value === 'appearance' && isUiVisible()) focusGamepadElement(origin);
+  });
+}
+async function askMaintenance(action: MaintenanceAction, event: MouseEvent) {
+  if (maintenanceOpening.value || maintenanceAction.value || topGamepadModal(document) ||
+      !settingsActive.value || !isUiVisible() || settingsSection.value !== 'appearance' ||
+      (action === 'uninstall' && !maintenanceAvailable.value)) return;
+  const permit = capturePositionPower();
+  if (!permit) { maintenanceError.value = '电源状态尚未就绪，请稍后重试。'; return; }
+  const feedback = updateActionFeedback(event, undefined, 'appearance');
+  maintenanceOrigin = event.currentTarget as HTMLElement;
+  maintenancePower = permit;
+  maintenanceError.value = resetMessage.value = '';
+  maintenanceAction.value = action;
+  feedback();
+  await nextTick();
+  const dialog = maintenanceDialog.value;
+  if (dialog && topGamepadModal(document) === dialog && maintenancePower === permit)
+    focusGamepadElement(dialog.querySelector('button'));
+}
+function cancelMaintenance(event: Event) {
+  if (!maintenanceAction.value || topGamepadModal(document) !== maintenanceDialog.value) return;
+  event.preventDefault(); event.stopPropagation();
+  if (!maintenanceOpening.value) closeMaintenance();
+}
+async function confirmMaintenance(event: MouseEvent) {
+  const action = maintenanceAction.value, permit = maintenancePower;
+  const ownsDialog = () => maintenancePower === permit && maintenanceAction.value === action &&
+    !!maintenanceDialog.value && topGamepadModal(document) === maintenanceDialog.value &&
+    settingsActive.value && isUiVisible() && settingsSection.value === 'appearance';
+  if (!action || !permit || !ownsDialog() || maintenanceOpening.value) return;
+  if (!permit.current()) {
+    maintenanceError.value = '电源状态已变化，请重新确认。';
+    closeMaintenance(); return;
+  }
+  try {
+    if (action === 'uninstall') {
+      if (maintenanceAvailable.value) await openUninstall(event);
+      return;
+    }
+    const accepted = updateActionFeedback(event, undefined, 'appearance');
+    maintenanceOpening.value = true;
+    const result = await resetAllUserSettings(permit, ownsDialog);
+    if (!result) { maintenanceError.value = '电源状态已变化，请重新确认。'; return; }
+    accepted();
+    const message = !result.localReady
+      ? (result.backupReady ? '主配置已重置，未能确认所有本地偏好已清除。' : '主配置已重置，部分本地偏好或恢复副本未更新。')
+      : (result.backupReady ? '设置已重置，重启 YMCC 后全部生效。' : '主配置已重置，未能确认恢复副本已更新。');
+    resetMessage.value = message;
+    try { sessionStorage.setItem(resetWarningKey, message); } catch { /* optional */ }
+    window.location.reload();
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : '';
+    if (detail.includes('Recover primary settings before full reset'))
+      maintenanceError.value = '主配置异常，仅剩恢复副本。请重新加载并恢复主配置后再重置。';
+    else if (detail.includes('Cannot verify reset recovery copy'))
+      maintenanceError.value = '恢复副本未通过写入校验，主配置未重置。';
+    else maintenanceError.value = detail.includes('Cannot back up settings')
+      ? '备份失败，未重置设置。' : '未确认设置已重置，请重新加载后检查。';
+  } finally {
+    maintenanceOpening.value = false;
+    if (maintenancePower === permit) closeMaintenance();
+  }
+}
+onMounted(() => window.addEventListener('ipc:gamepad-back', cancelMaintenance));
+onBeforeUnmount(() => {
+  window.removeEventListener('ipc:gamepad-back', cancelMaintenance);
+  closeMaintenance(false);
+});
+watch([settingsActive, settingsSection], () => closeMaintenance(false), { flush: 'sync' });
 const maintenanceAvailable = ref(false);
 const maintenanceOpening = ref(false);
 const maintenanceError = ref('');
@@ -1414,7 +1527,7 @@ async function openUninstall(event: MouseEvent) {
   const permit = capturePositionPower();
   const retired = '电源状态已变化，请重新点击卸载。';
   if (!permit) { maintenanceError.value = retired; return; }
-  const accepted = updateActionFeedback(event);
+  const accepted = updateActionFeedback(event, undefined, 'appearance');
   maintenanceOpening.value = true;
   maintenanceError.value = '';
   try {
@@ -1429,6 +1542,7 @@ async function openUninstall(event: MouseEvent) {
     maintenanceOpening.value = false;
   }
 }
+let settingsUnmounted = false;
 onMounted(async () => {
   settingsActive.value = true;
   inputCaptureFiles ??= observeInputDiagnosticsUi();
@@ -1443,20 +1557,20 @@ onMounted(async () => {
     onReadyRecheck: reconcileBackground });
   void invoke<boolean>('app.maintenanceAvailable').then(value => { maintenanceAvailable.value = value === true; }).catch(() => {});
   const fanSettings = await initializeFanFeature();
-  await refreshDomainLogStates();
+  // 本页只展示统一诊断开关，进入时不再读取分域开关或整份睡眠记录。
+  if (settingsUnmounted) return;
   fanDiagnosticLoggingEnabled.value = fanSettings.diagnosticLoggingEnabled === true;
   await loadUiSettings();
+  if (settingsUnmounted) return;
   floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
   fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
   videoBatteryPause.value = getUiSetting('videoBatteryPause');
   windowPlacement.value = getUiSetting('windowPlacement');
   opacityTuning.sync();
-  blurTuning.sync();
   bgPositionSaved.value = getBackgroundPosition();
   if (!bgPositionEditing) bgPosition.value = bgPositionSaved.value;
   dynamicEnabled.value = getDynamicBackgroundConfig().enabled;
   load();
-  void refreshSleepFacts();
   void loadBackgroundState();
   window.addEventListener('ui-settings:changed',syncAppearanceSettings);
 });
@@ -1468,12 +1582,12 @@ onActivated(() => {
   void reconcileDynamicSetting();
   syncAppearanceSettings();
   load();
-  void refreshSleepFacts();
   inputCaptureFiles ??= observeInputDiagnosticsUi();
   void loadBackgroundState();
 });
 onDeactivated(() => { settingsActive.value = false; ++backgroundReadRevision; retireMsiShieldPresentation(); stopInputCaptureFiles(); });
 onBeforeUnmount(() => {
+  settingsUnmounted = true;
   settingsActive.value = false;
   ++settingsFeedbackEpoch;
   ++backgroundReadRevision;
@@ -1488,12 +1602,12 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
 
 <template>
 <IntegratedPage title="设置" hide-heading><div class="page modern-settings-page settings-console-page settings-density-preview"><div v-if="errMsg" class="err-bar page-error" role="alert">{{errMsg}}</div>
-<SettingsSections :sections="settingsSections" :initial-section="settingsRoute.query.section === 'device' ? 'device' : undefined" label="设置" class="settings-layout settings-layout-b settings-console" @section-change="settingsSection = $event">
+<SettingsSections :sections="settingsSections" :initial-section="settingsRoute.query.section === 'device' ? 'appearance' : settingsRoute.query.section === 'wallpaper' ? 'wallpaper' : undefined" label="设置" class="settings-layout settings-layout-b settings-console" @section-change="settingsSection = $event">
 <template #appearance="{ active }"><div class="appearance-flow"><div class="type-card">
-<h3 class="card-title"><b>Aa</b>字体与语言</h3>
-<div class="type-row"><strong>字体大小</strong><SegButton full v-model="prefs.size" :options="[{value:100,label:'标准'},{value:110,label:'大'},{value:120,label:'特大'}]"/></div>
-<div class="type-row"><strong>界面字体</strong><SegButton full v-model="prefs.font" :options="[{value:0,label:'默认'},{value:1,label:'等线'},{value:2,label:'宋体'}]"/></div>
+<h3 class="card-title"><b>Aa</b>外观</h3>
 <div class="type-row"><strong>界面语言</strong><SegButton full v-model="prefs.lang" :options="[{value:'zh-CN',lang:'zh-CN',label:'简体中文'},{value:'en',lang:'en',label:'English'}]"/></div>
+<div class="type-row"><strong>字体大小</strong><SegButton full v-model="prefs.size" :options="[{value:90,label:'小'},{value:100,label:'标准'},{value:110,label:'大'}]"/></div>
+<div class="type-row"><strong>界面字体</strong><SegButton full v-model="prefs.font" :options="[{value:0,label:'默认'},{value:1,label:'等线'},{value:2,label:'宋体'}]"/></div>
 </div>
 <div class="type-card">
 <h3 class="card-title"><InlineIcon name="target"/>窗口与配色</h3>
@@ -1509,26 +1623,8 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
         full
         :disabled="themeSaving"
         :commit="onThemeChange"
-      /></div><Toggle :model-value="floatingSummonEnabled" label="悬浮呼出" description="关闭后使用独立窗口" color="accent" :disabled="floatingSummonBusy" data-floating-summon-toggle :commit="onFloatingSummonChange" /></div>
- <div class="setting-wallpaper"><section class="card background-settings-card" aria-label="动态壁纸">
- <h3 class="card-title"><InlineIcon name="monitor" />动态壁纸</h3>
- <div class="wallpaper-editor-layout">
-  <div class="wallpaper-preview-column"><BackgroundEffectPreview v-if="active" :opacity="bgOpacity / 100" :blur="bgBlur" :theme="theme" :media-url="backgroundPreviewUrl" :media-kind="bgKind" :position="bgPosition" :saved-position="bgPositionSaved" :saving="bgPositionSaving" @update:position="previewPosition" @change="savePosition" @cancel-edit="cancelPositionEdit" /></div>
-  <div class="wallpaper-controls-column">
-   <div class="background-choice-summary"><div class="background-source-line"><div><strong>{{bgEnabled?(bgKind==='video'?'视频背景':'图片背景'):'动态效果'}}</strong><span :title="backgroundFileLabel">{{bgEnabled?backgroundFileLabel:'未选择壁纸'}}</span></div></div></div>
-   <div class="background-actions" :aria-busy="bgBusy"><button type="button" class="bg-icon-btn" data-key-feedback-own-cue @click="changeBackground($event)"><InlineIcon name="edit"/>{{bgBusy?'处理中…':bgEnabled?'更换背景':'选择背景'}}</button><button type="button" class="bg-icon-btn danger" data-key-feedback-own-cue :disabled="!bgEnabled" @click="changeBackground($event,true)"><InlineIcon name="trash"/>清除背景</button></div>
-   <div class="background-tuning" data-gp-slider-draft @gp:slider-edit-cancel="cancelBackgroundTuning">
-     <Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" :accelerate="false" require-edit-start :disabled="!backgroundControlEnabled || opacitySaving" @gp:slider-edit-start="opacityTuning.begin" @update:model-value="opacityTuning.preview" @commit="opacityTuning.commit" />
-     <Slider :model-value="bgBlur" label="背景模糊" unit="px" :min="bgBlurMin" :max="bgBlurMax" :step="1" :accelerate="false" require-edit-start :disabled="!backgroundControlEnabled || blurSaving" @gp:slider-edit-start="blurTuning.begin" @update:model-value="blurTuning.preview" @commit="blurTuning.commit" />
-   </div>
- </div>
- <div class="settings-option-list wallpaper-footer"><Toggle :model-value="videoBatteryPause" label="离电暂停视频" color="accent" :disabled="videoBatteryPauseBusy" :commit="onVideoBatteryPauseChange"/><Toggle :model-value="dynamicEnabled" label="跟随当前游戏背景" color="accent" :disabled="dynamicToggleBusy" :commit="onDynamicToggle"/></div>
- <p v-if="dynamicEnabled" class="background-feedback" role="status">{{dynamicStatus}}</p>
- </div>
-</section></div></div></template>
- <!-- AI-NAV[battery]: keep the actual charge consumer mounted in this route.
-      Query only the active device tab; model admission and writes stay in BatteryHost/Controller. -->
- <template #device="{ active }"><div class="device-flow"><KeyFeedbackSettings v-if="active" /><BatteryChargeSettings v-if="active" />
+      /></div><Toggle :model-value="floatingSummonEnabled" label="悬浮呼出" description="关闭后独立显示" color="accent" :disabled="floatingSummonBusy" data-floating-summon-toggle :commit="onFloatingSummonChange" /></div>
+</div><div class="device-flow"><KeyFeedbackSettings v-if="active" /><BatteryChargeSettings v-if="active" />
  <GpuDedicatedMemorySettings v-if="active" />
  <CcdCard v-if="active" />
  <UndervoltCard v-if="active" />
@@ -1536,16 +1632,76 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
       <h3 class="card-title">微星专属修复</h3>
       <Toggle :model-value="msiControllerShield.enabled" label="微星前端屏蔽" color="accent" :disabled="msiShieldBusy || !msiShieldSnapshotCurrent" data-msi-controller-shield-toggle :commit="onMsiControllerShieldToggle" />
       <p class="muted body" role="status">微星屏蔽 {{ !msiShieldSnapshotCurrent ? '待确认' : msiControllerShield.enabled ? '开启' : '关闭' }} · {{ msiShieldExecutionStatus }}</p>
-      <p class="muted body">专用键接管 {{ msiShieldShortcutStatus }} · 基础服务 {{ msiShieldServiceStatus }} · 重启 无需</p>
-      <p class="muted body">按键效果 待验证<span v-if="msiShieldExecutionStatus === '总体 OK（屏蔽已关闭）'"> · 前端未运行时可手动启动</span></p>
+      <p v-if="msiControllerShield.enabled" class="muted body">专用键接管 {{ msiShieldShortcutStatus }} · 基础服务 {{ msiShieldServiceStatus }} · 重启 无需</p>
+      <p v-if="msiControllerShield.enabled" class="muted body">按键效果 待验证<span v-if="msiShieldExecutionStatus === '总体 OK（屏蔽已关闭）'"> · 前端未运行时可手动启动</span></p>
       <p v-if="msiShieldStatus" class="muted body" role="status">{{ msiShieldStatus }}</p>
     </section>
  <PcieLinkSavingsSettings v-if="active" />
  <section v-if="active" class="card usbip-settings-card" aria-label="USB/IP 配套">
    <h3 class="card-title"><InlineIcon name="tools" /> USB/IP 配套</h3>
-   <UsbipUpgradeStatus />
+   <UsbipUpgradeStatus errors-only />
  </section>
- </div></template>
+ <section class="card maintain-box" aria-label="安装维护">
+      <h3 class="card-title"><InlineIcon name="tools" /> 安装维护</h3>
+      <div class="maintenance-pair">
+        <button class="action-btn outline" type="button" :disabled="maintenanceOpening||!maintenanceAvailable" data-key-feedback-own-cue @click="askMaintenance('uninstall', $event)"><InlineIcon name="trash"/>卸载 YMCC</button>
+        <button class="action-btn outline" type="button" :disabled="maintenanceOpening" data-key-feedback-own-cue @click="askMaintenance('reset', $event)"><InlineIcon name="refresh"/>清空重置设置</button>
+      </div>
+      <p v-if="resetMessage" class="muted body" role="status">{{resetMessage}}</p>
+      <Teleport to="body">
+        <div v-if="maintenanceAction" class="maintenance-modal" data-gp-modal="settings-maintenance" data-gp-spatial="nearest"
+          ref="maintenanceDialog" role="alertdialog" aria-modal="true" aria-labelledby="maintenance-title" aria-describedby="maintenance-copy"
+          @keydown.esc="cancelMaintenance" @click.self="cancelMaintenance">
+          <section>
+            <h3 id="maintenance-title">{{ maintenanceAction === 'reset' ? '清空并重置所有设置？' : '卸载 YMCC？' }}</h3>
+            <p id="maintenance-copy">{{ maintenanceAction === 'reset'
+              ? '先备份，再重置开机模式、游戏专属、手柄、风扇等全部设置。保留游戏和媒体文件。重置后将重新加载界面。'
+              : '将打开 YMCC 卸载程序，是否继续？' }}</p>
+            <div class="maintenance-pair">
+              <button type="button" :disabled="maintenanceOpening" @click="cancelMaintenance">取消</button>
+              <button type="button" :disabled="maintenanceOpening" data-key-feedback-own-cue @click="confirmMaintenance">
+                {{ maintenanceOpening ? '处理中…' : maintenanceAction === 'reset' ? '确认重置' : '继续卸载' }}
+              </button>
+            </div>
+          </section>
+        </div>
+      </Teleport>
+      <p v-if="maintenanceError" class="muted body" role="status">{{ maintenanceError }}</p>
+    </section>
+</div></template>
+<template #wallpaper="{ active }">
+<section class="wall-ui" :class="{local:wallMode==='image'&&!profile.follow}">
+<div class="modes"><button v-for="(t,i) in wallChoices" :key="t" :disabled="bgBusy" :aria-pressed="wallMode===modes[i]" data-key-feedback-own-cue @click="chooseWallpaper($event,{mode:modes[i]})">{{t}}</button></div>
+<BackgroundEffectPreview v-if="active" :opacity="bgOpacity/100" :theme="theme" :media-url="fixedMedia.url" :media-kind="fixedMedia.kind"
+  :pause-video="videoBatteryPause" :caption="wallTitle" :seconds="wallSeconds" :position="bgPosition" :saved-position="bgPositionSaved" :saving="bgPositionSaving"
+  @update:position="previewPosition" @change="savePosition" @cancel-edit="cancelPositionEdit" />
+<div class="tune">
+<div v-if="wallMode==='image'" class="files source">
+  <button :disabled="bgBusy" :aria-pressed="!profile.follow" data-key-feedback-own-cue @click="chooseWallpaper($event,{follow:false})">本地图片</button>
+  <button :disabled="bgBusy" :aria-pressed="profile.follow" data-key-feedback-own-cue @click="chooseWallpaper($event,{follow:true})">当前游戏壁纸</button>
+</div>
+<div v-if="wallMode==='video'||wallMode==='image'&&!profile.follow" class="files" :aria-busy="bgBusy">
+  <button :disabled="bgBusy" data-key-feedback-own-cue @click="changeBackground($event)">{{wallMode==='video'?'选择视频':'选择图片'}}</button>
+  <button :disabled="bgBusy||!customMedia" data-key-feedback-own-cue @click="changeBackground($event,true)">恢复默认</button>
+</div>
+<div v-if="wallMode!=='video'" class="rate"><span>平移速度</span><div class="speeds">
+  <button v-for="(t,i) in ['慢','标准','快','静止']" :key="t" :aria-pressed="wallSeconds===wallSpeeds[i]" data-key-feedback-own-cue @click="chooseWallpaper($event,wallMode==='steam'?{steam:wallSpeeds[i]}:{image:wallSpeeds[i]})">{{t}}</button>
+</div></div>
+<div class="ranges" data-gp-slider-draft @gp:slider-edit-cancel="cancelBackgroundTuning">
+     <Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" :accelerate="false" require-edit-start :disabled="!backgroundControlEnabled || opacitySaving" @gp:slider-edit-start="opacityTuning.begin" @update:model-value="opacityTuning.preview" @commit="opacityTuning.commit" />
+<Slider v-if="wallMode!=='steam'" :model-value="Math.round(bgPosition.x)" label="水平位置" unit="%" :min="0" :max="100" :step="1" :disabled="bgPositionSaving" require-edit-start
+ @update:model-value="x=>previewPosition({x,y:bgPosition.y})" @commit="x=>savePosition({x,y:bgPosition.y})" @gp:slider-edit-cancel="cancelPositionEdit"/>
+</div>
+<div class="options" v-if="wallMode==='video'||wallSeconds">
+<div class="row"><span>离电暂停</span>
+<SwitchControl v-if="wallMode==='video'" label="离电暂停视频" :disabled="videoBatteryPauseBusy" :model-value="videoBatteryPause" :commit="onVideoBatteryPauseChange"/>
+<SwitchControl v-else label="离电暂停" :model-value="pauseImage" :commit="saveImagePause"/></div>
+<div class="row" v-if="wallMode==='video'"><span>跟随游戏</span><SwitchControl label="跟随游戏" :disabled="dynamicToggleBusy" :model-value="dynamicEnabled" :commit="onDynamicToggle"/></div>
+</div>
+<p v-if="wallMode==='video'&&dynamicEnabled" class="background-feedback" role="status">{{dynamicStatus}}</p>
+</div>
+</section>
+</template>
  <template #diagnostics="{ active }"><div class="diagnostics-flow"><section class="card fan-log-card" aria-label="诊断日志">
       <h3 class="card-title">诊断日志</h3>
       <div class="fan-log-actions">
@@ -1559,38 +1715,24 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
   <section class="card fxsound-repair-card" aria-label="FxSound 修复">
     <h3 class="card-title">音频修复</h3>
     <Toggle :model-value="fxSoundAutoRepair" label="FxSound 自动修复" color="accent" :disabled="fxSoundRepairBusy" data-fxsound-repair-toggle :commit="onFxSoundRepairChange" />
-    <p class="muted body">仅在启动 YMCC 时检查一次。若 FxSound 持续 3 秒未运行且占用默认输出，则恢复此前的系统播放设备；结束后不再干预，正常使用 FxSound 不受影响。</p>
+    <p class="muted body">启动时修复 FxSound 未运行导致的无声。</p>
   </section>
     <section class="card radial-testing-card" aria-label="测试功能">
       <h3 class="card-title">测试功能</h3>
       <Toggle :model-value="radialTestingEnabled" label="轮盘侧边栏" color="accent" :disabled="radialTestingBusy" data-radial-testing-toggle :commit="onRadialTestingChange" />
-      <p class="muted body">开启后显示“触摸轮盘 · 测试”入口。默认隐藏且不启动；监控长按、全屏长按与反馈需分别开启。</p>
-    </section></div></template>
- <template #updates><div class="updates-flow"><section class="card update-card">
-      <div class="card-header-row">
-        <h3 class="card-title"><InlineIcon name="package" /> 版本和更新</h3>
-        <div class="update-version-actions">
-          <button
-            class="action-btn outline update-accel-btn"
-            :class="{ active: updateAccel.running }"
-            :disabled="uaReading || uaBusy || !updateAccel.exists || updateAccel.known === false"
-            :aria-pressed="updateAccel.running"
-            :title="updateAccel.known === false ? '加速器状态读取失败' : updateAccel.exists ? (updateAccel.running ? '关闭更新加速' : '开启更新加速') : '更新加速文件未找到'"
-            data-key-feedback-own-cue
-            @click="onUpdateAccelClick"
-          >
-            {{ updateAccel.known === false ? '状态读取失败' : updateAccel.running ? '加速已开启' : '加速未开启' }}
-          </button>
-          
-        </div>
-      </div>
-      <div class="update-version-summary"><div><span>当前版本</span><strong>v{{appVersion}}</strong></div><span class="update-state-pill" :class="{ready:['latest','completed'].includes(updateSnapshot.phase)}">{{updateStatusText}}</span></div>
-      <p v-if="updateSnapshot.phase === 'interrupted' && updateSnapshot.stage === 'install' && updateSnapshot.error" class="muted body upd-notes update-recovery-error" role="status">{{ updateSnapshot.error }}</p>
-      <div class="update-main-row">
+      <p class="muted body">显示触摸轮盘入口。</p>
+    </section>
+  </div>
+  <ManualDebugSettings v-if="active && settingsActive" />
+ </template>
+ <template #updates><div class="updates-flow"><section class="card update-card release-box" aria-label="版本和更新">
+      <div class="version-strip">
+        <div><strong>v{{appVersion}}</strong><span role="status">{{ updateSnapshot.phase === 'latest' ? '已是最新' : updateStatusText }}</span></div>
         <button class="action-btn outline update-check-btn" :disabled="updateBusy" data-key-feedback-own-cue @click="onCheckUpdate">
           <InlineIcon name="refresh" /> {{ updateSnapshot.phase === 'checking' ? '检查中' : '检查更新' }}
         </button>
       </div>
+      <p v-if="updateSnapshot.phase === 'interrupted' && updateSnapshot.stage === 'install' && updateSnapshot.error" class="muted body upd-notes update-recovery-error" role="status">{{ updateSnapshot.error }}</p>
       <div v-if="(['available', 'failed', 'interrupted'].includes(updateSnapshot.phase) || updateSnapshot.phase === 'downloaded') && updateInfo" class="update-available">
         <div class="update-available-head">
           <span>可更新至 <b class="ac-name">v{{ updateInfo.version }}</b></span>
@@ -1613,33 +1755,40 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
           <span v-if="(updateSnapshot.resumedBytes || 0) > 0">已复用 {{ formatBytes(updateSnapshot.resumedBytes) }} 缓存</span>
         </div>
       </div>
- <div class="update-background-option"><Toggle :model-value="updatePredownloadState.enabled" label="自动后台预下载" :disabled="updateCacheState.busy || !updatePredownloadState.available || updatePredownloadState.busy" :commit="onUpdatePredownloadChange"/><span class="update-feature-state">{{updatePredownloadState.available?(updatePredownloadState.message || (updatePredownloadState.enabled?'已启用':'未启用')):'待接入'}}</span></div>
-      <div class="update-cache-maintenance">
-        <button class="action-btn outline update-cache-clear-btn" :disabled="updateCacheBlocked" data-key-feedback-own-cue @click="onClearUpdateCache">
-          {{ updateCacheState.busy ? '正在清理更新缓存…' : '清理更新缓存' }}
-        </button>
-        <span class="update-feature-state" role="status">{{ updateCacheState.message || '删除已下载的更新包和断点缓存；开启自动预下载时，约 10 分钟后再检查' }}<template v-if="updateCacheState.bytesFreed > 0">（已删除 {{ formatBytes(updateCacheState.bytesFreed) }}）</template></span>
+ <div class="release-actions">
+          <button
+            type="button" class="update-accel-btn"
+            :class="{ active: updateAccel.running }"
+            :disabled="uaReading || uaBusy || !updateAccel.exists || updateAccel.known === false"
+            :aria-pressed="updateAccel.running"
+            :title="updateAccel.known === false ? '加速器状态读取失败' : updateAccel.exists ? (updateAccel.running ? '关闭更新加速' : '开启更新加速') : '更新加速文件未找到'"
+            data-key-feedback-own-cue
+            @click="onUpdateAccelClick"
+          >
+            <i aria-hidden="true"/>更新加速
+          </button>
+          <button type="button" :aria-pressed="updatePredownloadState.enabled" :title="updatePredownloadState.message"
+            :disabled="updateCacheState.busy || !updatePredownloadState.available || updatePredownloadState.busy"
+            data-key-feedback-own-cue @click="onPredownloadClick"><i aria-hidden="true"/>自动预下载</button>
+          <button type="button" class="update-cache-clear-btn" title="清理更新缓存" :disabled="updateCacheBlocked"
+            data-key-feedback-own-cue @click="onClearUpdateCache"><InlineIcon name="trash"/>{{updateCacheState.busy ? '清理中' : cacheCleared ? '已清理' : '清理缓存'}}</button>
       </div>
-    </section>
-<section v-if="maintenanceAvailable" class="card" aria-label="安装维护">
-      <h3 class="card-title"><InlineIcon name="tools" /> 安装维护</h3>
-      <button class="action-btn outline" type="button" :disabled="maintenanceOpening" data-key-feedback-own-cue @click="openUninstall">卸载 YeManCC…</button>
-      <p v-if="maintenanceError" class="muted body" role="status">{{ maintenanceError }}</p>
+      <p v-if="['failed','paused','downloading','ready'].includes(updatePredownloadState.phase) && updatePredownloadState.message" class="muted body" role="status">{{ updatePredownloadState.message }}</p>
+      <p v-if="updateCacheState.error || cacheCleared" class="muted body" role="status">{{updateCacheState.message}}<template v-if="updateCacheState.bytesFreed > 0">（{{formatBytes(updateCacheState.bytesFreed)}}）</template></p>
     </section>
 <section class="card support-settings-card">
       <h3 class="card-title"><InlineIcon name="globe" /> 野蛮系统支持</h3>
-      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, 'https://link3.cc/yeman', '无法打开野蛮系统主页。')"><InlineIcon name="home" /> 野蛮系统主页 ↗</button>
-      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, 'https://github.com/DaVeZhouMK/YeManCC', '无法打开 GitHub 项目页。')"><InlineIcon name="link" /> github免费开源地址 ↗</button>
-      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, manualDownloadUrl, '无法打开百度网盘下载页。')"><InlineIcon name="package" /> 百度网盘手动下载 <span aria-hidden="true">↗</span></button>
-      <div class="feedback-link-group" role="group" aria-labelledby="feedback-qq-title">
-        <h4 id="feedback-qq-title" class="feedback-link-title">问题和反馈QQ群</h4>
-        <button v-for="group in feedbackGroups" :key="group.id" class="action-btn outline feedback-qq-btn" type="button" data-key-feedback-own-cue @click="openFeedbackGroup($event, group)">
-          <span>{{ group.name }}</span><span class="feedback-qq-number">{{ group.id }}</span><span aria-hidden="true">↗</span>
-        </button>
+      <div class="support-links">
+      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, 'https://link3.cc/yeman', '无法打开野蛮系统主页。')"><InlineIcon name="home"/><span>野蛮系统主页</span><span class="out-arrow" aria-hidden="true">↗</span></button>
+      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, 'https://github.com/DaVeZhouMK/YeManCC', '无法打开 GitHub 项目页。')"><InlineIcon name="link"/><span>GitHub 项目</span><span class="out-arrow" aria-hidden="true">↗</span></button>
+      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, manualDownloadUrl, '无法打开百度网盘下载页。')"><InlineIcon name="package"/><span>百度网盘下载</span><span class="out-arrow" aria-hidden="true">↗</span></button>
+        <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, projectAiUrl, '无法打开项目 AI 支持网站。')"><InlineIcon name="globe"/><span>项目 AI 支持</span><span class="out-arrow" aria-hidden="true">↗</span></button>
       </div>
-      <div class="feedback-link-group" role="group" aria-labelledby="feedback-ai-title">
-        <h4 id="feedback-ai-title" class="feedback-link-title">项目AI支持[中转网址]</h4>
-        <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, projectAiUrl, '无法打开项目 AI 支持网站。')"><InlineIcon name="link" /> blameupstream.com <span aria-hidden="true">↗</span></button>
+      <div class="feedback-link-group" role="group" aria-labelledby="feedback-qq-title">
+        <h4 id="feedback-qq-title" class="feedback-link-title">反馈 QQ 群</h4>
+        <button v-for="group in feedbackGroups" :key="group.id" class="action-btn outline feedback-qq-btn" type="button" data-key-feedback-own-cue @click="openFeedbackGroup($event, group)">
+          <span>{{ group.name }}</span><span class="feedback-qq-number">{{ group.id }}</span><span class="out-arrow" aria-hidden="true">↗</span>
+        </button>
       </div>
       <p v-if="feedbackLinkError" class="muted body feedback-link-error" role="status">{{ feedbackLinkError }}</p>
     </section></div></template>
@@ -1647,6 +1796,15 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
 </template>
 
 <style scoped>
+.maintenance-pair{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.maintenance-pair button{min-height:43px;display:flex;justify-content:center;align-items:center;gap:8px}
+.maintenance-modal{position:fixed;inset:0;z-index:1600;background:#0009;display:grid;place-items:center;padding:18px}
+.maintenance-modal section{max-width:430px;background:var(--bg-panel);border-radius:12px;border:1px solid var(--border);padding:17px;color:var(--text)}
+.maintenance-modal h3{margin:0}
+.maintenance-modal p{line-height:1.6;color:var(--text-dim)}
+.maintenance-modal button{background:var(--bg-input);border:1px solid var(--border);border-radius:8px;color:var(--text);font:inherit;cursor:pointer}
+.maintenance-modal button:last-child{color:#ff9984}
+
 .update-recovery-error { overflow-wrap: anywhere; }
 .update-cache-maintenance { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 12px; }
 .update-cache-clear-btn { flex: 0 0 auto; }
@@ -2479,4 +2637,82 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
 body .app-root .appearance-flow .type-row :is(.seg-btn,button){height:36px;min-width:0;padding:3px;font-size:14px}
 .type-row .seg{width:100%}
 .appearance-flow .type-row .seg.full .seg-btn{flex:1 1 auto;padding-inline:3px}
+</style>
+
+<style scoped>
+.settings-console :deep(.settings-section-tabs .settings-section-icon){display:none}
+.settings-console :deep(.settings-section-tabs button){white-space:nowrap}
+.wall-ui button{font:inherit;color:inherit;cursor:pointer}
+
+.wall-ui{display:grid;gap:12px;font-size:15px;color:var(--text)}
+.modes,.speeds,.files,.options{display:grid;grid-auto-flow:column;grid-auto-columns:1fr}
+.modes,.files,.options{gap:8px}
+.modes button,.speeds button,.files button{background:#152130;border:1px solid #304052;border-radius:8px;min-height:40px;white-space:nowrap;padding:0 2px}
+.wall-ui button[aria-pressed=true]{background:#10344f;border-color:var(--accent);color:var(--accent)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.tune,.options .row{background:var(--console-surface,#111c28);border:1px solid #2a3949;border-radius:10px;padding:14px}
+.tune{display:grid;gap:10px}
+.speeds{width:70%}
+.speeds button{min-height:34px;border-radius:0!important}
+.speeds button:first-child{border-radius:8px 0 0 8px!important}
+.speeds button:last-child{border-radius:0 8px 8px 0!important}
+.wall-ui button:disabled{opacity:.5}
+.wall-ui button:focus-visible{outline:2px solid var(--accent)}
+.tune .options{border-top:1px solid #304052;padding-top:9px;gap:22px}
+.tune .options .row{background:none;border:none;padding:0;min-height:30px}
+.wall-ui:has(.source){gap:9px}
+.tune:has(.source){gap:7px;padding:11px 14px}
+.source button,.tune:has(.source) .files button{min-height:33px}
+
+.wall-ui,.wall-ui:has(.source){gap:9px;grid-template-columns:minmax(0,1fr)}
+.wall-ui .tune,.wall-ui .tune:has(.source){display:grid;gap:9px;padding:11px 13px}
+.tune .rate{display:flex;align-items:center;justify-content:space-between}
+.tune .ranges{display:grid;grid-auto-columns:minmax(0,1fr);grid-auto-flow:column;gap:18px}
+.tune .options{padding-top:8px}
+.tune .files button,.tune:has(.source) .files button{min-height:34px}
+.local .tune{grid-template-columns:1.14fr 1fr}
+.local .rate,.local .ranges,.local .options{grid-column:1/-1}
+.local .files button{font-size:14px}
+.local .files{gap:4px}
+.local .source{grid-template-columns: .9fr 1.3fr}
+.usbip-settings-card:not(:has(.usbip-upgrade-status)){display:none!important}
+.device-flow{margin-top:12px}
+.modern-settings-page .release-box{display:grid;gap:10px}
+.version-strip,.version-strip>div{display:flex;align-items:center;gap:12px}
+.version-strip{justify-content:space-between;border-bottom:1px solid #2a3745;padding-bottom:12px}
+.version-strip strong{font-size:23px}
+.version-strip span{color:#5abaff;font-size:13px}
+.modern-settings-page .release-box .action-btn{margin:0;min-height:37px}
+.modern-settings-page .version-strip .action-btn{background:#155282;border-color:#2777af}
+
+.modern-settings-page .release-box .version-strip>button{width:auto!important;flex:none!important;white-space:nowrap;gap:6px;padding-inline:16px!important}
+.version-strip>div{flex:auto;min-width:0;flex-wrap:wrap;gap:5px 10px}.version-strip span{overflow-wrap:anywhere}
+.release-box .action-btn{gap:6px}
+
+.modern-settings-page .settings-layout .maintain-box{padding:12px!important;border-radius:12px!important;background:#0d1621e6!important;border:1px solid #2a3542!important}
+
+.release-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.release-actions button{display:flex;align-items:center;justify-content:center;gap:6px;height:40px;white-space:nowrap;font:inherit;font-size:14px;color:var(--text);padding:0 3px;border-radius:9px;border:1px solid #344456;background:#16212f;cursor:pointer}
+.release-actions button[aria-pressed=true]{background:#13334e;color:#55bfff;border-color:var(--accent)}
+.release-actions i{width:7px;height:7px;border:1px solid currentColor;border-radius:50%}
+.release-actions [aria-pressed=true] i{background:currentColor}
+.release-actions button:hover{border-color:var(--accent)}
+.modern-settings-page.settings-density-preview .settings-layout .support-settings-card{gap:14px;padding:16px}
+.support-links{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.modern-settings-page.settings-density-preview .settings-layout .support-settings-card .action-btn{
+ display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;justify-items:start;gap:8px;
+ font-family:inherit;font-size:16px!important;font-weight:400!important;line-height:1.4;
+ min-height:54px!important;height:auto!important;padding:8px 12px!important;white-space:nowrap;
+ color:var(--text);border-radius:9px;background:var(--bg-input);border:1px solid var(--console-line);min-width:0}
+.modern-settings-page.settings-density-preview .settings-layout .support-settings-card .feedback-qq-btn{grid-template-columns:minmax(0,1fr) auto auto;gap:12px}
+.support-settings-card .action-btn>span:not(.inline-icon){font:inherit!important}
+.support-settings-card .feedback-qq-number{color:#b6c8db;font-variant-numeric:tabular-nums!important}
+.support-settings-card .out-arrow{color:#8ea8c2}
+.support-links .inline-icon{color:var(--accent);font-size:18px}
+.support-settings-card .feedback-link-group{gap:9px;margin:0;padding-top:12px}
+.support-settings-card .feedback-link-title,.support-settings-card .card-title{font-size:17px!important;font-weight:600;line-height:1.4}
+.modern-settings-page.settings-density-preview .settings-layout .support-settings-card .action-btn:is(:hover,:focus-visible,.focused){background:#13334e;border-color:var(--accent)}
+.modern-settings-page.settings-density-preview .settings-layout-b .updates-flow .update-card.release-box{grid-template-columns:minmax(0,1fr);gap:10px}
+.release-actions button:disabled{opacity:.55;cursor:default}
+.release-actions button:focus-visible,.release-actions button.focused{border-color:var(--accent)}
 </style>

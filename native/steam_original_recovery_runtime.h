@@ -159,6 +159,19 @@ struct RunningLossNotice {
     Identity game{},steam{};std::string gameId;std::uint32_t appid=0;
     NativeGameSelectionReceipt selection;
 };
+// Advisory only. No path, process handle, sleep request or action ticket.
+struct FirstBindingHint {
+    std::uint64_t power=0,gamePid=0,gameBirth=0,steamPid=0,steamBirth=0,config=0,rules=0;
+    bool waiting=false;
+    bool samePair(const FirstBindingHint& other) const noexcept {
+        return power==other.power&&gamePid==other.gamePid&&gameBirth==other.gameBirth&&
+            steamPid==other.steamPid&&steamBirth==other.steamBirth;
+    }
+    bool matches(const Identity& game,const Identity& steam,bool steamObserved) const noexcept {
+        return gamePid==game.pid&&gameBirth==game.birth&&
+            (!steamObserved||(steamPid==steam.pid&&steamBirth==steam.birth));
+    }
+};
 struct Control {
     std::mutex mx,snapshotMx,logMx;std::condition_variable cv;
     bool stop=false;std::atomic<bool> startupPending{true};std::deque<Pending> pending;
@@ -171,7 +184,10 @@ struct Control {
     std::optional<StartupLogGap> startupLogGap; // mx; latest unbound Startup only.
     std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView> gameLogNotice;
     unsigned long long sequence=0,observationSequence=0;std::uint64_t latestPower=0,deferredWake=0,capacityDeferredWake=0;
+    std::uint64_t lastQamWakeEdge=0; // Monotonic input tick, never a dispatch ticket.
     std::uint64_t runningLossWakeRelay=0; // One queue nudge per current deferred wake, under mx.
+    // Deduplication only. Never used as a binding or to select a process.
+    FirstBindingHint firstBindingHint{}; // Protected by mx.
     Identity observedTarget{},observedSteam{};unsigned long long observedRules=0;
     bool targetObserved=false,steamObserved=false,bindingQualified=false;
     std::shared_ptr<SleepSteamRecovery::CaptureRequest> boundSleepRequest;
@@ -716,14 +732,18 @@ static void armStartupFreshCompletion(const std::shared_ptr<Control>& c,const st
 }
 
 static void enqueue(const std::shared_ptr<Control>& c,Trigger kind,unsigned long long generation=0,
-    bool fromRunningLoss=false){
+    bool fromRunningLoss=false,ULONGLONG qamEdge=0){
     if(!c)return;
     const auto isPower=[](Trigger trigger){return trigger==Trigger::Wake||trigger==Trigger::SuspendCapture;};
     CommandRetirement retiredCommand;
     {std::lock_guard<std::mutex> lock(c->mx);if(c->stop)return;
         if(fromRunningLoss&&(kind!=Trigger::Wake||!generation||c->latestPower!=generation||
-            c->deferredWake!=generation||c->runningLossWakeRelay==generation||c->active.load()||
+            c->deferredWake!=generation||c->active.load()||
+            (qamEdge?qamEdge<=c->lastQamWakeEdge:c->runningLossWakeRelay==generation)||
             c->sequence==ULLONG_MAX))return;
+        // Consume even a coalesced edge. A later completion must not queue
+        // it again. The two original route ledgers remain the sole writers.
+        if(fromRunningLoss&&qamEdge)c->lastQamWakeEdge=qamEdge;
         if(isPower(kind)){
             if(!generation||generation<c->latestPower)return;
             c->latestPower=generation;
@@ -742,7 +762,7 @@ static void enqueue(const std::shared_ptr<Control>& c,Trigger kind,unsigned long
                     c->capacityDeferredWake=generation;
                     // The freed slot will carry the original Wake. Coalesce
                     // duplicate loss hints while it waits, just as when queued.
-                    if(fromRunningLoss)c->runningLossWakeRelay=generation;
+                    if(fromRunningLoss&&!qamEdge)c->runningLossWakeRelay=generation;
                 }
                 return;
             }
@@ -761,7 +781,7 @@ static void enqueue(const std::shared_ptr<Control>& c,Trigger kind,unsigned long
             c->pending.back()=std::move(next);
         }
         if(kind==Trigger::Wake)c->capacityDeferredWake=0;
-        if(fromRunningLoss)c->runningLossWakeRelay=generation;
+        if(fromRunningLoss&&!qamEdge)c->runningLossWakeRelay=generation;
         if(c->observationSequence!=ULLONG_MAX)++c->observationSequence;
     }c->cv.notify_all();if(c->observationEvent)SetEvent(c->observationEvent.get());
 }
@@ -1205,6 +1225,7 @@ static void runRoute(const std::shared_ptr<Control>& c,Pending pending,const jso
         }
     }
     ymcc::steamrecordidentity::Read privateIdentity;
+    bool originalAlreadyListed=false;
     auto accountClient=client;
     const auto candidateAccount=accountCandidate(client.account);
     accountClient.account=candidateAccount; // Still untrusted until the route native identity checks.
@@ -1229,6 +1250,7 @@ static void runRoute(const std::shared_ptr<Control>& c,Pending pending,const jso
                 {{"operation","sleep.session.inspect"},{"runningLinkRead",true},{"appids",json::array({expectedApp})}},readAllowed,&privateIdentity);
         }
     }
+    originalAlreadyListed=ymcc::sleepsteam::flag(sessionRead,"originalAlreadyListed");
     if(!privateIdentity.available||privateIdentity.gameId64!=fullGameId||privateIdentity.appid!=expectedApp||
         !sessionRead.is_object()||!sessionRead.value("ok",false)||sessionRead.value("mutated",json())!=json(false)||!readAllowed()){
         publish(c,{{"phase","waiting"},{"reason",privateIdentity.reason},{"moduleProfilePreparation",ymcc::steamrecordwin::profilePreparationLabel(profilePreparation)}});return;
@@ -1329,6 +1351,52 @@ static void runRoute(const std::shared_ptr<Control>& c,Pending pending,const jso
         nativeReadScope?reinterpret_cast<std::uintptr_t>(nativeReadScope->powerCancellationEvent()):0,
         nativeReadScope?reinterpret_cast<std::uintptr_t>(nativeReadScope->identityCancellationEvent()):0,nativeReadScope,processGroup,businessRequestCancellation,mutationIntent,c->mutationAvailability,startupHandoff,startupHandoffCurrent,historicalStartupHandoff,historicalStartupHandoffCurrent);
     if(mutationIntent)mutationIntent->cancel(); // Original engine has returned through real cleanup.
+    // An unknown DLL layout only rules out the private publisher. The public
+    // route already owns an exact UI account + GameID and can ask Steam to
+    // reconcile the same live shortcut without any addresses from that layout.
+    // Run once after releasing the command intent, never on both routes.
+    if(!legacy&&!originalAlreadyListed&&mayMutate&&decision.recoveryAllowed&&(pending.kind==Trigger::Wake||lossNotice)&&
+       receipt.value("reason",json{})=="native-compatibility-contract"&&receipt.value("status",json{})=="refused"&&
+       receipt.value("consumed",json{})==false&&receipt.value("mutationCommitAttempted",json{})==false&&
+       receipt.value("publisherCallsKnown",json{})==true&&receipt.value("publisherCalls",json{})==0&&
+       tracked.binding.status=="tracked"&&tracked.gameId==boundGameId){
+        const auto diagnostic=receipt.find("failureDiagnostic");
+        // Disk layout diagnostics never select a UI method or a game.
+        if(diagnostic!=receipt.end()&&ymcc::sleepsteam::flag(*diagnostic,"beforeMemoryRead")){
+            const auto power=lossNotice?lossNotice->powerGeneration:pending.generation;
+            const auto current=[&]{
+                return power&&currentPowerGeneration()==power&&stillCurrent()&&
+                    accountClient.account&&accountCandidate(SleepSteamRecovery::session().account)==accountClient.account&&
+                    (!lossNotice||nativeValveSelectionCurrent(lossNotice->selection));
+            };
+            const auto primary=[&]{
+                return current()&&SleepSteamRecovery::nativePrimaryAllowsOriginal(accountClient,
+                    {game.pid,game.processCreated,game.path},expectedApp,true,current,original.selectedProcess)&&current();
+            };
+            json fallback={{"confirmed",false},{"requested",false},{"reason","original-scope-changed"}};
+            try{
+                if(primary()){
+                    fallback["requested"]=true;
+                    const auto reply=SleepSteamRecovery::liveRequest(accountClient,
+                        {{"operation","sleep.reconcile"},{"appids",json::array({expectedApp})},{"contactRecovery",true},
+                         {"contactProof",{{"connected",true},{"appid",expectedApp},{"pid",game.pid},
+                             {"created",std::to_string(game.processCreated)},{"power",std::to_string(power)}}}},
+                        current,nullptr,nullptr,current);
+                    const bool confirmed=ymcc::sleepsteam::flag(reply,"ok")&&ymcc::sleepsteam::flag(reply,"runtimeAccepted")&&
+                        ymcc::sleepsteam::confirmedContact(reply,expectedApp)&&primary();
+                    fallback["confirmed"]=confirmed;
+                    fallback["reason"]=confirmed?"steam-contact-confirmed":"steam-contact-unconfirmed";
+                    if(const auto contract=reply.find("rescopeContract");contract!=reply.end()&&contract->is_object()){
+                        fallback["overviewRefresh"]=contract->value("overviewRefresh",json{});
+                        if(contract->contains("overviewTarget"))fallback["overviewTarget"]=contract->at("overviewTarget");
+                    }
+                }
+            }catch(...){fallback["reason"]="steam-contact-unavailable";}
+            // Keep native refusal, consumption and ownership separate from the
+            // UI result. The normal link reader verifies subsequent stability.
+            receipt["contactFallback"]=std::move(fallback);
+        }
+    }
     const auto receiptStatus=receipt.value("status",std::string{});
     const bool scopeCurrent=scopeNow(false);
     const bool observationCurrent=scopeCurrent&&(receiptStatus=="healthy"||receiptStatus=="recovered-native");
@@ -1773,11 +1841,24 @@ static void steamOriginalRecoveryPowerReady(unsigned long long generation){
     {std::lock_guard<std::mutex> lock(c->mx);if(!c->stop){
         if(c->deferredWake==generation&&c->latestPower==generation)pending=generation;
         else startup=c->startupPending.load(std::memory_order_acquire)&&c->enabled.load(std::memory_order_acquire)&&generation==currentPowerGeneration();
+        // A deferred Wake may lack a captured game. Keep it first, but
+        // don't lose an earlier exact Running read while classifying S0.
+        auto& hint=c->firstBindingHint;
+        if(hint.waiting&&hint.power==generation){
+            hint.waiting=false;
+            if(pending&&c->startupPending.load()&&c->enabled.load()&&!c->ownsRunning.load()&&
+                !c->bindingQualified&&!c->boundSleepRequest&&!c->boundGame.pid&&!c->boundSteam.pid&&
+                c->targetObserved&&c->observedRules==hint.rules&&
+                hint.matches(c->observedTarget,c->observedSteam,c->steamObserved)&&
+                g_sleepRecoveryAutoEnabled.load()&&g_sleepRecoveryAutoConfigEpoch.load()==hint.config&&
+                g_gameRulesEpoch.load()==hint.rules&&sharedSleepWakeClassified(generation))
+                startup=true;
+        }
     }}
     if(pending)SteamOriginalRecovery::enqueue(c,ymcc::steamOriginal::Trigger::Wake,pending);
     // Existing runOne alone converts this ordinary event to Startup. A consumed
     // Startup keeps its original ledger entry; Ready grants no new attempt.
-    else if(startup&&!SteamOriginalRecovery::currentStartupContinuation(c))
+    if(startup&&!SteamOriginalRecovery::currentStartupContinuation(c))
         SteamOriginalRecovery::enqueue(c,ymcc::steamOriginal::Trigger::TargetChanged);
 }
 static void steamOriginalRecoveryTrackerObserved(DWORD gamePid,ULONGLONG gameBirth,DWORD steamPid,ULONGLONG steamBirth,
@@ -1822,7 +1903,7 @@ static void steamOriginalRecoveryGameLogChanged(std::shared_ptr<const ymcc::stea
 // reference/record/roles, account and action rights are re-read by the worker.
 // The result describes hint disposition only, never worker dispatch or repair.
 static const char* steamOriginalRecoveryRunningLost(DWORD gamePid,ULONGLONG gameBirth,DWORD steamPid,ULONGLONG steamBirth,
-    const std::string& gameId,std::uint32_t appid,ULONGLONG configEpoch,ULONGLONG rulesEpoch,ULONGLONG observedPower){
+    const std::string& gameId,std::uint32_t appid,ULONGLONG configEpoch,ULONGLONG rulesEpoch,ULONGLONG observedPower,ULONGLONG qamEdge){
     try{
         // Steam UI may complete after the next wake with the same Steam and game processes.
         if(!observedPower||currentPowerGeneration()!=observedPower||g_powerLifecycle.load()!=PowerLifecycle::Ready)return "power-changed";
@@ -1851,11 +1932,15 @@ static const char* steamOriginalRecoveryRunningLost(DWORD gamePid,ULONGLONG game
             // Borrow the locked identities for deduplication. Only an admitted
             // notice needs to own the paths after the queue lock is released.
             const ymcc::steamOriginal::Event event{ymcc::steamOriginal::Trigger::RunningLost,0,c->sequence+1};
-            if(c->legacyAdmission.observedPair(c->boundGame,c->boundSteam,event.trigger)&&
-                c->admission.observedPair(c->boundGame,c->boundSteam,event.trigger)){
+            // Explicit QAM demand may only nudge an unspent captured Wake.
+            // Never elect a new RunningLost target or refund automatic attempts.
+            if(qamEdge||(c->legacyAdmission.observedPair(c->boundGame,c->boundSteam,event.trigger)&&
+                c->admission.observedPair(c->boundGame,c->boundSteam,event.trigger))){
                 const auto generation=selected.powerGeneration;
                 if(!generation||c->deferredWake!=generation||c->latestPower!=generation)return "no-deferred-wake";
-                if(c->runningLossWakeRelay==generation)return "relay-already-used";
+                if(qamEdge){
+                    if(qamEdge<=c->lastQamWakeEdge)return "qam-edge-used";
+                }else if(c->runningLossWakeRelay==generation)return "relay-already-used";
                 lock.unlock();
                 if(currentPowerGeneration()!=generation||!sharedSleepWakeClassified(generation))return "wake-not-current";
                 // Shared Ready can precede admission. Do not spend the only
@@ -1878,8 +1963,8 @@ static const char* steamOriginalRecoveryRunningLost(DWORD gamePid,ULONGLONG game
                     !nativeValveSelectionCurrent(selected))return "capture-or-selection-changed";
                 // Requeue the existing Wake. The worker still checks the captured
                 // target, live proof and both admission ledgers before dispatch.
-                SteamOriginalRecovery::enqueue(c,ymcc::steamOriginal::Trigger::Wake,generation,true);
-                return "wake-relay-requested";
+                SteamOriginalRecovery::enqueue(c,ymcc::steamOriginal::Trigger::Wake,generation,true,qamEdge);
+                return qamEdge?"qam-wake-requested":"wake-relay-requested";
             }
             if(c->runningLossNotice)SteamOriginalRecovery::retireRunningLossLocked(c,c->runningLossNotice->sequence);
             const auto queued=std::find_if(c->pending.begin(),c->pending.end(),[](const auto& pending){
@@ -1934,20 +2019,48 @@ static void steamOriginalRecoveryBindingReady(){
 // Advisory notification from an already completed ordinary read. It never
 // elects an identity, publishes Running, admits a mutation or refunds a ticket.
 static void steamOriginalRecoveryIdentityReady(DWORD gamePid,ULONGLONG gameBirth,DWORD steamPid,ULONGLONG steamBirth,
-    const std::string& gameId,std::uint32_t appid,ULONGLONG configEpoch,ULONGLONG rulesEpoch){
+    const std::string& gameId,std::uint32_t appid,ULONGLONG configEpoch,ULONGLONG rulesEpoch,ULONGLONG observedPower=0){
     const auto c=SteamOriginalRecovery::current();if(!c||!c->enabled.load()||c->ownsRunning.load())return;
     if(g_exitRequested.load()||!g_sleepRecoveryAutoEnabled.load()||g_powerLifecycle.load()!=PowerLifecycle::Ready||
         !configEpoch||g_sleepRecoveryAutoConfigEpoch.load()!=configEpoch||
         !rulesEpoch||g_gameRulesEpoch.load()!=rulesEpoch)return;
-    {std::lock_guard<std::mutex> lock(c->mx);
-        if(c->stop||c->boundGame.pid!=gamePid||c->boundGame.birth!=gameBirth||
-            c->boundSteam.pid!=steamPid||c->boundSteam.birth!=steamBirth||
-            c->boundGameId!=gameId||c->boundAppId!=appid||gameId.empty()||!appid||
-            (c->targetObserved&&!(c->observedTarget==c->boundGame))||
-            (c->steamObserved&&!(c->observedSteam==c->boundSteam))||
-            (c->targetObserved&&c->observedRules!=rulesEpoch))return;
-    }
     if(SteamOriginalRecovery::currentStartupContinuation(c))return;
+    {std::lock_guard<std::mutex> lock(c->mx);
+        if(c->stop||gameId.empty()||!appid||(c->targetObserved&&c->observedRules!=rulesEpoch))return;
+        if(!c->bindingQualified&&!c->boundGame.pid){
+            // ROG: the first tracker read lost its owner during resume. A
+            // subsequent exact Running report can nudge the normal worker
+            // once, even though there is no binding to compare against yet.
+            const SteamOriginalRecovery::FirstBindingHint hint{observedPower,gamePid,gameBirth,
+                steamPid,steamBirth,configEpoch,rulesEpoch};
+            if(!c->startupPending.load()||c->boundSleepRequest||c->boundSteam.pid||
+                !gamePid||!gameBirth||!steamPid||!steamBirth||!observedPower||
+                !c->targetObserved||!hint.matches(c->observedTarget,c->observedSteam,c->steamObserved)||
+                c->latestPower>observedPower||currentPowerGeneration()!=observedPower||
+                gameId!=std::to_string((std::uint64_t(appid)<<32)|0x02000000ULL)||
+                c->pending.size()>=16||c->sequence==ULLONG_MAX)return;
+            auto& prior=c->firstBindingHint;
+            if(prior.samePair(hint)&&!prior.waiting)return;
+            prior=hint;
+            prior.waiting=!sharedSleepWakeClassified(observedPower);
+            if(prior.waiting)return;
+        }else if(c->boundGame.pid!=gamePid||c->boundGame.birth!=gameBirth||
+            c->boundSteam.pid!=steamPid||c->boundSteam.birth!=steamBirth||
+            c->boundGameId!=gameId||c->boundAppId!=appid||
+            (c->targetObserved&&!(c->observedTarget==c->boundGame))||
+            (c->steamObserved&&!(c->observedSteam==c->boundSteam)))return;
+        else if(c->bindingQualified){
+            // A healthy link may report repeatedly after an incompatible
+            // Steam update. Skip only ordinary work already spent on BOTH
+            // routes of this owner. Wake and RunningLost have separate entries.
+            using Trigger=ymcc::steamOriginal::Trigger;
+            const auto bothSpent=[&](Trigger trigger){
+                return c->legacyAdmission.observedPair(c->boundGame,c->boundSteam,trigger)&&
+                    c->admission.observedPair(c->boundGame,c->boundSteam,trigger);
+            };
+            if(bothSpent(Trigger::TargetChanged)&&bothSpent(Trigger::Startup))return;
+        }
+    }
     // The existing queue coalesces identical TargetChanged notifications. Its
     // consumer re-reads the unique valve, Steam session and private identity.
     SteamOriginalRecovery::enqueue(c,ymcc::steamOriginal::Trigger::TargetChanged);

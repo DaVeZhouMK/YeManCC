@@ -654,6 +654,56 @@ await run('playback failure requires the exact delivered revision and selection'
   }finally{f.host.stop();}
  }
 });
+await run('foreground hint followed by a same-card refresh keeps the recovered original once',async()=>{
+ // Win5, Dec 18: 974 ms to blur, 5501 ms to the prompt, then a new seek ~2390 ms later.
+ for(const mode of ['trace','last-ms','expired','overall-expired','clock-reset','new-binding','failed','other-card','hidden','new-proof','peer','sleep','pending'] as const){
+  let now=10000,revision=350,replaced=false;
+  const original=pairedEntry(),reduced={...original,asset:{...original.asset!,id:'small',reducedPlayback:true}};
+  const held=deferred();let originals=0;
+  const sample=fixture({now:()=>now,foregroundRead:async()=>nativeProof({revision}),lookup:async target=>{
+   if(target.appId!==570)return pairedEntry(target.appId);
+   if(replaced)return {...reduced,bindingRevision:2,asset:{...reduced.asset,id:'replacement'}};
+   if(!target.wallpaperPlaybackFallback)return reduced;
+   if(++originals===2&&mode==='pending')return await held.promise as GameMediaEntry;
+   return original;
+  }});
+  const reads=()=>sample.calls.filter(c=>c.command==='lookup');
+  const report={appId:'570',bindingRevision:1};
+  try{
+   sample.context();await settle();
+   sample.status({...report,contextSeq:1,assetId:'small',status:'playback-interrupted'});await settle();
+   now+=974;sample.context('570',2,false);await settle();
+   now=mode==='overall-expired'?29000:15501;
+   sample.foreground(nativeProof({revision:++revision}));await settle();
+   same(sample.frames.at(-1).type,'wallpaper-foreground-hint','only a prompt during withdrawal');
+   same(reads().length,2,'a prompt never reads media');
+   sample.context('570',3);await settle();
+   if(mode!=='pending')same(sample.output().at(-1).entry.assetId,original.asset!.id,'freshly verified return');
+   now+=mode==='last-ms'?2999:mode==='expired'?3000:mode==='overall-expired'?1000:mode==='clock-reset'?-1:2390;
+   if(mode==='failed')sample.status({...report,contextSeq:3,assetId:original.asset!.id,status:'playback-failed'});
+   if(mode==='new-binding')replaced=true;
+   if(mode==='hidden')sample.context('570',4,false);
+   if(mode==='other-card')sample.context('730',4);
+   if(mode==='new-proof')sample.foreground(nativeProof({revision:++revision}));
+   const nextPeer={connection:'2',runId:'b'.repeat(32)};
+   const sender=mode==='peer'?{...nextPeer,request:{runId:nextPeer.runId}}:{};
+   if(mode==='peer')sample.connect(nextPeer);
+   if(mode==='sleep')sample.resume(1);
+   await settle();
+   const before=reads().length;
+   sample.context('570',5,true,sender);await settle();
+   same(reads().length,before+1,'one normal read per context: '+mode);
+   const keep=['trace','last-ms','pending'].includes(mode);
+   same(reads().at(-1).target.wallpaperPlaybackFallback,keep||replaced?{assetId:'small',bindingRevision:1}:undefined,'scoped recovery: '+mode);
+   same(sample.output().at(-1).entry.assetId,keep?original.asset!.id:replaced?'replacement':'small','current binding wins: '+mode);
+   held.resolve(original);await settle();
+   same(sample.output().at(-1).contextSeq,5,'retired lookup cannot publish');
+   sample.context('570',6,true,sender);await settle();
+   same(reads().at(-1).target.wallpaperPlaybackFallback,undefined,'refresh cannot extend the window: '+mode);
+   same([sample.calls.filter(c=>c.command==='ensure').length,sample.timers.size,sample.failures.length],[0,0,mode==='failed'?1:0],'no extra preparation, timer or failure report: '+mode);
+  }finally{held.resolve(original);sample.host.stop();}
+ }
+});
  await run('slow derivative handoff is a single scoped lookup and does not change the next selection',async()=>{
   const original=pairedEntry(),reduced:GameMediaEntry={...original,asset:{...original.asset!,id:'derived-720p30',reducedPlayback:true},url:'http://fixture/derived-720p30'};
   const nextProof=deferred();let holdProof=false;
@@ -2340,6 +2390,17 @@ await run('shortcut transport outage keeps one deadline across media notificatio
    same(reads,mode==='switch'?1:2,'a retired timer cannot reopen the old shortcut');
    same(f.output().at(-1).appId,mode==='switch'?'730':'4131894616','only the current game presents');
    same(f.timers.size,0,'successful or superseded selection is idle');
+  }finally{f.host.stop();}
+ }
+});
+await run('unmanaged script card is display-only and never schedules a download',async()=>{
+ for(const verified of [true,false]){
+  const f=fixture({shortcutRead:async()=>({appId:1091500,verified,executable:'G:/Game/Cyberpunk/bin/Cyberpunk2077.exe',localDisplayOnly:true,shortcutAppId:'4131894616',steamAccount:'17'})});
+  try{
+   f.context('4131894616');await settle();
+   same(f.calls.filter(c=>c.command==='lookup').length,verified?1:0,'only verified target reaches the shared cache');
+   same(f.calls.filter(c=>c.command==='ensure').length,0,'no preparation from an unmanaged launcher');
+   same(f.output().at(-1).entry?.assetId,verified?'asset-570':undefined,'cold card receives an existing frame only');
   }finally{f.host.stop();}
  }
 });

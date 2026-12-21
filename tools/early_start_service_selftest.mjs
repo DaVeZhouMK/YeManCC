@@ -1,6 +1,25 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import vm from 'node:vm';import {createRequire} from 'node:module';import {spawnSync} from 'node:child_process';import {createHash} from 'node:crypto';
 const repo=path.resolve(import.meta.dirname,'..'),require=createRequire(path.join(repo,'package.json'));
-const index=process.argv.indexOf('--out-dir');if(index<0||!process.argv[index+1])throw Error('--out-dir required');const out=path.resolve(process.argv[index+1]);if(out.startsWith(repo+path.sep))throw Error('Evidence must be outside source');fs.mkdirSync(out,{recursive:true});
+import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {createFixtureCaseScratch} from './boot_modes_fixture/harness.mjs';
+import {resolveHwinfoInput,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
+const seenOptions=new Set();
+for(let i=2;i<process.argv.length;i+=2){
+ const flag=process.argv[i],value=process.argv[i+1];
+ assert(['--out-dir','--before-gaming-policy','--before-yeman'].includes(flag)&&
+   !seenOptions.has(flag)&&value&&!value.startsWith('--'),'Missing, duplicate or unsupported fixture argument');
+ seenOptions.add(flag);
+ if(flag!=='--out-dir')resolveHwinfoInput(value);
+}
+const index=process.argv.indexOf('--out-dir');
+await withMotionOutput(path.resolve(repo,'../../..'),index<0?undefined:process.argv[index+1],async (root,keep)=>{
+const scratch=keep?createFixtureCaseScratch(root):null;
+const out=scratch?.root??root;
+try{
+const inputs=['native/early_start_service.h','native/steam_native_launch_windows.h','native/steam_launch_path.h','native/boot_mode_platform.h','native/maintenance_registry_receipt.h','native/main.cpp','src/bridge/yeman.ts','src/bridge/bootModes.ts','src/bridge/gamingHomePolicy.ts','src/components/BootModesPanel.vue','tools/early_start_service_selftest.cpp','tools/early_start_service_selftest.mjs'];
+const captureHashes=()=>Object.fromEntries(inputs.map(file=>[file,createHash('sha256').update(fs.readFileSync(path.join(repo,file))).digest('hex')]));
+const sourceHashes=captureHashes();
 const ts=require('typescript'),{transformSync}=require('esbuild'),cases=[];
 const check=async(name,run)=>{await run();cases.push({name,pass:true});};
 function functionSource(file,name){const source=fs.readFileSync(file,'utf8'),ast=ts.createSourceFile(file,source,ts.ScriptTarget.Latest,true);const fn=ast.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text===name);assert(fn,'Missing function '+name);return fn.getText(ast);}
@@ -95,16 +114,20 @@ if(before>=0){const old= functionSource(path.resolve(process.argv[before+1]),'st
 const main=fs.readFileSync(path.join(repo,'native/main.cpp'),'utf8'),setAt=main.indexOf('ipc_on("steam.startup.set"'),setEnd=main.indexOf('ipc_on("steam.uiState"',setAt),setter=main.slice(setAt,setEnd),getAt=main.indexOf('ipc_on("steam.startup.get"'),getter=main.slice(getAt,setAt);
 const trackedRepair = 'ymcc::maintenance::repairEarlyStartService(';
 assert(setter.includes('enabled?'+trackedRepair));assert(setter.includes('):ymcc::earlystart::read()'));assert(!getter.includes(trackedRepair));assert(!getter.includes('repair()'));assert(setter.includes('g_aiFanMockSession.isolated'));
-const ordered=['captureTdpPowerPublication(args,power)','observeSharedPowerRevocation(power)','powerPublicationCurrent(&readSharedSystemPower,power)','startup.set(enabled,args.value("repairCommand",false),current)',trackedRepair, '},current):ymcc::earlystart::read()'];
+const ordered=['captureTdpPowerPublication(args,power)','observeSharedPowerRevocation(power)','powerPublicationCurrent(&readSharedSystemPower,power)','!enabled || ymcc::earlystart::launchFilePresent(POWER_CONTROL_DIR)','if(enabled&&(!ymcc::earlystart::available()||!commandCurrent()))','startup.set(enabled,args.value("repairCommand",false),commandCurrent)',trackedRepair, '},commandCurrent):ymcc::earlystart::read()'];
 let position=-1;for(const anchor of ordered){position=setter.indexOf(anchor,position+1);assert(position>=0,'Missing ordered startup proof: '+anchor);}
-const manualChoose=functionSource(path.join(repo,'src/bridge/bootModes.ts'),'chooseBootMode');
+const bootSource=path.join(repo,'src/bridge/bootModes.ts');
+assert.match(functionSource(bootSource,'chooseBootMode'),/return prepareBootSelection\(id, document, enabled, source\)/);
+assert.match(functionSource(bootSource,'resetBootModeBanks'),/await prepareBootSelection\('global',\s*state.document,\s*false,\s*state.initialSource,\s*true\)/);
+const manualChoose=functionSource(bootSource,'prepareBootSelection');
 const autoClaim=functionSource(path.join(repo,'src/bridge/bootModes.ts'),'restoreSelectedBootMode');
 const captureAt=manualChoose.indexOf('const preparationPower = captureSharedPowerPublicationPermit();');
 assert(captureAt>=0&&captureAt<manualChoose.indexOf('return serialized('));
-assert.match(manualChoose,/steamMasterSet\(on, true, [^\n]+, preparationPower\)/);
-assert.match(autoClaim,/steamMasterSet\(enabled, true, [^\n]+, power\)/);
-const msvc='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207',sdk='C:/Program Files (x86)/Windows Kits/10',version='10.0.26100.0';
-const env={...process.env,INCLUDE:[msvc+'/include',sdk+'/Include/'+version+'/um',sdk+'/Include/'+version+'/shared',sdk+'/Include/'+version+'/ucrt',repo+'/deps/json'].join(';'),LIB:[msvc+'/lib/x64',sdk+'/Lib/'+version+'/um/x64',sdk+'/Lib/'+version+'/ucrt/x64'].join(';'),PATH:[msvc+'/bin/Hostx64/x64','C:/Windows/System32',process.env.PATH].join(';')};
+assert.match(manualChoose,/steamMasterSet\(on, !reset, [^\n]+, preparationPower\)/);
+assert.match(autoClaim,/steamMasterSet\(enabled, false, [^\n]+, power\)/);
+assert.doesNotMatch(autoClaim,/steamMasterSet\(enabled, true,/);
+const {vc,env}=monitorWorkspaceMsvc(out);
+env.INCLUDE+=';'+path.join(repo,'deps/json');
 const original=fs.readFileSync(path.join(repo,'native/early_start_service.h'),'utf8');let cpp=fs.readFileSync(path.join(repo,'tools/early_start_service_selftest.cpp'),'utf8');
 const startupHeader=fs.readFileSync(path.join(repo,'native/steam_native_launch_windows.h'),'utf8');
 const startupNamespace=[...startupHeader.matchAll(/^namespace ymcc::steamlaunch \{/gm)];
@@ -117,10 +140,17 @@ const startupPrefix='#include '+launchPathHeader+'\n'+startupHeader.slice(startu
 const getterBody=getter.slice(getter.indexOf('-> json {')+'-> json {'.length,getter.lastIndexOf('});'));
 assert.equal(getterBody.split('startup(POWER_CONTROL_DIR);').length,2);assert.equal(getterBody.split('ymcc::earlystart::read()').length,2);
 const adaptedGetter=getterBody.replace('startup(POWER_CONTROL_DIR);','startup(LR"(C:\\SOFT\\YeMan\\PowerControl)",LR"(C:\\fixture\\YeManCC.exe)",fixtureStartupProfile);')
- .replace('ymcc::earlystart::read()','fixtureEarlyStartState()');
-const getterFixture='static std::wstring fixtureStartupProfile;\nstatic nlohmann::json fixtureEarlyStartState(){return {{"known",true},{"installed",false},{"automatic",false},{"running",false}};}\nstatic nlohmann::json fixtureStartupGet(const nlohmann::json& args){'+adaptedGetter+'}\n';
+ .replace('ymcc::earlystart::read()','fixtureEarlyStartState()')
+ .replaceAll('POWER_CONTROL_DIR','fixturePowerControl');
+const getterFixture='static std::wstring fixtureStartupProfile,fixturePowerControl;\nstatic nlohmann::json fixtureEarlyStartState(){return {{"known",true},{"installed",false},{"automatic",false},{"running",false}};}\nstatic nlohmann::json fixtureStartupGet(const nlohmann::json& args){'+adaptedGetter+'}\n';
 fs.writeFileSync(path.join(out,'getter-adaptation.json'),JSON.stringify({productionBodySha256:createHash('sha256').update(getterBody).digest('hex'),adaptedBodySha256:createHash('sha256').update(adaptedGetter).digest('hex'),changes:['Own test profile and executable/root parameters only','Memory-only service observation terminal'],productionBody:getterBody,adaptedBody:adaptedGetter},null,2));
+const guardAt=setter.indexOf('const auto commandCurrent=');
+const guardEnd=setter.indexOf('const auto writeStartup=',guardAt);
+assert(guardAt>=0&&guardEnd>guardAt);
+const commandGuard=setter.slice(guardAt,guardEnd);
+assert.equal(commandGuard.split('POWER_CONTROL_DIR').length,2);
 const startupFixture=String.raw`
+#include <fstream>
 namespace {
 void advancedStartupCases(){
  namespace fs=std::filesystem;using ymcc::steamlaunch::Startup;
@@ -128,7 +158,39 @@ void advancedStartupCases(){
  struct Cleanup{fs::path p;~Cleanup(){std::error_code ec;fs::remove_all(p,ec);}}cleanup{root};
  const auto a=root/L"profile-a",b=root/L"profile-b";fs::create_directories(a);fs::create_directories(b);
  fixtureStartupProfile=a.wstring();
+ const auto powerRoot=root/L"power",bat=powerRoot/L"YeManSteam.bat";
+ fs::create_directories(powerRoot);fixturePowerControl=powerRoot.wstring();
  const auto rpcAbsent=fixtureStartupGet(nlohmann::json::object());
+ const auto batReady=[](){return fixtureStartupGet(nlohmann::json::object()).value("launchFilePresent",false);};
+ check(!batReady(),"absent launch BAT cannot be ready");
+ fs::create_directory(bat);
+ check(!batReady(),"directory cannot stand in for launch BAT");
+ fs::remove(bat);
+ {std::ofstream empty(bat);}
+ check(!batReady(),"empty launch BAT cannot be ready");
+ {std::ofstream valid(bat);valid<<"@rem fixture only";}
+ check(batReady(),"nonempty fixed launch BAT observed without execution");
+ fs::remove(bat);
+ check(!batReady(),"deleted launch BAT invalidates previous readiness");
+ const auto guardedProfile=root/L"guarded";fs::create_directories(guardedProfile);
+ const auto& POWER_CONTROL_DIR=fixturePowerControl;
+ Startup guarded(POWER_CONTROL_DIR,L"fixture",guardedProfile.wstring());
+ bool enabled=true,removeOnCommit=false;
+ int calls=0;
+ const auto current=[&]{
+   if(++calls==2&&removeOnCommit)fs::remove(bat);
+   return true;
+ };
+ ${commandGuard}
+ check(!guarded.set(enabled,true,commandCurrent)&&fs::is_empty(guardedProfile),"missing launch BAT prevents an enable");
+ {std::ofstream valid(bat);valid<<"@rem fixture only";}
+ removeOnCommit=true;calls=0;
+ check(!guarded.set(enabled,true,commandCurrent)&&calls==2&&fs::is_empty(guardedProfile),"BAT loss during staging cannot publish a command");
+ {std::ofstream valid(bat);valid<<"@rem fixture only";}
+ removeOnCommit=false;
+ check(guarded.set(enabled,true,commandCurrent)&&guarded.authorized(),"present launch BAT allows owned command");
+ fs::remove(bat);enabled=false;
+ check(guarded.set(enabled,false,commandCurrent)&&fs::is_empty(guardedProfile),"missing launch BAT never blocks disable");
  check(rpcAbsent["known"]==true&&rpcAbsent["file"]["exists"]==false&&rpcAbsent["service"]["installed"]==false,"actual startup getter returns owned file and independent service observations");
  bool invalidRejected=false;try{fixtureStartupGet(nlohmann::json::array());}catch(const std::exception&){invalidRejected=true;}
  check(invalidRejected,"actual startup getter rejects invalid RPC arguments");
@@ -141,9 +203,19 @@ void advancedStartupCases(){
  check(first.set(true,true)&&first.read(text)&&text==expected&&first.authorized(),"actual earlystart file contains exactly quoted original BAT with CRLF");
  permissionChecks=0;
  check(!first.set(false,true,[&]{return ++permissionChecks==1;})&&permissionChecks==2&&first.read(text)&&text==expected,"revocation before delete preserves the existing command");
+ for(bool enable:{false,true}){
+  const std::wstring peer=L"C:\\Tools\\ChangedWhileSaving.exe\r\n";
+  unsigned calls=0;
+  check(!first.set(enable,true,[&]{
+   if(++calls==2)return ymcc::steamlaunch::writeText(first.file,peer);
+   return true;
+  })&&calls==2&&first.read(text)&&text==peer,"late peer command survives mode change");
+  check(ymcc::steamlaunch::writeText(first.file,expected),"reset owned command for next race");
+ }
  Startup second(L"C:\\SOFT\\YeMan\\PowerControl",L"C:\\fixture\\YeManCC.exe",b.wstring());
  check(second.read(text)&&text.empty()&&first.file!=second.file,"profile belongs to current passed account, never hardcoded developer profile");
  check(ymcc::steamlaunch::writeText(first.file,L"C:\\Tools\\Previous.exe\r\n")&&!first.set(true)&&first.read(text)&&text==L"C:\\Tools\\Previous.exe\r\n","ordinary toggle retains custom-command protection");
+ check(!first.set(false,false)&&first.read(text)&&text==L"C:\\Tools\\Previous.exe\r\n","automatic disable retains unrelated command without backup or deletion");
  check(first.set(true,true)&&first.read(text)&&text==expected,"explicit mode repair replaces stale advanced command without confirmation");
  unsigned backups=0;bool content=false;for(const auto& file:fs::directory_iterator(a)){if(file.path().filename().wstring().rfind(L".earlystart.ymcc-before-",0)==0){++backups;std::wstring value;content=ymcc::steamlaunch::readText(file.path(),value)&&value==L"C:\\Tools\\Previous.exe\r\n";}}
  check(backups==1&&content,"exact previous advanced command is backed up before repair");
@@ -153,6 +225,8 @@ void advancedStartupCases(){
  check(repairedBackups==2,"explicit enable and disable repairs each retain the prior command");
  check(first.set(false)&&first.read(text)&&text.empty()&&!first.authorized(),"Xbox-only clears own earlystart command without running BAT");
  check(ymcc::steamlaunch::writeText(first.file,L"\"C:\\SOFT\\YeMan\\PowerControl\\YeManSteam.vbs\"\r\n")&&first.set(true,true)&&first.read(text)&&text==expected,"recognized older VBS entry migrates back to original BAT");
+ check(first.set(false,false)&&!fs::exists(first.file),"automatic disable still removes the recognized YMCC command");
+ check(first.set(true,false)&&first.read(text)&&text==expected,"automatic enable still repairs absent YMCC command");
  check(fs::exists(first.file)&&!fs::exists(second.file),"only owned fixture profile is written; second profile remains untouched");
  const auto absent=second.observation();
  check(absent["known"]==true&&absent["enabled"]==false&&absent["file"]["exists"]==false&&absent["file"]["bytes"]==0,"absent file is distinguished from an existing empty command");
@@ -172,6 +246,28 @@ void advancedStartupCases(){
  observed=first.observation();check(observed["known"]==true&&observed["conflict"]==true&&observed["file"]["canonical"]==false,"custom command has explicit conflict without returning its content");
  const auto c=root/L"profile-c";fs::create_directories(c/L".earlystart");Startup directory(L"C:\\SOFT\\YeMan\\PowerControl",L"C:\\fixture\\YeManCC.exe",c.wstring());
  check(directory.observation()["known"]==false,"directory command target remains unreadable");
+ const auto d=root/L"profile-d";fs::create_directories(d);
+ Startup raced(L"C:\\SOFT\\YeMan\\PowerControl",L"C:\\fixture\\YeManCC.exe",d.wstring());
+ unsigned requests=0;
+ check(!raced.set(true,true,[&]{
+  if(++requests==2)return ymcc::steamlaunch::writeText(raced.file,L"");
+  return true;
+ })&&fs::exists(raced.file)&&fs::file_size(raced.file)==0,"new empty command is distinct from absent at commit");
+ for(bool enable:{false,true}){
+  {std::ofstream broken(raced.file,std::ios::binary);broken.put(char(0xff));}
+  unsigned calls=0;
+  const std::wstring replacement=L"Other app\r\n";
+  check(!raced.set(enable,true,[&]{
+   if(++calls==3)return ymcc::steamlaunch::writeText(raced.file,replacement);
+   return true;
+  })&&calls==3&&raced.read(text)&&text==replacement,"repair cannot discard a newer command after preserving malformed bytes");
+ }
+ unsigned rawBackups=0;
+ for(const auto& item:fs::directory_iterator(d))if(item.path().filename().wstring().rfind(L".earlystart.ymcc-before-",0)==0){
+  std::ifstream raw(item.path(),std::ios::binary);
+  if(raw.get()==255&&raw.get()==EOF)++rawBackups;
+ }
+ check(rawBackups==2,"both failed repairs preserved exact malformed bytes");
 }
 }
 `;
@@ -179,11 +275,26 @@ cpp=cpp.replace('int main()', '#include <filesystem>\n#include <vector>\n#includ
 const native=[];
 for(const [name,header,expected] of [['current',original,true],['negative-no-auto',original.replace('if(result.state.startType!=SERVICE_AUTO_START){','if(false){'),false],['negative-no-start',original.replace('if(result.state.status==SERVICE_STOPPED){','if(false){'),false]]){
  const dir=path.join(out,name);fs.mkdirSync(dir,{recursive:true});const h=path.join(dir,'early_start_service.h');fs.writeFileSync(h,header);const source=cpp.replace('"../native/early_start_service.h"',JSON.stringify(h.replaceAll('\\','/'))).replace('"../native/boot_mode_platform.h"',JSON.stringify(path.join(repo,'native/boot_mode_platform.h').replaceAll('\\','/')));const file=path.join(dir,'consumer.cpp'),exe=path.join(dir,'consumer.exe');fs.writeFileSync(file,source);
- const compile=spawnSync(msvc+'/bin/Hostx64/x64/cl.exe',['/nologo','/EHsc','/std:c++20','/utf-8','/W4','/DNOMINMAX','/DUNICODE','/D_UNICODE',file,'/Fo'+path.join(dir,'consumer.obj'),'/Fe'+exe,'/link','Advapi32.lib','User32.lib','Shell32.lib','Ole32.lib'],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:45000});fs.writeFileSync(path.join(dir,'build.log'),(compile.stdout||'')+(compile.stderr||''));assert.equal(compile.status,0,compile.stdout+compile.stderr);
- const run=spawnSync(exe,[],{cwd:dir,windowsHide:true,encoding:'utf8',timeout:10000});fs.writeFileSync(path.join(dir,'result.log'),(run.stdout||'')+(run.stderr||''));assert.equal(run.status===0,expected,name+' unexpected result '+run.stdout+run.stderr);if(!expected)assert.match(run.stderr,/disabled stopped service becomes automatic and running/);native.push({name,pass:expected?run.status===0:run.status!==0,negative:!expected});
+ const compile=spawnSync(vc,['/nologo','/EHsc','/std:c++20','/utf-8','/W4','/DNOMINMAX','/DUNICODE','/D_UNICODE',file,'/Fo'+path.join(dir,'consumer.obj'),'/Fe'+exe,'/link','Advapi32.lib','User32.lib','Shell32.lib','Ole32.lib'],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:45000});fs.writeFileSync(path.join(dir,'build.log'),(compile.stdout||'')+(compile.stderr||''));assert.equal(compile.status,0,compile.stdout+compile.stderr);
+ const run=spawnSync(exe,[],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:10000});fs.writeFileSync(path.join(dir,'result.log'),(run.stdout||'')+(run.stderr||''));assert.ifError(run.error);assert.notEqual(run.status,null);assert.equal(run.status===0,expected,name+' unexpected result '+run.stdout+run.stderr);if(!expected)assert.match(run.stderr,/disabled stopped service becomes automatic and running/);native.push({name,pass:expected?run.status===0:run.status!==0,negative:!expected});
 }
-const inputs=['native/early_start_service.h','native/steam_native_launch_windows.h','native/steam_launch_path.h','native/boot_mode_platform.h','native/maintenance_registry_receipt.h','native/main.cpp','src/bridge/yeman.ts','src/bridge/bootModes.ts','src/bridge/gamingHomePolicy.ts','src/components/BootModesPanel.vue','tools/early_start_service_selftest.cpp','tools/early_start_service_selftest.mjs'];
-const sourceHashes=Object.fromEntries(inputs.map(file=>[file,createHash('sha256').update(fs.readFileSync(path.join(repo,file))).digest('hex')]));
+assert.deepEqual(captureHashes(),sourceHashes,'Early start source drift');
 const nativeOutput=fs.readFileSync(path.join(out,'current/result.log'),'utf8'),countLine=nativeOutput.trim().split(/\r?\n/).findLast(line=>line.startsWith('{'));
 const nativeCount=JSON.parse(countLine);assert.equal(nativeCount.pass,true);assert.equal(nativeOutput.split(/\r?\n/).filter(line=>line.startsWith('PASS ')).length,nativeCount.passed);
-const result={pass:true,cases,native,nativeCount,bridgeNegative,homeSelectionNegative,sourceHashes,scope:'actual native service policy plus compiled Win32 adapter; memory service/registry/IPC terminals; no real services, registry, applications or keyboard input executed'};fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify(result,null,2));console.log(JSON.stringify({pass:true,bridgeAndRegistryCases:cases.length,nativeCases:nativeCount.passed,negativeCases:native.filter(row=>row.negative).length+(bridgeNegative?1:0)}));
+const result={pass:true,cases,native,nativeCount,bridgeNegative,homeSelectionNegative,sourceHashes,scope:'actual native service policy plus compiled Win32 adapter; memory service/registry/IPC terminals; no real services, registry, applications or keyboard input executed'};if(keep)fs.writeFileSync(path.join(root,'RESULT.json'),monitorReportJson(result),{flag:'wx'});console.log(JSON.stringify({pass:true,bridgeAndRegistryCases:cases.length,nativeCases:nativeCount.passed,negativeCases:native.filter(row=>row.negative).length+(bridgeNegative?1:0)}));
+
+}finally{
+ if(scratch){
+  try{
+   for(const name of ['getter-adaptation.json',...['current','negative-no-auto','negative-no-start'].flatMap(n=>[n+'/build.log',n+'/result.log'])]){
+    const source=path.join(out,name);
+    if(!fs.existsSync(source))continue;
+    assert(fs.statSync(source).size<=1024*1024,'Early-start diagnostic exceeds 1 MiB');
+    const dest=path.join(root,name);
+    fs.mkdirSync(path.dirname(dest),{recursive:true});
+    fs.copyFileSync(source,dest,fs.constants.COPYFILE_EXCL);
+   }
+  }finally{scratch.remove();}
+ }
+}
+});

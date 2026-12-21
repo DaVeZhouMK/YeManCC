@@ -4,18 +4,30 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {resolveHwinfoOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 const writeFresh=(file,data)=>fs.writeFileSync(file,data,{flag:'wx'});
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+if (process.argv[1] && path.relative(path.resolve(process.argv[1]),fileURLToPath(import.meta.url)) === '') {
 const args=process.argv.slice(2);
 const prepareOnly=args.includes('--prepare-only');
 assert(args.filter(x=>x==='--prepare-only').length<=1,'Duplicate --prepare-only');
 const positional=args.filter(x=>x!=='--prepare-only');
 assert(positional.length<=1&&!positional.some(x=>x.startsWith('--')),'Use [output] [--prepare-only]');
-const root=path.resolve(positional[0]??path.join(repo,'../../../Build/Validation/VirtualTypedSubmit',new Date().toISOString().replace(/[:.]/g,'-')));
-assert(!fs.existsSync(root),'Use a fresh evidence directory');
-fs.mkdirSync(path.dirname(root),{recursive:true});
-fs.mkdirSync(root); // Exclusive evidence ownership; never reuse a receipt directory.
+assert(!prepareOnly || positional[0], 'Preparation requires an explicit managed output');
+await withMotionOutput(path.resolve(repo,'../../..'),positional[0],root=>runTyped(root,prepareOnly));
+}
+
+export function preparePadSerializers(parent) {
+ const root=resolveHwinfoOutput(path.join(parent,'wire'));
+ assert(path.relative(parent,fs.realpathSync.native(parent))==='' && fs.readdirSync(parent).length===0,
+   'Expected an empty managed pad fixture directory');
+ fs.mkdirSync(root);
+ return runTyped(root,true);
+}
+
+function runTyped(root,prepareOnly) {
 const bytes=fs.readFileSync(repo+'/native/main.cpp'),text=bytes.toString('utf8');
 const runtimePath=repo+'/native/virtual_controller_ui_output_runtime.h';
 const runtimeBytes=fs.readFileSync(runtimePath),runtime=runtimeBytes.toString('utf8');
@@ -48,9 +60,9 @@ if(prepareOnly){
  assert(bound.every(row=>sha(fs.readFileSync(row.path))===row.sha256),'Preparation source drift');
  writeFresh(root+'/PREPARED.json',JSON.stringify({status:'PREPARED_NOT_EXECUTED',sourceStable:true,compiled:false,fixtureExecuted:false,performanceExecuted:false},null,2)+'\n');
  console.log(JSON.stringify({status:'PREPARED_NOT_EXECUTED',root}));
- process.exit(0);
+ return;
 }
-const r=spawnSync(path.join(process.env.SystemRoot||'C:/Windows','System32/cmd.exe'),['/d','/c',root+'/compiler-environment.cmd'],{encoding:'utf8',windowsHide:true});
+const r=spawnSync(path.join(process.env.SystemRoot||'C:/Windows','System32/cmd.exe'),['/d','/c','compiler-environment.cmd'],{cwd:root,encoding:'utf8',windowsHide:true,timeout:30000});
 assert.equal(r.status,0,'Compiler environment setup');
 const env={...process.env};for(const line of r.stdout.split(/\r?\n/)){const i=line.indexOf('=');if(i>0){const key=line.slice(0,i),prior=Object.keys(env).find(x=>x.toLowerCase()===key.toLowerCase());env[prior||key]=line.slice(i+1)}}
 writeFresh(root+'/compiler-environment.log',JSON.stringify({VCToolsInstallDir:env.VCToolsInstallDir,VCToolsVersion:env.VCToolsVersion,WindowsSDKVersion:env.WindowsSDKVersion},null,2)+'\n');
@@ -67,6 +79,8 @@ writeFresh(root+'/'+mode+'-build.log',(build.stdout??'')+(build.stderr??''));ass
 const run=spawnSync(root+'/'+mode+'.exe',['correctness'],{env,encoding:'utf8',windowsHide:true,timeout:60000,maxBuffer:4*1024*1024});writeFresh(root+'/'+mode+'-correctness.json',(run.stdout??'')+(run.stderr??''));assert.equal(run.status,0,'correctness '+mode);results.push({mode,...JSON.parse(run.stdout)});
 }
 const bound=JSON.parse(fs.readFileSync(root+'/SOURCE-BINDING.json','utf8')).inputs;
-assert.ok(bound.every(row=>sha(fs.readFileSync(row.path))===row.sha256),'Production inputs stable during selftest');
+assert.deepEqual(bound.filter(row=>sha(fs.readFileSync(row.path))!==row.sha256).map(row=>row.path),[],
+ 'Production inputs changed during selftest');
 const final={pass:true,results,sourceStableDuringRun:true,productionModified:false,compiler:{path:cl,sha256:sha(fs.readFileSync(cl))}};
 writeFresh(root+'/CORRECTNESS.json',JSON.stringify(final,null,2)+'\n');console.log(JSON.stringify(final));
+}

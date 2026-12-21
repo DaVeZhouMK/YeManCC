@@ -305,6 +305,16 @@
     }
   ],
   "tests": {
+    "deckyReconnect": {
+      "id": "plugins.decky-reconnect",
+      "path": "tools/decky_recovery_suite.py",
+      "profiles": ["quick", "wake", "wallpaper", "browser", "controls"],
+      "module": "decky",
+      "minimum": "plugins.decky-owned-runtime-lifecycle",
+      "selection": "explicit only, independent of release and persistent gates",
+      "closure": "tools/fixtures/decky_recovery/README.md",
+      "desc": "Decky v4 recovery, delayed power, loopback failure, renderer stalls and video receipts. --plan --profile full lists the children."
+    },
     "toolGate": {
       "path": "tests\\tool_gate.ps1",
       "status": "PASS (16/16, 2026-09-22)",

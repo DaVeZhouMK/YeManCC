@@ -21,6 +21,10 @@ function verifyOut(){
 if(out){verifyOut();assert(!fs.existsSync(out),'Output directory must be new');}
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const mocks={
+ // Boot-mode normalization imports the scheduler. No scheduling is allowed here.
+ 'src/bridge/performanceSchedule.ts':`
+  export function continuousControlsFromSchedule(){throw Error('Unexpected schedule read')}
+  export function snapshotPerformanceSchedule(){throw Error('Unexpected schedule snapshot')}`,
  // Transient notifications have separate consumer/renderer coverage; this fixture
  // isolates the persistent HUD data-demand and output-coordinator lifecycle.
  'src/bridge/monitorNoticeHost.ts':`export function startMonitorNoticeHost(){return {ready(){},update(){},stop(){}}}`,
@@ -504,18 +508,40 @@ try{
  check('host stop sends one final passive status off and releases listeners and timers',()=>{
   assert.equal(lastStatus().enabled,false);assert.equal(status().filter(enabled=>!enabled).length,2);assert([...f.events.values()].every(s=>s.size===0));assert.equal(timers.size,0);
  });
- // Reproduce the field configuration: RTSS selected, with mapping already
- // on at startup. No custom monitor carrier should be required for the IPC.
- f.settings.rtss.monitorOutput=m.normalizeMonitorOutput({enabled:true,output:'rtss',gamepadStatusEnabled:true,gamepadStatusScale:130,gamepadStatusAppearance:'steamdeck'});
+ // Leave the legacy record raw so startup must migrate it to the YMCC retro template.
+ f.settings.rtss.monitorOutput={enabled:true,output:'rtss',gamepadStatusEnabled:true,gamepadStatusScale:130,gamepadStatusAppearance:'steamdeck'};
+ const retroStart=f.calls.length;
  const statusBeforeRtss=count('monitor.gamepadStatus.set'),samplesBeforeRtss=count('monitor.snapshot');
  host=m.startMonitorHudHost();await host.ready();await flush();
- check('RTSS startup still sends the independent mapping request without a desktop HUD',()=>{
+ check('legacy RTSS startup sends independent mapping and paints the YMCC retro HUD',()=>{
   assert.equal(count('monitor.gamepadStatus.set'),statusBeforeRtss+1);
   assert.equal(lastStatus().appearance,'steamdeck');
   assert.equal(lastStatus().enabled,true);assert.equal(lastStatus().scale,130);
-  assert.equal(f.native,null);assert.equal(host.inspect().sampleUsers,0);assert.equal(count('monitor.snapshot'),samplesBeforeRtss);
+  assert(f.native);assert.equal(host.inspect().sampleUsers,1);
+  assert.equal(count('monitor.snapshot'),samplesBeforeRtss+1);
+  const frames=f.calls.slice(retroStart).filter(c=>c.command==='desktopHud.frame');
+  assert(frames.length>0);
+  for(const {args} of frames){
+   assert.equal(args.hudId,f.native.id);assert.equal(args.nonce,f.native.nonce);
+   assert.equal(args.frame.preferences.output,'ymcc');
+   assert.equal(args.frame.preferences.ymcc.layout,'rtssClassic');
+  }
+  assert.equal(f.layout,'Empty.ovl');
  });
  const beforeReusedWrites=f.placementWrites.length;
+ assert.equal(lastStatus().locked,true);
+ drag(.38,.48,30,0);await flush();
+ assert.equal(f.placementWrites.length,beforeReusedWrites);
+ const retro=m.normalizeMonitorOutput(f.settings.rtss.monitorOutput);
+ // Continue the independent mapping checks with the metrics HUD explicitly off.
+ retro.ymcc.dragLocked=false;retro.ymcc.dragRevision=(retro.ymcc.dragRevision??0)+1;
+ retro.enabled=false;
+ await m.saveMonitorOutputPreferences(retro);
+ const hiddenRetro=await m.monitorOutputCoordinator.apply(retro);await flush();
+ assert(hiddenRetro.ok);assert.equal(f.native,null);assert.equal(lastStatus().enabled,true);
+ const samplesWhileHidden=count('monitor.snapshot');
+ assert.equal(samplesWhileHidden,samplesBeforeRtss+1);
+ assert.equal(lastStatus().locked,false);
  const reusedOwner=lastStatus().placementOwner;
  assert(Number.isSafeInteger(reusedOwner)&&reusedOwner>0);
  drag(.40,.50,30,0,undefined,undefined,null);
@@ -556,7 +582,7 @@ try{
  check('same-scope publication that overtook a rejected configure gets one fresh passive status request',()=>{
   assert.equal(count('monitor.gamepadStatus.set'),beforeRace+2);
   assert.equal(lastStatus().powerPublicationRevision,f.power.publicationRevision);assert.equal(lastStatus().scale,140);
-  assert.equal(count('monitor.snapshot'),samplesBeforeRtss);assert.equal(host.inspect().sampleUsers,0);
+  assert.equal(count('monitor.snapshot'),samplesWhileHidden);assert.equal(host.inspect().sampleUsers,0);
  });
  await advancePublication();
  check('an accepted passive status request is not replayed on another publication',()=>assert.equal(count('monitor.gamepadStatus.set'),beforeRace+2));
@@ -620,7 +646,7 @@ try{
   assert(retiredStatus.signal?.aborted);assert(!timers.has(retiredStatus.timer));
   assert.equal(count('monitor.gamepadStatus.set'),afterReplacement);
   assert.equal(lastStatus().enabled,true);assert.equal(lastStatus().scale,160);
-  assert.equal(count('monitor.snapshot'),samplesBeforeRtss);
+  assert.equal(count('monitor.snapshot'),samplesWhileHidden);
  });
  host.stop();host=null;await flush();
  f.settings.rtss.monitorOutput=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccTemplate:'A',ymcc:{fields:flags('cpuTemp'),underlay:'none'}});

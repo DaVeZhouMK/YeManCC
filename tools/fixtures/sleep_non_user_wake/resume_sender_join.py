@@ -426,6 +426,13 @@ static void joinKernelRecordFact(const char* event,const json& details){
  }
  sgRecordFact(event,details);
 }
+static bool joinFailNextButtonPost=false;
+static unsigned joinReplayedButtons=0;
+static LRESULT joinSendButton(HWND window,UINT message,WPARAM argument,LPARAM at){
+ if(window!=g_hwnd||message!=WM_SG_S0_WAKE||argument!=1)throw std::runtime_error("unexpected redelivery");
+ ++joinReplayedButtons;
+ return handle507Native(argument,at);
+}
 static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
  if(window!=g_hwnd)throw std::runtime_error("foreign callback post target");
  if(message==WM_FAN_KERNEL_POWER_FACT){
@@ -437,7 +444,9 @@ static BOOL WINAPI joinKernelPost(HWND window,UINT message,WPARAM,LPARAM value){
  }
  else if(message!=WM_SG_S0_INTENT&&message!=WM_SG_S0_WAKE&&message!=WM_SG_S4_WAKE)
   throw std::runtime_error("unadmitted callback post");
- ++joinKernelPosts;return TRUE;
+ ++joinKernelPosts;
+ if(message==WM_SG_S0_WAKE&&std::exchange(joinFailNextButtonPost,false))return FALSE;
+ return TRUE;
 }
 '''
     s4_window_lib = '\n#pragma comment(lib, "user32.lib")\n' if s4_post else ''
@@ -484,9 +493,19 @@ static bool joinKernelAcceptIngress(PVOID replay, unsigned long long generation,
 #pragma pop_macro("publishConfirmedWake")
 #pragma pop_macro("sgSleepTimeoutRecordKernel")
 '''
-    binding['kernelPowerCallback']={'actualBody':kernel_callback,'actualBodySha256':hashlib.sha256(kernel_callback.encode()).hexdigest(),
+    drain=function('sgRedeliverS4Wake')
+    kernel+='''
+#pragma push_macro("SendMessageW")
+#undef SendMessageW
+#define SendMessageW joinSendButton
+#define sgRedeliverS4Wake joinDrainButton
+'''+drain+'''
+#undef sgRedeliverS4Wake
+#pragma pop_macro("SendMessageW")
+'''
+    binding['kernelPowerCallback']={'actualRedeliverySha256':hashlib.sha256(drain.encode()).hexdigest(),'actualBody':kernel_callback,'actualBodySha256':hashlib.sha256(kernel_callback.encode()).hexdigest(),
         'bodyAdaptations':0,'manualPublicationPorts':'wrappers execute the original generation-bound and monotonic publishers before one-shot interleave','eventRender':'exact XML fixture port','journal':'existing collected facts; synchronous controlled interleave before first journal',
-        'posts':'counted only; fan payload allocated by real callback is deleted at the fake transport',
+        'posts':'counted, with one-shot 507 failure and original owner drain to handle507Native for button cancellation',
         'otherConsumers':'static inventory, abnormal followup and Steam witness are counted leaves','realWinEvtSubscription':False,'timeoutRecordPort':'actual record helper runs first, one-shot GUI interleave before original latest-entry atomic; callback body bytes unchanged, callee macro only'}
     if projection:
         binding['kernelPowerCallback']['actualLateRetryProjectionSha256']=hashlib.sha256(projection.encode()).hexdigest()

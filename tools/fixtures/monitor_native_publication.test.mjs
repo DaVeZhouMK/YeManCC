@@ -1,3 +1,4 @@
+import {singleFixtureFile} from './single_fixture_file.mjs';
 import assert from 'node:assert/strict';
 import childProcess,{spawnSync} from 'node:child_process';
 import fs from 'node:fs';
@@ -588,6 +589,39 @@ test('Steam-only scratch is temporary and explicit evidence stays separate',asyn
     process.argv=previous;process.exitCode=exitCode;process.chdir(cwd);
   }
 });
+test('target policy asynchronous worker failure releases its owned snapshot',()=>{
+  const inject=`import {isMainThread,workerData} from 'node:worker_threads';
+    if(!isMainThread)queueMicrotask(()=>{throw Error('injected-async '+workerData.out)});`;
+  const child=spawnSync(process.execPath,['--import=data:text/javascript;base64,'+Buffer.from(inject).toString('base64'),
+    'tools/virtual_target_policy_selftest.mjs','--current-only'],{encoding:'utf8',windowsHide:true,timeout:20000});
+  assert.ifError(child.error);
+  const match=child.stderr.match(/Error: injected-async (.*lc-[a-zA-Z0-9]{6})/);
+  assert(match,child.stderr.slice(-512));
+  assert.equal(child.status,1);
+  assert(!fs.existsSync(match[1]));
+});
+
+test('mouse fixture retires only the unchanged pair after a successful run',async ()=>{
+  const {pinMouseBuild}=await import('./desktop_mouse_fixture_output.mjs');
+  const {withMotionOutput}=await import('./hc_reviewed_calibration/toolchain.mjs');
+  await withMotionOutput(path.resolve('../../..'),undefined,async dir=>{
+    const exe=path.join(dir,'test.exe'),obj=path.join(dir,'test.obj');
+    fs.writeFileSync(exe,'synthetic');
+    fs.writeFileSync(obj,'original');
+    const stale=pinMouseBuild(dir);
+    fs.writeFileSync(obj,'modified');
+    assert.throws(stale,/Mouse build changed/);
+    assert.equal(fs.readFileSync(obj,'utf8'),'modified');
+    assert.equal(fs.readFileSync(exe,'utf8'),'synthetic');
+    const retire=pinMouseBuild(dir);
+    retire();
+    assert.deepEqual(fs.readdirSync(dir),['build-hashes.json']);
+    const pins=JSON.parse(fs.readFileSync(path.join(dir,'build-hashes.json')));
+    assert.deepEqual(pins.map(x=>x.bytes),[9,8]);
+    assert.equal(pins[1].sha256,createHash('sha256').update('modified').digest('hex'));
+  });
+});
+
 test('calibration scratch bounds startup failure, changed owner and output overflow',async t=>{
   preserve(t,'YMCC_SIM_MANAGED_RUN');
   const {withCalibrationRun,reclaimOwnedFixtureScratch}=await import('./hc_reviewed_calibration/toolchain.mjs');
@@ -604,6 +638,17 @@ test('calibration scratch bounds startup failure, changed owner and output overf
   await assert.rejects(run(()=>assert.fail()),/RESERVATION_DENIED/);
   status.canReserveRun=true;
   let dir;
+  const read=fs.readdirSync;
+  await assert.rejects(withCalibrationRun(path.join(workspace,'Mainline'),true,()=>assert.fail()),
+    /FIXTURE_STORAGE_WORKSPACE_MISMATCH/);
+  const simulated=t.mock.method(fs,'readdirSync',(p,...args)=>{
+    if(p===path.join(storage,'Temp')&&!args.length)return ['lc-ab1234'];
+    return read(p,...args);
+  });
+  try{
+    await assert.rejects(run(()=>assert.fail()),/FIXTURE_STORAGE_PENDING_SCRATCH: .*lc-ab1234/);
+    assert(!fs.existsSync(path.join(storage,'.monitor-writer.lock')));
+  }finally{simulated.mock.restore();}
   await assert.rejects(run(out=>{
     dir=out;
     assert.equal(path.dirname(out),path.join(storage,'Temp'));
@@ -622,6 +667,15 @@ test('calibration scratch bounds startup failure, changed owner and output overf
     fs.writeFileSync(path.join(out,'size'),'12345');
   }),/FIXTURE_STORAGE_RUN_BYTES/);
   assert(!fs.existsSync(dir));
+  const originalFailure=Error('injected fixture failure');
+  await assert.rejects(run(async out=>{
+    dir=out;
+    fs.writeFileSync(path.join(out,'overflow'),'12345');
+    throw originalFailure;
+  }),error=>error instanceof AggregateError && error.cause===originalFailure &&
+    error.errors[0]===originalFailure && /FIXTURE_STORAGE_RUN_BYTES/.test(error.errors[1].message));
+  assert(!fs.existsSync(dir));
+  assert.deepEqual(vars.map(key=>process.env[key]),previous);
   await run((out,retire)=>{
     const original=fs.lstatSync(out,{bigint:true});
     const moved=out+'-moved';
@@ -657,11 +711,12 @@ test('standalone scratch checks capacity and shares only a live writer reservati
   });
   const scratch=()=>withHwinfoFixtureOutput(null,'capacity-check',()=>assert.fail());
   const query=childProcess.spawnSync;
-  for(const prefix of ['sleep-api','session-cleanup','snapshot-envelope']){
+  const nativeProfiles=['sleep-api','session-cleanup','snapshot-envelope','amd-d3d-used','text-routing-bounds','gpu-active-copy','gpu-active-slots','fold-length','fold-search','sensor-classification','gpu-family-routing','cpu-unit-gates'];
+  for(const prefix of nativeProfiles){
     assert.throws(()=>withHwinfoFixtureOutput(null,prefix,()=>assert.fail()),/RESERVATION_DENIED: TOTAL_ENTRIES/);
     assert.match(query.mock.calls.at(-1).arguments[1].at(-1),/-ScratchProfile monitor-native /);
   }
-  assert.equal(queries,3);
+  assert.equal(queries,nativeProfiles.length);
   queries=0;
   assert.throws(scratch,/RESERVATION_DENIED: TOTAL_ENTRIES/);
   assert.equal(attempts,0);
@@ -794,4 +849,523 @@ if(!process.env.YMCC_SIM_MANAGED_RUN)test('managed writer blocks standalone outp
     assert.equal(withHwinfoFixtureOutput(owned.root,'successor',()=>42),42);
     assert(!fs.existsSync(lock));
   }
+});
+
+test('mouse and policy build cleanup validates both files before retiring either',async()=>{
+  const {withMotionOutput}=await import('./hc_reviewed_calibration/toolchain.mjs');
+  const {pinPolicyBuild,pinMouseBuild}=await import('./desktop_mouse_fixture_output.mjs');
+  await withMotionOutput(path.resolve('../../..'),undefined,out=>{
+    for(const [pin,a,b] of [[pinPolicyBuild,'policy.exe','harness.obj'],[pinMouseBuild,'test.exe','test.obj']]){
+      const dir=path.join(out,a+'-case');
+      fs.mkdirSync(dir);
+      const file=name=>path.join(dir,name);
+      for(const name of [a,b])fs.writeFileSync(file(name),'123');
+      const retire=pin(dir);
+      fs.writeFileSync(file(b),'456');
+      assert.throws(retire,/changed before cleanup/);
+      assert.deepEqual(fs.readdirSync(dir).sort(),[a,b].sort());
+      const expected=[a,b].map(name=>createHash('sha256').update(fs.readFileSync(file(name))).digest('hex'));
+      assert.equal(pin(dir)(),6);
+      assert.deepEqual(fs.readdirSync(dir),['build-hashes.json']);
+      assert.deepEqual(JSON.parse(fs.readFileSync(file('build-hashes.json'))).map(row=>row.sha256),expected);
+    }
+  });
+});
+
+test('monitor scratch overrun survives cleanup and keeps original failure',async()=>{
+ const {withMotionOutput}=await import('./hc_reviewed_calibration/toolchain.mjs');
+ const {retireMonitorScratch,checkContents,withFinalCheck}=await import('./hwinfo_fixture_output.mjs');
+ await withMotionOutput(path.resolve('../../..'),undefined,owner=>{
+  for(const [runBytes,runEntries,expected] of [[3,2,'RUN_BYTES'],[4,1,'RUN_ENTRIES'],[4,2,null]]){
+   const scratch=createFixtureCaseScratch(owner);
+   fs.writeFileSync(path.join(scratch.root,'input'),'abcd',{flag:'wx'});
+   const retire=()=>retireMonitorScratch(scratch,dir=>checkContents(dir,{runBytes,runEntries}));
+   if(expected){
+    const failure=Error('original');
+    assert.throws(()=>withFinalCheck(()=>{throw failure;},retire),err=>
+     err instanceof AggregateError&&err.errors[0]===failure&&err.errors[1].message==='FIXTURE_STORAGE_'+expected);
+   }else assert.deepEqual(retire(),{bytes:4,files:1,entries:2});
+   assert(!fs.existsSync(scratch.root));
+  }
+ });
+});
+
+test('compact native reports refuse a nonempty owner before starting a compiler',t=>{
+ preserve(t,'YMCC_SIM_MANAGED_RUN');
+ const scratch=createFixtureCaseScratch();
+ try{
+  const existing=path.join(scratch.root,'receipt');
+  fs.writeFileSync(existing,'keep',{flag:'wx'});
+  const status={policy:{root:storage,runBytes:128*1024*1024,runEntries:128,minimumFreeBytes:1},
+    canReserveRun:true,writerMutex:'absent',standaloneWriter:'present'};
+  const query=t.mock.method(childProcess,'spawnSync',()=>({status:0,stdout:JSON.stringify(status)}));
+  for(const prefix of ['cpu-unit-gates','gpu-family-routing','amd-d3d-used','gpu-active-copy','gpu-active-slots',
+                         'sensor-classification','fold-length','fold-search','text-routing-bounds']){
+   assert.throws(()=>withHwinfoFixtureOutput(scratch.root,prefix,()=>assert.fail()),/FIXTURE_STORAGE_NONEMPTY_OUTPUT/);
+   assert.match(query.mock.calls.at(-1).arguments[1].at(-1),/-ScratchProfile monitor-native /);
+  }
+  assert.deepEqual(fs.readdirSync(scratch.root),['receipt']);
+  assert.equal(fs.readFileSync(existing,'utf8'),'keep');
+ }finally{scratch.remove()}
+});
+
+test('preserve the original monitor recheck reports before building',()=>{
+ const scratch=createFixtureCaseScratch();
+ try{
+  const dir=scratch.root;
+  for(const [name,report] of [['adversarial_data','ADVERSARIAL-DATA-RESULT.json'],['generation_ui','GENERATION-UI-RESULT.json']]){
+   const target=path.join(dir,report);
+   fs.writeFileSync(target,'existing',{flag:'wx'});
+   const env={...bootFixtureChildEnvironment(dir),YMCC_MONITOR_RECHECK_OUT:dir};
+   const result=spawnSync(process.execPath,['tools/monitor_'+name+'_selftest.mjs','--current-only'],
+    {env,windowsHide:true,timeout:30000,encoding:'utf8'});
+   assert.ifError(result.error);
+   assert.notEqual(result.status,0);
+   assert.match(result.stderr,/Existing monitor report|EEXIST|already exists|fresh/i);
+   assert.equal(fs.readFileSync(target,'utf8'),'existing');
+  }
+  assert.deepEqual(fs.readdirSync(dir).sort(),['ADVERSARIAL-DATA-RESULT.json','GENERATION-UI-RESULT.json']);
+ }finally{scratch.remove()}
+});
+
+test('clock and display cache reject existing reports and missing baselines before writing',()=>{
+ const scratch=createFixtureCaseScratch();
+ try{
+  const dir=scratch.root;
+  for(const [name,key,report] of [['clock_demand','CLOCK_DEMAND','CLOCK-DEMAND-RESULT.json'],['display_cache','DISPLAY_CACHE','DISPLAY-CACHE-RESULT.json']]){
+   const file=path.join(dir,report);
+   fs.writeFileSync(file,'existing',{flag:'wx'});
+   const env={...bootFixtureChildEnvironment(dir),['YMCC_'+key+'_OUT']:dir,YMCC_DISPLAY_CACHE_INPUT:dir};
+   const result=spawnSync(process.execPath,['tools/monitor_'+name+'_selftest.mjs',...(name==='clock_demand'?['--current-only']:[])],
+    {env,windowsHide:true,timeout:30000,encoding:'utf8'});
+   assert.ifError(result.error);
+   assert.notEqual(result.status,0);
+   assert.match(result.stderr,name==='display_cache'?/input is missing: .*BASELINE.json/:/EEXIST|already exists|fresh/i);
+   assert.equal(fs.readFileSync(file,'utf8'),'existing');
+  }
+  assert.deepEqual(fs.readdirSync(dir).sort(),['CLOCK-DEMAND-RESULT.json','DISPLAY-CACHE-RESULT.json']);
+ }finally{scratch.remove()}
+});
+
+test('monitor group refuses existing evidence, escaped paths and invalid selectors before writing',async()=>{
+ const {runMonitorSignals}=await import('../ymcc_sim/global/monitor-signals/index.mjs');
+ const scratch=createFixtureCaseScratch();
+ try{
+  const dir=scratch.root;
+  const prior=path.join(dir,'worker-config.json');
+  fs.writeFileSync(prior,'existing',{flag:'wx'});
+  await assert.rejects(runMonitorSignals({evidenceDir:dir}),/FRESH_EVIDENCE_DIRECTORY_REQUIRED/);
+  await assert.rejects(runMonitorSignals({evidenceDir:process.cwd()}),/OUTPUT_ESCAPE|OUTSIDE_SOURCE/);
+  await assert.rejects(runMonitorSignals({evidenceDir:path.join(dir,'nested'),test:'invalid'}),/UNREVIEWED_TEST_SELECTION/);
+  assert.deepEqual(fs.readdirSync(dir),['worker-config.json']);
+  assert.equal(fs.readFileSync(prior,'utf8'),'existing');
+ }finally{scratch.remove()}
+});
+
+test('pinned monitor JSON checks exact size and hash before any output',async()=>{
+ const {readPinnedMonitorJson}=await import('./hwinfo_fixture_output.mjs');
+ const scratch=createFixtureCaseScratch();
+ try{
+  const dir=scratch.root;
+  const file=path.join(dir,'PD-DATA-EQUIVALENCE-RESULT.json');
+  const data=Buffer.from('{"value":42}');
+  const digest=createHash('sha256').update(data).digest('hex');
+  fs.writeFileSync(file,data,{flag:'wx'});
+  assert.deepEqual(readPinnedMonitorJson(file,data.length,digest),{value:42});
+  for(const size of [0,-1,data.length-1,data.length+1,1024*1024+1])
+   assert.throws(()=>readPinnedMonitorJson(file,size,digest),/MONITOR_INPUT_SIZE/);
+  assert.throws(()=>readPinnedMonitorJson(file,data.length,'0'.repeat(64)),/MONITOR_INPUT_SHA256/);
+  const out=path.join(dir,'result');
+  for(const input of [data,Buffer.alloc(52004)]){
+   fs.writeFileSync(file,input);
+   const result=spawnSync(process.execPath,['tools/monitor_pd_consumer_selftest.mjs'],{
+    env:{...bootFixtureChildEnvironment(dir),YMCC_HWINFO_PD_INPUT:dir,YMCC_HWINFO_PD_OUT:out},
+    windowsHide:true,timeout:30000,encoding:'utf8'});
+   assert.ifError(result.error);
+   assert.notEqual(result.status,0);
+   assert.match(result.stderr,input===data?/MONITOR_INPUT_SIZE/:/MONITOR_INPUT_SHA256/);
+   assert(!fs.existsSync(out));
+   assert.deepEqual(fs.readFileSync(file),input);
+  }
+ }finally{scratch.remove()}
+});
+
+test('small monitor builds retire failed compiler scratch and protect existing output',async()=>{
+ const {runSmallMonitor}=await import('./monitor_small_native.mjs');
+ const scratch=createFixtureCaseScratch();
+ const output=scratch.root;
+ const old=path.join(output,'RESULT.json');
+ try{
+  fs.writeFileSync(old,'original',{flag:'wx'});
+  assert.throws(()=>runSmallMonitor({source:'#error refused',output}),/already exists|EEXIST/);
+  assert.equal(fs.readFileSync(old,'utf8'),'original');
+  assert.deepEqual(fs.readdirSync(output),['RESULT.json']);
+  const parent=path.dirname(output);
+  const previous=new Set(fs.readdirSync(parent));
+  assert.throws(()=>runSmallMonitor({source:'#error planned_compile_failure'}),/planned_compile_failure/);
+  const extra=fs.readdirSync(parent).filter(n=>n.startsWith('hwinfo-monitor-native-')&&!previous.has(n));
+  assert.deepEqual(extra,[]);
+ }finally{scratch.remove()}
+});
+
+test('model temp paths stay local during explicit reports, overlap rejection and errors',async()=>{
+ const {withMonitorModelOutput}=await import('./hwinfo_fixture_output.mjs');
+ const scratch=createFixtureCaseScratch();
+ const read=()=>['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'].map(key=>process.env[key]);
+ const initial=read();
+ try{
+  const dir=path.join(scratch.root,'report');
+  await assert.rejects(withMonitorModelOutput(dir,'model-temp',async(out,env)=>{
+   assert.equal(path.resolve(out),dir);
+   assert.equal(path.resolve(env.TEMP),dir);
+   assert.deepEqual(read(),Array(4).fill(dir));
+   await assert.rejects(withMonitorModelOutput(null,'collision',()=>assert.fail()),/FIXTURE_STORAGE_BUSY/);
+   assert.deepEqual(read(),Array(4).fill(dir));
+   throw Error('planned model failure');
+  }),/planned model failure/);
+  assert(!fs.existsSync(dir));
+  fs.mkdirSync(dir);
+  await assert.rejects(withMonitorModelOutput(dir,'model-temp',async()=>{throw Error('existing leaf')}),/existing leaf/);
+  assert.deepEqual(fs.readdirSync(dir),[]);
+  assert.deepEqual(read(),initial);
+  await withMonitorModelOutput(null,'memory',async out=>{
+   assert.equal(out,null);
+   assert.deepEqual(read(),Array(4).fill(monitorMemoryTemp()));
+  });
+  assert.deepEqual(read(),initial);
+ }finally{scratch.remove()}
+});
+
+test('fresh report failures retire only their empty leaf',async()=>{
+ const scratch=createFixtureCaseScratch();
+ const dir=path.join(scratch.root,'fresh');
+ const fresh=run=>withFreshFixtureOutput(dir,run,{boundedOutput:true});
+ try{
+  assert.throws(()=>fresh(()=>{throw Error('sync failure')}),/sync failure/);
+  assert(!fs.existsSync(dir));
+  await assert.rejects(fresh(async()=>{throw Error('async failure')}),/async failure/);
+  assert(!fs.existsSync(dir));
+  await assert.rejects(fresh(async out=>{
+   fs.writeFileSync(path.join(out,'partial'),'keep',{flag:'wx'});
+   throw Error('retain partial');
+  }),/retain partial/);
+  assert.equal(fs.readFileSync(path.join(dir,'partial'),'utf8'),'keep');
+ }finally{scratch.remove()}
+});
+
+test('four monitor reports keep only JSON and refuse replacement',()=>{
+ const scratch=createFixtureCaseScratch();
+ try{
+  for(const [name,key,report] of [
+   ['payload_array_share','PAYLOAD_ARRAY','PAYLOAD-ARRAY-RESULT.json'],
+   ['tdp_continuity','TDP_CONTINUITY','TDP-CONTINUITY-RESULT.json'],
+   ['global_desktop','MONITOR_GLOBAL_TEST','summary.json'],
+   ['visibility_exit_protection','VISIBILITY','RESULT.json'],
+  ]){
+   const out=path.join(scratch.root,name);
+   const args=['tools/monitor_'+name+'_selftest.mjs'];
+   if(name!=='tdp_continuity')args.push('--current-only');
+   const env={...bootFixtureChildEnvironment(scratch.root),['YMCC_'+key+'_OUT']:out};
+   delete env.YMCC_MONITOR_TDP_SOURCE;
+   const run=()=>spawnSync(process.execPath,args,{env,encoding:'utf8',windowsHide:true,timeout:30000});
+   const first=run();
+   assert.ifError(first.error);
+   assert.equal(first.status,0,first.stderr);
+   assert.deepEqual(fs.readdirSync(out),[report]);
+   const file=path.join(out,report);
+   const bytes=fs.readFileSync(file);
+   assert(bytes.length<=1024*1024);
+   const result=JSON.parse(bytes);
+   assert(result.ok??result.passed>0);
+   const stamp=fs.statSync(file,{bigint:true}).mtimeNs;
+   const again=run();
+   assert.ifError(again.error);
+   assert.notEqual(again.status,0);
+   assert.match(again.stderr,/EEXIST|already exists/);
+   assert.deepEqual(fs.readdirSync(out),[report]);
+   assert.equal(fs.statSync(file,{bigint:true}).mtimeNs,stamp);
+   assert.deepEqual(fs.readFileSync(file),bytes);
+  }
+ }finally{scratch.remove()}
+});
+
+test('sparse and reuse consumers reject missing and altered inputs before output',()=>{
+ const scratch=createFixtureCaseScratch();
+ try{
+  for(const [name,size] of [['memory_sparse',724599],['parse_reuse',50414]]){
+   const input=path.join(scratch.root,name),out=path.join(input,'output');
+   const key='YMCC_'+name.toUpperCase();
+   const env={...bootFixtureChildEnvironment(scratch.root),[key+'_INPUT']:input,[key+'_OUT']:out};
+   const script='tools/monitor_'+name+'_consumer_selftest.mjs';
+   const native=path.join(input,'native');
+   fs.mkdirSync(native,{recursive:true});
+   const file=path.join(native,'after.json');
+   for(const pattern of [/input is missing/,/MONITOR_INPUT_SHA256/]){
+    const r=spawnSync(process.execPath,[script],{env,encoding:'utf8',timeout:15000,windowsHide:true});
+    assert.ifError(r.error);
+    assert.notEqual(r.status,0);
+    assert.match(r.stderr,pattern);
+    assert.deepEqual(fs.readdirSync(input),['native']);
+    if(!fs.existsSync(file))fs.writeFileSync(file,Buffer.alloc(size),{flag:'wx'});
+   }
+   assert.deepEqual(fs.readFileSync(file),Buffer.alloc(size));
+   fs.mkdirSync(out);
+   const prior=path.join(out,'CONSUMER-RESULT.json');
+   fs.writeFileSync(prior,'existing',{flag:'wx'});
+   const retry=spawnSync(process.execPath,[script],{env,encoding:'utf8',timeout:15000,windowsHide:true});
+   assert.ifError(retry.error);
+   assert.notEqual(retry.status,0);
+   assert.match(retry.stderr,/Report already exists/);
+   assert.deepEqual(fs.readdirSync(out),['CONSUMER-RESULT.json']);
+   assert.equal(fs.readFileSync(prior,'utf8'),'existing');
+  }
+ }finally{scratch.remove()}
+});
+
+test('monitor readers reject missing baselines without creating output',()=>{
+ const scratch=createFixtureCaseScratch();
+ try{
+  for(const [name,input,output] of [
+   ['read_stop_race','YMCC_READ_STOP_INPUT','YMCC_READ_STOP_OUT'],
+   ['read_session_retirement','YMCC_READ_SESSION_INPUT','YMCC_READ_SESSION_OUT'],
+   ['read_source_reuse','YMCC_READ_SOURCE_INPUT','YMCC_READ_SOURCE_OUT'],
+   ['owned_arrays','YMCC_OWNED_ARRAY_INPUT','YMCC_OWNED_ARRAY_OUT'],
+   ['immutable_packets','YMCC_IMMUTABLE_PACKET_INPUT','YMCC_IMMUTABLE_PACKET_OUT'],
+   ['invalid_payload_cache','YMCC_INVALID_PAYLOAD_INPUT','YMCC_INVALID_PAYLOAD_OUT'],
+   ['feed_subscription_identity','YMCC_FEED_SUBSCRIPTION_INPUT','YMCC_FEED_SUBSCRIPTION_OUT'],
+   ['read_metadata_isolation','YMCC_METADATA_BEFORE','YMCC_METADATA_READ_OUT'],
+  ]){
+   const out=path.join(scratch.root,name);
+   const env={...bootFixtureChildEnvironment(scratch.root),[input]:path.join(scratch.root,'missing'),[output]:out};
+   const r=spawnSync(process.execPath,['tools/monitor_'+name+'_selftest.mjs'],{env,encoding:'utf8',timeout:15000,windowsHide:true});
+   assert.ifError(r.error);
+   assert.notEqual(r.status,0);
+   assert.match(r.stderr,/Error: Historical HWiNFO input is missing: .*missing/);
+   assert.equal(fs.existsSync(out),false,name);
+  }
+ }finally{scratch.remove()}
+});
+
+test('single monitor report reserves one leaf and validates final bytes and entries',async()=>{
+ const {withMonitorModelOutput}=await import('./hwinfo_fixture_output.mjs');
+ const scratch=createFixtureCaseScratch();
+ try{
+  const save=(leaf,size,extra=false)=>withMonitorModelOutput(path.join(scratch.root,leaf),'fast-gate',async dir=>{
+   fs.writeFileSync(path.join(dir,'report.json'),Buffer.alloc(size),{flag:'wx'});
+   if(extra)fs.writeFileSync(path.join(dir,'extra'),'x',{flag:'wx'});
+  });
+  await save('exact',1024*1024);
+  await assert.rejects(save('over',1024*1024+1),/FIXTURE_STORAGE_RUN_BYTES/);
+  await assert.rejects(save('extra',1,true),/FIXTURE_STORAGE_RUN_ENTRIES/);
+ }finally{scratch.remove()}
+});
+
+test('monitor report ownership for adapters, metadata and native wiring',()=>{
+ const scratch=createFixtureCaseScratch();
+ try {
+  for(const [name,key,report,count] of [
+   ['owned_arrays','OWNED_ARRAY','OWNED-ARRAY-RESULT.json',14],
+   ['immutable_packets','IMMUTABLE_PACKET','IMMUTABLE-PACKET-RESULT.json',13],
+   ['feed_subscription_identity','FEED_SUBSCRIPTION','FEED-SUBSCRIPTION-RESULT.json',19],
+   ['invalid_payload_cache','INVALID_PAYLOAD','INVALID-PAYLOAD-RESULT.json',23],
+   ['read_source_reuse','READ_SOURCE','READ-SOURCE-RESULT.json',15],
+   ['read_session_retirement','READ_SESSION','READ-SESSION-RESULT.json',26],
+   ['read_stop_race','READ_STOP','READ-STOP-RESULT.json',18],
+   ['templates','MONITOR_TEMPLATES','RESULT.json'],
+   ['fast_publish_gate','FAST_GATE','WIRING-RESULT.json'],
+   ['global_adapter','GLOBAL_ADAPTER','adapter-summary.json'],
+   ['read_metadata_isolation','METADATA_READ','READ-METADATA-RESULT.json'],
+  ]){
+   const out=path.join(scratch.root,name);
+   const env={...bootFixtureChildEnvironment(scratch.root),['YMCC_'+key+'_OUT']:out};
+   const run=()=>spawnSync(process.execPath,['tools/monitor_'+name+'_selftest.mjs',...(count?['--current-only']:[])],{env,encoding:'utf8',timeout:15000,windowsHide:true});
+   const first=run();
+   assert.ifError(first.error);
+   assert.equal(first.status,0,first.stderr);
+   assert.deepEqual(fs.readdirSync(out),[report]);
+   const file=path.join(out,report);
+   const saved=fs.readFileSync(file);
+   assert.ok(saved.length<1024*1024);
+   const data=JSON.parse(saved);
+   assert.equal(name==='global_adapter'?data.passed===3:data.ok,true);
+   if(count){
+    assert.equal(data.currentOnly,true);
+    assert.equal(data.cases,count);
+    assert.equal(data.sourcePins.before,undefined);
+    const after=data.operations.after;
+    if(name==='owned_arrays'){
+     assert.equal(data.operations.raw.coreValidationReads,128);
+     assert.equal(after.frameCopies,0);
+    }else if(name==='immutable_packets'){
+     assert.equal(data.operations.raw.curveComparisons,120);
+     assert.equal(after.curve.curveComparisons,0);
+    }else if(name==='feed_subscription_identity'){
+     assert.equal(after.notifications,402);
+     assert.equal(after.entriesCopied,2);
+    }else if(name==='read_source_reuse'){
+     assert.equal(after.overlap.snapshotReads,1);
+     assert.equal(after.overlap.consumed,2);
+     for(const item of Object.values(after))assert.equal(item.pendingReceipts,0);
+    }else if(name==='invalid_payload_cache'){
+     assert.equal(data.operations.fullReplay.rejected,800);
+     assert.equal(data.operations.fullReplay.accepted,1200);
+    }else assert.equal(after.pendingReceipts,0);
+   }
+   const second=run();
+   assert.ifError(second.error);
+   assert.notEqual(second.status,0);
+   assert.match(second.stderr,/EEXIST|already exists|fresh/i);
+   assert.deepEqual(fs.readdirSync(out),[report]);
+   assert.deepEqual(fs.readFileSync(file),saved);
+  }
+ }finally{scratch.remove()}
+});
+
+test('top publisher receipt rejects stale and missing parents and preserves existing reports',()=>{
+const scratch=createFixtureCaseScratch();
+try{
+ const out=path.join(scratch.root,'native');
+ const run=(kind,extra={},args=[])=>spawnSync(process.execPath,['tools/monitor_top_'+kind+'_selftest.mjs','--current-schema',...args],{windowsHide:true,env:{...bootFixtureChildEnvironment(scratch.root),YMCC_TOP_STRING_OUT:out,...extra},encoding:'utf8',timeout:85000});
+ const first=run('string_reuse');assert.equal(first.status,0,first.stderr);
+ const file=path.join(out,'RESULT.json'),bytes=fs.readFileSync(file);
+ assert.deepEqual(fs.readdirSync(out),['RESULT.json']);
+ const verify=parent=>run('string_timing',{YMCC_TOP_PARENT:parent},['--verify-only']);
+ const good=verify(file);assert.equal(good.status,0,good.stderr);
+ const copy=JSON.parse(bytes);copy.sourcePins.after='0'.repeat(64);
+ const stale=path.join(scratch.root,'stale.json');
+ fs.writeFileSync(stale,JSON.stringify(copy),{flag:'wx'});
+ assert.match(verify(stale).stderr,/Publisher changed/);
+ assert.match(verify(path.join(scratch.root,'missing.json')).stderr,/input is missing/);
+ assert.match(run('string_reuse').stderr,/FIXTURE_STORAGE_NONEMPTY_OUTPUT/);
+ assert.deepEqual(fs.readFileSync(file),bytes);
+ assert(bytes.length<1024*1024);
+}finally{scratch.remove()}
+});
+
+test('custom library staging rejects escapes and oversized copies and retires partial output',async t=>{
+ const saved=process.argv,prior=process.cwd();
+ const source=path.resolve(import.meta.dirname,'../../CustomSteamLibrary');
+ const call=(id,dir=source)=>{
+  process.argv=[process.execPath,'health',dir,'storage'];
+  return import('./custom_steam_library_health.mjs?check='+id);
+ };
+ const lstat=fs.lstatSync,write=fs.writeSync,mkdtemp=fs.mkdtempSync;
+ const created=[];
+ const target=path.join(source,'package-manifest.json');
+ let oversize=true;
+ const size=t.mock.method(fs,'lstatSync',function(file,...args){
+  const info=lstat.call(fs,file,...args);
+  if(oversize&&file===target)info.size=512*1024**2+1;
+  return info;
+ });
+ const scratch=t.mock.method(fs,'mkdtempSync',function(prefix,...args){
+  const dir=mkdtemp.call(fs,prefix,...args);
+  if(path.basename(prefix)==='hwinfo-standalone-output-')created.push(dir);
+  return dir;
+ });
+ try{
+  await assert.rejects(call('escape','G:/outside-ymcc'),/inside G:/);
+  await assert.rejects(call('oversize'),/FIXTURE_STORAGE_RUN_BYTES/);
+  assert.equal(created.length,0);
+  oversize=false;
+  const failure=t.mock.method(fs,'writeSync',function(fd,...args){
+   if(created.length&&fd>2&&Buffer.isBuffer(args[0]))throw Error('fixture interrupted write');
+   return write.call(fs,fd,...args);
+  });
+  try{await assert.rejects(call('interrupt'),/fixture interrupted write/);}
+  finally{failure.mock.restore();}
+  assert.equal(created.length,1);
+  assert(!fs.existsSync(created[0]));
+  await call('ok');
+  assert.equal(created.length,2);
+  assert(!fs.existsSync(created[1]));
+ }finally{
+  process.argv=saved;process.chdir(prior);size.mock.restore();scratch.mock.restore();
+ }
+});
+
+test('private TDP and gamepad scratch survives worker exit only until parent cleanup',async t=>{
+  preserve(t,'YMCC_SIM_MANAGED_RUN');
+  const {syncBuiltinESMExports}=await import('node:module');
+  const previous=process.argv,exitCode=process.exitCode,cwd=process.cwd();
+  const targets=[];
+  const stub=t.mock.method(childProcess,'spawnSync',(program,args,options)=>{
+    if(program.endsWith('pwsh.exe')){
+      assert.match(args.at(-1),/-ScratchProfile standalone-output/);
+      return {status:0,stdout:JSON.stringify({writerMutex:'absent',standaloneWriter:'present',
+        policy:{root:storage,runBytes:1024,runEntries:10,minimumFreeBytes:1},canReserveRun:true})};
+    }
+    const dir=options.env.YMCC_RESIDENCY_RESERVED_OUTPUT;
+    assert.equal(program,'fixture-python');
+    assert.equal(path.resolve(options.env.TEMP),path.resolve(dir));
+    assert(Number.isInteger(options.stdio[0]));
+    if(path.basename(args[1]).startsWith('tdp_'))assert.deepEqual(args.slice(-2),['--output-dir',dir]);
+    else assert.deepEqual(args.slice(2),['candidate',dir,'--build-manifest','manifest']);
+    fs.mkdirSync(path.join(dir,'fixture'));
+    fs.writeFileSync(path.join(dir,'fixture','partial'),'interrupted');
+    targets.push(dir);
+    return {status:77};
+  });
+  try{
+    syncBuiltinESMExports();
+    for(const [name,args] of [['tdp_parent_static_selftest.py',['--resume-admission-only']],
+      ['inputhost_shared_gate_mutation_selftest.py',['candidate','--build-manifest','manifest']]]){
+      process.argv=[process.execPath,'standalone.mjs',name,'scratch','-','fixture-python',...args];
+      await import('./sleep_residency/standalone.mjs?interrupt='+name);
+      assert.equal(process.exitCode,77);
+      assert(!fs.existsSync(targets.at(-1)));
+    }
+    assert.equal(targets.length,2);
+  }finally{
+    stub.mock.restore();syncBuiltinESMExports();
+    process.argv=previous;process.exitCode=exitCode;process.chdir(cwd);
+  }
+});
+
+test('single fixture output publishes only verified bytes and never replaces another writer',async t=>{
+ const owned=createFixtureCaseScratch();
+ t.after(()=>owned.remove());
+ const file=path.join(owned.root,'report.json');
+ const original=process.argv;
+ const write=fs.writeFileSync,link=fs.linkSync;
+ const run=data=>singleFixtureFile(save=>save(data));
+ try{
+  process.argv=[...original.slice(0,2),file];
+  fs.writeFileSync=function(fd,...rest){
+   if(typeof fd==='number'&&Buffer.isBuffer(rest[0])&&rest[0].toString()==='corrupt'){
+    return write.call(this,fd,'changed');
+   }
+   if(typeof fd==='number'&&Buffer.isBuffer(rest[0])&&rest[0].toString()==='partial'){
+    fs.writeSync(fd,'part');
+    throw Error('injected short write');
+   }
+   return write.call(this,fd,...rest);
+  };
+  await assert.rejects(run('partial'),/injected short write/);
+  assert.deepEqual(fs.readdirSync(owned.root),[]);
+  await assert.rejects(run('corrupt'),/Fixture output readback mismatch/);
+  assert.deepEqual(fs.readdirSync(owned.root),[]);
+  fs.writeFileSync=write;
+  fs.linkSync=function(src,dest){
+   if(dest===file){
+    assert.equal(fs.readFileSync(src,'utf8'),'complete');
+    write(dest,'winner',{flag:'wx'});
+   }
+   return link(src,dest);
+  };
+  await assert.rejects(run('complete'),/EEXIST/);
+  fs.linkSync=link;
+  assert.equal(fs.readFileSync(file,'utf8'),'winner');
+  assert.deepEqual(fs.readdirSync(owned.root),['report.json']);
+  fs.unlinkSync(file);
+  await assert.rejects(run('x'.repeat(1024**2+1)),/Invalid fixture output/);
+  await run('x'.repeat(1024**2));
+  assert.equal(fs.statSync(file).size,1024**2);
+  assert.equal(fs.statSync(file).nlink,1);
+  assert.deepEqual(fs.readdirSync(owned.root),['report.json']);
+ }finally{
+  process.argv=original;
+  fs.writeFileSync=write;
+  fs.linkSync=link;
+ }
 });

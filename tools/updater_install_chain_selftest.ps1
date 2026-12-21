@@ -713,7 +713,22 @@ $manifestText = (Get-Content -LiteralPath $releaseManifest -Raw -Encoding UTF8).
 $manifest = $manifestText | ConvertFrom-Json
 Assert-Equal (Get-Sha256 $package) ([string]$manifest.sha256) 'release package SHA256'
 
-if ($PSScriptRoot.StartsWith('G:\YeManCC-Work\', [StringComparison]::OrdinalIgnoreCase)) {
+$rehearsalRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..'))
+$isLocalRelease = $rehearsalRoot.StartsWith('G:\YeManCC-Work\Isolated\', [StringComparison]::OrdinalIgnoreCase) -and
+    $repoRoot -ieq (Join-Path $rehearsalRoot 'Mainline\YeManCC-source\YeManCC') -and
+    $package -ieq (Join-Path $rehearsalRoot 'Release\Packages\YeManCC.zip') -and
+    $releaseManifest -ieq (Join-Path $rehearsalRoot 'Release\version.json')
+if ($isLocalRelease) {
+  . (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
+  Assert-YmccFixturePlainDirectory $PSScriptRoot
+  $testRoot = Join-Path $rehearsalRoot ('rollback-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $testRoot -ErrorAction Stop | Out-Null
+  try {
+    Invoke-InstallChainFixture $testRoot
+  } finally {
+    Remove-YmccFixtureScratch $testRoot
+  }
+} elseif ($PSScriptRoot.StartsWith('G:\YeManCC-Work\', [StringComparison]::OrdinalIgnoreCase)) {
   . (Join-Path $PSScriptRoot 'fixture_workspace_scope.ps1')
   Invoke-YmccWorkspaceFixture -Prefix 'updater-install-chain' -ToolsDirectory $PSScriptRoot -Action {
     param($testRoot)

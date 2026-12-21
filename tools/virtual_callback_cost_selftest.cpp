@@ -32,6 +32,30 @@ static DWORD GetCurrentThreadId(){++threadCalls;return fakeThreadId;}
 static BOOL QueryThreadCycleTime(HANDLE,PULONG64 value){++cycleCalls;*value=fakeCycles.value;return fakeCycles.known;}
 #include "helper_state.hpp"
 #include "actual_helpers.hpp"
+#include "ui_spans.hpp"
+
+static void uiSpanProof(){
+ for(bool enabled:{false,true})for(bool failFirst:{false,true}){
+  auto& total=g_uiGamepadCycles[0];
+  auto& focus=g_uiGamepadCycles[kUiCostGamepadFocus-kUiCostGamepadEval];
+  const auto before=total.n.load(),childBefore=focus.n.load(),missing=total.startUnavailable.load();
+  const auto elapsed=g_uiCostCount[kUiCostGamepadFocus].load();
+  cycleCalls=0;fakeCycles={!failFirst,400};
+  {
+   UiCostGamepadSpan parent(kUiCostGamepadEval,enabled);
+   fakeCycles={true,600};
+   UiCostGamepadSpan child(kUiCostGamepadFocus,parent);
+   if(enabled)expect(child.startedCycles.known&&child.startedCycles.value==(failFirst?600ULL:400ULL),"UI common start or independent retry");
+   if(enabled&&!failFirst)expect(child.startedUs==parent.startedUs,"UI shared elapsed start");
+   fakeCycles.value=900;child.finish();child.finish();
+   fakeCycles.value=1200;
+  }
+  expect(cycleCalls==(enabled?(failFirst?4u:3u):0u),"UI clock calls and single settlement");
+  expect(total.n.load()==before+(enabled&&!failFirst)&&total.startUnavailable.load()==missing+(enabled&&failFirst),"UI outer validity");
+  expect(focus.n.load()==childBefore+enabled&&g_uiCostCount[kUiCostGamepadFocus].load()==elapsed+enabled,"UI child validity");
+ }
+ fakeCycles={true,1400};cycleCalls=0;
+}
 }
 namespace real {
 #include "helper_state.hpp"
@@ -92,4 +116,4 @@ static void integratedProof(){using namespace injected;
 }
 static double timeBatch(bool cur,bool,unsigned n){auto start=std::chrono::steady_clock::now();for(unsigned i=0;i<n;++i){if(cur)real::currentTick();else real::baselineTick();}return double(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count())/n;}
 static json benchmark(){json rows=json::array();for(bool on:{true,false}){real::costGate=on;auto drained=real::tickCostCallbackWindowJson();expect(drained.is_object(),"real window available");auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(600);while(std::chrono::steady_clock::now()<end){timeBatch(false,on,1000);timeBatch(true,on,1000);}std::vector<double>b,a;json rounds=json::array();unsigned faster=0;for(unsigned r=0;r<9;++r){double x,y;if(r%2){y=timeBatch(true,on,25000);x=timeBatch(false,on,25000);}else{x=timeBatch(false,on,25000);y=timeBatch(true,on,25000);}b.push_back(x);a.push_back(y);faster+=y<x;rounds.push_back({{"beforeNs",x},{"currentNs",y}});}std::sort(b.begin(),b.end());std::sort(a.begin(),a.end());allocations=0;countAllocations=true;timeBatch(false,on,1000);auto ba=allocations.load();allocations=0;timeBatch(true,on,1000);auto aa=allocations.load();countAllocations=false;rows.push_back({{"enabled",on},{"beforeMedianNs",b[4]},{"currentMedianNs",a[4]},{"fasterRounds",faster},{"beforeAllocationCount",ba},{"currentAllocationCount",aa},{"rounds",rounds}});}return rows;}
-int main(int argc,char**argv){try{pureProof();integratedProof();json result={{"pass",true},{"checks",checks.load()},{"threads",8},{"randomPairs",20000},{"usesActualRecorderAndWindow",true},{"businessCalls",false},{"cycleConversionForFixture","fixed cycles/4; calibration not timed or changed"}};if(argc>1 && std::string(argv[1])=="benchmark")result["benchmark"]=benchmark();std::cout<<result.dump(2)<<"\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<"\n";return 1;}}
+int main(int argc,char**argv){try{pureProof();integratedProof();injected::uiSpanProof();json result={{"pass",true},{"checks",checks.load()},{"threads",8},{"randomPairs",20000},{"usesActualRecorderAndWindow",true},{"businessCalls",false},{"cycleConversionForFixture","fixed cycles/4; calibration not timed or changed"}};if(argc>1 && std::string(argv[1])=="benchmark")result["benchmark"]=benchmark();std::cout<<result.dump(2)<<"\n";return 0;}catch(const std::exception&e){std::cerr<<e.what()<<"\n";return 1;}}

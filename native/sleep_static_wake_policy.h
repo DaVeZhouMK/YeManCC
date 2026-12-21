@@ -66,6 +66,8 @@ struct Ports {
     std::function<void(Json&)> prioritizeReopened;
     // Same durable save, only the last scan entry was appended or replaced.
     std::function<bool(const Json&, std::string&)> persistScanTail;
+    // One existing entry changed. Still commit the complete journal.
+    std::function<bool(const Json&, std::string&,std::size_t)> persistScanRow;
 };
 // Bounded observations, with no timer, worker or state shared across operations.
 // By default, values and failures may be reused for up to 64 items / 1000ms.
@@ -253,12 +255,15 @@ class Policy {
         if(time())return true;
         error_="operation-canceled-or-deadline";journalStop_=JournalStop::CanceledOrDeadline;return false;
     }
-    bool persist(const Json& next,bool progressOnly=false,bool scanTail=false) {
+    bool persist(const Json& next,bool progressOnly=false,bool scanTail=false,
+                 std::size_t changed=std::string::npos) {
         if(!requireJournalTime())return false;
         std::string e;
         const auto& write=scanTail&&p_.persistScanTail?p_.persistScanTail:
             progressOnly&&p_.persistScanProgress?p_.persistScanProgress:p_.persist;
-        if(!write(next,e)){
+        const bool committed=changed!=std::string::npos&&p_.persistScanRow?
+            p_.persistScanRow(next,e,changed):write(next,e);
+        if(!committed){
             if(e=="operation-canceled"||e=="operation-deadline-180s"){
                 error_=std::move(e);journalStop_=JournalStop::CanceledOrDeadline;
             }else{
@@ -316,7 +321,9 @@ class Policy {
         // A changed baseline/intent/result still must be durable before progress.
         if(j_["entries"][i]==record)return requireJournalTime();
         JournalFieldEdit edit(j_["entries"][i],std::move(record));
-        if(!persist(j_,false,i+1==j_["entries"].size()&&j_.value("scanInProgress",false)))return false;
+        const bool scan=j_.value("scanInProgress",false);
+        const bool tail=i+1==j_["entries"].size();
+        if(!persist(j_,false,scan&&tail,scan&&!tail?i:std::string::npos))return false;
         edit.commit();return true;
     }
     void fail(std::size_t i,const std::string& why,const Json* readback=nullptr) {
@@ -554,11 +561,19 @@ public:
         if(!reconcileAbsentOwnedDevices(plan))return result(details);
         // Match the journal to the first valid candidate for each key. Only array
         // positions survive persistence. No strings are borrowed from the journal.
+        std::vector<std::size_t> absentSoftware;
         const auto& retainedSource=j_["entries"];
         for(std::size_t i=0;i<retainedSource.size();++i) {
             const auto match=plan.listed.find(retainedSource[i]["key"].get_ref<const std::string&>());
             if(match!=plan.listed.end())plan.rows[match->second.firstRow].retained=i;
+            else {
+                const auto& saved=retainedSource[i];
+                if(saved["kind"]=="software"&&saved["owned"]==true&&
+                   (saved["stage"]=="prepared"||saved["stage"]=="retry-pending")&&
+                   !protectedFanProcess(saved))absentSoftware.push_back(i);
+            }
         }
+        softwarePlanned_+=absentSoftware.size();
         std::size_t rowIndex=0;
         for(auto& item:items) {
             if(journalStop_!=JournalStop::None)break;
@@ -568,11 +583,12 @@ public:
             if(row==ScanPlan::Row::Software) {if(softwareStopped_)continue;++softwareVisited_;}
             const bool existing=retained!=std::string_view::npos;
             const auto i=existing?retained:j_["entries"].size();
-            // An external edit cannot be reacquired in this generation. Keep
-            // its original diagnostic without loading a global software snapshot.
+            // A vanished caller found back at baseline may have been changed by
+            // the user. Leave relinquished settings alone until OFF and reopen.
             if(row==ScanPlan::Row::Software&&existing) {
                 const auto& saved=std::as_const(j_["entries"])[i];
-                if(saved["stage"]=="external-change"&&saved["owned"]==false&&saved["kind"]=="software"&&
+                if((saved["stage"]=="external-change"||saved["stage"]=="restored")&&
+                   saved["owned"]==false&&saved["kind"]=="software"&&
                    saved["target"]==item["target"]&&saved["expected"]==item["expected"])continue;
             }
             bool verifyOriginal=false;
@@ -667,6 +683,31 @@ public:
                 fail(i,!wrote?"write: "+writeError:(!read?"readback: "+e:"readback-mismatch"),read?&after:nullptr);continue;
             }
             r["stage"]="applied";r["error"]="";if(!entry(i,std::move(r)))break;
+        }
+        // A per-user service can leave discovery between durable preparation
+        // and readback. Only the original override key can settle that intent.
+        // Never issue a command to change an unlisted caller.
+        for(const auto i:absentSoftware) {
+            if(softwareStopped_||journalStop_!=JournalStop::None||!time())break;
+            ++softwareVisited_;
+            auto saved=j_["entries"][i];
+            Json current;std::string why;
+            const bool read=p_.read(saved,current,why);
+            if(!time()){error_="scan-canceled-or-deadline";break;}
+            if(!read||!valueValid(saved,current)) {
+                if(!read&&globalSoftwareFailure(saved,"scan-retained-software"))break;
+                fail(i,"retained-software-read: "+(why.empty()?"unconfirmed-state":why));
+                continue;
+            }
+            if(current==saved["expected"]) {
+                saved["stage"]="applied";saved["error"]="";
+            }else {
+                const bool baseline=current==saved["baseline"]&&!saved.value("everApplied",false);
+                saved["owned"]=false;
+                saved["stage"]=baseline?"restored":"external-change";
+                saved["error"]=baseline?"":"external-change-preserved";
+            }
+            if(!entry(i,std::move(saved)))break;
         }
         if(journalStop_==JournalStop::None&&time())(void)finishScan();
         return result(details);

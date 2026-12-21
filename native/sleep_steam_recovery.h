@@ -549,8 +549,19 @@ static TargetSelection selectPreSleepSteamTarget(const Session& client,ULONGLONG
         const auto capture=observed?observed->processCapture():nullptr;
         const auto group=capture?capture->lease:nullptr;
         const auto parsed=observed?observed->parsedSource():nullptr;
-        if(preferredBinding.status!="tracked"||!preferredBinding.exactPath||!group||group->graph().count!=2||
-            !parsed||!parsed->processLifetime.binding.fullGameIdKnown){result.evidence["reason"]="steam-capture-held-original-not-bound";return result;}
+        // Tracker membership alone cannot prove the process group or its roles.
+        // Keep the first failed prerequisite on the original rejection receipt.
+        const char* blocker=preferredBinding.status!="tracked"?"not-tracked":
+            !preferredBinding.exactPath?"path-not-exact":!capture?"group-unobserved":
+            !group?"group-unavailable":group->graph().count!=2?"group-size":
+            !parsed||!parsed->processLifetime.binding.fullGameIdKnown?"full-game-id-unknown":nullptr;
+        if(blocker){
+            result.evidence["reason"]="steam-capture-held-original-not-bound";
+            result.evidence["heldOriginalBlockerV1"]=blocker;
+            if(group)result.evidence["heldGroupCount"]=group->graph().count;
+            if(capture&&!group)result.evidence["groupRejectionCode"]=static_cast<unsigned>(capture->rejection);
+            return result;
+        }
         const auto full=parsed->processLifetime.binding.fullGameId;
         if(!ymcc::steamappstatewin::gameIdMatches(full,preferredBinding.appid)||((full>>24)&255)!=2){result.evidence["reason"]="steam-capture-non-type2-group";return result;}
         std::shared_ptr<ymcc::steamnative::ReadScope> roleScope;
@@ -1637,14 +1648,12 @@ static json reconcile(const json& inspected,unsigned long long generation,unsign
     if(contactRecovery&&(!contactProof.is_object()||!flag(contactProof,"originalInstanceMatched")||!flag(contactProof,"ymccOnePidVerified")||
         !flag(contactProof,"jointBindingVerified")||!flag(contactProof,"sharedCandidateMatched")||!flag(contactProof,"steamSessionMatched")))return reject("steam-contact-proof-unavailable");
     json request={{"operation","sleep.reconcile"},{"appids",json::array({number(fresh["tracker"],"appid")})}};
-    if(contactRecovery)request["contactRecovery"]=true,request["contactProof"]={{"connected",true},{"appid",number(fresh["tracker"],"appid")},{"pid",number(fresh["game"],"pid")},{"created",fresh["game"].value("created",std::string())}};
+    if(contactRecovery)request["contactRecovery"]=true,request["contactProof"]={{"connected",true},{"appid",number(fresh["tracker"],"appid")},{"pid",number(fresh["game"],"pid")},{"created",fresh["game"].value("created",std::string())},{"power",std::to_string(generation)}};
     const auto dispatchAdmit=[&]{return admit()&&(!attempt||!attempt->admit||attempt->admit());};
     const auto ownerCurrent=[&]{return (!runStillCurrent||runStillCurrent())&&sleepSteamWakeOperationAllows(generation,configEpoch);};
     auto result=liveRequest(client,std::move(request),dispatchAdmit,nullptr,attempt?&attempt->disposition:nullptr,ownerCurrent);
     result["scope"]="steam";result["healthVerified"]=false;result["gameInput"]="not-tested";
-    const auto contactReceipt=result.value("contactRecovery",json::object());
-    const bool contactConfirmed=!contactRecovery||(contactReceipt.is_object()&&flag(contactReceipt,"requested")&&
-        flag(contactReceipt,"proofAccepted")&&flag(contactReceipt,"accepted"));
+    const bool contactConfirmed=!contactRecovery||ymcc::sleepsteam::confirmedContact(result,originalAppid);
     const bool stable=admit();result["accepted"]=flag(result,"ok")&&flag(result,"runtimeAccepted")&&stable&&contactConfirmed;
     if(contactRecovery&&flag(result,"ok")&&!contactConfirmed){result["ok"]=false;result["reason"]="steam-contact-rescope-not-confirmed";}
     if(!stable){

@@ -521,6 +521,7 @@ class Supervisor {
   }
   void loop() {
     unsigned aliasReadRetries=0;
+    bool catalogSettled=false;
     for (;;) {
       if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0)
         return;
@@ -553,6 +554,23 @@ class Supervisor {
           if (queue_.snapshot().value("resourcePauseReason", std::string{}) ==
               "startup-protection")
             queue_.resource("");
+          // Both automatic owners historically opened at 30 s. Let the
+          // one-shot catalog reader finish before identity recovery and
+          // media dispatch. Wake, stop and manual intent remain responsive.
+          // Bound the wait from the original deadline, including all wakes.
+          constexpr DWORD catalogGraceMs=8000;
+          const auto sinceRelease=elapsed-limits_.startup;
+          if (!catalogSettled && resources_.startupCatalogCompletion && sinceRelease<catalogGraceMs) {
+            const auto done=resources_.startupCatalogCompletion();
+            if (done && !manualRun(queue_.snapshot()) && !hasRetainedPlaybackWork()) {
+              HANDLE events[]={stop_,wake_,done.get()};
+              const auto result=waitOwner(3,events,FALSE,static_cast<DWORD>(catalogGraceMs-sinceRelease));
+              if (result==WAIT_OBJECT_0) return;
+              if (result!=WAIT_OBJECT_0+1) catalogSettled=true;
+              continue; // recheck power and queue ownership after the wait
+            }
+            if (!done) catalogSettled=true;
+          }
         }
         if(armed_.load()&&identityRecheckPending_){
           identityRecheckPending_=false;

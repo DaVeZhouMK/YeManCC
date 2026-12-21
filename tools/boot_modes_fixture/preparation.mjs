@@ -9,6 +9,41 @@ async function chooseWithReady(a,...args){
  try{return await a.boot.chooseBootMode(...args);}finally{stop();}
 }
 export async function runPreparationCases({test,out,runtimeBundle}) {
+ await test('EarlyStart requires a confirmed Steam BAT for enable but never for disable',async ready=>{
+  const rows=[];
+  for(const id of ['global','xbox','steam','xbox-steam'])for(const available of [false,true])for(const stage of ['select','logon']){
+   const a=await runtimeBundle(out,{actualDisplayPlatform:true});await ready(a);
+   const {state,settings}=a.ports,steam=id.includes('steam');
+   const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+   doc.boot=id;doc.bootEnabled=true;
+   settings.extensions.bootModes=structuredClone(doc);
+   state.launchFilePresent=available;
+   state.earlyService={known:true,installed:true,filesPresent:true,automatic:true,running:true};
+   if(!steam){
+    state.steam=true;
+    state.earlyCommand='"C:\\SOFT\\YeMan\\PowerControl\\YeManSteam.bat"';
+   }
+   const skipped=steam&&!available,key=[id,available,stage].join('/');
+   if(stage==='select'){
+    const connections=await a.boot.bootModeConnections(id);
+    assert.equal(connections.length,skipped?1:0,key);
+    if(skipped)assert.match(connections[0].detail,/YeManSteam\.bat/,key);
+    const saved=await a.boot.chooseBootMode(id,doc);
+    assert.equal(saved.preparation.steps.steam.state,skipped?'skipped':'confirmed',key);
+    assert.equal(saved.preparation.status,'prepared',key);
+   }else{
+    const permit=a.ports.captureSharedPowerPublicationPermit();
+    assert(permit,key);
+    await a.boot.restoreSelectedBootMode(permit);
+    const result=a.ports.settings.extensions.bootModesStartupResult;
+    assert.equal(result.skipped.some(s=>s.includes('EarlyStart')),skipped,key);
+    assert(!result.pending.some(s=>s.includes('Steam 开机路径')),key+' '+JSON.stringify(result.pending));
+   }
+   assert.deepEqual(a.ports.calls.filter(c=>c.op==='startup.steam').map(c=>c.value),skipped?[]:[steam],key);
+   rows.push(key);
+  }
+  return rows;
+ });
  await test('EarlyStart loss after preflight cannot confirm a new Steam request',async ready=>{
   const a=await runtimeBundle(out,{actualDisplayPlatform:true});await ready(a);
   for(const [mode,off] of [['steam','global'],['xbox-steam','xbox']]){
@@ -83,11 +118,10 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
     else a.ports.publishPreparationPower({...a.ports.defaultReceiptPower,generation:3,publicationRevision:2});
    };
    const selected=await chooseWithReady(a,'steam',document);
-   assert.equal(selected.preparation.status,'partial');assert.equal(selected.preparation.steps.frameStartup.state,'failed');
+   assert.equal(selected.preparation.status,'partial');assert.equal(selected.preparation.steps.frameStartup.state,'waiting');
    assert.equal(a.ports.state.addon,true);assert(!a.ports.calls.some(call=>call.op==='addon.set'));
    const retire=a.ports.calls.find(call=>call.op==='ipc.bootMode.legacyStartup.retire'&&call.value.step==='frameStartup');
-   if(change==='power')assert.equal(retire,undefined);
-   else {assert.equal(retire.value.linkedExpected,'before');assert.deepEqual(retire.value.powerScope,[2,0,0]);assert.equal(retire.value.powerPublicationRevision,1);}
+   assert.equal(retire,undefined);
   }
  });
  await test('platform preparation does not begin Windows startup writes after the original permit expires',async()=>{
@@ -200,7 +234,7 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
   const mutations=[r=>r.schema=2,r=>r.revision=Number.MAX_SAFE_INTEGER,r=>r.mode='unknown',r=>r.enabled='yes',r=>delete r.steps.windows,
    r=>r.steps.unexpected={state:'confirmed',observed:{anything:true}},r=>r.steps.windows.state='skipped',r=>r.steps.windows.observed.startupValue=1,
    r=>r.steps.windows.observed.deviceForm=3,r=>r.steps.steam.observed.enabled=false,r=>r.steps.steam.observed.service.running=false,
-   r=>r.steps.steam.observed={},r=>r.steps.frameStartup.observed.enabled=true,r=>r.steps.audioStartup.observed.verification='not-read',r=>r.steps.steam.state='waiting',
+   r=>r.steps.steam.observed={},r=>r.steps.frameStartup.observed.enabled=1,r=>r.steps.audioStartup.observed.verification='not-read',r=>r.steps.steam.state='waiting',
    r=>r.steps.steam.observed.file.canonical=false,r=>r.steps.steam.observed.file.bytes=-1,r=>delete r.steps.steam.observed.file,
    r=>r.steps.steam.observed.service.filesPresent=false,r=>r.steps.steam.observed.service.filesPresent='true'];
   const older=structuredClone(selected.preparation);delete older.steps.steam.observed.service.filesPresent;
@@ -226,6 +260,12 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
   const off=await a.platform.readBootSteamStartup(permit);assert.equal(off.command,'empty-or-absent');assert.equal(off.file.known,false);
   a.ports.state.nativeStartupReply.file={known:true,exists:false,bytes:0,canonical:false,encoding:'unknown'};
   assert.deepEqual((await a.platform.readBootSteamStartup(permit)).file,a.ports.state.nativeStartupReply.file);
+  a.ports.state.nativeStartupReply.service.filesPresent=true;
+  for(const launchFilePresent of [false,undefined,'true',true]){
+   a.ports.state.nativeStartupReply.launchFilePresent=launchFilePresent;
+   const state=await a.platform.readBootSteamStartup(permit);
+   assert.equal(state.service.filesPresent,launchFilePresent===true,'Steam BAT present: '+String(launchFilePresent));
+  }
   assert(a.ports.calls.every(row=>row.op==='ipc.steam.startup.get'||row.op==='ipc.power.lifecycle'));
   a.ports.hooks.steamStartupRead=()=>{a.ports.state.powerLifecycle={...a.ports.defaultReceiptPower,publicationRevision:2,hardwareWritesAllowed:false};};
   delete a.ports.state.nativeStartupReply;
@@ -517,7 +557,7 @@ export async function runStartupClaimAcknowledgement(out,{native,seed,model,wait
   const prepare=async label=>{
    const a=await disk.moduleAt(label);a.ports.hooks.bootIdentity=()=>boot;
    Object.assign(a.ports.settings,await a.repository.loadSettings());
-   a.ports.state.steam=!steam;a.ports.state.earlyCommand=steam?null:'"C:\SOFT\YeMan\PowerControl\YeManSteam.bat"';
+   a.ports.state.steam=!steam;a.ports.state.earlyCommand=steam?null:'"C:\\SOFT\\YeMan\\PowerControl\\YeManSteam.bat"';
    return a;
   };
   const restore=a=>a.boot.restoreSelectedBootMode().then(()=>null,error=>String(error));
@@ -653,13 +693,11 @@ export async function runStartupClaimSparseStorage(out,{native,seed,model}){
 
 /** Exact original real-file backend, without reopening the unchanged full UI group. */
 export async function runPreparationFileEntry(out,options={}){
- const {repo,runtimeBundle,fingerprints}=await import('./harness.mjs');
+ const {repo,runtimeBundle,fingerprints,fixtureOutputDirectory}=await import('./harness.mjs');
  const {prepareDiskSettings,createDiskRuntime,nativeInputs}=await import('./diskSettings.mjs');
  const sources=new Set([...nativeInputs,'tools/boot_modes_fixture/preparation.mjs','tools/boot_modes_fixture/diskSettings.mjs','tools/boot_modes_fixture/diskApiPort.ts','tools/boot_modes_fixture/harness.mjs','tools/boot_modes_file_ui_selftest.mjs','PowerControl/settings-defaults-v1.json']);
  const sourceHashes=fingerprints([...sources]),rows=[],started=performance.now();
- const parent=path.resolve(repo,'../../../Testing/YMCC/Workspace/BootModePreparation');
- if(!options.workspace)fs.mkdirSync(parent,{recursive:true});
- const workspace=options.workspace?path.resolve(options.workspace):fs.mkdtempSync(path.join(parent,'run-'));
+ const workspace=options.workspace?path.resolve(options.workspace):fs.mkdtempSync(path.join(fixtureOutputDirectory(out),'prep-'));
  fs.mkdirSync(workspace,{recursive:true});
  if(options.native)assert.equal(path.resolve(options.native.root),workspace,'Owned native root must match the preparation workspace');
  let native;
@@ -692,7 +730,7 @@ export async function runPreparationFileEntry(out,options={}){
      });
      replacementBytes=fs.readFileSync(disk.file,'utf8');
     };
-    await assert.rejects(disk.a.boot.chooseBootMode(to,loaded.document,true),/变化|过期|失效/);
+    await assert.rejects(chooseWithReady(disk.a,to,loaded.document,true),/变化|过期|失效/);
     assert(replacementBytes,'Replacement must reach the original settings file');
     assert.equal(fs.readFileSync(disk.file,'utf8'),replacementBytes,'Obsolete completion changed the settings file');
     const reopened=await disk.moduleAt('reopened'),view=await reopened.boot.loadBootModes({overviewOnly:true});
@@ -701,7 +739,7 @@ export async function runPreparationFileEntry(out,options={}){
     rows.push({name,pass:true,step,actualFile:true,freshRepository:true,replacementBytesPreserved:true});
     disk.flush();continue;
    }
-   const first=await disk.a.boot.chooseBootMode(from,loaded.document,true),selected=await disk.a.boot.chooseBootMode(to,first,true);
+   const first=await chooseWithReady(disk.a,from,loaded.document,true),selected=await chooseWithReady(disk.a,to,first,true);
    assert.equal(selected.preparation.status,'prepared');assert.equal(selected.preparation.mode,to);assert.equal(selected.preparation.revision,selected.revision);
    const onDisk=disk.read();assert.deepEqual(onDisk.extensions.bootModes.preparation,selected.preparation);assert.deepEqual(onDisk.input,input);
    assert.equal(onDisk.extensions.preparationPeer.keep,true);assert(fs.existsSync(disk.file+'.bak'));
@@ -720,7 +758,7 @@ export async function runPreparationFileEntry(out,options={}){
    disk.writeRaw(initial);const loaded=await disk.a.boot.loadBootModes({overviewOnly:true});
    let enter,release;const entered=new Promise(resolve=>enter=resolve),held=new Promise(resolve=>release=resolve);
    disk.a.ports.hooks.steamStartupWrite=async()=>{enter();await held;};
-   const pending=disk.a.boot.chooseBootMode(mode,loaded.document,true),settled=pending.then(value=>({value}),error=>({error:String(error)}));
+   const pending=chooseWithReady(disk.a,mode,loaded.document,true),settled=pending.then(value=>({value}),error=>({error:String(error)}));
    let timer;try{await Promise.race([entered,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Original preparation ownership boundary not reached')),2500);})]);}finally{clearTimeout(timer);}
    assert.equal(disk.read().extensions.bootModes.preparation.status,'preparing');
    const other=await disk.moduleAt('other-writer');
@@ -755,8 +793,93 @@ export async function runPreparationFileEntry(out,options={}){
   if(native)await native.close();report.ownNativeClosed=!!native;
   report.sourceChanges=Object.entries(sourceHashes).filter(([file,expected])=>fingerprints([file])[file]!==expected).map(([file])=>file);
   if(report.sourceChanges.length)report.pass=false;
+  if(report.pass&&!options.native&&!options.workspace&&!process.argv.includes('--keep-copies')){
+   try{report.fileEvidence=await packPreparationCases(out,report);}
+   catch(error){report.pass=false;report.evidenceFailure=String(error.stack||error);}
+  }
   fs.writeFileSync(path.join(out,'boot-modes-file-ui.json'),JSON.stringify(report,null,2)+'\n',{flag:'wx'});
  }
  console.log(JSON.stringify({pass:report.pass,selection:report.selection,cases:rows.length,durationMs:report.durationMs}));
  if(!report.pass)process.exitCode=1;
+}
+
+// Store only completed private preparation cases. Never retire caller-owned workspaces.
+export async function packPreparationCases(out,report){
+ const {fixtureOutputDirectory}=await import('./harness.mjs');
+ assert(report.pass===true&&report.ownNativeClosed===true&&report.sourceChanges.length===0);
+ assert.equal(report.caseId,'settings.boot-modes-file-ui');
+ assert(['preparation-only','preparation-final-replacement-only'].includes(report.selection));
+ const root=fixtureOutputDirectory(out),work=fixtureOutputDirectory(report.workspace);
+ assert(path.dirname(work)===root&&/^prep-[a-z0-9]{6}$/i.test(path.basename(work)));
+ const names=report.assertions.map(row=>{
+  assert(row.pass===true&&row.actualFile===true&&/^[a-z0-9-]+$/i.test(row.name));
+  return row.name;
+ }).sort();
+ assert([4,16,28].includes(names.length)&&new Set(names).size===names.length);
+ assert.deepEqual(fs.readdirSync(work).sort(),names);
+ return packCaseFiles(root,work,names,false);
+}
+
+export async function packTouchProducerCases(out,report){
+ const {fixtureOutputDirectory}=await import('./harness.mjs');
+ const root=fixtureOutputDirectory(out),work=fixtureOutputDirectory(path.join(root,'producer'));
+ assert(report.pass===true&&report.scope==='native-touch-profiles'&&report.sourceDrift.length===0);
+ assert(report.coverage.actualRepositoryAndFiles===true&&report.coverage.actualSerializedNativeIpc===true);
+ const names=report.assertions.map(row=>{
+  assert(row.pass===true&&row.name===row.mode+'/'+(row.restore?'startup-':'')+row.kind);
+  assert(/^(xbox-steam|global|steam|xbox)\/(startup-)?(active|pending|current|late-input|late-claim|retired-reply)$/.test(row.name));
+  return row.name;
+ });
+ assert(names.length>0&&new Set(names).size===names.length&&names.length===report.coverage.actualProducerRows);
+ const modes=[...new Set(names.map(n=>n.split('/')[0]))].sort();
+ assert.deepEqual(fs.readdirSync(work).sort(),modes);
+ for(const mode of modes){
+  const group=fixtureOutputDirectory(path.join(work,mode));
+  assert.deepEqual(fs.readdirSync(group).sort(),names.filter(n=>n.startsWith(mode+'/')).map(n=>n.split('/')[1]).sort());
+ }
+ return packCaseFiles(root,work,names,true,modes);
+}
+
+async function packCaseFiles(root,work,names,touch,modes=[]){
+ const {fixtureOutputDirectory,bootFixtureOutputFile}=await import('./harness.mjs');
+ const {gzipSync,gunzipSync}=await import('node:zlib');
+ const {createHash}=await import('node:crypto');
+ const files=[],folders=modes.map(mode=>path.join(work,mode));
+ let size=0;
+ const collect=(dir,leaves,other=[])=>{
+  const parent=fixtureOutputDirectory(dir);
+  assert.deepEqual(fs.readdirSync(parent).sort(),[...leaves,...other].sort());
+  folders.push(parent);
+  for(const name of leaves){
+   const file=bootFixtureOutputFile(parent,name),info=fs.lstatSync(file,{bigint:true});
+   size+=Number(info.size);
+   assert(size<=16*1024**2);
+   files.push({parent,name,file,info,raw:fs.readFileSync(file)});
+  }
+ };
+ for(const name of names){
+  const dir=path.join(touch?work:root,name),settings=['yeman-settings.json','yeman-settings.json.bak'];
+  collect(dir,['file-trace.json'],touch?['persisted','PowerControl']:['persisted']);
+  collect(path.join(dir,'persisted'),settings);
+  collect(touch?path.join(dir,'PowerControl'):path.join(work,name),settings);
+ }
+ const archive=touch?'touch-producer.jsonl.gz':'preparation-cases.jsonl.gz',file=bootFixtureOutputFile(root,archive);
+ const contents=files.map(item=>JSON.stringify({path:path.relative(root,item.file).split(path.sep).join('/'),
+    base64:item.raw.toString('base64')})).join('\n')+'\n';
+ const bytes=gzipSync(contents);
+ fs.writeFileSync(file,bytes,{flag:'wx',flush:true});
+ const readback=fs.readFileSync(bootFixtureOutputFile(root,archive));
+ assert(readback.equals(bytes));
+ assert.equal(gunzipSync(readback,{maxOutputLength:24*1024**2}).toString('utf8'),contents);
+ const verify=({parent,file,name,info,raw})=>{
+  assert.equal(bootFixtureOutputFile(parent,name),file);
+  const current=fs.lstatSync(file,{bigint:true});
+  for(const key of ['dev','ino','size','birthtimeNs','mtimeNs'])assert.equal(current[key],info[key]);
+  assert(fs.readFileSync(file).equals(raw));
+ };
+ files.forEach(verify);
+ for(const item of files){verify(item);fs.unlinkSync(item.file);}
+ for(const dir of folders.reverse())fs.rmdirSync(fixtureOutputDirectory(dir));
+ fs.rmdirSync(fixtureOutputDirectory(work));
+ return {archive,files:files.length,bytes:size,packed:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
 }

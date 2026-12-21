@@ -1,11 +1,19 @@
 // Existing unified GPU packets: copy only occupied values. Uses the prior slot
 // lifecycle corpus plus direct byte probes; no hardware or timing benchmark.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';
-const root=process.cwd().replaceAll('\\','/'),task=path.resolve(process.env.YMCC_GPU_COPY_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/gpu-active-copy-20261016').replaceAll('\\','/'),out=task+'/native';fs.mkdirSync(out,{recursive:true});fs.mkdirSync(task+'/parser',{recursive:true});
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';
+import {resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+import {runFoldedCorpus,adaptCurrentGpuCases} from './fixtures/monitor_folded_corpus.mjs';
+const root=process.cwd().replaceAll('\\','/');
+const currentOnly=process.argv[2]==='--current-only';
+assert(process.argv.length===(currentOnly?3:2),'Use [--current-only]');
+const history=path.resolve(process.env.YMCC_GPU_COPY_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/gpu-active-copy-20261016');
+const sides=currentOnly?['after']:['before','after'];
+const input=(side,name)=>resolveHwinfoInput(side==='before'?path.join(history,'before/native',name):'native/'+name);
+const pins=()=>sides.map(side=>['main.cpp','monitor_gpu_selection.h'].map(name=>crypto.createHash('sha256').update(fs.readFileSync(input(side,name))).digest('hex')));
+const start=pins();
+runFoldedCorpus(process.env.YMCC_GPU_COPY_OUT,'gpu-active-copy',({out,generated,run,save})=>{
 const cut=(s,a,b)=>{const i=s.indexOf(a),j=s.indexOf(b,i);assert(i>=0&&j>i,a);return s.slice(i,j);};
 const base=fs.readFileSync('tools/monitor_gpu_active_slots_selftest.mjs','utf8').replaceAll('\r\n','\n');let harness=cut(base,'const harness=String.raw`','\n`;\nconst results=').slice('const harness=String.raw`'.length).replace('constexpr bool modern=MODERN;','constexpr bool modern=true;');
-fs.copyFileSync('../../../Build/Tasks/YMCC-Steam-HUD-Probe/gpu-active-slots-20261016/ORIGINAL-ROWS.json',task+'/ORIGINAL-ROWS.json');
-const gen=spawnSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs'],{encoding:'utf8',env:{...process.env,YMCC_MONITOR_MEMORY_OUT:task+'/parser'}});assert.equal(gen.status,0,gen.stderr);const generated=fs.readFileSync(task+'/parser/memory-publication.cpp','utf8');
 const probes=String.raw`
     // Harness-only access to object bytes of the fixed trivial slot array.
     static constexpr std::size_t monitorTestSlotBytes() noexcept {return sizeof(Slot);}
@@ -49,12 +57,26 @@ const added=String.raw`
  {NativeMonitorHw source;add(source.gpuReadings,1,"GPU Power","W",5);add(source.gpuReadings,2,"GPU Power","W",50);source.gpuReadings.monitorTestPoisonUnused(0xA5);NativeMonitorHw target;target.gpuReadings.monitorTestPoisonUnused(0x5A);target=source;check("actual native packet assignment copies only active GPU fields",all(target.gpuReadings)==all(source.gpuReadings)&&target.gpuReadings.monitorTestUnusedMatches(0xA5)==(COPY_ACTIVE?0u:62u*source.gpuReadings.monitorTestSlotBytes()));auto cache=std::make_unique<ymcc::monitorparse::Reuse<NativeMonitorHw>>();auto b=buffer({{"GPU Power","W",5,1},{"GPU Power","W",50,2}},2000);NativeMonitorHw cold;assert(parse(b,cold,cache.get()));NativeMonitorHw hit;hit.gpuReadings.monitorTestPoisonUnused(0x5A);assert(parse(b,hit,cache.get()));check("real cache commit/restore preserves valid values after active copies",all(cold.gpuReadings)==all(hit.gpuReadings));}
 `;
 assert(harness.includes(' json work=json::object();'));harness=harness.replace(' json work=json::object();',added+'\n json work=json::object();').replace('{"work",work}','{"work",work},{"copyWork",copyWork}');
-const results={};for(const side of ['before','after']){
- const source=fs.readFileSync(side==='before'?task+'/before/native/main.cpp':'native/main.cpp','utf8');let header=generated.slice(0,generated.indexOf('struct NativeMonitorHw {'));
- let gpu=fs.readFileSync(side==='before'?task+'/before/native/monitor_gpu_selection.h':'native/monitor_gpu_selection.h','utf8');assert(gpu.includes('double power=-1,clock=-1,load=-1,temperature=-1;'));gpu=gpu.replace('double power=-1,clock=-1,load=-1,temperature=-1;','double power=(++deviceInitializations,-1.0),clock=-1,load=-1,temperature=-1;');const location='    std::size_t size()const{return count_;}';assert(gpu.includes(location));gpu=gpu.replace(location,probes+'\n'+location).replace('#include "monitor_memory_network.h"','#include "'+root+'/native/monitor_memory_network.h"').replace('#include "monitor_voltage.h"','#include "'+root+'/native/monitor_voltage.h"');fs.writeFileSync(out+'/'+side+'-gpu.h',gpu);header=header.replace(root+'/native/monitor_gpu_selection.h',out+'/'+side+'-gpu.h');
- const prefix='#include <cstddef>\nstatic std::size_t deviceInitializations=0;\n'+header+cut(source,'struct NativeMonitorHw {','\n};')+'\n};\n'+cut(source,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO(')+'\n'+cut(source,'static std::string nativeMonitorTopPayloadText(','\nstatic void nativeMonitorLoop()');const file=out+'/'+side;fs.writeFileSync(file+'.cpp',prefix+'\n#define COPY_ACTIVE '+(side==='after'?1:0)+'\n'+harness);
- fs.writeFileSync(file+'.cmd','@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 "'+file+'.cpp" /Fo"'+file+'.obj" /Fe"'+file+'.exe"\r\nif errorlevel 1 exit /b 1\r\n"'+file+'.exe" "'+file+'.json" "'+task+'/ORIGINAL-ROWS.json"\r\nexit /b %errorlevel%\r\n');
- const p=spawnSync('cmd.exe',['/d','/c',file+'.cmd'],{encoding:'utf8',windowsHide:true,timeout:45000,maxBuffer:4e6});fs.writeFileSync(file+'.log',(p.stdout||'')+(p.stderr||''));console.log(side,((p.stdout||'')+(p.stderr||'')).slice(-2600));assert.equal(p.status,0);results[side]=JSON.parse(fs.readFileSync(file+'.json'));
+const results={};
+const actual=currentOnly?adaptCurrentGpuCases(harness):harness;
+for(const side of sides){
+ const source=fs.readFileSync(input(side,'main.cpp'),'utf8');let header=generated.slice(0,generated.indexOf('struct NativeMonitorHw {'));
+ let gpu=fs.readFileSync(input(side,'monitor_gpu_selection.h'),'utf8');assert(gpu.includes('double power=-1,clock=-1,load=-1,temperature=-1;'));gpu=gpu.replace('double power=-1,clock=-1,load=-1,temperature=-1;','double power=(++deviceInitializations,-1.0),clock=-1,load=-1,temperature=-1;');const location='    std::size_t size()const{return count_;}';assert(gpu.includes(location));gpu=gpu.replace(location,probes+'\n'+location).replace('#include "monitor_memory_network.h"','#include "'+root+'/native/monitor_memory_network.h"').replace('#include "monitor_voltage.h"','#include "'+root+'/native/monitor_voltage.h"');fs.writeFileSync(out+'/'+side+'-gpu.h',gpu);header=header.replace(root+'/native/monitor_gpu_selection.h',out+'/'+side+'-gpu.h');
+ const prefix='#include <cstddef>\nstatic std::size_t deviceInitializations=0;\n'+header+cut(source,'struct NativeMonitorHw {','\n};')+'\n};\n'+cut(source,'static bool monitorParseHWiNFOView(','static bool monitorReadHWiNFO(')+'\n'+cut(source,'static std::string nativeMonitorTopPayloadText(','\n}')+'\n}';const file=out+'/'+side;results[side]=run(file,prefix+'\n#define COPY_ACTIVE '+(side==='after'?1:0)+'\n'+actual,null,{corpusMode:false,optimize:false});
 }
+assert.deepEqual(pins(),start);
+if(!currentOnly){
 assert.deepEqual(results.after.cases,results.before.cases);assert.deepEqual(results.after.nativeCases,results.before.nativeCases);assert.deepEqual(results.after.work,results.before.work);assert.equal(results.after.packetBytes,results.before.packetBytes);assert.equal(results.after.gpuBytes,results.before.gpuBytes);
-const summary={ok:true,checks:Object.fromEntries(Object.entries(results).map(([s,r])=>[s,r.checks.length])),equalPublishedCases:Object.keys(results.after.cases).length,equalNativeCases:Object.keys(results.after.nativeCases).length,copyWork:Object.fromEntries(Object.entries(results).map(([s,r])=>[s,r.copyWork])),packetBytes:results.after.packetBytes,gpuBytes:results.after.gpuBytes,sourceSha256:Object.fromEntries(['native/main.cpp','native/monitor_gpu_selection.h','native/monitor_memory_network.h','native/monitor_parse_reuse.h','tools/monitor_gpu_active_slots_selftest.mjs'].map(f=>[f,crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex')])),hardwareSampled:false,scope:'Frozen/current production GPU copy operations plus actual parser/publisher and cache; harness-only byte probes observe overwritten unused slot bytes. These are destination-byte observations, not CPU timings or instruction counts.'};fs.writeFileSync(task+'/NATIVE-RESULT.json',JSON.stringify(summary,null,2)+'\n');console.log(JSON.stringify({ok:true,checks:summary.checks,equalPublishedCases:summary.equalPublishedCases,equalNativeCases:summary.equalNativeCases,assignmentTwoGpuBefore:summary.copyWork.before['2']['1'],assignmentTwoGpuAfter:summary.copyWork.after['2']['1'],packetBytes:summary.packetBytes},null,2));
+}
+const summary={ok:true,historicalComparison:!currentOnly,checks:Object.fromEntries(Object.entries(results).map(([s,r])=>[s,r.checks.length])),equalPublishedCases:Object.keys(results.after.cases).length,equalNativeCases:Object.keys(results.after.nativeCases).length,copyWork:Object.fromEntries(Object.entries(results).map(([s,r])=>[s,r.copyWork])),packetBytes:results.after.packetBytes,gpuBytes:results.after.gpuBytes,sourceSha256:Object.fromEntries(['native/main.cpp','native/monitor_gpu_selection.h','native/monitor_memory_network.h','native/monitor_parse_reuse.h','tools/monitor_gpu_active_slots_selftest.mjs'].map(f=>[f,crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex')])),hardwareSampled:false,scope:'Frozen/current production GPU copy operations plus actual parser/publisher and cache; harness-only byte probes observe overwritten unused slot bytes. These are destination-byte observations, not CPU timings or instruction counts.'};
+if(currentOnly){
+ summary.scope='Current active-slot checks only';
+ summary.publishedCases=summary.equalPublishedCases;
+ summary.nativeCases=summary.equalNativeCases;
+ delete summary.equalPublishedCases;
+ delete summary.equalNativeCases;
+}
+for(const side of sides)save('native/'+side+'.json',results[side]);
+save('NATIVE-RESULT.json',summary);
+console.log(JSON.stringify({checks:summary.checks,historicalComparison:!currentOnly,packetBytes:summary.packetBytes}));
+});

@@ -18,7 +18,7 @@ export type MonitorOutput = 'steam' | 'ymcc' | 'rtss';
 export type RtssMonitorTemplate = 'W' | 'L' | 'J';
 export const RTSS_MONITOR_TEMPLATES = [{ value: 'W', label: '横版监控' }, { value: 'L', label: '竖版监控' }, { value: 'J', label: '极端简单' }];
 export type HudBaseLayout = 'cinema' | 'singleRow' | 'verticalLedger' | 'capsule';
-export type HudLayout = HudBaseLayout | 'honeycomb' | 'transparent';
+export type HudLayout = HudBaseLayout | 'steamOs' | 'rtssClassic' | 'honeycomb' | 'transparent';
 export const MONITOR_OUTPUTS = [
   { value: 'desktop', label: '自定义监控' }, { value: 'rtss', label: 'RTSS监控' },
 ];
@@ -35,6 +35,7 @@ export type HudLayoutGroup = '横版' | '竖版' | '长方形';
 export const HUD_LAYOUTS: Array<{ value: HudLayout; label: string; group: HudLayoutGroup; base: HudBaseLayout }> = [
   { value: 'cinema', label: '电影黑条', group: '横版', base: 'cinema' },
   { value: 'singleRow', label: '单行横版监控', group: '横版', base: 'singleRow' },
+  { value: 'rtssClassic', label: 'RTSS 经典横版', group: '横版', base: 'singleRow' },
   { value: 'verticalLedger', label: '数据清单', group: '竖版', base: 'verticalLedger' },
   { value: 'capsule', label: '轻量胶囊', group: '长方形', base: 'capsule' },
   { value: 'transparent', label: '透明模板', group: '长方形', base: 'capsule' },
@@ -42,7 +43,7 @@ export const HUD_LAYOUTS: Array<{ value: HudLayout; label: string; group: HudLay
 ];
 const hudLayoutBases = Object.fromEntries(HUD_LAYOUTS.map(item => [item.value, item.base])) as Record<HudLayout, HudBaseLayout>;
 // Shared layout identity for settings and HUD rendering.
-export function hudBaseLayout(layout: HudLayout): HudBaseLayout { return hudLayoutBases[layout] ?? 'capsule'; }
+export function hudBaseLayout(layout: HudLayout): HudBaseLayout { return layout==='steamOs'?'singleRow':hudLayoutBases[layout] ?? 'capsule'; }
 // Appearance migration preserves existing data, font, image and scale choices.
 const retiredHudLayouts: Readonly<Record<string, HudLayout>> = {
   corner: 'capsule', neon: 'capsule', card: 'verticalLedger', glass: 'capsule',
@@ -59,6 +60,7 @@ const retiredHudLayouts: Readonly<Record<string, HudLayout>> = {
 };
 export function normalizeHudLayout(raw: unknown): HudLayout {
   if (typeof raw !== 'string') return 'capsule';
+  if(raw==='steamOs')return raw;
   return HUD_LAYOUTS.find(item => item.value === raw)?.value ??
     (Object.prototype.hasOwnProperty.call(retiredHudLayouts, raw) ? retiredHudLayouts[raw] : 'capsule');
 }
@@ -74,6 +76,8 @@ export const HUD_FONTS = [
   { value: 'din', label: 'DIN 技术体', family: "'Bahnschrift','Segoe UI','Microsoft YaHei UI',sans-serif" },
   { value: 'arial', label: 'Arial 简洁', family: "Arial,'Microsoft YaHei UI',sans-serif" },
   { value: 'mono', label: 'Consolas 等宽', family: "Consolas,'Cascadia Mono','Microsoft YaHei UI',monospace" },
+  { value: 'rtssBold', label: 'RTSS 经典粗体', family: "'Arial Black',Arial,'Microsoft YaHei UI',sans-serif" },
+  { value: 'terminal', label: 'RTSS 终端点阵', family: "'YMCC Terminal',Terminal,Consolas,'Microsoft YaHei UI',monospace" },
   { value: 'rounded', label: '圆润人文', family: "'Trebuchet MS','Microsoft YaHei UI',sans-serif" },
 ] as const;
 export type HudFont = typeof HUD_FONTS[number]['value'];
@@ -158,10 +162,21 @@ export function hudTemperatureWarning(data: HudData, id: HudMetricId): boolean {
   return (id==='cpuTemp'||id==='gpuTemp') && !data.stale && typeof value==='number' && Number.isFinite(value) && value>90;
 }
 const metricById = Object.fromEntries(HUD_METRICS.map(metric => [metric.id, metric])) as Record<HudMetricId, typeof HUD_METRICS[number]>;
+let secondsFormatter: Intl.DateTimeFormat | undefined;
 let clockFormatter: Intl.DateTimeFormat | undefined;
 export type HudMetricToggles = Record<HudMetricId, boolean>;
 // Collection leases follow selected fields, never hideUnavailable/FPS entrance
 // state: temporarily missing data must not switch off its own acquisition.
+// YeManOBS-W-1 has fixed slots. Project them only at display/demand boundaries.
+const classicIds = new Set<HudMetricId>(['fps','fps1','frametimeGraph','cpuPower','cpuClock','cpuCores','cpuTemp',
+  'gpuClock','gpuUsage','gpuPower','vramUsed','vramUsage','ramUsed','ramUsage','netDown','netUp','diskRead','diskWrite',
+  'batteryPercent','batteryPower','batteryTime','clock']);
+const classicFields=Object.freeze(Object.fromEntries(HUD_METRICS.map(({id})=>[id,classicIds.has(id)])) as HudMetricToggles);
+const steamOsIds=new Set<HudMetricId>(['fps','frametimeGraph','cpuUsage','cpuPower','gpuUsage','gpuPower','ramUsed','vramUsed','batteryPercent','batteryPower','batteryTime']);
+const steamOsFields=Object.freeze(Object.fromEntries(HUD_METRICS.map(({id})=>[id,steamOsIds.has(id)])) as HudMetricToggles);
+export function hudLayoutFields(appearance:Pick<HudDisplayAppearance,'layout'|'fields'>){
+  return appearance.layout==='rtssClassic'?classicFields:appearance.layout==='steamOs'?steamOsFields:appearance.fields;
+}
 export interface HudNativeDemand { top:boolean; fps:boolean; fileSystem?:boolean; }
 const HUD_FRAME_DEMAND = new Set<HudMetricId>(HUD_FPS_FAMILY);
 export function hudNativeDemand(fields:HudMetricToggles|undefined):HudNativeDemand {
@@ -218,7 +233,10 @@ function sameHudTypography(a: HudAppearance, b: HudAppearance): boolean {
     HUD_METRICS.every(metric=>(a.valueScales?.[metric.id]??1)===(b.valueScales?.[metric.id]??1));
 }
 export function hudHardwareName(value:unknown):string { return typeof value==='string'?value.replace(/[\u0000-\u001f\u007f]/g,'').trim().slice(0,128):''; }
+type MonitorStyleState = Pick<HudAppearance,'position'|'scale'|'dragX'|'dragY'|'dragLocked'|'crosshair'|'layout'>;
 export interface HudAppearance {
+  alternateStyle?: MonitorStyleState;
+  thirdStyle?: MonitorStyleState;
   textScale?: number; valueScales?: Partial<Record<HudMetricId,number>>; showCpuName?: boolean; showGpuName?: boolean;
   visibility?: HudVisibility;
   crosshair?: HudCrosshair;
@@ -241,7 +259,17 @@ export const GAMEPAD_MAPPING_APPEARANCES = [
   { value: 'legion-go-s', label: 'Legion Go S' },
 ] as const;
 export type GamepadMappingAppearance = typeof GAMEPAD_MAPPING_APPEARANCES[number]['value'];
+export const CPU_ALERT_TEMPERATURES = [80,85,90,95,100] as const;
+// Shared by monitor and other editors. Turn on the popup in the same settings write.
+export function setCpuAlert(p: MonitorOutputPreferences, key: 'cpuThrottleAlert'|'cpuTemperatureAlert', enabled: boolean, limit?: number) {
+  p[key] = enabled;
+  if (enabled) p.popupEnabled = true;
+  if (key === 'cpuTemperatureAlert' && CPU_ALERT_TEMPERATURES.some(t => t === limit)) p.cpuTemperatureLimit = limit!;
+}
 export interface MonitorOutputPreferences {
+  cpuThrottleAlert: boolean;
+  cpuTemperatureAlert: boolean;
+  cpuTemperatureLimit: number;
   version: 1; output: MonitorOutput; enabled: boolean; popupEnabled: boolean; gamepadStatusEnabled: boolean; steamPosition: number;
   ymccCarrier: YmccHudCarrier;
   gamepadStatusPosition?: GamepadStatusPosition;
@@ -263,7 +291,10 @@ export type MonitorHudChoice = { [K in MonitorHudChoiceKey]-?: { key: K; value: 
 
 export function monitorHudChoiceContext(prefs: MonitorOutputPreferences) {
   const bank = prefs.ymccTemplate ?? 'A';
-  return `${prefs.output}:${bank}:${prefs.ymccTemplateRevision ?? 0}:${prefs.ymccTemplateResets?.[bank] ?? 0}`;
+  // Legacy RTSS reads retain the bank revision during migration. Reject
+  // actions from a menu opened on the other style even at that same revision.
+  const style = prefs.ymcc.layout === 'rtssClassic' ? ':classic' : prefs.ymcc.layout==='steamOs'?':steamOs':'';
+  return `${prefs.output}:${bank}:${prefs.ymccTemplateRevision ?? 0}:${prefs.ymccTemplateResets?.[bank] ?? 0}${style}`;
 }
 export function monitorEditorContext(value: MonitorOutputPreferences) {
   return `${monitorHudChoiceContext(value)}:${value.ymccCarrier}`;
@@ -363,6 +394,43 @@ function position(value: unknown, fallback: number): number {
 }
 export const HUD_DEFAULT_TEMPLATE_SCALES = { A: .7, B: .5 } as const;
 export const HUD_DEFAULT_TEMPLATE_LAYOUTS = { A: 'singleRow', B: 'capsule' } as const;
+function styleState(value: unknown): MonitorStyleState {
+  const v=record(value);
+  return {layout:normalizeHudLayout(v.layout),position:v.layout==='steamOs'?5:position(v.position,1),scale:bounded(v.scale,v.layout==='steamOs'?1:.6,.2,2),
+    dragLocked:v.layout==='steamOs'||v.dragLocked===true,crosshair:HUD_CROSSHAIRS.find(item=>item.value===v.crosshair)?.value??'none',
+    ...(v.layout!=='steamOs'&&Number.isFinite(v.dragX)&&Number.isFinite(v.dragY)?{dragX:bounded(v.dragX,0,0,1),dragY:bounded(v.dragY,0,0,1)}:{})};
+}
+export function monitorStyle(layout:HudLayout){
+  return layout==='steamOs'?'steamOs':layout==='rtssClassic'?'retro':'desktop';
+}
+// Keep both inactive layouts per bank. Older profiles have only alternateStyle.
+export function selectMonitorStyle(p:MonitorOutputPreferences,choice:boolean|ReturnType<typeof monitorStyle>){
+  const mode=typeof choice==='boolean'?(choice?'retro':'desktop'):choice;
+  const a=p.ymcc;
+  p.output='ymcc';p.ymccCarrier='desktop';
+  const current=monitorStyle(a.layout);
+  if(current===mode)return;
+  const bank=p.ymccTemplate??'B';
+  const saved=[a.alternateStyle,a.thirdStyle].filter((v):v is MonitorStyleState=>!!v&&monitorStyle(v.layout)!==current);
+  const next=saved.find(v=>monitorStyle(v.layout)===mode)??styleState(mode==='desktop'?
+    {layout:HUD_DEFAULT_TEMPLATE_LAYOUTS[bank],scale:HUD_DEFAULT_TEMPLATE_SCALES[bank]}:
+    {layout:mode==='retro'?'rtssClassic':'steamOs',scale:mode==='retro' ? .6 : 1,dragLocked:true,position:5});
+  const previous=styleState(a);
+  const third=saved.find(v=>monitorStyle(v.layout)!==mode);
+  delete a.dragX;delete a.dragY;delete a.thirdStyle;
+  if(third)a.thirdStyle=third;
+  Object.assign(a,next,{alternateStyle:previous,dragRevision:Math.max((a.dragRevision??0)+1,Date.now())});
+  p.ymccTemplateRevision=Math.max((p.ymccTemplateRevision??0)+1,Date.now());
+}
+export function normalizeMonitorAlerts(raw: unknown) {
+  const r = record(raw);
+  return {
+    popupEnabled: r.popupEnabled !== false,
+    cpuThrottleAlert: r.cpuThrottleAlert === true,
+    cpuTemperatureAlert: r.cpuTemperatureAlert === true,
+    cpuTemperatureLimit: CPU_ALERT_TEMPERATURES.find(t => t === r.cpuTemperatureLimit) ?? 90,
+  };
+}
 function normalizeFlatMonitorOutput(raw?: unknown, bank?: HudTemplateId): MonitorOutputPreferences;
 function normalizeFlatMonitorOutput(raw: unknown, bank: HudTemplateId, displayOnly: true): HudDisplayPreferences;
 function normalizeFlatMonitorOutput(raw?: unknown, bank: HudTemplateId = 'A', displayOnly = false): HudDisplayPreferences {
@@ -411,15 +479,16 @@ function normalizeFlatMonitorOutput(raw?: unknown, bank: HudTemplateId = 'A', di
   return {
     version: 1, output: r.output === 'steam' || r.output === 'rtss' || r.output === 'ymcc' ? r.output : 'ymcc',
     ymccCarrier: r.ymccCarrier === 'steam-preferred' ? 'steam-preferred' : 'desktop',
-    enabled: typeof r.enabled === 'boolean' ? r.enabled : true, popupEnabled: r.popupEnabled !== false,
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : true,
+    ...normalizeMonitorAlerts(r),
     gamepadStatusEnabled: r.gamepadStatusEnabled === true, ...(gamepadStatusPosition?{gamepadStatusPosition}:{}), steamPosition: position(r.steamPosition, 1),
     rtssTemplate: r.rtssTemplate === 'L' || r.rtssTemplate === 'J' ? r.rtssTemplate : 'W',
     rtssScale: Math.round(bounded(r.rtssScale, 100, 20, 240) / 20) * 20,
     gamepadStatusScale: Math.round(bounded(r.gamepadStatusScale, GAMEPAD_MAPPING_SCALE.normal,
       GAMEPAD_MAPPING_SCALE.min, GAMEPAD_MAPPING_SCALE.max) / GAMEPAD_MAPPING_SCALE.step) * GAMEPAD_MAPPING_SCALE.step,
     gamepadStatusAppearance: GAMEPAD_MAPPING_APPEARANCES.find(item => item.value === r.gamepadStatusAppearance)?.value ?? 'follow',
-    ymcc: { visibility: HUD_VISIBILITIES.find(item => item.value === y.visibility)?.value ?? 'always', position: position(y.position, 1), dragLocked: y.dragLocked === true, dragRevision: typeof y.dragRevision === 'number' && Number.isSafeInteger(y.dragRevision) && y.dragRevision >= 0 ? y.dragRevision : 0,
-      ...(typeof y.dragX === 'number' && Number.isFinite(y.dragX) && typeof y.dragY === 'number' && Number.isFinite(y.dragY) ? {dragX: bounded(y.dragX, 0, 0, 1), dragY: bounded(y.dragY, 0, 0, 1)} : {}), scale: bounded(y.scale, HUD_DEFAULT_TEMPLATE_SCALES[bank], .2, 2), saturation: bounded(y.saturation, 1, 0, 1),
+    ymcc: { ...(!displayOnly && record(y.thirdStyle).layout ? {thirdStyle:styleState(y.thirdStyle)} : {}), ...(!displayOnly && record(y.alternateStyle).layout ? {alternateStyle:styleState(y.alternateStyle)} : {}), visibility: HUD_VISIBILITIES.find(item => item.value === y.visibility)?.value ?? 'always', position: y.layout==='steamOs'?5:position(y.position, 1), dragLocked: y.layout==='steamOs'||y.dragLocked === true, dragRevision: typeof y.dragRevision === 'number' && Number.isSafeInteger(y.dragRevision) && y.dragRevision >= 0 ? y.dragRevision : 0,
+      ...(y.layout!=='steamOs' && typeof y.dragX === 'number' && Number.isFinite(y.dragX) && typeof y.dragY === 'number' && Number.isFinite(y.dragY) ? {dragX: bounded(y.dragX, 0, 0, 1), dragY: bounded(y.dragY, 0, 0, 1)} : {}), scale: bounded(y.scale, y.layout==='steamOs'?1:HUD_DEFAULT_TEMPLATE_SCALES[bank], .2, 2), saturation: bounded(y.saturation, 1, 0, 1),
       opacity: bounded(y.opacity, HUD_DEFAULT_APPEARANCE.opacity, 0, 1), layout: y.layout == null ? HUD_DEFAULT_TEMPLATE_LAYOUTS[bank] : normalizeHudLayout(y.layout),
       textScale: hudTextScale(y.textScale,1.2), valueScales: hudValueScales(y.valueScales), showCpuName: y.showCpuName===true, showGpuName: y.showGpuName===true,
       font: HUD_FONTS.find(item => item.value === y.font)?.value ?? 'system', fpsFont: HUD_FPS_FONTS.find(item => item.value === y.fpsFont)?.value ?? 'inherit',
@@ -447,6 +516,13 @@ export function normalizeHudDisplayPreferences(raw: unknown): HudDisplayPreferen
 }
 export function normalizeMonitorOutput(raw?: unknown, includeTemplates=true): MonitorOutputPreferences {
   const prefs=normalizeActiveMonitorOutput<MonitorOutputPreferences>(raw, normalizeFlatMonitorOutput);
+  if(prefs.output==='rtss'){
+    const revision=prefs.ymccTemplateRevision, drag=prefs.ymcc.dragRevision;
+    selectMonitorStyle(prefs,true);
+    // Migration is a deterministic read, even before the first saved edit.
+    prefs.ymccTemplateRevision=revision;
+    prefs.ymcc.dragRevision=drag;
+  }
   if(!includeTemplates)return prefs;
   const r=record(raw), selected=prefs.ymccTemplate!;
   const resets=record(r.ymccTemplateResets), admittedResets:Partial<Record<HudTemplateId,number>>={};
@@ -469,7 +545,6 @@ export function switchMonitorHudTemplate(raw:MonitorOutputPreferences,selected:H
   const prefs=normalizeMonitorOutput(raw);
   if(prefs.ymccTemplate===selected)return {...prefs,ymccTemplateRevision:Math.max((prefs.ymccTemplateRevision??0)+1,revision)};
   const target=structuredClone(prefs.ymccTemplates![selected]!);
-  target.dragLocked=prefs.ymcc.dragLocked;
   target.dragRevision=Math.max((prefs.ymcc.dragRevision??0)+1,(target.dragRevision??0)+1,revision);
   return normalizeMonitorOutput({...prefs,ymccTemplate:selected,ymccTemplateRevision:Math.max((prefs.ymccTemplateRevision??0)+1,revision),ymcc:target});
 }
@@ -509,7 +584,7 @@ function memoryPairGb(used: unknown, total: unknown, available?: unknown, load?:
 }
 // Only maps fields that actually exist in YMCC's unified snapshot. Missing extended
 // metrics remain null. In particular 1000/FPS is NOT substituted for real frametime.
-export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now = Date.now(), tdpState: TdpRuntimeSnapshot | null = null, includeClock = true, cpuName = ''): HudData {
+export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now = Date.now(), tdpState: TdpRuntimeSnapshot | null = null, includeClock = true, cpuName = '', seconds=false): HudData {
   const values: HudData['values'] = {};
   const top = snapshot?.top, fps = snapshot?.fps;
   const topFresh = monitorHardwareFresh(top, now, snapshot?.hwDown);
@@ -592,7 +667,10 @@ export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now
   // survives continuous collector changes; weak legacy packets retain the
   // generation boundary. Native-session changes still require fresh entrance.
   // Local presentation only: hidden clocks need no locale formatting.
-  if (includeClock) {
+  if (includeClock && seconds) {
+    secondsFormatter ??= new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+    values.clock=secondsFormatter.format(now);
+  } else if (includeClock) {
     clockFormatter ??= new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
     values.clock = clockFormatter.format(now);
   } else {
@@ -784,6 +862,11 @@ export function hudMetricAvailable(data: HudData, id: HudMetricId): boolean {
   if (id === 'frametimeGraph') return !data.stale && typeof data.values.fps === 'number' && data.values.fps > 0 && hudMetricAvailable(data, 'fps') && hasFrameTimeCurve(data.frameTimes);
   const graph=HUD_PERCENT_GRAPHS.find(graph=>graph.id===id);
   if(graph)return hudPercentValue(data,graph.value)!==null;
+  // Owned packets already contain finite numbers or null for every scalar
+  // except the clock. Test presence here and format only when rendering.
+  if (id !== 'clock' && boundedOwned.has(data)) {
+    return (!data.stale || id === 'tdpLimit') && typeof data.values[id] === 'number';
+  }
   return hudValue(data, id) !== '—' && String(data.values[id] ?? '').trim() !== '';
 }
 export function hudVisibleFields(fields: HudMetricToggles, data: HudData, hideUnavailable = false, fpsReady = true): HudMetricToggles {

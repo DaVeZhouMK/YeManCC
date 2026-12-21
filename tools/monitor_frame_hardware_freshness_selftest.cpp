@@ -41,6 +41,7 @@ static void ordinary(Output& frameOutput,Hw hw,const Game& game,std::uint64_t no
     const auto gameNameUtf8=[&] { return std::string(game.name.begin(),game.name.end()); };
     const char* losslessWindowEvidence="not-probed";
     do {
+    const std::optional<ymcc::monitorlossless::Output> controlOutput;
         // YMCC_HARDWARE_BRANCH
     } while(false);
 }

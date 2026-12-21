@@ -51,11 +51,12 @@ static int __cdecl readSharedSystemPower(SharedPowerV1* out,std::uint32_t){*out=
 static bool captureSharedPowerLifecycle(SharedPowerV1& out){return capturePower(readSharedSystemPower,out);}
 static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){return powerCurrent(readSharedSystemPower,value);}
 static json receiptLog,event,promptScope,promptPublication;
+static std::string promptState;
 static bool gamepadSerialTryPostEvent(const char*,const json& value,unsigned long long,unsigned long long){event=value;return true;}
 static void appendNativeLifecycleLog(const char*,const json& value){receiptLog=value;}
-static void nativeShortcutFeedback(const char*,const char*,const char*,const char*,const json&,
+static void nativeShortcutFeedback(const char*,const char* state,const char*,const char*,const json&,
     unsigned long long,unsigned long long,const json* scope,const json* publication){
-    promptScope=*scope;promptPublication=*publication;
+    promptState=state;promptScope=*scope;promptPublication=*publication;
 }
 static std::atomic<bool> g_inputReady{true},g_exitRequested{},g_shortcutRecordingActive{};
 static bool sgVirtualWriterAllowedNow(){return true;}
@@ -79,13 +80,14 @@ static GamepadStatusOverlayStub g_gamepadStatusOverlay;
 static void gamepadStatusSteamShortcut(bool,const SharedPowerV1&,unsigned){}
 static bool queueAccepts=true,retireAfterSend=false;
 static int sends=0;
+static json menuReply={{"ok",true},{"keyDelivered",true},{"runtimeAccepted",false}};
 static bool nativeYmccShortcutSubmit(std::function<void()> fn,SerialJobKind,uint64_t,uint64_t,uint64_t,bool,OemProducerTokens){
     if(queueAccepts)job=std::move(fn);
     return queueAccepts;
 }
 static json nativeSteamMenuButton(bool,const std::function<bool()>& allowed,json,uint64_t,uint64_t,const NativeSteamQamOrigin*){
     assert(allowed());++sends;if(retireAfterSend)++live.observedNotificationSequence;
-    return {{"ok",true},{"keyDelivered",true},{"runtimeAccepted",false}};
+    return menuReply;
 }
 `+receipt+String.raw`
 #include "shortcut_steam_buttons.h"
@@ -139,7 +141,25 @@ int main(){
     event=nullptr;
     nativeFrontendButtonReceipt(ymcc::FrontendButton::SteamQuickAccess,false,"steam-menu-unavailable",rejected,&retired);
     assert(receiptLog.at("menuTarget")==target && event.is_null() && sends==2);
-    std::cout<<"STEAM_QAM_RECEIPT_POWER_OK cases=10\n";
+    int cases=10;
+    for(bool quick:{false,true})for(int scenario=0;scenario<5;++scenario){
+        const auto key=quick?ymcc::FrontendButton::SteamQuickAccess:ymcc::FrontendButton::Steam;
+        const int targetMenu=quick?2:1;
+        const bool accepted=scenario<2,delivered=scenario<3;
+        menuReply={{"ok",true},{"runtimeAccepted",accepted},{"before",scenario==1?targetMenu:0},
+            {"menu",scenario==0?targetMenu:0},{"menuStateChanged",accepted}};
+        if(scenario!=4)menuReply["keyDelivered"]=delivered;
+        event=nullptr;promptState.clear();
+        const int prior=sends;
+        assert(nativeSteamShortcutEmit(key,0,0,0,false,{}));job();
+        assert(sends==prior+1 && event.at("ok")==delivered);
+        assert(promptState==(accepted?"applied":delivered?"pending":"failed"));
+        if(scenario==2)assert(event.at("reason")== (quick?"steam-qam-delivered-unconfirmed":"steam-main-delivered-unconfirmed"));
+        assert(event.at("menuBefore")==menuReply.at("before") && event.at("menuAfter")==menuReply.at("menu"));
+        assert(event.at("menuStateChanged")==accepted);
+        ++cases;
+    }
+    std::cout<<"STEAM_QAM_RECEIPT_POWER_OK cases="<<cases<<"\n";
 }
 `;
 fs.writeFileSync(path.join(out,'fixture.cpp'),cpp);

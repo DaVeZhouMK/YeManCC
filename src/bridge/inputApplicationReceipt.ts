@@ -29,8 +29,9 @@ export interface InputApplicationProof {
 const record = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
 const hash = (value: unknown): value is string => typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value);
 const revision = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-const counter = (value: unknown, positive = false): value is string => typeof value === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(value) &&
-  BigInt(value) <= 18446744073709551615n && (!positive || value !== '0');
+// Only canonical ASCII decimals reach the length and equal-width range checks.
+const counter = (value: unknown, positive: boolean): value is string => typeof value === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(value) &&
+  (value.length < 20 || value <= '18446744073709551615') && (!positive || value !== '0');
 const text = (value: unknown, empty = false): value is string => typeof value === 'string' && value.length <= 4096 && (empty || value.length > 0);
 
 /** Identity of the actual committed configuration, not a draft or an effective overlay. */
@@ -51,14 +52,14 @@ export function readInputApplicationRequest(raw: unknown): InputApplicationReque
 export function readInputApplicationProof(raw: unknown): InputApplicationProof | undefined {
   if (!record(raw) || raw.protocol !== 'ymcc.input-application.v1' || !text(raw.boot) || !revision(raw.inputRevision) ||
       !hash(raw.inputConfigHash) || !isControllerPersona(raw.persona) ||
-      !['waiting', 'active', 'disabled'].includes(raw.inputState) || !['waiting', 'active', 'disabled'].includes(raw.gyroState) ||
-      !text(raw.runId, true) || !text(raw.hostInstanceId, true) ||
-      !['hostEpoch', 'powerGeneration', 'outputSequence', 'sourceSequence'].every(key => counter(raw[key])) ||
+      !['waiting', 'active', 'disabled'].includes(raw.inputState) || !['waiting', 'active', 'disabled'].includes(raw.gyroState)) return;
+  const active = raw.inputState === 'active';
+  if (!text(raw.runId, !active) || !text(raw.hostInstanceId, !active) ||
+      !counter(raw.hostEpoch, active) || !counter(raw.powerGeneration, active) ||
+      !counter(raw.outputSequence, active) || !counter(raw.sourceSequence, active) ||
       !revision(raw.sourceIdentity) || raw.sourceIdentity > 0xffffffff || !revision(raw.sourceTopology) || raw.sourceTopology > 0xffffffff ||
       raw.meaning !== 'current-config-local-host-frame;not-game-consumption') return;
-  if (raw.gyroState === 'active' && raw.inputState !== 'active' || raw.persona === 'disabled' && raw.inputState === 'active') return;
-  if (raw.inputState === 'active' && (!text(raw.runId) || !text(raw.hostInstanceId) ||
-      !['hostEpoch', 'powerGeneration', 'outputSequence', 'sourceSequence'].every(key => counter(raw[key], true)))) return;
+  if (raw.gyroState === 'active' && !active || raw.persona === 'disabled' && active) return;
   return { protocol: raw.protocol, boot: raw.boot, inputRevision: raw.inputRevision, inputConfigHash: raw.inputConfigHash,
     persona: raw.persona, inputState: raw.inputState, gyroState: raw.gyroState, runId: raw.runId, hostInstanceId: raw.hostInstanceId,
     hostEpoch: raw.hostEpoch, powerGeneration: raw.powerGeneration, outputSequence: raw.outputSequence, sourceSequence: raw.sourceSequence,
@@ -73,7 +74,7 @@ export function inputApplicationFromGamepad(raw: unknown): InputApplicationProof
   if (proof.inputState === 'active' && (output.boundPersona !== proof.persona || !revision(output.hostEpoch) ||
       String(output.hostEpoch) !== proof.hostEpoch || output.hostAlive !== true || output.prepared !== true ||
       output.neutralized !== true || output.frameAccepted !== true || output.sourceLive !== true || output.sourceCurrent !== true ||
-      output.physicalReturnPending === true || output.physicalReturnFailed === true)) return;
+      output.physicalReturnPending !== false || output.physicalReturnFailed !== false)) return;
   if (proof.inputState === 'disabled' && (output.prepared !== false ||
       output.physicalReturnPending !== false || output.physicalReturnFailed !== false)) return;
   return proof;

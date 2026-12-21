@@ -141,11 +141,18 @@ try{
     activeArea={width,height};
     const workArea={left:width<height?32:0,top:12,width:width-(width<height?32:0),height:height-72};
     await page.evaluate(v=>window.__viewport(v),{id:1,width,height,workArea,fitRetry:width===720});
-    for(const layout of ['singleRow','capsule','transparent','honeycomb','verticalLedger','cinema']){
+    for(const layout of ['singleRow','capsule','transparent','honeycomb','verticalLedger','cinema','rtssClassic']){
       await page.evaluate(k=>window.__scaleSet(k,k==='capsule'?.5:.7,false,k==='capsule'?'minimal':'simple','dot','hwinfo-presented',{},{
         dragLocked:false,dragX:0,dragY:0,hideUnavailable:true,underlay:'ac8-pink'
       }),layout);
       await wait(150);await resizeQueue;
+      if(layout==='rtssClassic'){
+        const classic=page.locator('[data-hud-layout=rtssClassic]');
+        assert.equal(await classic.count(),1);
+        assert.equal(await classic.locator('[data-hud-metric=cpuCores] rect').count(),16);
+        assert((await classic.textContent()).includes('WI-FI'));
+        assert((await classic.textContent()).includes('40.2M'));
+      }
       for(const [dragX,dragY] of [[1,1],[0,1],[1,0],[0,0]]){
         await page.evaluate(p=>window.__interaction({id:1,nonce:'scaling-native-fixture-20261011',seq:window.__nativeFrameSeq,dragging:true,placement:p}),{dragX,dragY,dragLocked:false,dragRevision:1});
         const r=await page.locator('[data-monitor-hud]').boundingBox();
@@ -206,6 +213,18 @@ try{
     assert(calls.length>changes);assert.deepEqual(page.viewportSize(),activeArea);let center=await page.locator('[data-monitor-crosshair]').evaluate(el=>{const r=el.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]});assert.deepEqual(center,[activeArea.width/2,activeArea.height/2]);
     await page.evaluate(()=>window.__viewport({id:99,width:500,height:300}));await wait(30);assert.equal(await page.locator('[data-monitor-scene]').evaluate(el=>el.clientWidth),activeArea.width);
     await page.evaluate(()=>window.__scaleSet('corner',1,false,'minimal','none'));await wait(120);await resizeQueue;assert.equal(await page.locator('[data-monitor-crosshair]').count(),0);assert.equal(await page.locator('[data-monitor-scene]').count(),0);assert.equal(await page.locator('#hud').evaluate(el=>el.clientWidth),activeArea.width-40);assert(page.viewportSize().width<activeArea.width);
+    for(const [source,value,label] of [
+      ['hwinfo-presented',118,'FPS'], ['hwinfo-lossless-displayed',118,'LS FPS'],
+      ['hwinfo-lossless-presented',163,'LS FPS'], ['hwinfo-lossless-presented',null,'FPS'],
+      ['hwinfo-lossless-presented',163,'LS FPS'], ['hwinfo-displayed',163,'FPS']
+    ]){
+      await page.evaluate(args=>window.__scaleSet(...args),['rtssClassic',1,false,'standard','none',source,{fps:value}]);
+      await wait(100);await resizeQueue;
+      const texts=page.locator('[data-hud-layout=rtssClassic] [data-hud-metric=fps] > text');
+      assert.deepEqual(await texts.allTextContents(),[label,value===null?'—':String(value)]);
+      assert(await texts.evaluateAll(([a,b])=>a.getBoundingClientRect().right<b.getBoundingClientRect().left));
+      cases.push(area.width+' classic '+source+' '+label+' '+value);
+    }
     for(const [crosshair,source,scale,value,low] of [
       ['cross','hwinfo-presented',2,118,86], ['ring','hwinfo-lossless-displayed',1.4,187,109],
       ['none','hwinfo-lossless-presented',1,163,101], ['none','hwinfo-displayed',2,97,66]

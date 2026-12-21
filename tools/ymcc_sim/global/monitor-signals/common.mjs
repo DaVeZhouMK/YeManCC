@@ -6,10 +6,10 @@ import { fileURLToPath } from 'node:url';
 
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 export const approvedProductFiles = [
- 'monitorData.ts','monitorDisplayFeed.ts','monitorHudSampleSource.ts','monitorHudFreshness.ts','monitorHudModel.ts',
+ 'monitorData.ts','monitorDisplayFeed.ts','monitorHudSampleSource.ts','monitorHudFreshness.ts','monitorHudModel.ts','monitorHudDrag.ts','monitorHudVisibility.ts',
  'monitorNativeDemand.ts','monitorSnapshotSignals.ts','monitorFrameTime.ts','monitorCoreTiles.ts','monitorHudFpsVisibility.ts',
  'monitorPayloadDecoder.ts','monitorSnapshotBudget.ts','monitorFpsHardware.ts','monitorTopProjection.ts','monitorHudPreview.ts',
- 'monitorHudHost.ts','steamHudRelay.ts','monitorHudProtocol.ts','monitorHudWire.ts',
+ 'monitorHudHost.ts','monitorCpuAlerts.ts','monitorControlFeed.ts','monitorControlFramerate.ts','steamHudRelay.ts','monitorHudProtocol.ts','monitorHudWire.ts',
 ].map(name=>'src/bridge/'+name);
 export const tests = [
  {id:'consumer-lifecycle',source:'tools/monitor_consumer_lifecycle_selftest.mjs',env:'YMCC_MONITOR_LIFECYCLE_OUT',receipt:'CONSUMER-LIFECYCLE-RESULT.json',timeoutMs:30000},

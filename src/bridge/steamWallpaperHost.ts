@@ -12,13 +12,14 @@ import {getBackgroundOpacity,getBackgroundBlur} from './background';
 // A shortcut must come from the current account's VDF. Unknown EXEs enter the
 // shared owner's identification queue, rather than identifying on the render path.
 export async function resolveWallpaperTarget(id:string,name:string,call=invoke,
-  scope:SharedPowerWriteScope|null=sharedPowerWriteScope(getSharedPowerLifecycle()),signal?:AbortSignal):Promise<WallpaperTarget|null>{
+  scope:SharedPowerWriteScope|null=sharedPowerWriteScope(getSharedPowerLifecycle()),signal?:AbortSignal):Promise<(WallpaperTarget&{localDisplayOnly?:true})|null>{
   if(!/^\d{1,20}$/.test(id))return null;
   const numeric=BigInt(id);if(numeric<=0n||numeric>18446744073709551615n)return null;
   if(numeric<=2147483647n)return {appId:Number(numeric),name,verified:true};
-  const local=await call<{executable?:string;name?:string;appId?:number;verified?:boolean;shortcutAppId?:string;steamAccount?:string;accountId?:string}>('gameMedia.shortcut',{gameId:id,...(scope?{powerScope:scope}:{})},{timeoutMs:5000,signal});
-  if(!local.executable)return null;
-  return {appId:local.verified&&Number.isSafeInteger(local.appId)&&Number(local.appId)>0&&Number(local.appId)<=0x7fffffff?local.appId!:0,name:local.name||name,executable:local.executable,verified:local.verified===true,sourceTier:2,catalogSource:'steam-shortcut',shortcutAppId:local.shortcutAppId,steamAccount:local.steamAccount||local.accountId};
+  const local=await call<{executable?:string;name?:string;appId?:number;verified?:boolean;shortcutAppId?:string;steamAccount?:string;accountId?:string;localDisplayOnly?:boolean}>('gameMedia.shortcut',{gameId:id,...(scope?{powerScope:scope}:{})},{timeoutMs:5000,signal});
+  if(!local?.executable)return null;
+  if(local.localDisplayOnly&&(!local.verified||!Number.isSafeInteger(local.appId)||!local.appId||local.appId<1||local.appId>0x7fffffff))return null;
+  return {appId:local.verified&&Number.isSafeInteger(local.appId)&&Number(local.appId)>0&&Number(local.appId)<=0x7fffffff?local.appId!:0,name:local.name||name,executable:local.executable,verified:local.verified===true,sourceTier:2,catalogSource:'steam-shortcut',...(local.localDisplayOnly?{localDisplayOnly:true as const}:{}),shortcutAppId:local.shortcutAppId,steamAccount:local.steamAccount||local.accountId};
 }
 export interface SteamWallpaperForegroundProof {source:string;known:boolean;foreground:boolean;current:boolean;mode:string;pid:number;birth:string;window:string;ownerEpoch:string;revision:number;reason?:string;}
 export function steamWallpaperForegroundProof(raw:any):SteamWallpaperForegroundProof|null {
@@ -75,12 +76,12 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
   let lastFrame:{signature:string;message:Record<string,unknown>}|null=null;
   let settingsView:{ready:boolean;configured:boolean;opacity:number;blur:number}|null=null;
   type PlaybackFallback={assetId:string;bindingRevision:number;permit:PlaybackFailurePermit|undefined};
-  type PlaybackRevisit={value:PlaybackFallback;at:number;windowMs:number;offered:boolean};
+  type PlaybackRevisit={value:PlaybackFallback;at:number;windowMs:number;offered:boolean;promptedAt?:number};
   let context:{seq:number;appId:string;name:string;visible:boolean;key?:string;target?:Promise<WallpaperTarget|null>;retryPreparation?:boolean|'disabled'|{deadline:number;automaticOnly:boolean};admissionRecheckUsed?:boolean;fallback?:PlaybackFallback;revisitFallback?:PlaybackRevisit;urlRecheck?:{key:string;revision:number}}|null=null;
   // Once offered, the original can cover one short revisit without reopening
   // the stalled derivative. A pending lookup only covers a quick same-card reissue.
   const offeredFallbackRevisitMs=20000,pendingFallbackReissueMs=3000;
-  let recentFallback:{appId:string;value:PlaybackFallback;at:number;offeredOriginal:boolean;left:boolean;withdrawnEpoch?:string}|null=null;
+  let recentFallback:{appId:string;value:PlaybackFallback;at:number;offeredOriginal:boolean;left:boolean;withdrawnEpoch?:string;promptRevision?:number}|null=null;
   const canRevisitOffered=(hint:NonNullable<typeof recentFallback>,appId:string)=>{
     const age=port.now()-hint.at;
     return hint.appId===appId&&hint.offeredOriginal&&age>=0&&age<offeredFallbackRevisitMs;
@@ -221,7 +222,8 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
     }
     const hint=recentFallback;
     const revisit=allowed&&hint&&hint.withdrawnEpoch===proof?.ownerEpoch&&canRevisitOffered(hint,context.appId)
-      ?{value:hint.value,at:hint.at,windowMs:offeredFallbackRevisitMs,offered:false}:undefined;
+      ?{value:hint.value,at:hint.at,windowMs:offeredFallbackRevisitMs,offered:false,
+        promptedAt:hint.promptRevision===proof!.revision?port.now():undefined}:undefined;
     // Renew the native media ticket on every revision, but only hint inventory
     // once per uninterrupted foreground window.
     const keepInventory=inventoryVisible&&allowed&&foregroundSurface!==null&&
@@ -302,6 +304,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
     // The renderer may have withdrawn while CEF was blurred. A native edge
     // can ask it to recheck, but cannot create a context or authorize media.
     cancelForegroundHint();foregroundHintRevision=proof.revision;
+    if(recentFallback?.withdrawnEpoch===proof.ownerEpoch)recentFallback.promptRevision=proof.revision;
     const target=peer,revision=stateRevision,permit=deliveryPermit();
     const work:ForegroundHintWork={timer:null};pendingForegroundHint=work;
     const current=()=>pendingForegroundHint===work&&!ended&&peer===target&&stateRevision===revision&&permit?.()!==false&&
@@ -569,7 +572,8 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
       // lookup for another game's update. Shortcut aliases still need the reply.
       if(!current.key&&target&&target.appId>0&&target.catalogSource!=='steam-shortcut')
         current.key=wallpaperTargetKey(target);
-      port.media.selectSteamTarget?.(target);
+      const localOnly=!!target&&'localDisplayOnly' in target&&target.localDisplayOnly===true;
+      port.media.selectSteamTarget?.(localOnly?null:target);
       let cacheFailure:'media-read-timeout'|'media-read-unavailable'|undefined;
       const readTarget=target?selectedWallpaperRead(target):null;
       if(current.fallback&&!failurePowerCurrent(current.fallback.permit))current.fallback=undefined;
@@ -646,7 +650,7 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
       };
       send(cached);
       let selected=cached;
-      if(current.fallback||current.revisitFallback)return;
+      if(localOnly||current.fallback||current.revisitFallback)return;
       if(cached&&failureHandoff&&sameFailedAsset(cached,failureHandoff))return;
       // Backoff and disabled downloads must not block the local URL recheck.
       // Unresolved shortcuts still need ensure's distinct target projection.
@@ -771,10 +775,20 @@ export function startSteamWallpaperHost(overrides:Partial<WallpaperHostPorts>={}
     cancelFailureHandoff();cancelSelectionRetry();port.media.selectSteamTarget?.(null);
     let revisitFallback:PlaybackRevisit|undefined;
     const pendingRevisit=context?.revisitFallback;
-    if(pendingRevisit&&!pendingRevisit.offered&&request.visible===true&&context?.visible&&context.appId===id&&
-       publication?.selection===context&&foregroundTicket&&playbackEnabled()){
-      const age=port.now()-pendingRevisit.at;
-      if(age>=0&&age<pendingRevisit.windowMs)revisitFallback=pendingRevisit;
+    if(pendingRevisit&&request.visible===true&&context?.visible&&context.appId===id&&foregroundTicket&&playbackEnabled()){
+      const {value,at,windowMs,offered,promptedAt}=pendingRevisit;
+      const now=port.now(),age=now-at;
+      if(age>=0&&age<windowMs&&failurePowerCurrent(value.permit)){
+        if(!offered&&publication?.selection===context){
+          revisitFallback={value,at,windowMs,offered:false};
+        }else if(offered&&promptedAt!==undefined&&now>=promptedAt&&now-promptedAt<pendingFallbackReissueMs&&
+          delivered?.seq===context.seq&&delivered.kind==='video'&&!delivered.reducedPlayback&&
+          delivered.assetId!==value.assetId&&delivered.bindingRevision===value.bindingRevision&&failurePowerCurrent(delivered.failurePermit)){
+          // Steam can refresh the same card just after a native focus prompt.
+          // Recheck the binding once without extending either existing deadline.
+          revisitFallback={value,at,windowMs:Math.min(windowMs,promptedAt-at+pendingFallbackReissueMs),offered:false};
+        }
+      }
     }
     if(recentFallback?.withdrawnEpoch){
       if(!canRevisitOffered(recentFallback,id))recentFallback=null;

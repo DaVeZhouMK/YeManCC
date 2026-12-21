@@ -88,7 +88,9 @@ static BOOL probeProcessFirst(HANDLE snapshot,LPPROCESSENTRY32W entry){
 }
 #define Process32FirstW probeProcessFirst
 #define Process32NextW probeProcessNext
+#define YMCC_RTSS_LEGACY_BRIDGE_FIXTURE 1
 #include "../../native/rtss_client.h"
+#undef YMCC_RTSS_LEGACY_BRIDGE_FIXTURE
 #undef Process32FirstW
 #undef Process32NextW
 static bool ownedProbeHost(const std::wstring& dir){return sameFinalPath(dir,(fspath::path(exe_dir())/L"host").wstring());}
@@ -353,12 +355,17 @@ int wmain(int argc,wchar_t**argv){
         require(retired.value("errorCode","")==std::string("RTSS_LOGON_TASK_RETIRED")&&sha256File(destination.wstring())==old,"disabled logon owner never updates or starts RTSS");
         KernelHandle pinned(CreateFileW(destination.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
         require(!!pinned,"hold a real OS handle blocking plugin replacement");
-        const auto locked=nativeRtssStart(root,current);
-        require(!locked.value("ok",true)&&locked.value("errorCode","")==std::string("RTSS_BRIDGE_INSTALL_FAILED")&&
-            !locked.value("launchDispatched",false)&&sha256File(destination.wstring())==old&&unchanged(),"cold launch refuses a failed replacement and preserves the previous file");
-        pinned.reset();
-        const auto started=nativeRtssStart(root,current,current);
-        require(started.value("ok",false)&&started.value("launchDispatched",false),"logon path retries the same Native provisioning and starts a fresh host");
+        const auto originalConfig=sha256File(config.wstring());
+        require(nativeRtssRetireLegacyPlugin(dir,current)&&sha256File(config.wstring())==originalConfig,
+            "already disabled legacy bridge does not rewrite Config");
+        write(dir/L"mock-limiter-only","1");
+        for(const bool logon:{false,true}){
+        write(config,"[Shared]\r\nFlags=00000001\r\n[Plugins]\r\nYMCCOverlayBridge.dll=1\r\nOverlayEditor.dll=1\r\nHotkeyHandler.dll=1\r\n");
+        const auto enabledConfig=sha256File(config.wstring());
+        require(!nativeRtssRetireLegacyPlugin(dir,[]{return false;})&&sha256File(config.wstring())==enabledConfig,
+            "retired owner cannot change plugin settings");
+        const auto started=logon?nativeRtssStart(root,current,current):nativeRtssStart(root,current);
+        require(started.value("ok",false)&&started.value("launchDispatched",false),"cold launch works with locked, obsolete OSD bridge");
         const auto pid=started.at("pid").get<DWORD>();
         owned.authorized=false;
         owned.process.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE|PROCESS_TERMINATE,FALSE,pid));
@@ -368,14 +375,20 @@ int wmain(int argc,wchar_t**argv){
             started.at("processCreated")==std::to_string(identity.birth100ns)&&QueryFullProcessImageNameW(owned.process.get(),0,path,&length)&&
             sameFinalPath(std::wstring(path,length),image.wstring()),"hold exact fixture startup instance");
         owned.authorized=true;
-        require(sha256File(destination.wstring())==bytes&&GetPrivateProfileIntW(L"Plugins",L"YMCCOverlayBridge.dll",0,config.c_str())==1&&
-            GetPrivateProfileIntW(L"Plugins",L"OverlayEditor.dll",0,config.c_str())==1&&unchanged(),"only bridge files and two plugin switches change during cold upgrade");
+        require(sha256File(destination.wstring())==old&&unchanged()&&
+            GetPrivateProfileIntW(L"Plugins",L"YMCCOverlayBridge.dll",1,config.c_str())==0&&
+            GetPrivateProfileIntW(L"Plugins",L"OverlayEditor.dll",0,config.c_str())==1&&
+            GetPrivateProfileIntW(L"Plugins",L"HotkeyHandler.dll",0,config.c_str())==1,
+            "cold launch disables only the old YMCC plugin, retaining editor, hotkeys, layout and cap");
         wchar_t eventName[80]{};swprintf_s(eventName,L"Local\\YMCC.RtssProbe.%lu",pid);
         KernelHandle stop;
         for(int i=0;i<150&&!stop;++i){stop.reset(OpenEventW(EVENT_MODIFY_STATE,FALSE,eventName));if(!stop)Sleep(20);}
-        require(!!stop,"new private host loaded and started the replacement DLL");
+        require(!!stop,"private limiter host started without OSD");
         require(SetEvent(stop.get())&&WaitForSingleObject(owned.process.get(),3000)==WAIT_OBJECT_0,"new private host exits normally");
-        std::cout<<"RTSS_NATIVE_BRIDGE_UPGRADE_OK\n";return 0;
+        owned.process.reset();
+        }
+        fspath::remove(dir/L"mock-limiter-only");
+        std::cout<<"RTSS_NATIVE_LIMITER_ISOLATION_OK\n";return 0;
     }
     if(argc==3&&!std::wcscmp(argv[1],L"--osd-gates-only")){
         const std::wstring root=argv[2];

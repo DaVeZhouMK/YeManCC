@@ -97,6 +97,22 @@ int wmain(int argc,wchar_t** argv){try{
  std::filesystem::remove(receipt);result=inspect(steam,home,managedDigest);check(result["ready"]==true&&result["managedPackageVerified"]==false,"legacy install uses existing official identity until managed migration");
  // First upgrade through an OLD updater has package metadata but no receipt.
  const auto bundled=root/L"YeManCC"/L"decky-package.json";std::filesystem::create_directories(bundled.parent_path());
+ {
+  auto prior=manifest;
+  prior["loaderVersion"]="v3.3.1";
+  prior["loaderSha256"]="8b7a36146591a3d3b54ba69c986dc508e2aea21f56652520b21e1126deebe65b";
+  prior["files"][0]["sha256"]=prior["loaderSha256"];
+  writeReceipt(manifest);std::ofstream(bundled,std::ios::binary)<<prior.dump();
+  std::optional<Json> cache;bool maintenance=true;
+  result=inspect(steam,home,managedDigest,bundled,NoInspectNote{},&maintenance,&cache);
+  check(result["ready"]==true&&result["managedPackageSource"]=="receipt-after-stale-package"&&!maintenance&&cache&&cache->is_null(),"current v4 receipt and fully matching live files allow read-only startup after stale v3 package");
+  check(inspect(steam,home,[&](const std::wstring& path){return std::filesystem::path(path).filename()==L"index.js"?std::string(64,'a'):managedDigest(path);},bundled)["reason"]=="resource-package-mismatch","stale package cannot mask changed plugin");
+  writeReceipt(prior);
+  check(inspect(steam,home,managedDigest,bundled)["reason"]=="resource-upgrade-required","two v3 records do not authorize v4");
+  std::ofstream(bundled,std::ios::binary)<<manifest.dump();
+  check(inspect(steam,home,managedDigest,bundled)["managedPackageSource"]=="package-after-stale-receipt","new package with old receipt still verifies");
+  std::filesystem::remove(receipt);
+ }
  std::ofstream(bundled,std::ios::binary)<<"\xef\xbb\xbf"<<manifest.dump();
  result=inspect(steam,home,managedDigest,bundled);check(result["ready"]==true&&result["managedPackageVerified"]==true&&result["managedPackageSource"]=="package","first old-updater upgrade verifies BOM package metadata without receipt");
  file(receipt,"broken receipt");check(inspect(steam,home,managedDigest,bundled)["reason"]=="resource-package-invalid","valid package never masks corrupt installed receipt");std::filesystem::remove(receipt);

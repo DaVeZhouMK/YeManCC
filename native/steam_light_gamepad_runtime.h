@@ -20,6 +20,7 @@ struct SteamLightGamepadIntent {
     long long expiresAt = 0;
     bool enabled = false;
     mutable std::atomic<ULONGLONG> renewAfter{0};
+    mutable std::atomic<bool> remoteReleaseConfirmed{false};
     std::shared_ptr<const FocusLightIsolationTicket> proof;
     std::shared_ptr<SteamLightGamepadLeaseState> lease;
 };
@@ -92,6 +93,11 @@ static void steamLightGamepadRetireInactiveLease() {
                 parked->session = lease->session;
                 parked->initialDeadline = lease->initialDeadline;
                 parked->nativeOnly = true;
+                // A focus bounce keeps the same attempt. Preserve both the
+                // missing-session evidence and the one-retry limit, never an ACK.
+                parked->missingSession.store(lease->missingSession.load(std::memory_order_acquire),
+                    std::memory_order_relaxed);
+                parked->sessionRetry = lease->sessionRetry;
                 g_steamLightGamepadLeaseState.store(std::move(parked), std::memory_order_release);
             }
             return;
@@ -161,33 +167,53 @@ static void steamLightGamepadQueue() {
                     }, [intent, session] { return steamLightGamepadIntentCurrent(intent) &&
                         (!intent->enabled || g_steamSettingsObserver.sessionSnapshot() == session); });
                     steamRequestReturned = true;
+                    // A local no-binding release needs no remote receipt. A remote
+                    // OFF must attest the current serial and a consistent release tail.
+                    if (!intent->enabled && result.value("ok", false)) {
+                        const auto serial = result.find("serial"), count = result.find("pendingReleaseCount");
+                        const bool valid = serial != result.end() && serial->is_number_integer() &&
+                            *serial == intent->serial && result.value("scope", std::string()) == "steam-gamepad-navigation" &&
+                            !result.value("enabled", true) && result.contains("releasing") &&
+                            count != result.end() && count->is_number_integer() &&
+                            (result.at("releasing").get<bool>() ? *count > 0 : *count == 0);
+                        if (!valid) result = {{"ok",false},{"reason","steam-release-unconfirmed"}};
+                    }
                 }
                 const bool releasing = result.value("ok", false) && result.value("releasing", false);
                 if (!intent->enabled && result.value("ok", false) && !result.value("enabled", true) && !releasing &&
                     steamLightGamepadIntentCurrent(intent)) {
                     binding = nullptr; boundAccount = 0;
+                    intent->remoteReleaseConfirmed.store(steamRequestReturned, std::memory_order_release);
                     g_steamLightGamepadSettledSerial.store(intent->serial, std::memory_order_release);
                 }
                 const bool current = steamLightGamepadIntentCurrent(intent) &&
                     (!intent->enabled || g_steamSettingsObserver.sessionSnapshot() == session);
-                bool enabled = result.value("ok", false) && result.value("enabled", false) && current;
-                if (intent->enabled && steamLightGamepadIntentCurrent(intent)) {
-                    const auto remaining = result.value("remainingMs", 0);
-                    if (enabled && !steamLightGamepadFallbackRequired() && result.value("serial", 0ULL) == intent->serial && remaining > 0 &&
-                        remaining <= static_cast<int>(kSteamLightGamepadLeaseMs) &&
-                        result.value("scope", std::string()) == "steam-gamepad-navigation") {
+                bool enabled = false;
+                if (intent->enabled && current) {
+                    const auto remaining = result.find("remainingMs");
+                    const auto serial = result.find("serial");
+                    if (result.value("ok", false) && result.value("enabled", false) && !releasing &&
+                        serial != result.end() && serial->is_number_integer() && *serial == intent->serial &&
+                        remaining != result.end() && remaining->is_number_integer() &&
+                        *remaining > 0 && *remaining <= kSteamLightGamepadLeaseMs &&
+                        result.value("scope", std::string()) == "steam-gamepad-navigation" &&
+                        !steamLightGamepadFallbackRequired() && steamLightGamepadIntentCurrent(intent) &&
+                        g_steamSettingsObserver.sessionSnapshot() == session) {
                         const auto acknowledgedDeadline = (std::min)(intent->deadline,
-                            GetTickCount64() + static_cast<ULONGLONG>(remaining));
+                            GetTickCount64() + remaining->get<ULONGLONG>());
                         intent->lease->acknowledgedDeadline.store(acknowledgedDeadline, std::memory_order_release);
+                        enabled = !intent->lease->fallback.load(std::memory_order_acquire);
                         // Preserve time for a renewal and retry inside the original lease.
                         // An unconfirmed intent continues to use the existing retry cadence.
                         if (acknowledgedDeadline > kSteamLightGamepadRenewalReserveMs)
                             intent->renewAfter.store(acknowledgedDeadline - kSteamLightGamepadRenewalReserveMs,
                                 std::memory_order_release);
                     } else steamLightGamepadRequireFallback(intent->lease, "steam-lease-not-established");
-                    enabled = enabled && !intent->lease->fallback.load(std::memory_order_acquire);
                 }
-                const auto reason = result.value("reason", enabled ? std::string("navigation-suppressed") : std::string("navigation-released"));
+                const bool acknowledged = result.value("ok", false) && current && (!intent->enabled || enabled);
+                const auto reason = result.value("reason", std::string(!current ? "steam-lease-superseded" :
+                    enabled ? "navigation-suppressed" : intent->enabled ? "steam-lease-unconfirmed" :
+                    releasing ? "navigation-releasing" : acknowledged ? "navigation-released" : "steam-release-unconfirmed"));
                 int pendingRelease = 0;
                 if (!intent->enabled && releasing && current && !result.value("enabled", true)) {
                     const auto count = result.find("pendingReleaseCount"), serial = result.find("serial"), scope = result.find("scope");
@@ -209,9 +235,9 @@ static void steamLightGamepadQueue() {
                         {"intentLightTicketSerial", intent->proof ? intent->proof->logSerial : 0},
                         {"enabled", enabled}, {"reason", reason}, {"scope", "steam-gamepad-navigation"},
                         {"steamRequestReturned", steamRequestReturned},
-                        {"acknowledged", result.value("ok", false)}, {"current", steamLightGamepadIntentCurrent(intent)},
+                        {"acknowledged", acknowledged}, {"current", current},
                         {"releasing", releasing}, {"pendingReleaseCount", result.value("pendingReleaseCount", 0)},
-                        {"result", result.value("ok", false) ? "acknowledged" : "unconfirmed"},
+                        {"result", acknowledged ? "acknowledged" : "unconfirmed"},
                         {"remainingMs", result.value("remainingMs", 0)}, {"deviceVisibilityChanged", false},
                         {"leaseMs", kSteamLightGamepadLeaseMs}, {"renewalMs", kSteamLightGamepadRenewalMs}
                     });
@@ -265,11 +291,19 @@ static void steamLightGamepadUiChanged() {
         const bool nativeOnly = inputHostConfiguredPersona() == "disabled";
         if (!lease || lease->nativeOnly != nativeOnly || (lease->proof != checkedProof &&
             (!lease->fallback.load(std::memory_order_acquire) || lease->proof->power != checkedProof->power))) {
-            const auto deadline = lease && lease->nativeOnly == nativeOnly && lease->proof->power == checkedProof->power ?
-                (std::max)(lease->initialDeadline, lease->acknowledgedDeadline.load(std::memory_order_acquire)) : now + kSteamLightGamepadLeaseMs;
             const bool sameAttempt = lease && nativeOnly && lease->nativeOnly &&
                 lease->session == g_focusSessionSequence && lease->proof->power == checkedProof->power &&
                 lease->proof->intent == checkedProof->intent;
+            // A confirmed ON followed by a settled OFF closes the old attempt.
+            // A proof refresh alone, a cancelled OFF or a failed ON must never
+            // replenish the fallback budget. The new lease still needs its own ACK.
+            const auto acknowledged = lease ? lease->acknowledgedDeadline.load(std::memory_order_acquire) : 0;
+            const bool released = sameAttempt && acknowledged > now && previous && !previous->enabled &&
+                previous->session == g_focusSessionSequence && previous->lease == lease &&
+                previous->serial == g_steamLightGamepadSettledSerial.load(std::memory_order_acquire) &&
+                previous->remoteReleaseConfirmed.load(std::memory_order_acquire);
+            const auto deadline = !released && lease && lease->nativeOnly == nativeOnly && lease->proof->power == checkedProof->power ?
+                (std::max)(lease->initialDeadline, acknowledged) : now + kSteamLightGamepadLeaseMs;
             const bool retried = sameAttempt && lease->sessionRetry;
             const bool missing = sameAttempt && lease->missingSession.load(std::memory_order_acquire) &&
                 !lease->acknowledgedDeadline.load(std::memory_order_acquire);

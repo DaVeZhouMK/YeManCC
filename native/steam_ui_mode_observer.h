@@ -221,6 +221,10 @@ class ModeObserver {
     ModeConsumer earlyReadConsumer_ = ModeConsumer::Css;
     bool earlyReadRebuild_ = false, inFlightWindowHint_ = false;
     std::uint64_t expeditedDeckyProbeGeneration_ = 0;
+    bool emptyRebuildPublished_ = false;
+    sleeppower::SharedPowerV1 firstRebuildRead_;
+    ULONGLONG firstRebuildRequestedAt_ = 0;
+    bool expeditedFirstDeckyPeer_ = false; // One startup handoff per Steam process, independent of resume credit.
     sleeppower::SharedPowerV1 deckyResumeHealth_; // Completion only; independent of read-slot ownership.
     ModeCacheMiss cacheMiss_;
     ModeCacheTiming cachedTiming_;
@@ -388,6 +392,8 @@ class ModeObserver {
             steamsession::Session session; unsigned long long generation = 0, hints = 0; DWORD timeout = INFINITE;
             sleeppower::SharedPowerV1 readPower, deckyWake, scopedPower, deckyHealth, resumePower;
             bool read = false, earlyDeckyProbe = false, earlyRebuild = false;
+            sleeppower::SharedPowerV1 rebuildReceipt;
+            std::uint64_t rebuildDemand = 0;
             std::uint64_t deckyDemandRevision = 0;
             {
                 std::lock_guard lock(mutex_);
@@ -413,6 +419,16 @@ class ModeObserver {
                     } else window_.restoreReadDeadline();
                 }
                 if (demand() && validSession(session_) && window_.take(now)) {
+                    // The first read after an acknowledged rebuild may already
+                    // be due within the normal debounce. Keep its provenance
+                    // even when no earlier slot was necessary.
+                    if (firstRebuildRead_.generation && decky_ && !queuedResumePower_.generation &&
+                        !queuedDeckyWake_.generation && now >= firstRebuildRequestedAt_ &&
+                        now-firstRebuildRequestedAt_ <= config_.minimumGapMs + config_.debounceMs) {
+                        rebuildReceipt = firstRebuildRead_;
+                        rebuildDemand = deckyDemandRevocations_.load(std::memory_order_relaxed);
+                    }
+                    firstRebuildRead_ = {};
                     readsStarted_.fetch_add(1, std::memory_order_relaxed);
                     if (!queuedDeckyWake_.generation && !queuedDeckyHealth_.generation) resumePower = queuedResumePower_;
                     queuedResumePower_ = {};
@@ -549,6 +565,13 @@ class ModeObserver {
                 bool confirmed = false;
                 try { confirmed = result.is_object() && known(result, session); } catch (...) {}
                 const bool valid = !invalidated && confirmed;
+                const bool emptyRebuild = confirmed && !readDeckyPeerRevision && !independentReadyQueued &&
+                    rebuildReceipt.generation && decky_ && rebuildDemand == deckyDemandRevocations_.load(std::memory_order_relaxed) &&
+                    result.at("mode") == "bigpicture" && result.contains("deckyFrontendLoaded") &&
+                    result.at("deckyFrontendLoaded") == false && result.contains("deckyBackendProbeGap") &&
+                    result.at("deckyBackendProbeGap") == "loader-not-present" &&
+                    sleeppower::samePowerRevocation(readPower,rebuildReceipt) &&
+                    sleeppower::powerCurrent(config_.admissionPowerReader,rebuildReceipt);
                 // An in-flight hint spends an attempt, without resetting the
                 // lifecycle budget. Preserve pending display until its finite
                 // follow-up settles or the failure window is exhausted.
@@ -570,10 +593,10 @@ class ModeObserver {
                 if (invalidated) {
                     // A rebuilt page can itself cause a window notification.
                     // Discard that read as usual; advance its existing follow-up once.
-                    if (earlyRebuild && inFlightWindowHint_ && hintGeneration_ - hints == 1 &&
+                    if ((earlyRebuild || emptyRebuild) && inFlightWindowHint_ && hintGeneration_ - hints == 1 &&
                         confirmed && result.at("mode") == "bigpicture" && !independentReadyQueued &&
                         window_.moveArmedReadEarlier(finishedAt)) {
-                        earlyReadPower_ = scopedPower; earlyReadConsumer_ = ModeConsumer::Decky;
+                        earlyReadPower_ = earlyRebuild ? scopedPower : rebuildReceipt; earlyReadConsumer_ = ModeConsumer::Decky;
                     }
                     const auto next = window_.timeout(finishedAt);
                     if (confirmed && decky_ && readDiscard_.hintCause && result["mode"] == "bigpicture") {
@@ -601,6 +624,9 @@ class ModeObserver {
                     ++publicationSequence_;
                     publicationObservationTick_ = returnedTick;
                     publicationDeckyPeerRevision_ = readDeckyPeerRevision;
+                    // A late window notification can invalidate the first empty
+                    // document after (rather than during) the rebuild read.
+                    emptyRebuildPublished_ = emptyRebuild;
                     stableBigPicture = !notify && result.value("mode", std::string{}) == "bigpicture";
                 } else {
                     delivered_ = ModeJson{};
@@ -726,7 +752,7 @@ public:
             if (stopping_ || flag == enabled) return;
             const bool hadDemand = demand(); flag = enabled;
             if (consumer == ModeConsumer::Decky && !enabled) deckyDemandRevocations_.fetch_add(1, std::memory_order_release);
-            if (!decky_) { deckyResumeHealth_ = {}; parkedDeckyWake_ = {}; }
+            if (!decky_) { deckyResumeHealth_ = {}; parkedDeckyWake_ = {}; firstRebuildRead_ = {}; emptyRebuildPublished_ = false; }
             if (consumer == earlyReadConsumer_ && !enabled) { window_.restoreReadDeadline(); earlyReadPower_ = {}; earlyReadRebuild_ = false; }
             if (!decky_ && queuedDeckyHealth_.generation) {
                 queuedDeckyHealth_ = {}; window_.cancel(true);
@@ -760,6 +786,8 @@ public:
             earlyReadPower_ = {}; earlyReadRebuild_ = false;
             noteCacheClearLocked("session-changed");
             // Learning/changing the account in the same process must not refill startup.
+            emptyRebuildPublished_ = false; firstRebuildRead_ = {};
+            if (!sameProcess) expeditedFirstDeckyPeer_ = false;
             window_.reset(sameProcess);
             const auto now = GetTickCount64();
             if (validSession(session_) && !sameProcess) window_.beginStartup(now);
@@ -835,6 +863,14 @@ private:
             }
             if (satisfied && cached_.is_object() && satisfied(session, cached_,
                 !inFlight_ && window_.withinReadGap(now) && sleeppower::powerCurrent(config_.admissionPowerReader, cachedPower_))) return true;
+            // Consume the same one-follow-up allowance as an in-flight
+            // rebuild hint. Always discard the old cache and recheck power.
+            const bool lateRebuildHint = windowHint && emptyRebuildPublished_ && decky_ &&
+                !inFlight_ && !queuedDeckyWake_.generation && !queuedResumePower_.generation &&
+                cached_.is_object() && now >= publicationObservationTick_ &&
+                now - publicationObservationTick_ < config_.debounceMs &&
+                sleeppower::powerCurrent(config_.admissionPowerReader, cachedPower_);
+            if (invalidate) emptyRebuildPublished_ = false;
             if (invalidate && !joinInFlight) {
                 supersedeInFlightLocked(windowHint ? "window-refresh" : "mode-refresh", origin.line());
                 if (windowHint && inFlight_) inFlightWindowHint_ = true;
@@ -851,8 +887,16 @@ private:
             if (!joinInFlight) {
                 const auto queuedAt = GetTickCount64();
                 const bool newlyArmed = window_.request(queuedAt, inFlight_);
-                const bool expedited = expediteRebuild && window_.expediteKnownRead(queuedAt);
-                if (expedited) { earlyReadPower_ = *rebuildPower; earlyReadConsumer_ = ModeConsumer::Decky; earlyReadRebuild_ = true; }
+                if (expediteRebuild) {
+                    firstRebuildRead_ = *rebuildPower;
+                    firstRebuildRequestedAt_ = queuedAt;
+                }
+                const bool expedited = (expediteRebuild || lateRebuildHint) && window_.expediteKnownRead(queuedAt);
+                if (expedited) {
+                    earlyReadPower_ = lateRebuildHint ? cachedPower_ : *rebuildPower;
+                    earlyReadConsumer_ = ModeConsumer::Decky;
+                    earlyReadRebuild_ = expediteRebuild;
+                }
                 const bool replacedHealthSlot = queuedDeckyHealth_.generation != 0;
                 queuedDeckyHealth_ = {};
                 // Only the requester that armed an otherwise empty slot owns
@@ -1023,6 +1067,21 @@ public:
             if (queue) *queue = {0, false, false, true};
             return true;
         }
+        // After a rebuild the last launch read can still describe a document
+        // with no Loader. A verified new peer has just finished its probe. Move
+        // the existing shared read once, never treat that probe as UI proof.
+        const bool firstDeckyPeer = probeWithPeer && !expeditedFirstDeckyPeer_ && requestedPower &&
+            config_.readOwned && config_.readDeckyPeerRevision && !inFlight_ && !publicationDeckyPeerRevision_ &&
+            !queuedResumePower_.generation && !queuedDeckyWake_.generation &&
+            // Window/peer delivery may already have invalidated the cache.
+            // Last delivered facts only affect timing of an already pending
+            // read. They cannot authorize launch, health or source reuse.
+            (cached_.is_object() || window_.timeout(now)!=INFINITE) &&
+            publicationObservationTick_ && now >= publicationObservationTick_ &&
+            now - publicationObservationTick_ < config_.minimumGapMs &&
+            fieldIs("mode","bigpicture") && fieldIs("deckyFrontendLoaded",false) &&
+            fieldIs("deckyBackendProbeGap","loader-not-present") && !delivered_.contains("deckyBackendConnected") &&
+            sleeppower::samePowerRevocation(cachedPower_, power) && config_.readDeckyPeerRevision()!=0;
         const bool eligibleEarlyProbe = probeWithPeer && config_.readOwned && !inFlight_ &&
             !queuedResumePower_.generation && !queuedDeckyWake_.generation && cachedPower_.generation != expeditedDeckyProbeGeneration_ &&
             (cachedPower_.suspendSerial || cachedPower_.observedNotificationSequence) &&
@@ -1049,10 +1108,11 @@ public:
         // Decky-owned work. A new connection-only slot keeps its own receipt.
         if (!queuedDeckyWake_.generation && !queuedResumePower_.generation &&
             (newlyArmed || replacesRetiredScope || queuedDeckyHealth_.generation)) queuedDeckyHealth_ = power;
-        const bool expedited = eligibleEarlyProbe && window_.expediteKnownRead(now);
+        const bool expedited = (firstDeckyPeer || eligibleEarlyProbe) && window_.expediteKnownRead(now);
         if (expedited) {
             earlyReadPower_ = cachedPower_; earlyReadConsumer_ = ModeConsumer::Decky;
-            expeditedDeckyProbeGeneration_ = cachedPower_.generation;
+            if (firstDeckyPeer) expeditedFirstDeckyPeer_ = true;
+            else expeditedDeckyProbeGeneration_ = cachedPower_.generation;
         }
         if (queue) *queue = {window_.timeout(now), !newlyArmed, inFlight_};
         if ((newlyArmed || expedited) && wake_) SetEvent(wake_);

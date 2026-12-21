@@ -198,7 +198,22 @@ inline NativePrimaryProcessInventory nativePrimaryProcessInventoryText(const std
     // Search the complete source for the marker. Count skipped line breaks
     // only when a candidate needs its physical line number.
     std::size_t offset=0,countedThrough=0;
-    for(auto marker=bytes.find("Game process ");marker!=std::string::npos;marker=bytes.find("Game process ",offset)){
+    constexpr std::string_view prefix="Game process ";
+    // Skip long spans without a capital G. If false hits cluster, switch
+    // to substring search for the rest of this observation.
+    bool dense=false;
+    const auto findMarker=[&](std::size_t from){
+        if(dense)return bytes.find(prefix,from);
+        auto pos=from;
+        for(unsigned misses=0;misses<8;++misses){
+            pos=bytes.find(prefix.front(),pos);
+            if(pos==std::string::npos||bytes.compare(pos,prefix.size(),prefix)==0)return pos;
+            ++pos;
+        }
+        dense=pos-from<256;
+        return bytes.find(prefix,pos);
+    };
+    for(auto marker=findMarker(0);marker!=std::string::npos;marker=findMarker(offset)){
         const auto previous=bytes.rfind('\n',marker);
         const auto lineBegin=previous==std::string::npos?0:previous+1;
         const auto end=bytes.find('\n',marker);
@@ -254,6 +269,24 @@ inline bool exactOverviewGameId(const Json& overview,std::uint32_t appid) {
     const auto i=overview.find("gameidString");if(i==overview.end()||!i->is_string())return false;
     std::uint32_t normalized=0;return appId(i->get<std::string>(),normalized)&&normalized==appid;
 }
+// A transport acknowledgement, a restored overlay and a Launching card
+// can all precede the real Running overview. Use the very same response
+// for the automatic and manual recovery paths, without a second RPC.
+inline bool confirmedContact(const Json& reply,std::uint32_t appid) {
+    const auto contact=reply.find("contactRecovery"),after=reply.find("after");
+    if(!appid||contact==reply.end()||!flag(*contact,"requested")||!flag(*contact,"proofAccepted")||
+       !flag(*contact,"accepted")||after==reply.end())return false;
+    const auto rows=after->find("overviews");
+    if(rows==after->end()||!rows->is_array()||rows->size()!=1)return false;
+    const auto& card=rows->front();
+    if(number(card,"appid")!=appid||!flag(card,"overviewAvailable")||number(card,"localDisplayStatus")!=4||
+       !flag(card,"localRunning")||!flag(card,"inRunningList")||flag(card,"runningAliasMismatch"))return false;
+    const auto type=number(card,"appType");
+    const auto id=card.find("gameidString");
+    const bool shortcut=(type&0x40000000u)!=0;
+    return type<=0xffffffffu&&(shortcut||appid<=0xffffffu)&&id!=card.end()&&id->is_string()&&
+        id->get_ref<const std::string&>()==std::to_string(shortcut?((std::uint64_t(appid)<<32)|0x02000000u):appid);
+}
 inline Json verdict(const Json& steam,const Binding& binding,bool sameProcess,bool contactProof=false) {
     Json v={{"scope","steam"},{"status","unknown"},{"reason","steam-target-not-bound"},{"repairable",false},
         {"contactConnected",false},{"contactRepairable",false},{"associationVerified",false},
@@ -275,6 +308,9 @@ inline Json verdict(const Json& steam,const Binding& binding,bool sameProcess,bo
                 v["status"]="contact-degraded";v["reason"]="steam-running-consumer-missing";v["contactRepairable"]=true;return v;
             }
             v["status"]="blocked";v["reason"]=overview.contains("localDisplayStatus")&&overview["localDisplayStatus"].is_number()?"steam-backend-not-running":"steam-local-state-unavailable";return v;
+        }
+        if(flag(overview,"inRunningList")&&number(overview,"localDisplayStatus")!=4){
+            v["reason"]="steam-local-running-not-confirmed";return v;
         }
         if(flag(overview,"inRunningList")){v["status"]="current";v["reason"]="steam-association-current";v["associationVerified"]=true;return v;}
         v["status"]="stale-ui";v["reason"]="steam-running-overview-missing-from-ui";v["repairable"]=true;return v;

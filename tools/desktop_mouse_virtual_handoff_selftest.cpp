@@ -72,7 +72,10 @@ struct SampledDesktopInput : std::atomic<int> {
         return std::atomic<int>::compare_exchange_strong(expected,desired,order);
     }
 };
+static std::atomic<std::uint64_t> g_desktopPriorityEvidence{1};
+static std::atomic<std::uint64_t> g_desktopPriorityBinding{0};
 struct NativeDesktopMouseRequest {
+    mutable std::atomic<std::uint64_t> priorityMiss{0};
     std::shared_ptr<const ymcc::externalpad::DesktopMouseLoan> externalLoan;
     static constexpr int kFresh=1,kOutputClaimed=2;
     static constexpr unsigned kSourceDisconnected=1,kLeaseReturned=2,kColdTimeout=4;
@@ -81,7 +84,13 @@ struct NativeDesktopMouseRequest {
     static constexpr unsigned kRefreshVetoReturned=32;
     static constexpr unsigned kStartupProofTimeoutReturned=64;
     static constexpr unsigned kExternalGapReturned=128;
-    static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned|kExternalGapReturned;
+    static constexpr unsigned kEarlyTopologyReturned=256,kRootRebindReturned=512;
+    mutable std::atomic<std::uint64_t> rootReturnedAt{0};
+    static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned|kExternalGapReturned|kEarlyTopologyReturned|kRootRebindReturned;
+    // Only the canonical sampler under the existing gamepad-read lock.
+    // A miss may delay another multi-slot search, never authorize input.
+    mutable uint64_t routeMissTick=0;
+    mutable unsigned routeMissIdentity=0,routeMissTopology=0,routeMissMask=0;
     mutable std::atomic<bool> externalStartupGap{false};
     static constexpr std::uint64_t kStartupTimeoutMs=12000;
     std::wstring route,reader;
@@ -151,14 +160,15 @@ struct MsiNativeForegroundLease {
     std::uint64_t desktopRefreshProofDeadline=0;
     unsigned desktopRefreshProofRetries=0;
     std::uint64_t desktopRefreshProofNotice=0;
-    bool desktopRefreshProofNoticeSpent=false;
+    bool desktopRefreshProofNoticeSpent=false,msiDesktopSettle=false;
     std::uint64_t desktopReturnPlanRetryDue=0,desktopLoanReturnRefreshDeadline=0;
     std::optional<unsigned> desktopTerminalReturnTopology;
     std::uint64_t startupReturnDeadline=0;
     ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
     bool coldReturnCycle=false,postHideCycle=false,active=false,restorePending=false,configurationReturned=false;
     bool cloakChanged=false,diagnosticSelectedPathsComplete=false,cycleIssued=false,virtualContinuationEnded=false,refreshFailed=false;
-    bool desktopStartupProofTimedOut=false,desktopStartupVetoEligible=false,desktopStartupRefreshVeto=false;
+    bool desktopStartupVetoEligible=false,desktopStartupRefreshVeto=false,desktopStartupProofTimedOut=false;
+    bool desktopEarlyTopologyLost=false,desktopRootRebind=false;
     std::uint64_t power=2,suspendSerial=0,refreshAttemptEdge=0,edge=0;
     std::vector<std::string> pendingGameSources,deferredVirtualWork;
     std::string retiredNativeWriterAttempt;
@@ -172,6 +182,8 @@ struct MsiNativeForegroundLease {
     std::optional<TestVisibilityJournal> nativeVisibilitySession;
     void* cycleProcess=nullptr;
     void* nativeRefreshWriter=nullptr;
+    void* postHideCancelEvent=nullptr;
+    void* postHideHostProcess=nullptr;
 } g_msiNativeForegroundLease;
 static auto fixtureForegroundProfile=ymcc::nativeForeground::Profile::Gpd;
 static auto nativeForegroundProfile(){return fixtureForegroundProfile;}
@@ -218,7 +230,7 @@ static bool alternateXusb=false;
 enum class LeafPlanFault { None, NoXusb, Empty, LimitExceeded };
 static LeafPlanFault leafPlanFault=LeafPlanFault::None;
 static unsigned leafPlanReads=0,noticesDuringLeafPlan=0;
-static bool nativeForegroundBuildLeafPlan(const std::string& root,std::vector<NativeForegroundRefreshTarget>& out,unsigned& xusbCount,bool* incomplete=nullptr){
+static bool nativeForegroundBuildLeafPlan(const std::string& root,std::vector<NativeForegroundRefreshTarget>& out,unsigned& xusbCount,bool* incomplete=nullptr,const NativeDesktopMouseRequest* =nullptr){
     ++leafPlanReads;
     if(incomplete)*incomplete=!topologyComplete;
     if(noticesDuringLeafPlan){--noticesDuringLeafPlan;noteTopology(*g_msiNativeForegroundLease.desktopMouse);}
@@ -348,7 +360,7 @@ static void mousePolicyWakeConfirmedGame(){
 }
 static void desktopMouseBoundary(){++gameProofRevocations;}
 static std::atomic<std::uint64_t> g_desktopMouseSafety{1},g_desktopMouseFocusEpoch{1};
-static std::atomic<bool> g_desktopMouseBackendSelected{false};
+static std::atomic<bool> g_desktopMouseBackendSelected{false},g_desktopMouseFseParked{false};
 static std::atomic<bool> g_focusIsolationPrepared{false},g_msiNativeForegroundWaitingForLight{false},g_msiNativeForegroundDesiredUi{false};
 static struct {std::string deviceClass;} g_machineIdentity;
 static bool radialOwns=false,libraryOwns=false,overlayOwns=false,qualified=false;
@@ -457,6 +469,10 @@ static bool focusQueryProcessIdentity(DWORD pid,std::wstring*,ULONGLONG* created
 }
 static bool msiNativeForegroundSummonTerminalVeto(const MsiNativeForegroundLease&) noexcept;
 static bool msiNativeForegroundVirtualWorkHasPriority();
+namespace ymccBackgroundUi {
+static bool admissionFse=false;
+static bool queryFseActive(bool admission){return admission&&admissionFse;}
+}
 #include "desktop_mouse_virtual_handoff_consumer.inc"
 
 // Ports for the real restore routine. Keep a live helper to check visibility
@@ -1138,6 +1154,19 @@ static void testDesktopCandidateFreshnessFollowsBinding(){
     };
     read(1);
     need(bool(nativeDesktopMouseCandidate(2)),"initial exact desktop binding is fresh");
+    const auto bindingBefore=sampleBindingReads,wakesBefore=desktopProofWakes;
+    g_desktopMouseFseParked=true;
+    for(unsigned i=0;i<4096;++i)read(1u<<(i%2));
+    need(!nativeDesktopMouseCandidate(2)&&sampleBindingReads==bindingBefore&&desktopProofWakes==wakesBefore,
+        "FSE skips idle candidate route work and wakes across changing slots");
+    g_mousePolicyMode=2;read(2);
+    need(nativeDesktopMouseCandidate(2)&&nativeDesktopMouseCandidate(2)->route==L"other",
+        "manual On can select another pad during FSE");
+    g_mousePolicyMode=1;read(2);
+    need(!nativeDesktopMouseCandidate(2),"return to Auto drops the manual candidate in FSE");
+    g_desktopMouseFseParked=false;read(1);
+    need(nativeDesktopMouseCandidate(2)&&nativeDesktopMouseCandidate(2)->route==L"selected"&&desktopProofWakes==wakesBefore+2,
+        "exit reoffers a current binding with one wake");
     testTick+=ymcc::kVirtualOutputSourceWindowMaxAgeMs+1;
     need(!nativeDesktopMouseCandidate(2),"initial desktop binding expires without another read");
     g_nativeDesktopMouseCandidate.beforePublish=[] {
@@ -1150,7 +1179,7 @@ static void testDesktopCandidateFreshnessFollowsBinding(){
     testTick+=ymcc::kVirtualOutputSourceWindowMaxAgeMs+1;
     need(!nativeDesktopMouseCandidate(2),"replacement also expires without another read");
     read(2);
-    need(nativeDesktopMouseCandidate(2)==replacement && queued==originalQueued && desktopProofWakes==originalWakes+2,
+    need(nativeDesktopMouseCandidate(2)==replacement && queued==originalQueued && desktopProofWakes==originalWakes+4,
         "an unchanged binding refreshes only its own time and does not notify without a parked offer");
     g_nativeDesktopMouseCandidate.store({});g_mousePolicyMode=0;g_desktopMouseBackendSelected=false;testBoundMask=1;
     desktopProofWakes=originalWakes;testTick=originalTick;
@@ -1234,6 +1263,48 @@ static void testDesktopStartAfterStaleReturnedBinding(){
         read(mask,true);
         need(desktopProofWakes==quiet+(resumes?1u:0u)&&queued==originalQueued,
             "repeated discovery adds no wake or return work after a restart notification");
+    }
+    // A returned early Auto claim with no matching pad must not rescan all
+    // bindings forever. Exercise the real sampler and its shared discovery.
+    {
+        auto failed=std::make_shared<R>();
+        failed->power=2;failed->mode=1;failed->route=L"returning";failed->input=-1;
+        failed->focus=g_desktopMouseFocusEpoch.load();failed->visibilityStarted=true;
+        failed->reconnect=R::kLeaseReturned|R::kEarlyTopologyReturned;
+        auto identity=std::make_shared<DesktopMouseFocusIdentity>();
+        identity->epoch=failed->focus;identity->boundary=g_desktopMouseBoundary.load();
+        identity->window=failed.get();identity->pid=41;identity->desktopOnly=true;
+        identity->mode=Mode::Auto;identity->context.identityKnown=true;
+        g_desktopMouseFocusIdentity=identity;
+        g_nativeDesktopMouseRequest=failed;g_nativeDesktopMouseRefreshed={};g_nativeDesktopMouseCandidate={};
+        const auto before=sampleBindingReads;
+        const auto initialEvidence=g_desktopPriorityBinding.load();
+        read(3,true);
+        const auto published=g_desktopPriorityBinding.load();
+        need(published!=initialEvidence && g_nativeDesktopMouseCandidate.load() &&
+             g_nativeDesktopMouseCandidate.load()->ticket==published,"new binding publishes its ticket before policy runs");
+        need(sampleBindingReads==before+2&&!testStartCandidate(failed,2),
+             "an absent route inspects each slot once and cannot start a replacement");
+        const auto quiet=desktopProofWakes,base=sampleBindingReads;
+        for(unsigned i=0;i<12;++i){testTick+=99;read(3,true);}
+        need(g_desktopPriorityBinding==published,"stable input does not invalidate a priority miss");
+        need(sampleBindingReads==base+12&&desktopProofWakes==quiet,
+             "a stable missing route does not repeat a full search on every discovery");
+        g_xinputFeedbackIdentity[1].path=L"RETURNING";
+        testTick+=300;read(3,true);
+        need(bool(testStartCandidate(failed,2))&&g_nativeDesktopMouseCandidate.load()->slot==1,
+             "a same-mask late return is found on shared discovery after the quiet interval");
+        const auto selected=sampleBindingReads;
+        for(unsigned i=0;i<32;++i)read(3,true);
+        need(sampleBindingReads==selected+32,"the preferred higher slot only needs one binding read per discovery");
+        g_xinputFeedbackIdentity[1].path=L"other";
+        read(3,true);
+        need(!testStartCandidate(failed,2),"a changed preferred route immediately loses its hint");
+        g_xinputFeedbackIdentity[1].path=L"returning";
+        ++g_xinputTopologyEpoch;read(3,true,4);
+        need(bool(testStartCandidate(failed,2)),"a topology change bypasses the old miss immediately");
+        g_xinputTopologyEpoch=3;g_xinputFeedbackIdentity[1].path=L"other";
+        g_nativeDesktopMouseCandidate={};
     }
     // External priority: the built-in pad may still be readable while the external
     // slot is returning. Exercise the shared sampler, not just the retry predicate.
@@ -1493,6 +1564,10 @@ static void testColdAutoFocus(){
         auto reusedPid=std::make_shared<NativeGameValveSnapshot>(*game);
         reusedPid->game.processCreated=100;
         g_gameValveObservation.store(reusedPid);
+        ymccBackgroundUi::admissionFse=true;
+        need(!nativeDesktopMouseCommitVisibility(request)&&!request.visibilityStarted&&!desktopMouseJoyLaunchAllowed(),
+            "late FSE entry vetoes a queued hide and JoyXoff launch");
+        ymccBackgroundUi::admissionFse=false;
         need(nativeDesktopMouseCommitVisibility(request)&&request.visibilityStarted,
             "current Auto focus can commit when a published game only shares its PID");
         g_gameValveObservation.store(previousGame);
@@ -1502,12 +1577,51 @@ static void testColdAutoFocus(){
         const auto afterCommit=coldForegroundReads,afterCommitPid=coldWindowPidReads;
         need(testNativeDesktopMouseRequestMatches(request)&&coldForegroundReads==afterCommit&&coldWindowPidReads==afterCommitPid,
             "an already committed lease neither queries nor yields to an unknown focus");
+        // The input claim predates a shell focus switch. A completed return may
+        // offer a successor, but the stale request must never commit again.
+        using Request=NativeDesktopMouseRequest;
+        constexpr unsigned early=Request::kEarlyTopologyReturned|Request::kLeaseReturned;
+        request.input=-1;
+        need(!nativeDesktopMouseStartupRetryCurrent(request,early),"stale cache cannot offer a successor");
+        const auto oldFocus=g_desktopMouseFocusIdentity.load();
+        auto shell=std::make_shared<DesktopMouseFocusIdentity>(*oldFocus);
+        shell->epoch=g_desktopMouseFocusEpoch.load();
+        shell->context.desktop=shell->context.explorer=true;
+        shell->context.identityKnown=true;
+        shell->context.desktopColdStartAt=0;
+        g_desktopMouseFocusIdentity.store(shell);
+        need(nativeDesktopMouseStartupRetryCurrent(request,early),
+             "returned early topology loss can follow a newly verified Explorer desktop");
+        need(!nativeDesktopMouseColdFocusCurrent(request)&&!nativeDesktopMouseCommitVisibility(request),
+             "a retry offer never authorizes a stale visibility write");
+        need(!nativeDesktopMouseStartupRetryCurrent(request,Request::kLeaseReturned|Request::kRefreshVetoReturned),
+             "a different startup veto remains tied to its original focus");
+        request.refreshVetoRetrySpent=true;
+        need(!nativeDesktopMouseStartupRetryCurrent(request,early),"a shell switch cannot replenish the retry");
+        request.refreshVetoRetrySpent=false;
+        for(int fault=0;fault<6;++fault){
+            auto wrong=std::make_shared<DesktopMouseFocusIdentity>(*shell);
+            if(fault==0)wrong->context.ymcc=true;
+            if(fault==1)wrong->context.identityKnown=false;
+            if(fault==2)wrong->context.explorer=false;
+            if(fault==3)++wrong->boundary;
+            if(fault==4)wrong->mode=Mode::On;
+            if(fault==5)wrong->desktopOnly=false;
+            g_desktopMouseFocusIdentity.store(wrong);
+            need(!nativeDesktopMouseStartupRetryCurrent(request,early),"no reoffer across an unverified desktop boundary");
+        }
+        g_desktopMouseFocusIdentity.store(oldFocus);
+        need(coldForegroundReads==afterCommit&&coldWindowPidReads==afterCommitPid,
+             "retry eligibility reads only the published focus cache");
         ++g_desktopMouseSafety;
         need(!testNativeDesktopMouseRequestMatches(request),"a hard owner boundary still revokes the committed lease");
         request.visibilityStarted=false;request.mode=2;request.boundary=g_desktopMouseSafety.load();g_mousePolicyMode=2;
+        ymccBackgroundUi::admissionFse=true;
+        need(desktopMouseJoyLaunchAllowed(),"FSE lets manual JoyXoff use the normal visibility gate");
         need(testNativeDesktopMouseRequestMatches(request)&&nativeDesktopMouseCommitVisibility(request)&&
             coldForegroundReads==afterCommit&&coldWindowPidReads==afterCommitPid,
             "manual On does not inherit the Auto cold focus gate");
+        ymccBackgroundUi::admissionFse=false;
     }
     g_desktopMouseFocusIdentity.store({});
     g_mousePolicyMode=0;
@@ -1587,7 +1701,9 @@ static void testJoySourceCompetition(){
     InputHostFallbackXinputRead sample;
     auto request=reset(R::kOutputClaimed);
     sample.physicalMask=3;
+    g_desktopMouseFseParked=true;
     nativeDesktopMouseObserveXinput(sample,1);
+    g_desktopMouseFseParked=false;
     need(request->input==ExclusiveInputStopping,"JoyXoff stops on a second physical slot outside YMCC admission");
     request=reset(R::kOutputClaimed);sample.physicalMask=2;testBoundMask=2;
     nativeDesktopMouseObserveXinput(sample,0);
@@ -3199,6 +3315,7 @@ static void testRunningJoyDuringUnresolvedFocus(int confirmed,bool noWindow=fals
         if(observed==2){
             if(confirmed==1){context.game=true;context.desktop=false;return context;}
             if(confirmed==2){context.ymcc=true;return context;}
+            if(confirmed==3)context.xboxFseActive=true;
         }
         const auto read=++pendingReads;
         context.window=noWindow?0:100+read;context.pid=noWindow?0:200+read;context.desktopFocusEpoch=noWindow?1:read;
@@ -3224,7 +3341,7 @@ static void testRunningJoyDuringUnresolvedFocus(int confirmed,bool noWindow=fals
     need(starts==1&&!stops&&worker.state().value("on",false),"unknown does not stop confirmed JoyXoff after the grace");
     phase=2;
     if(confirmed)worker.foregroundChanged();else worker.request(Mode::Off);
-    const char* reason=confirmed==1?"game_foreground":confirmed==2?"ymcc_foreground_paused":"manual_off";
+    const char* reason=confirmed==1?"game_foreground":confirmed==2?"ymcc_foreground_paused":confirmed==3?"xbox_fse_active":"manual_off";
     need(until([&]{return worker.state().value("policyReason",std::string{})==reason;})&&stops==1&&
         !worker.state().value("on",true),"a real boundary stops JoyXoff once after unresolved focus");
     worker.stop();
@@ -3669,6 +3786,83 @@ static void testDesktopProviderGameBoundary(){
         }
     }
 }
+// ROG PID 3332: window 1835156 was granted Auto during the asynchronous
+// read, then stopped 5 ms later (47 ms on resume) for the same foreground.
+static void testSharedDesktopColdIdentity(){
+    enum Phase{Paused,Pending,Game,Library,Desktop,Resume,Virtual,ReplaceDuringStart};
+    std::atomic<Phase> phase{Paused};
+    std::atomic<unsigned> starts{0},stops{0},pendingReads{0};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&]{
+        const auto current=phase.load();
+        Context c;c.desktopOnly=true;c.window=1835156;c.pid=8508;
+        if(current==ReplaceDuringStart){
+            c.window=7;c.pid=9;c.desktop=c.identityKnown=true;
+            phase=Pending; // new HWND arrives between decision and provider revalidation
+            return c;
+        }
+        c.ymcc=current==Paused;c.virtualController=current==Virtual;
+        c.powerReady=current!=Resume;
+        c.foregroundPending=current==Pending;
+        if(c.foregroundPending)++pendingReads;
+        c.identityKnown=!c.foregroundPending;c.desktop=current==Desktop;
+        c.created=c.identityKnown?123:0;
+        c.game=current==Game;c.gameLibrary=current==Library;
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        const bool ok=valid();
+        if(ok)++(on?starts:stops);
+        return Json{{"ok",ok},{"stateKnown",true},{"controlAllowed",true},{"on",ok&&on},{"backend","ymcc"}};
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    worker.start(std::move(deps),Mode::Auto);
+    const auto settled=[&](const char* reason){
+        return until([&]{return worker.state().value("policyReason",std::string{})==reason;});
+    };
+    need(settled("ymcc_foreground_paused"),"shared Auto begins paused");
+    const auto unresolved=[&]{
+        const auto before=pendingReads.load();
+        phase=Pending;worker.foregroundChanged();
+        need(until([&]{return pendingReads>before;}),"shared foreground read requested");
+    };
+    for(auto next:{Library,Game}){
+        unresolved();
+        std::this_thread::sleep_for(std::chrono::milliseconds(next==Library?19:47));
+        phase=next;worker.desktopProviderAvailable();
+        need(settled(next==Library?"game_library_foreground":"game_foreground")&&starts==0,
+            "shared Auto must not start before a platform or game identity arrives");
+        phase=Resume;worker.foregroundChanged();
+        need(settled("power_not_ready"),"resume clears shared focus hold");
+    }
+    const auto beforeRace=pendingReads.load();
+    phase=ReplaceDuringStart;worker.foregroundChanged();
+    need(until([&]{return pendingReads>beforeRace;}),"provider preflight observes replacement window");
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    phase=Game;worker.desktopProviderAvailable();
+    need(settled("game_foreground")&&!starts,"replacement foreground cannot borrow previous desktop admission");
+    unresolved();phase=Virtual;worker.foregroundChanged();
+    need(settled("desktop_virtual_controller_active")&&!starts,"virtual takeover preempts pending shared start");
+    unresolved();phase=Desktop;worker.desktopProviderAvailable();
+    need(settled("desktop_foreground")&&starts==1,"Explorer starts from identity completion");
+    const auto closed=stops.load();
+    unresolved();
+    need(until([&]{return worker.state().value("foregroundCreated",std::string{})=="0";})&&
+        stops==closed&&starts==1,"unresolved shared focus does not restart the active feed");
+    phase=Paused;worker.foregroundChanged();
+    need(settled("ymcc_foreground_paused"),"new pause after active feed");
+    unresolved();
+    need(worker.set(Mode::On).value("on",false)&&starts==2,"manual selection bypasses shared Auto wait");
+    phase=Paused;worker.set(Mode::Auto);
+    const auto mark=std::chrono::steady_clock::now();
+    unresolved();
+    const auto readsAtWait=pendingReads.load();
+    need(until([&]{return starts==3;})&&std::chrono::steady_clock::now()-mark>=
+        std::chrono::milliseconds(ForegroundTransientGraceMs-10),"unreadable shared app falls back after bounded grace");
+    need(pendingReads<=readsAtWait+5,"pending wait does not poll the foreground");
+    worker.stop();
+}
 static void testYmccKeepsUnresolvedForeground(){
     Runtime worker;
     Context desktop;desktop.desktopOnly=true;desktop.exclusiveDesktop=true;desktop.exclusiveInput=2;
@@ -4073,6 +4267,47 @@ static void testLiveFilterReadback(){
         restoreCalls=configReads=0;restoreReason.clear();newLeaf.clear();topologyComplete=true;
         return request;
     };
+    // Win5 7532: input was already claimed 127 ms after refresh when
+    // the existing device notification could no longer enumerate the root.
+    const auto savedTick=testTick;
+    for(unsigned variant=0;variant<11;++variant){
+        auto trial=setup(variant==1);
+        trial->mode=variant==2?2:1;
+        trial->refreshVetoRetrySpent=variant==3;
+        trial->refreshedAt=variant==10?0:57558515;
+        trial->visibilityStarted=true;
+        testTick=variant==9?57558514:57558515+(variant==4?2001:variant==8?2000:127);
+        auto& lease=g_msiNativeForegroundLease;
+        lease.active=true;
+        if(variant==5)lease.profile=ymcc::nativeForeground::Profile::Msi;
+        topologyComplete=variant==6;
+        if(variant==6)newLeaf="OTHER";
+        const auto plans=leafPlanReads,wakes=desktopProofWakes;
+        if(variant==0){
+            for(unsigned pass=0;pass<1024;++pass)nativeDesktopMouseRecheckTopologyLocked(false);
+            need(leafPlanReads==plans&&!configReads&&!restoreCalls&&desktopProofWakes==wakes,
+                 "idle maintenance does not enumerate, inspect filters, return the lease or wake policy");
+        }
+        noteTopology(*trial);
+        nativeDesktopMouseRecheckTopologyLocked(false);
+        need(restoreCalls==1&&sourceFailed,"unknown device tree always stops output first");
+        if(variant==0){
+            need(leafPlanReads==plans+1&&!configReads&&!trial->topologyDirty,
+                 "one incomplete device notification consumes one inventory attempt");
+            const auto afterStopWakes=desktopProofWakes;
+            for(unsigned pass=0;pass<1024;++pass)nativeDesktopMouseRecheckTopologyLocked(false);
+            need(leafPlanReads==plans+1&&!configReads&&restoreCalls==1&&desktopProofWakes==afterStopWakes,
+                 "revisiting a consumed notice cannot poll, restore again or repeat a policy wake");
+        }
+        need(nativeDesktopMouseCompletedReturnFlags(lease)==NativeDesktopMouseRequest::kLeaseReturned,
+             "no recovery before the restore receipt");
+        lease.configurationReturned=lease.cycleForRestore=lease.cycleIssued=lease.cycleAccepted=true;
+        lease.refreshSeriesActive=variant==7;
+        const auto flags=nativeDesktopMouseCompletedReturnFlags(lease);
+        need(bool(flags&NativeDesktopMouseRequest::kStartupRetryReturned)==(variant==0||variant==8),
+             "only early claimed Auto topology loss earns one returned retry");
+    }
+    testTick=savedTick;
     auto request=setup();
     nativeDesktopMouseRecheckTopologyLocked(false);
     need(!configReads&&!restoreCalls,"ordinary lifecycle work does not read HidHide");
@@ -4230,6 +4465,12 @@ static void testClaimOutput(){
         need(!nativeDesktopMouseClaimOutput()&&request->input==NativeDesktopMouseRequest::kFresh&&!desktopProofWakes,
             "notice after the pre-claim snapshot cannot admit stale first output");
         request->topologyChecked=request->topologyNotice.load();
+        const auto savedMode=g_mousePolicyMode.exchange(1);
+        ymccBackgroundUi::admissionFse=true;
+        need(!nativeDesktopMouseClaimOutput()&&request->input==NativeDesktopMouseRequest::kFresh,
+            "late FSE entry blocks first output even with fresh topology proof");
+        ymccBackgroundUi::admissionFse=false;
+        g_mousePolicyMode=savedMode;
         need(nativeDesktopMouseClaimOutput()&&request->input==NativeDesktopMouseRequest::kOutputClaimed,
             "latest proof can claim the same lease");
         noteTopology(*request);
@@ -4458,6 +4699,27 @@ static void verify(){
     need(testSuppress(work),"ordinary UI still suppressed");
     g_nativeDesktopMouseRequest=request;
     need(testSuppress(work),"unloaned builtin denied");
+    using R=NativeDesktopMouseRequest;
+    const auto wakesBefore=revokeWakes;
+    for(int i=0;i<8;++i){
+        auto old=std::make_shared<R>();old->mode=1;old->power=loan->power;old->suspend=loan->suspend;
+        old->input=-1;old->reconnect=R::kColdTimeout;old->route=L"BUILTIN";
+        if(i==0)old->visibilityStarted=true;
+        if(i==1)old->input=0;
+        if(i==2)old->mode=2;
+        if(i==3)old->suspend++;
+        if(i==4)old->reconnect=0;
+        if(i==5)old->reader=L"JoyXoff.exe";
+        if(i==6)g_msiNativeForegroundCyclePending=true;
+        g_nativeDesktopMouseRequest=old;
+        need(testSuppress(work)&&testSuppress(work),"expired builtin never admits a visibility writer");
+        g_msiNativeForegroundCyclePending=false;
+        if(i==7)need(old->reconnect==(R::kColdTimeout|R::kLeaseReturned)&&revokeWakes==wakesBefore+1,
+            "priority suppression still acknowledges a quiet Auto timeout exactly once");
+        else need(!(old->reconnect&R::kLeaseReturned)&&revokeWakes==wakesBefore,
+            "no priority acknowledgement of incomplete, unrelated or stale work");
+    }
+    g_nativeDesktopMouseRequest=request;
     request->externalLoan=loan;
     need(!testSuppress(work),"Win5 223548: validated mouse request reaches native worker");
     need(testSuppress("persona-transition")&&testSuppress("physical-source-reconcile")&&
@@ -4474,7 +4736,7 @@ static void verify(){
     need(testNativeDesktopMouseRequestMatches(*request),"live grant must allow preparation");
     externalPriorityRevokeDesktopMouseLoan();
     externalPriorityRevokeDesktopMouseLoan();
-    need(revokeEdges==1 && revokeWakes==1,"duplicate revocation must stay quiet");
+    need(revokeEdges==1 && revokeWakes==wakesBefore+2,"duplicate revocation must stay quiet");
     g_externalPriorityDesktopMouseLoan=grant();
     need(testSuppress(work),"same route replacement cannot revive stale loan");
     for(int input:{0,1,2,-1}){
@@ -4561,6 +4823,7 @@ int main(){try{
     testLiveDeviceStack();
     testDesktopProofDeadline();testNoGameRenewalPublication();testJoyForegroundWithoutGameInventory();
     testDesktopProviderGameBoundary();
+    testSharedDesktopColdIdentity();
     testYmccKeepsUnresolvedForeground();
     testFocusEventStillFencesEnable();
     testCompatibleDesktopAdmission();
@@ -4573,8 +4836,8 @@ int main(){try{
         testForegroundRetryWakesBeforeRelease(joy,true,true);
         testForegroundRetryWakesBeforeRelease(joy,true,true,Mode::On);
     }
-    for(int confirmed:{0,1,2})testRunningJoyDuringUnresolvedFocus(confirmed);
-    for(int confirmed:{0,1,2})testRunningJoyDuringUnresolvedFocus(confirmed,true);
+    for(int confirmed:{0,1,2,3})testRunningJoyDuringUnresolvedFocus(confirmed);
+    for(int confirmed:{0,1,2,3})testRunningJoyDuringUnresolvedFocus(confirmed,true);
     testJoyPhysicalDeckWithoutForeground();
     testJoyModeReadbackRace(false,false);
     testJoyModeReadbackRace(true,false);

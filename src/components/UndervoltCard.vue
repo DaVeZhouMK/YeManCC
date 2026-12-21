@@ -29,15 +29,16 @@ function commit(value:number){void applyUndervoltOffset(value);}
 <template>
  <section class="card cpu-setting" aria-label="电压偏移" data-cpu-setting="voltage" :aria-busy="uv.busy">
   <div class="cpu-setting-heading"><h3 class="card-title">电压偏移</h3><span>{{!uv.ready?'支持情况待确认':supported?'通道可用':'不支持'}}</span></div>
+  <template v-if="supported || uv.pending">
   <p class="cpu-setting-hint">{{capability?.vendor==='intel'?'Intel 核心／缓存电压域':'全核 Curve Optimizer'}} · {{unit}}</p>
-  <p v-if="uv.ready&&!supported" class="cpu-setting-hint">此设备不支持电压偏移，不能启用。</p>
   <button type="button" class="uv-setting-toggle" aria-label="降压" :class="{active:uv.enabled&&supported}" :disabled="uv.busy" :aria-pressed="uv.enabled&&supported" data-key-feedback-own-cue @click="toggle"><span>降压</span><b>{{!uv.ready?'待确认':!supported?'不支持':uv.enabled?'开启':'关闭'}}</b></button>
   <Slider v-model="draft" :min="capability?.offset.min ?? 0" :max="Math.min(0,capability?.offset.max ?? 0)" :step="capability?.offset.step || 1" :disabled="!supported||!uv.enabled||uv.busy" :accelerate="false" label="电压偏移" :value-text="format(draft)" @commit="commit" @gp:slider-edit-cancel="draft=uv.value" />
-  <p class="cpu-setting-hint">调整即刻提交，性能调度与这里共用同一开关。</p>
-  <div class="uv-trial" role="status" aria-live="polite"><div><strong>{{status}}</strong><b>{{uv.pending?uv.remaining+' 秒':'30 秒'}}</b></div><div v-if="uv.pending" class="uv-progress"><i :style="{width:(30-uv.remaining)/30*100+'%'}" /></div><p>运行满 30 秒后自动保存；切换页面、隐藏到后台仍继续。期间死机或退出，本次设置不保存；再次调整会重新计时。</p></div>
+  <p class="cpu-setting-hint">与性能调度同步。</p>
+  <div class="uv-trial" role="status" aria-live="polite"><div><strong>{{status}}</strong><b>{{uv.pending?uv.remaining+' 秒':'30 秒'}}</b></div><div v-if="uv.pending" class="uv-progress"><i :style="{width:(30-uv.remaining)/30*100+'%'}" /></div><p>试用 30 秒后保存。期间退出或死机不保存，调整后重新计时。</p></div>
   <div class="cpu-setting-controls"><button type="button" :disabled="!supported||uv.busy" data-key-feedback-own-cue @click="restore">恢复默认</button><button type="button" :disabled="!uv.pending||uv.busy" data-key-feedback-own-cue @click="cancel">取消本次调整</button></div>
   <p class="cpu-setting-hint">已保存：{{uv.saved?.enabled?'开启':'关闭'}} · {{format(uv.saved?.value ?? 0)}}</p>
   <p v-if="uv.receipt" class="cpu-setting-hint">{{uv.receipt.accepted?'本次请求已接受；不代表实际偏移或稳定性已验证。':'本次请求未确认，本次不保存。'}} {{capability?.readbackCapability===false?'此通道无法回读当前偏移。':''}}</p>
+  </template>
   <p v-if="uv.error" class="cpu-setting-error" role="alert">{{uv.error}}</p>
   <p v-if="uv.notice" class="cpu-setting-hint" role="status">{{uv.notice}}</p>
  </section>

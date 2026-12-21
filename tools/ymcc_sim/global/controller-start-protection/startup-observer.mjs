@@ -1,5 +1,5 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';
-import {calibrationToolchainPreamble} from '../../../fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {calibrationFixtureChildEnvironment,calibrationToolchainPreamble} from '../../../fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {artifacts,compilerEnvironment} from './adapter.mjs';
 
 export function startupStageBudget(cap,inherited=process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS,now=Date.now()){
@@ -11,6 +11,27 @@ export function startupStageBudget(cap,inherited=process.env.YMCC_SIM_CASE_DEADL
 }
 
 // Share setup only inside one producer invocation. Each variant still builds its own EXE.
+export function pinStartupBuild(dir,stem){
+ if(!['observer','fixture'].includes(stem))throw Error('START_PROTECTION_BUILD_NAME');
+ const storage=path.resolve(import.meta.dirname,'../../../../../../../Testing/YMCC/Evidence/Build/Sim');
+ const relative=path.relative(storage,dir);
+ if(!/^(Runs|Temp)[\\/][^\\/]+[\\/]/i.test(relative))throw Error('START_PROTECTION_BUILD_LOCATION');
+ const inspect=name=>{
+  const file=path.join(dir,name),stat=fs.lstatSync(file,{bigint:true});
+  if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1n||stat.ino===0n||stat.size>128n*1024n*1024n||
+     path.relative(file,fs.realpathSync.native(file)))throw Error('START_PROTECTION_BUILD_IDENTITY');
+  return {name,identity:[stat.dev,stat.ino,stat.birthtimeNs].join('/'),bytes:Number(stat.size),
+   sha256:crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')};
+ };
+ const files=['exe','obj','pdb','ilk'].filter(ext=>['exe','obj'].includes(ext)||fs.existsSync(path.join(dir,stem+'.'+ext))).map(ext=>inspect(stem+'.'+ext));
+ return ()=>{
+  for(const pin of files)if(JSON.stringify(inspect(pin.name))!==JSON.stringify(pin))throw Error('START_PROTECTION_BUILD_CHANGED');
+  fs.writeFileSync(path.join(dir,'build-hashes.json'),JSON.stringify(files)+'\n',{flag:'wx'});
+  for(const pin of files)fs.unlinkSync(path.join(dir,pin.name));
+  return files.reduce((n,f)=>n+f.bytes,0);
+ };
+}
+
 export function prepareStartupCompiler(out){
  const vcvars='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
  const cmd=path.resolve(process.env.SystemRoot||'C:/Windows','System32/cmd.exe');
@@ -19,7 +40,7 @@ export function prepareStartupCompiler(out){
  fs.writeFileSync(recipe,calibrationToolchainPreamble(vcvars)+compilerEnvironment+'set\r\nexit /b %errorlevel%\r\n',{flag:'wx'});
  const start=performance.now();
  const setupTimeout=startupStageBudget(45000);
- const setup=spawnSync(cmd,['/d','/u','/c',recipe],{cwd:out,windowsHide:true,encoding:'utf16le',timeout:setupTimeout});
+ const setup=spawnSync(cmd,['/d','/u','/c',recipe],{cwd:out,env:calibrationFixtureChildEnvironment(out),windowsHide:true,encoding:'utf16le',timeout:setupTimeout});
  const setupMs=performance.now()-start;
  // The snapshot may contain inherited local settings. Never persist or print it.
  const evidence={initializations:1,setupMs,timeoutMs:setupTimeout,exitCode:setup.status,signal:setup.signal,error:setup.error?.code??null};
@@ -40,7 +61,7 @@ export function prepareStartupCompiler(out){
  }
  const compiler=path.resolve(env.VCTOOLSINSTALLDIR,'bin/Hostx64/x64/cl.exe');
  if(!artifacts().some(p=>path.resolve(p).toLowerCase()===compiler.toLowerCase()))throw Error('START_PROTECTION_COMPILER_NOT_DECLARED');
- const summary={...evidence,compiler,compilerSha256:crypto.createHash('sha256').update(fs.readFileSync(compiler)).digest('hex'),compilerInvocations:0,artifactReuse:0};
+ const summary={...evidence,compiler,compilerSha256:crypto.createHash('sha256').update(fs.readFileSync(compiler)).digest('hex'),compilerInvocations:0,artifactReuse:0,retiredBuildBytes:0};
  return {summary,build(dir,source,exe,configuration,extra=[]){
   const stem=path.basename(source,'.cpp');
   const args=['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/showIncludes',...extra,
@@ -52,7 +73,8 @@ export function prepareStartupCompiler(out){
   const buildMs=performance.now()-began;
   fs.writeFileSync(path.join(dir,'build-command.json'),JSON.stringify({compiler,args,elapsedMs:buildMs,timeoutMs,exitCode:process.status,signal:process.signal,error:process.error?.code??null},null,2),{flag:'wx'});
   fs.writeFileSync(path.join(dir,'build.log'),(process.stdout??'')+(process.stderr??''),{flag:'wx'});
-  return {process,buildMs};
+  const finish=process.status===0&&!process.error&&!process.signal?pinStartupBuild(dir,stem):null;
+  return {process,buildMs,retire(){summary.retiredBuildBytes+=finish();}};
  }};
 }
 
@@ -79,7 +101,7 @@ export function runStartupObserver(repo,out,compiler){
   const dir=path.join(out,'startup-observer',configuration,row.name);fs.mkdirSync(dir,{recursive:true});
   const cpp=path.join(dir,'observer.cpp'),exe=path.join(dir,'observer.exe');
   fs.writeFileSync(cpp,head.replaceAll('@ROOT@',repo.replaceAll('\\','/'))+row.parts+foot);
-  const {process:built,buildMs}=compiler.build(dir,cpp,exe,configuration,['/I'+path.join(repo,'deps/json')]);
+  const {process:built,buildMs,retire}=compiler.build(dir,cpp,exe,configuration,['/I'+path.join(repo,'deps/json')]);
   if(built.status!==0||built.error||built.signal)throw Error('STARTUP_COMPILE_FAILED:'+dir+':'+(built.error??built.signal??built.status));
   const negative=Boolean(row.expected),args=negative?[row.name]:[];
   const runStart=performance.now();
@@ -96,6 +118,7 @@ export function runStartupObserver(repo,out,compiler){
     selected:args[0]??null,checks:count?+count[1]:null,failureNames:errLines.filter(x=>x.startsWith('FAIL: ')).map(x=>x.slice(6)),
     buildMs,runMs,sourceSha256:hash(fs.readFileSync(cpp)),exeSha256:hash(fs.readFileSync(exe))});
   if(!ok)return results;
+  retire();
  }
  return results;
 }

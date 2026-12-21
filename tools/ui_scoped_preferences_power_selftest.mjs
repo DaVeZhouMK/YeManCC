@@ -154,12 +154,27 @@ for(const mode of ['denied','current','late-success','late-error','ready-first',
   [Number(mode!=='denied'),mode==='hidden'?2:Number(mode!=='denied'),Number(mode==='current'),'',mode==='denied']);
  console.log('PASS startup Steam overlay '+mode);
 }
-const steam = ts.createSourceFile('SteamView.ts', parse(fs.readFileSync(new URL('../src/views/SteamView.vue', import.meta.url),'utf8')).descriptor.scriptSetup.content, ts.ScriptTarget.Latest,true);
-const steamHandlers = new Set(['changeControllerCursorHide','changeMenuGameIdRepair','changeSteamIntegrationPreference','reconcileSteamIntegrationPreferences','selectSteamSettingsSection','changeWallpaperPauseOnBattery','changeWallpaperDownloads','changeDownloadCpuThreshold','canUseWallpaperDownloadPreferences','reconcileWallpaperDownloadPreferences','changeWallpaper']);
+const steamView=parse(fs.readFileSync(new URL('../src/views/SteamView.vue', import.meta.url),'utf8')).descriptor;
+const steam = ts.createSourceFile('SteamView.ts', steamView.scriptSetup.content, ts.ScriptTarget.Latest,true);
+// Exercise each handler in the slot that actually renders the switch.
+const steamSlots=new Map();
+function collectSteamSlots(node,section){
+ const slot=node.props?.find(p=>p.name==='slot')?.arg?.content;
+ if(slot)section=slot;
+ const handler=node.props?.find(p=>p.name==='bind'&&p.arg?.content==='commit')?.exp?.content;
+ if(handler&&section)steamSlots.set(handler,section);
+ for(const child of node.children??[])collectSteamSlots(child,section);
+}
+collectSteamSlots(steamView.template.ast);
+for(const key of ['changeWallpaper','changeWallpaperDownloads','changeDownloadCpuThreshold','changeWallpaperPauseOnBattery'])
+ assert.equal(steamSlots.get(key),'integration',key);
+for(const key of ['changeOptiClientLink','changeControllerCursorHide','changeMenuGameIdRepair'])
+ assert.equal(steamSlots.get(key),'library',key);
+const steamHandlers = new Set(['changeOptiClientLink','changeControllerCursorHide','changeMenuGameIdRepair','changeSteamIntegrationPreference','reconcileSteamIntegrationPreferences','selectSteamSettingsSection','changeWallpaperPauseOnBattery','changeWallpaperDownloads','changeDownloadCpuThreshold','canUseWallpaperDownloadPreferences','reconcileWallpaperDownloadPreferences','changeWallpaper']);
 const steamCode = ts.transpile(steam.statements.filter(n=>ts.isFunctionDeclaration(n)&&steamHandlers.has(n.name?.text)).map(n=>n.getText(steam)).join('\n'),{target:ts.ScriptTarget.ES2022});
 for(const mode of ['denied','current','retired','left-page']){
  let ready=mode!=='denied',writes=0,cues=0,finish;
- const ctx={steamActive:true,steamSettingsSection:'wallpaper',steamSectionFeedbackEpoch:0,isUiVisible:()=>true,
+ const ctx={steamActive:true,steamSettingsSection:steamSlots.get('changeWallpaper'),steamSectionFeedbackEpoch:0,isUiVisible:()=>true,
   wallpaperBusy:{value:false},wallpaperError:{value:''},wallpaperEnabled:{value:true},
   captureSharedPowerPublicationPermit:()=>ready?{current:()=>ready}:null,
   setSteamWallpaperEnabled:(value,permit)=>{assert.equal(value,false);assert(permit.current());writes++;return new Promise(resolve=>finish=()=>resolve(false));},
@@ -204,7 +219,7 @@ for(const key of ['download','cpu'])for(const mode of ['denied','current','ready
   finish=()=>mode==='late-error'?reject(Error('retired')):resolve(desired);
  });};
  const read=async p=>{assert(p.current());reads++;return desired;};
- const ctx={steamActive:true,isUiVisible:()=>true,steamSettingsSection:'wallpaper',steamSectionFeedbackEpoch:0,nextTick:async()=>{},
+ const ctx={steamActive:true,isUiVisible:()=>true,steamSettingsSection:steamSlots.get(key==='cpu'?'changeDownloadCpuThreshold':'changeWallpaperDownloads'),steamSectionFeedbackEpoch:0,nextTick:async()=>{},
   wallpaperDownloadReadback:new Set(),wallpaperDownloadEnabled:{value:initial},downloadCpuThreshold:{value:initial},
   wallpaperDownloadSettingBusy:{value:false},wallpaperDownloadSettingError:{value:''},downloadCpuBusy:{value:false},downloadCpuError:{value:false},
   captureSharedPowerPublicationPermit:()=>{const n=epoch;return ready?{current:()=>ready&&n===epoch}:null;},
@@ -226,7 +241,7 @@ for(const key of ['download','cpu'])for(const mode of ['denied','current','ready
 }
 for(const mode of ['denied','current','retired','left-page']){
  let writes=0,cues=0,settle,ready=mode!=='denied';
- const ctx={steamActive:true,steamSettingsSection:'wallpaper',steamSectionFeedbackEpoch:0,isUiVisible:()=>true,
+ const ctx={steamActive:true,steamSettingsSection:steamSlots.get('changeWallpaperPauseOnBattery'),steamSectionFeedbackEpoch:0,isUiVisible:()=>true,
   wallpaperBatteryBusy:{value:false},wallpaperBatteryError:{value:''},wallpaperPauseOnBattery:{value:false},
   captureSharedPowerPublicationPermit:()=>ready?{current:()=>ready}:null,
   setWallpaperBatteryPreference:(_value,permit)=>{assert(permit.current());writes++;return new Promise(resolve=>{settle=resolve;});},
@@ -239,20 +254,24 @@ for(const mode of ['denied','current','retired','left-page']){
  assert.deepEqual([writes,cues,ctx.wallpaperPauseOnBattery.value,ctx.wallpaperBatteryError.value],[Number(mode!=='denied'),Number(mode==='current'),mode==='current','']);
  console.log('PASS steamWallpaperPauseOnBattery handler '+mode);
 }
-for (const [key, handler] of [['steamControllerCursorHide','changeControllerCursorHide'],['steamMenuGameIdRepair','changeMenuGameIdRepair']]) {
+for (const [key, handler] of [['steamOptiClientLink','changeOptiClientLink'],['steamControllerCursorHide','changeControllerCursorHide'],['steamMenuGameIdRepair','changeMenuGameIdRepair']]) {
  for (const mode of ['denied','current','late-success','late-error','section-retired']) {
   let ready=mode!=='denied', revision=1, writes=0, reads=0, cues=0, finish;
   const target={value:{value:true},busy:{value:false},error:{value:''},pending:false};
-  const ctx={steamActive:true,steamSettingsSection:'integration',steamSectionFeedbackEpoch:0,isUiVisible:()=>true,
+  const ctx={steamActive:true,steamSettingsSection:steamSlots.get(handler),steamSectionFeedbackEpoch:0,isUiVisible:()=>true,
    steamIntegrationPreferences:{[key]:target},wallpaperDownloadReadback:new Set(),retireSteamSectionFeedback:()=>ctx.steamSectionFeedbackEpoch++,
    captureSharedPowerPublicationPermit:()=>{const original=revision;return ready?{current:()=>ready&&original===revision}:null;},
    setUiScopedSwitch:(_key,_next,p)=>{assert.equal(_key,key);assert(p.current());writes++;return new Promise((resolve,reject)=>{finish=()=>mode==='late-error'?reject(Error('retired write')):resolve(false);});},
    refreshUiScopedSwitch:async(_key,p)=>{assert.equal(_key,key);assert(p.current());reads++;return false;},
   };
   const {change,reconcile,select}=runInNewContext(steamCode+`\n({change:${handler},reconcile:reconcileSteamIntegrationPreferences,select:selectSteamSettingsSection})`,ctx);
+  ctx.steamSettingsSection='integration';
+  await change(false,()=>cues++);
+  assert.deepEqual([writes,reads,cues],[0,0,0],key+' must not submit from another section');
+  ctx.steamSettingsSection=steamSlots.get(handler);
   const pending=change(false,()=>cues++);
   if(mode.startsWith('late')){ready=false;revision++;}
-  if(mode==='section-retired')select('library');
+  if(mode==='section-retired')select('integration');
   finish?.();await pending;
   if(mode.startsWith('late')){
    assert.deepEqual([reads,cues,target.value.value,target.error.value],[0,0,true,'']);
@@ -726,6 +745,36 @@ for(const mode of ['current','native-retires-backend-first','late-enable-success
  assert.equal(captures,1);assert.equal(calls[3].args.powerPublicationRevision,29);
  console.log('PASS boot mouse bridge forwards the original power permit');
 }
+// Global library switches are not scene preferences. Check the actual
+// settings writer and fresh readers before and after both boot UI batches.
+{
+ const {model,boot}=await runtimeBundle(undefined,{inMemory:true,reuseCompiled:true});
+ const base=model.createBootModeDocument(await boot.captureBootModeSnapshot());
+ const permit={wire:{powerScope:[2,1,5],powerPublicationRevision:28},current:()=>true};
+ const keys=['steamOptiClientLink','steamControllerCursorHide','steamMenuGameIdRepair'];
+ for(const id of model.BOOT_MODE_IDS)for(const key of keys)for(const initial of [undefined,true,false]){
+  const doc={...structuredClone(base),current:id,boot:id,bootEnabled:true,revision:17};
+  const ui={...defaults.ui,...Object.fromEntries(keys.map(k=>[k,false]))};
+  if(initial===undefined)delete ui[key];else ui[key]=initial;
+  const f=createSettingsFixture(bw,{...defaults,ui,extensions:{...defaults.extensions,bootModes:doc}});
+  await f.ui.loadUiSettings();
+  assert.equal(f.ui.getUiSetting(key),initial!==false);
+  assert.equal(await f.ui.refreshUiScopedSwitch(key,permit),initial!==false);
+  const desired=initial===false;
+  assert.equal(await f.ui.setUiScopedSwitch(key,desired,permit),desired);
+  const origin={origin:'boot-mode',bootContext:{input:f.document().input,extensions:{bootModes:doc}}};
+  await f.ui.setBootSteamWallpaperPreferences({steamDynamicWallpaperEnabled:false,steamWallpaperBackgroundDownload:false,steamWallpaperDownloadCpuThreshold:30},origin,permit,()=>true);
+  await f.ui.setBootBackgroundPreferences({theme:'red-black',videoBatteryPause:false},origin,permit,()=>true);
+  const reopened=createSettingsFixture(bw,f.text());
+  await reopened.ui.loadUiSettings();
+  for(const other of keys){
+   assert.equal(reopened.document().ui[other],other===key?desired:false);
+   assert.equal(reopened.ui.getUiSetting(other),other===key?desired:false);
+  }
+  assert.deepEqual(reopened.document().extensions.bootModes,JSON.parse(JSON.stringify(doc)));
+  console.log('PASS global Steam library switch across boot UI batches',id,key,String(initial));
+ }
+}
 for(const module of ['steamWallpaper','background'])for(const mode of ['current','queued-retired','owner-retired','late-receipt','boot-conflict']){
  const background=module==='background';
  const initial=background?{theme:'blue-black',dynamicBackgroundEnabled:false,backgroundOpacity:0.35,backgroundBlur:5,videoBatteryPause:true}:
@@ -759,13 +808,17 @@ for(const module of ['steamWallpaper','background'])for(const mode of ['current'
  if(submittedWrite){
   const args=calls[0].args;
   assert.equal(args.guardBootMode,true);assert.deepEqual(Array.from(args.powerScope),[2,1,5]);assert.equal(args.powerPublicationRevision,27);
-  assert.deepEqual(pick(JSON.parse(args.content).ui),desired);
+  assert.deepEqual(pick(JSON.parse(args.content).ui),background?{...desired,backgroundBlur:0}:desired);
  }
- assert.deepEqual(pick(f.document().ui),committed?desired:initial);
- assert.deepEqual(pick(f.ui.getUiSettings()),mode==='current'?desired:initial);
+ // Legacy blur is ignored by the current UI. A retired or rejected write
+ // must still leave the original disk value intact, not rewrite it to zero.
+ const normalizedDesired=background?{...desired,backgroundBlur:0}:desired;
+ const normalizedInitial=background?{...initial,backgroundBlur:0}:initial;
+ assert.deepEqual(pick(f.document().ui),committed?normalizedDesired:initial);
+ assert.deepEqual(pick(f.ui.getUiSettings()),mode==='current'?normalizedDesired:normalizedInitial);
  console.log('PASS boot '+module+' batch '+mode);
 }
-for (const key of ['steamControllerCursorHide','steamMenuGameIdRepair','steamWallpaperPauseOnBattery','steamWallpaperBackgroundDownload','steamWallpaperDownloadCpuThreshold','steamDynamicWallpaperEnabled']) {
+for (const key of ['steamOptiClientLink','steamControllerCursorHide','steamMenuGameIdRepair','steamWallpaperPauseOnBattery','steamWallpaperBackgroundDownload','steamWallpaperDownloadCpuThreshold','steamDynamicWallpaperEnabled']) {
  const numeric=key==='steamWallpaperDownloadCpuThreshold',initial=numeric?15:true,desired=numeric?30:false;
  const f=createSettingsFixture(bw,{...defaults,ui:{...defaults.ui,[key]:initial}});
  await f.ui.loadUiSettings();
@@ -869,3 +922,173 @@ for(const [label,batteryPercent,current,next,ready,initiallySuspended,finalStati
  assert.deepEqual([reconciles,suspends,resumes],[wantsReconcile,wantsSuspend,wantsResume],label);
  console.log('PASS App video settings: '+label);
 }
+
+// Run the repository reset against a delayed Native receipt, not a real profile.
+{
+ const repo=ts.createSourceFile('settingsRepository.ts',fs.readFileSync(new URL('../src/bridge/settingsRepository.ts',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true);
+ const resetCode=ts.transpile(repo.statements.filter(n=>ts.isFunctionDeclaration(n)&&
+  ['localSettingsForReset','resetAllUserSettings'].includes(n.name?.text)).map(n=>n.getText(repo)).join('\n'),
+  {target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS});
+ for(const mode of ['clean','changed','new-game','new-display','read-failure','backup-failure','unconfirmed']){
+  const old='ymcc.y.lossless.v1:', restore='ymcc.menu.brightness.restore.v1:ac';
+  const added=mode==='new-display'?'ymcc.menu.display.v1:other:ac':old+'other';
+  const data={[old]:'global',[restore]:'pending',unrelated:'keep'};
+  let invalidations=0,failRead=false;
+  const localStorage=new Proxy(data,{
+   get:(target,k)=>k==='getItem'?key=>target[key]??null:k==='removeItem'?key=>delete target[key]:target[k],
+   ownKeys:target=>{if(failRead)throw Error('storage unavailable');return Object.keys(target);}
+  });
+  const ctx={exports:{},localStorage,writeQueue:Promise.resolve(),settingsLocationResolved:true,SETTINGS_FILE:'memory',
+   getSettingsGeneration:()=>1,assertSettingsGeneration:g=>assert.equal(g,1),normalize:x=>x,clearSettingsCache:()=>invalidations++,
+   settingsStore:{resetAll:async(_,defaults,local)=>{
+    assert.deepEqual({...local},{[old]:'global'});
+    await Promise.resolve();
+    if(mode.startsWith('new-'))data[added]='game';
+    if(mode==='changed')data[old]='edited';
+    failRead=mode==='read-failure';
+    return {ok:mode!=='unconfirmed',allSettingsReset:true,backups:['memory'],backupReady:mode!=='backup-failure'};
+   }}};
+  runInNewContext(resetCode,ctx);
+  const run=ctx.exports.resetAllUserSettings({current:()=>true,wire:{}},()=>true);
+  if(mode==='unconfirmed'){
+   // Even an unconfirmed reset may have committed; discard stale writes, not local data.
+   await assert.rejects(run);assert.equal(invalidations,1);assert.equal(data[old],'global');
+  }else{
+   const result=await run;
+   assert.equal(result.localReady,['clean','backup-failure'].includes(mode),mode);
+   assert.equal(result.backupReady,mode!=='backup-failure');
+   assert.equal(invalidations,1);
+   assert.equal(data[old],mode==='changed'?'edited':undefined);
+   if(mode.startsWith('new-'))assert.equal(data[added],'game');
+  }
+  assert.equal(data[restore],'pending');assert.equal(data.unrelated,'keep');
+  console.log('PASS user reset: '+mode);
+ }
+}
+
+{
+ const confirm=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='confirmMaintenance');
+ const confirmCode=ts.transpile(confirm.getText(ast),{target:ts.ScriptTarget.ES2022});
+ const translations=JSON.parse(fs.readFileSync(new URL('../src/locale/en.json',import.meta.url),'utf8'));
+ for(const [localReady,backupReady,fragment,reason] of [
+  [false,false,'恢复主配置','Recover primary settings before full reset'],
+  [false,false,'写入校验','Cannot verify reset recovery copy'],
+  [false,false,'备份失败','Cannot back up settings; reset cancelled'],
+  [true,true,'全部生效'],[false,true,'本地偏好已清除'],[true,false,'恢复副本已更新'],[false,false,'本地偏好或恢复副本']
+ ]){
+  let message='',reloads=0;
+  const dialog={},ctx={maintenanceAction:{value:'reset'},maintenancePower:{current:()=>true},
+   maintenanceDialog:{value:dialog},document:{},topGamepadModal:()=>dialog,settingsActive:{value:true},
+   isUiVisible:()=>true,settingsSection:{value:'appearance'},maintenanceOpening:{value:false},
+   Error,maintenanceError:{value:''},updateActionFeedback:()=>()=>{},
+   resetAllUserSettings:async()=>{if(reason)throw Error(reason);return {localReady,backupReady};},
+   resetMessage:{value:''},resetWarningKey:'ymcc.reset-result',closeMaintenance:()=>{},
+   sessionStorage:{setItem:(_,v)=>{message=v;}},window:{location:{reload:()=>reloads++}}};
+  await runInNewContext(confirmCode+'\nconfirmMaintenance({})',ctx);
+  if(reason){
+   assert.equal(reloads,0);assert.equal(message,'');assert.ok(ctx.maintenanceError.value.includes(fragment));
+   assert.ok(translations[ctx.maintenanceError.value]);console.log('PASS reset rejected: '+fragment);continue;
+  }
+  assert.equal(reloads,1);assert.ok(message.includes(fragment),message);
+  assert.ok(translations[message]);assert.equal(ctx.resetMessage.value,message);
+  console.log('PASS reset receipt: '+fragment);
+ }
+}
+
+// Exercise the production queue, API and IPC with a reset that commits before
+// the renderer knows its outcome. Only the storage and host reply are simulated.
+for(const full of [true,false])for(const mode of ['lost','malformed','accepted','directory']){
+ const sent=defer(),finish=defer(),key='ymcc.y.lossless.v1:game';
+ const localStorage={[key]:'old',getItem(k){return this[k]??null;},removeItem(k){delete this[k];}};
+ const powerScope=[7,3,19],permit={current:()=>true,wire:{powerScope,powerPublicationRevision:11}};
+ const f=createSettingsFixture(bw,defaults,undefined,{localStorage,resetSettings:async args=>{
+  sent.release(args);await finish.task;
+  if(mode==='lost')throw Error('reset reply lost');
+  if(mode==='malformed')return {ok:true};
+  return {ok:true,allSettingsReset:full,backupReady:true,backups:['archive'],protectedDataRecovered:!full};
+ }});
+ await f.repo.loadSettings();
+ const before=f.repo.getSettingsGeneration();
+ const reset=full?f.repo.resetAllUserSettings(permit,()=>true):f.repo.resetApplicationSettings(()=>powerScope);
+ const request=await sent.task;
+ assert.equal(request.confirm,full?'reset-all-ymcc-settings':'reset-application-settings');
+ f.seed(f.state.file,request.defaults);
+ const writes=f.state.writes.length;
+ let mutations=0;
+ const queued=f.repo.updateSettings(doc=>{
+  mutations++;doc.cpu.ccdMode=2;
+  doc.extensions.bootModes={schema:1,current:'steam',boot:'steam',bootEnabled:true,revision:1};
+ });
+ const result=Promise.allSettled([reset,queued]);
+ if(mode==='directory')f.repo.setSettingsDirectory('Q:/other-memory-profile');
+ finish.release();
+ const [receipt,edit]=await result;
+ const label=(full?'full':'repair')+' '+mode;
+ if(edit.status!=='rejected')console.error('unexpected reset replay',label,{mutations,writes:f.state.writes.length-writes,
+  ccd:f.document().cpu.ccdMode,boot:f.document().extensions.bootModes?.boot});
+ assert.equal(edit.status,'rejected',label+' replayed queued edit');
+ assert.match(edit.reason.message,/旧请求已取消/,label);
+ assert.equal(mutations,0,label);assert.equal(f.state.writes.length,writes,label);
+ assert.equal(f.document().extensions.bootModes,undefined,label);
+ assert.equal(f.repo.getSettingsGeneration(),before+1,label);
+ assert.equal(receipt.status,mode==='accepted'?'fulfilled':'rejected',label);
+ assert.equal(localStorage[key],mode==='accepted'&&full?undefined:'old',label);
+ if(mode!=='directory'){
+  await f.repo.updateSettings(doc=>{doc.cpu.ccdMode=1;});
+  assert.equal(f.document().cpu.ccdMode,1,label+' blocked a new edit after settlement');
+  assert.equal(f.document().extensions.bootModes,undefined,label);
+ }
+ console.log('PASS production reset queue: '+label);
+}
+
+for(const full of [true,false])for(const cancel of [true,false]){
+ const sent=defer(),finish=defer(),powerScope=[7,3,19];
+ let live=true,calls=0;
+ const f=createSettingsFixture(bw,defaults,undefined,{resetSettings:args=>{
+  calls++;assert.equal(f.document().cpu.ccdMode,2);
+  f.seed(f.state.file,args.defaults);
+  return {ok:true,allSettingsReset:full,backupReady:true,backups:[],protectedDataRecovered:!full};
+ }});
+ await f.repo.loadSettings();
+ const generation=f.repo.getSettingsGeneration();
+ f.state.beforeWrite=()=>{sent.release();return finish.task;};
+ const edit=f.repo.updateSettings(doc=>{doc.cpu.ccdMode=2;});
+ await sent.task;
+ const reset=full?f.repo.resetAllUserSettings({wire:{powerScope,powerPublicationRevision:11},current:()=>live},()=>true)
+  :f.repo.resetApplicationSettings(()=>live?powerScope:null);
+ await flush();
+ assert.equal(calls,0,'reset overtook an earlier write');
+ live=!cancel;finish.release();await edit;
+ const receipt=await reset;
+ assert.equal(receipt===null,cancel);
+ assert.equal(calls,cancel?0:1);
+ assert.equal(f.repo.getSettingsGeneration(),generation+calls);
+ assert.equal(f.document().cpu.ccdMode,cancel?2:defaults.cpu.ccdMode);
+ console.log('PASS production reset waits for earlier edit: '+(full?'full':'repair')+(cancel?' cancelled':' accepted'));
+}
+
+// Let the real IPC timers expire together, then deliver the late responses.
+// No simulation of the Native clock guard: this checks renderer behavior only.
+await Promise.all([true,false].map(async full=>{
+ const sent=defer(),release=defer(),wire={powerScope:[7,3,19],powerPublicationRevision:11};
+ const localStorage={['ymcc.y.lossless.v1:late']:'keep',getItem(key){return this[key]??null;},removeItem(key){delete this[key];}};
+ const f=createSettingsFixture(bw,defaults,undefined,{localStorage,resetSettings:async args=>{
+  sent.release(args);await release.task;
+  return {ok:true,allSettingsReset:full,backupReady:true,backups:[]};
+ }});
+ await f.repo.loadSettings();
+ const generation=f.repo.getSettingsGeneration(),started=Date.now();
+ const op=full?f.repo.resetAllUserSettings({wire,current:()=>true},()=>true):f.repo.resetApplicationSettings(()=>wire.powerScope);
+ const timedOut=assert.rejects(op,e=>e.code==='IPC_TIMEOUT'&&e.command==='settings.reset');
+ const request=await sent.task;
+ assert.ok(Number.isSafeInteger(request.requestedAtUnixMs)&&request.requestedAtUnixMs>=started&&request.requestedAtUnixMs<=Date.now());
+ const queued=assert.rejects(f.repo.updateSettings(doc=>{doc.cpu.ccdMode=2;}),/旧请求已取消/);
+ await timedOut;await queued;
+ const elapsed=Date.now()-request.requestedAtUnixMs;
+ assert.ok(elapsed>=14950);
+ release.release();await flush();
+ assert.equal(f.repo.getSettingsGeneration(),generation+1);
+ assert.equal(localStorage['ymcc.y.lossless.v1:late'],'keep');
+ assert.equal(f.document().cpu.ccdMode,defaults.cpu.ccdMode);
+ console.log('PASS production IPC reset timeout and late receipt: '+(full?'full':'repair')+' '+elapsed+'ms');
+}));

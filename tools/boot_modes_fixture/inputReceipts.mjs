@@ -34,6 +34,114 @@ export async function confirmInputReceipt(a){
 }
 
 export async function runInputReceiptCases({test,out,runtimeBundle}){
+ await test('four modes keep current gyro device calibration and sensor when applying a saved motion preset',async()=>{
+  for(const id of ['global','xbox','steam','xbox-steam'])for(const reset of [false,true]){
+   const a=await runtimeBundle(out),q=a.ports;
+   try{
+    const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+    doc.boot=id;doc.bootEnabled=true;
+    doc.global.input.persona='elite';
+    doc.global.input.outputTarget.persona='elite';
+    Object.assign(doc.global.gyro.motion,{enabled:true,outputStick:'left',provider:'old-device',
+     calibrationId:'old-id',calibration:{offset:9},controllerSensorIndex:0});
+    q.settings.extensions.bootModes=structuredClone(doc);
+    const device=reset?{provider:null,calibrationId:null,calibration:null}:
+     {provider:'controller',calibrationId:'new-id',calibration:{offset:1},controllerSensorIndex:1};
+    Object.assign(q.settings.input.gyroMotion,structuredClone(device),{enabled:false,outputStick:'right'});
+    if(reset)delete q.settings.input.gyroMotion.controllerSensorIndex;
+    await a.boot.restoreSelectedBootMode();
+    const motion=q.settings.input.gyroMotion;
+    assert.equal(motion.enabled,true);assert.equal(motion.outputStick,'left');
+    for(const key of ['provider','calibrationId','calibration','controllerSensorIndex']){
+     assert.deepEqual(motion[key],device[key],key);
+     assert.deepEqual(q.settings.extensions.bootModes.activeSnapshot.gyro.motion[key],device[key],key);
+    }
+   }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();}
+  }
+ });
+ await test('input receipt repository migration keeps live rear assignments and discards stale mode copies',async()=>{
+  const code=await compileSettingsConsumer(process.cwd()),f=createSettingsFixture(code,{});
+  const initial=await f.repo.loadSettings();
+  const rear={l4:'left',r4:'right',l5:'both',r5:'off'};
+  const saved=await f.repo.compareAndSwapInputSettings(initial.input.revision,{outputTarget:{oemRearMap:rear}});
+  assert(saved.ok);
+  const stale=()=>({input:{outputTarget:{persona:'elite',oemRearMap:{l4:'right'}}}});
+  await f.repo.updateSettings(s=>{
+   s.extensions.bootModes={schema:1,global:stale(),activeSnapshot:stale(),
+    scenes:{steam:{overrides:stale(),rememberedOverrides:stale()}},
+    presets:{steam:{custom:{overrides:stale()}}}};
+  });
+  const disk=f.document(),m=disk.extensions.bootModes;
+  for(const snapshot of [m.global,m.activeSnapshot,m.scenes.steam.overrides,m.scenes.steam.rememberedOverrides,m.presets.steam.custom.overrides]){
+   assert.equal(snapshot.input.outputTarget.oemRearMap,undefined);
+   assert.equal(snapshot.input.outputTarget.persona,'elite');
+  }
+  assert.deepEqual({...disk.input.outputTarget.oemRearMap},rear);
+  assert.equal(disk.input.revision,saved.value.revision);
+  assert.equal(disk.input.pendingConfigHash,saved.value.pendingConfigHash);
+ });
+ await test('input receipt keeps current global OEM rear assignments across stale four-mode snapshots',async()=>{
+  for(const id of ['global','xbox','steam','xbox-steam'])for(const cleared of [false,true]){
+   const a=await runtimeBundle(out),q=a.ports;
+   try{
+    q.settings.input.outputTarget.oemRearMap={l4:'right',r4:'left'};
+    const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+    doc.boot=id;doc.bootEnabled=true;
+    doc.global.input.persona='elite';
+    doc.global.input.outputTarget.persona='elite';
+    doc.global.input.outputTarget.oemRearMap={l4:'right',r4:'left'};
+    q.settings.extensions.bootModes=structuredClone(doc);
+    const current={l4:'left',r4:'right',l5:'both',r5:'off'};
+    if(cleared)delete q.settings.input.outputTarget.oemRearMap;
+    else q.settings.input.outputTarget.oemRearMap=structuredClone(current);
+    await a.boot.restoreSelectedBootMode();
+    assert.equal(q.settings.input.outputTarget.persona,'elite');
+    assert.deepEqual(q.settings.input.outputTarget.oemRearMap,cleared?undefined:current);
+    assert.equal(q.settings.extensions.bootModes.global.input.outputTarget.oemRearMap,undefined);
+   }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();}
+  }
+ });
+ await test('physical Deck never publishes a skipped mouse preset as applied on reopen',async()=>{
+  const rows=[];
+  for(const id of ['xbox','steam','xbox-steam'])for(const path of ['immediate','deferred','direct','blocked','available','reconnected']){
+   const a=await runtimeBundle(out),q=a.ports;
+   try{
+    Object.assign(q.settings.gamepad,{mouseBackend:'ymcc',mouseMode:'auto'});
+    Object.assign(q.state.mouse,{backend:'ymcc',mode:'auto',on:false,controlAllowed:false,ymccAvailable:false});
+    const supported=path==='available'||path==='reconnected';
+    if(supported)Object.assign(q.state.mouse,{controlAllowed:true,ymccAvailable:true});
+    q.state.bootPadSnapshot={virtualTargetPolicy:{steamDeckSelfOutputBlocked:!supported}};
+    if(path==='deferred'||path==='reconnected')q.state.boundPersona='steamdeck';
+    q.settings.input.outputTarget.persona='disabled';
+    const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+    const persona=path==='direct'?'disabled':path==='blocked'?'steamdeck':'elite';
+    doc.scenes[id].overrides.input={persona,mouse:'auto',mouseBackend:'ymcc',desktopMousePreset:2};
+    doc.boot=id;doc.bootEnabled=true;q.settings.extensions.bootModes=structuredClone(doc);
+    await a.boot.restoreSelectedBootMode();await settle();
+    if(path==='deferred'||path==='reconnected'){
+     assert(result(q).pending.some(s=>s.includes('等待提供程序连接')));
+     q.state.boundPersona=null;
+     await q.emitMemoryIpc('mouseMode.changed',{});await settle();
+    }
+    const saved=q.settings.extensions.bootModes;
+    assert.equal(saved.scenes[id].overrides.input.desktopMousePreset,2);
+    assert.equal(saved.scenes[id].overrides.input.persona,persona);
+    assert.equal(saved.activeSnapshot.input.persona,persona==='elite'?'elite':'disabled');
+    if(persona==='elite')assert.equal(result(q).skipped.some(s=>s.includes('Steam Deck 真机')),!supported);
+    assert.equal(result(q).applied.includes('模拟鼠标'),supported);
+    assert.equal(q.calls.some(c=>c.op.startsWith('mouse.')),supported);
+    if(supported)assert.equal(q.state.mouse.desktopMousePreset,2);
+    assert.equal(q.ipcListenerCount('mouseMode.changed'),0);
+    const reopened=(await a.boot.loadBootModes({overviewOnly:true})).document;
+    for(const value of [saved,reopened]){
+     assert.equal(value.activeSnapshot.input.mouse,supported?'auto':null,id+' '+path+' mouse');
+     assert.equal(value.activeSnapshot.input.desktopMousePreset,supported?2:undefined,id+' '+path+' preset');
+    }
+    rows.push({id,path});
+   }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();}
+  }
+  return rows;
+ });
  await test('physical Deck retires deferred mouse after Steam releases a masked backend',async()=>{
   for(const id of ['global','xbox','steam','xbox-steam']){
    const a=await runtimeBundle(out),q=a.ports;
@@ -84,8 +192,21 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    assert.equal(p.inputApplicationFromGamepad({virtualOutput:{...raw.virtualOutput,inputApplication:{...raw.virtualOutput.inputApplication,...patch}}}),undefined,JSON.stringify(patch));
   for(const patch of [{boundPersona:'steamdeck'},{requestedPersona:'steamdeck'},{hostEpoch:4},{prepared:false},
    {hostAlive:false},{neutralized:false},{sourceLive:false},{sourceCurrent:false},{frameAccepted:false},
-   {physicalReturnPending:true},{physicalReturnFailed:true}])
+   {physicalReturnPending:true},{physicalReturnFailed:true},{physicalReturnPending:undefined},
+   {physicalReturnFailed:undefined},{physicalReturnPending:0},{physicalReturnFailed:'false'}])
    assert.equal(p.inputApplicationFromGamepad({virtualOutput:{...raw.virtualOutput,...patch}}),undefined,JSON.stringify(patch));
+  const sample=raw.virtualOutput.inputApplication;
+  for(const field of ['hostEpoch','powerGeneration','outputSequence','sourceSequence']){
+   for(const value of ['1','9999999999999999999','18446744073709551615']){
+    assert.equal(p.readInputApplicationProof({...sample,[field]:value})?.[field],value);
+   }
+   for(const value of ['0','01','+1',' 1','1.0','1e1','18446744073709551616','100000000000000000000',1]){
+    assert.equal(p.readInputApplicationProof({...sample,[field]:value}),undefined);
+   }
+   for(const inputState of ['waiting','disabled']){
+    assert.equal(p.readInputApplicationProof({...sample,inputState,gyroState:'disabled',[field]:'0'})?.[field],'0');
+   }
+  }
   const proof=p.inputApplicationFromGamepad(raw);raw.virtualOutput.inputApplication.hostEpoch='99';assert.equal(proof.hostEpoch,'3');
   const request=p.inputApplicationRequest(a.ports.settings.input);assert.equal(p.readInputApplicationRequest(request).hash,request.hash);
   assert.equal(p.readInputApplicationRequest({...request,revision:-1}),undefined);
@@ -93,7 +214,7 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
   a.ports.settings.input.outputTarget={persona:'disabled',gyroEnabled:true};a.ports.settings.input.gyroMotion.enabled=true;
   const contradictory=p.inputApplicationRequest(a.ports.settings.input);assert.equal(contradictory.target,false);assert.equal(contradictory.gyro,true);
   assert(p.readInputApplicationRequest(contradictory));
-  return {malformedProofs:15,staleHostEnvelopes:11,primitiveCopy:true,contradictoryIntentNotActivated:true};
+  return {malformedProofs:15,staleHostEnvelopes:15,primitiveCopy:true,contradictoryIntentNotActivated:true};
  });
  await test('input receipt confirms input and gyro separately in all four modes without replay or duplicate writes',async()=>{
   const rows=[];

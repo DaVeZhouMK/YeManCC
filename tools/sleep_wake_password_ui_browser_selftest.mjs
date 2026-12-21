@@ -1552,10 +1552,10 @@ try{
       break staticWake;
     }
     await page.evaluate(()=>{const f=window.__fixture;f.staticStatus={...f.staticStatus,enabled:true,phase:'partial',lastScanEpoch:1,devices:2,software:864,timers:2,failed:1,restorePending:0,lastError:'fixture unsupported item'};window.dispatchEvent(new CustomEvent('ipc:sleep.staticWake.updated'));});
-    await page.waitForFunction(()=>document.querySelector('.sleep-static-wake p').textContent.includes('软件 864'));
-    for(const text of ['设备 2','软件 864','定时器 2','失败 1'])assert((await summary.innerText()).includes(text));
+    const countRow=page.locator('.wake-auto-toggle .toggle-desc');
+    await countRow.filter({hasText:/^已屏蔽 868 项$/}).waitFor();
     assert.equal(await retry.count(),0,'no restore debt means the manual restore action must retire');
-    cases.push('automatic native completion refreshes visible counts and truthful failure without a scan click');
+    cases.push('automatic native completion refreshes the visible total without failure details without a scan click');
     const beforeStatusBurst=await page.evaluate(()=>{
       const f=window.__fixture;
       const reads=f.staticCalls.filter(c=>c.method==='sleep.staticWake.get').length;
@@ -1571,7 +1571,7 @@ try{
     });
     assert.equal(await page.evaluate(()=>window.__fixture.staticCalls.filter(c=>c.method==='sleep.staticWake.get').length),beforeStatusBurst+1);
     await page.evaluate(()=>window.__fixture.staticReleaseStatus());
-    await summary.filter({hasText:'软件 865'}).waitFor();
+    await countRow.filter({hasText:/^已屏蔽 869 项$/}).waitFor();
     assert.equal(await page.evaluate(()=>window.__fixture.staticCalls.filter(c=>c.method==='sleep.staticWake.get').length),beforeStatusBurst+2);
     assert.equal(await writes(),0);
     cases.push('same-publication scan updates collapse to one current status read after an in-flight read');
@@ -1597,12 +1597,12 @@ try{
       f.staticStatus={...f.staticStatus,software:866};
       window.__publishStaticPower({phase:'ready',hardwareWritesAllowed:true,inputReady:true});
     });
-    await summary.filter({hasText:'软件 866'}).waitFor();
+    await countRow.filter({hasText:/^已屏蔽 870 项$/}).waitFor();
     await page.evaluate(async()=>{
       window.__fixture.staticReleaseStatus();
       await new Promise(resolve=>setTimeout(resolve,0));
     });
-    assert((await summary.innerText()).includes('软件 866'));
+    assert.equal(await countRow.innerText(),'已屏蔽 870 项');
     assert.equal(await page.evaluate(()=>window.__fixture.staticCalls.filter(c=>c.method==='sleep.staticWake.get').length),readsAtSuspend+1);
     assert.equal(await writes(),0);
     cases.push('shared suspend cancels an old scan status read and the next Ready reads the current snapshot once');
@@ -1804,8 +1804,7 @@ try{
       f.staticStatus={...f.staticStatus,enabled:true,phase:'applied',lastScanEpoch:2,devices:2,software:902,timers:2,failed:0,restorePending:0,lastError:''};
       window.dispatchEvent(new Event('ipc:sleep.staticWake.updated'));
     });
-    await summary.filter({hasText:'已应用支持项'}).waitFor();
-    assert((await summary.innerText()).includes('保留的屏蔽记录：设备 2、软件 902、定时器 2'));
+    await countRow.filter({hasText:/^已屏蔽 906 项$/}).waitFor();
     assert.equal(await retry.count(),0);assert.equal(await writes(),pendingCount+1);
     cases.push('a newer successful automatic scan labels retained counts and replaces stale restore failure without replaying the operation');
     await page.evaluate(()=>window.__fixture.holdSleepPreferenceAck=true);

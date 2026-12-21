@@ -4,7 +4,7 @@ Run from the repository with Node on Windows x64:
 
     node tools/gamepad_motion_binary_selftest.mjs
 
-The runner compiles this private C++ helper in Release and Checked using existing MSVC/SDK paths. It copies only the SHA-pinned audited DLL into a fresh NativeBinaryExecution evidence child. It never starts YMCC or any device transport. All build/run artifacts and TEMP/TMP for child commands are inside that evidence run. It does not dump the full environment.
+The runner compiles this private C++ helper in Release and Checked using existing MSVC/SDK paths. It checks the bundled deps/handheldcompanion-runtime/source/GamepadMotion.dll against the original hash and size, then loads a private copy. The historical audit directory is not required. Default scratch is temporary; use --out with a fresh Sim/Temp or Sim/Runs child to retain reports and artifacts. It never starts YMCC or any device transport. All build/run artifacts and TEMP/TMP for child commands are inside that evidence run. It does not dump the full environment.
 
 The helper verifies SHA256 independently with BCrypt, holds a read-only file handle denying write/delete sharing, and uses LoadLibraryExW(absolutePrivatePath, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32). It resolves exactly ten audited unmangled functions and verifies their RVAs. No unknown decorated ABI or nonexistent readback is called.
 

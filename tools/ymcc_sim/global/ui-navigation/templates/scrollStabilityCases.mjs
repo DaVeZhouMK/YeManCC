@@ -111,7 +111,7 @@ export async function scrollStabilityCases({page,height,open,command,press,actio
   assert.ok(await entry.evaluate(el=>document.activeElement===el),'save retains or recovers the saved row');stable(before,await snapshot(f),'post-save focus recovery');
  });
  await actionCase('Scroll: modal open/cancel restores the scrolled controller page',height,async()=>{
-  const f=await open('/button-mapping',height),entry=f.getByRole('button',{name:'打开编辑器',exact:true});await place(f,entry);const before=await snapshot(f);
+  const f=await open('/button-mapping',height),entry=f.getByRole('button',{name:'设置手柄快捷键',exact:true});await place(f,entry);const before=await snapshot(f);
   await click(entry);await f.locator('.editor-overlay').waitFor();assert.deepEqual((await snapshot(f)).shell,before.shell);
   await command(f,'back');await f.waitForFunction(()=>!document.querySelector('.editor-overlay'));stable(before,await snapshot(f),'controller editor B');
  });

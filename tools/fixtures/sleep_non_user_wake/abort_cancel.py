@@ -43,6 +43,8 @@ def run(c):
             'tie-owner-generation','tie-owner-source','tie-owner-boundary','tie-owner-expired',
             'tie-owner-wrong-target','tie-owner-duplicate','tie-owner-new-entry'])
         exact['kernel-wake-redelivery'].extend(('kernel-wake-redelivery',e) for e in [
+            'button-pre-advance','button-post-advance','button-wrong-id','button-no-owner',
+            'button-s4','button-newer-entry','button-newer-generation','button-current-first','button-replaced','button-serial','button-pbt',
             'handoff-equal-posted','handoff-equal-failed','handoff-equal-superseded','handoff-older-failed','ordinary-equal-failed'])
         exact['kernel-wake-probe']=[('kernel-wake-probe',e) for e in ['live-after-empty','replay-after-empty','early-hint','new506','new-suspend','empty-followup-budget','hint-during-found','hint-during-empty','hint-during-superseded','new-cycle-hint','new-cycle-hint-expired','timeout-then-hint','hint-during-timeout','denied-then-hint','timeout-followup-budget','duplicate-then-s4','hint-during-duplicate','s3-evidence-then-s4','pool-refused-primary','pool-refused-followup']]
         if selected not in exact:raise RuntimeError('unknown cancellation selection')

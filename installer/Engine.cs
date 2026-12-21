@@ -139,7 +139,7 @@ namespace YeMan.Setup {
    }catch(Exception e){
     if(!(e is InstallTargetBusyException||e is UnsafeInstallPathException||e is UnauthorizedAccessException))throw;
     tx.RestoreTree(target);
-    Result.Warnings.Add(label=="RTSS" ? "RTSS 未更新，原文件已保留。退出游戏后，从系统托盘退出 RTSS，再由 YMCC 启动以更新模板桥；如需同时更新 RTSS 本体，请重新运行安装器。" : label+" 暂时无法更新，已跳过。");
+    Result.Warnings.Add(label=="RTSS" ? "RTSS 未更新，原文件已保留。退出游戏后，从系统托盘退出 RTSS，如需更新 RTSS 本体，请重新运行安装器。" : label+" 暂时无法更新，已跳过。");
     Log(label+" 未更新："+e.Message+(e.InnerException==null?"":" · "+e.InnerException.Message));
    }
   }
@@ -192,14 +192,6 @@ namespace YeMan.Setup {
     var mutableSettings=Config.MutableProgramPaths(app);
     string hwStage=Path.Combine(work,"hw"),rtStage=Path.Combine(work,"rtss");
     SafeFiles.Extract(Path.Combine(resources,"hw.zip"),hwStage,n=>true);SafeFiles.Extract(Path.Combine(resources,"rtss.zip"),rtStage,n=>true);
-    string releaseBridge=Path.Combine(app,@"YeManCC\YMCCOverlayBridge.dll");
-    bool hasReleaseBridge=File.Exists(releaseBridge);
-    if(hasReleaseBridge) {
-     string componentBridge=Path.Combine(rtStage,RtssBridgeFile);
-     SafeFiles.NoLinks(componentBridge);
-     Directory.CreateDirectory(Path.GetDirectoryName(componentBridge));
-     File.Copy(releaseBridge,componentBridge,true);
-    }
     ValidateTarget(root);Result.Version=version;
     platform.ConfirmCoreExit(root,Log);
     defender.Prepare(plan.DefenderExclusions);
@@ -213,10 +205,12 @@ namespace YeMan.Setup {
     Log((existing?"正在覆盖安装 YMCC ":"正在安装 YMCC ")+version);tx.Tree(app,root,true,p=>mutableSettings.Contains(p),excludePath:p=>Config.IsUserSettingsPath(p,true)||Config.IsMemReductIni(p));
     InstallCssBackend(tx,resources);
     InstallComponent(tx,"HWiNFO",hwStage,hw,null);
-    // The core release owns the YMCC bridge. The separately bundled RTSS
-    // tree may carry an older bridge and a machine-specific native anchor.
-    InstallComponent(tx,"RTSS",rtStage,rtss,p=>p.StartsWith("Profiles\\",StringComparison.OrdinalIgnoreCase)||p.StartsWith(@"Plugins\Client\Overlays\",StringComparison.OrdinalIgnoreCase),
-     p=>p.Equals(RtssBridgeAnchor,StringComparison.OrdinalIgnoreCase)||(!hasReleaseBridge&&p.Equals(RtssBridgeFile,StringComparison.OrdinalIgnoreCase)));
+    // Never install legacy YMCC OSD plugins or replace the user's panel files.
+    InstallComponent(tx,"RTSS",rtStage,rtss,p=>p.StartsWith("Profiles\\",StringComparison.OrdinalIgnoreCase),
+     p=>p.Equals(RtssBridgeAnchor,StringComparison.OrdinalIgnoreCase)||p.Equals(RtssBridgeFile,StringComparison.OrdinalIgnoreCase)||
+        p.Equals(@"Plugins\Client\YMCCOverlayBridge.cfg",StringComparison.OrdinalIgnoreCase)||
+        p.Equals(@"Plugins\Client\OverlayEditor.cfg",StringComparison.OrdinalIgnoreCase)||
+        p.StartsWith(@"Plugins\Client\Overlays\",StringComparison.OrdinalIgnoreCase));
     tx.Put(Path.Combine(resources,"launcher.exe"),Path.Combine(root,"启动YeManCC.exe"));
     if(system.Allowed)platform.HidHide(app,work,Result.HidHide,()=>platform.Save(receipt,Result),Log,b=>Result.RebootRequired|=b);
     string hidHideWarning=YeMan.Setup.HidHide.Warning(Result.HidHide);

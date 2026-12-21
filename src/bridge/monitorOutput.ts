@@ -6,11 +6,10 @@ import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupRecei
 import { normalizeBootStartupResult } from './bootModeModel';
 import { equalSettingsDocuments } from './settingsBaseline';
 import { steamSettings, type SteamMonitorState } from './steamSettings';
-import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom, readRtssMonitorState } from './yeman';
 import { createMonitorOutputCoordinator, type AppliedMonitorOutput, type OutputAck, type MonitorOutputCurrent } from './monitorOutputCoordinator';
 import { captureRtssOsdIntent } from './rtssOsdIntent';
 import { captureSharedPowerPublicationPermit, confirmSharedPowerPublication } from './powerLifecycleState';
-import { normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
+import { normalizeMonitorAlerts, normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
 import { applyMonitorHudChoice, matchesMonitorHudChoice, monitorEditorContext, monitorHudChoiceContext, readMonitorHudVisibility, MonitorUnderlayChanged, type MonitorHudChoice } from './monitorHudModel';
 export interface YmccHudOutputAdapter {
   readonly global?:boolean;
@@ -70,6 +69,8 @@ function mergeMonitorPreferences(previous:unknown,next:MonitorOutputPreferences)
   const child=raw.ymcc&&typeof raw.ymcc==='object'&&!Array.isArray(raw.ymcc)?raw.ymcc as Record<string,unknown>:{};
   const ymcc={...child,...next.ymcc};
   if(next.ymcc.dragX===undefined||next.ymcc.dragY===undefined){delete ymcc.dragX;delete ymcc.dragY;}
+  if(!next.ymcc.alternateStyle)delete ymcc.alternateStyle;
+  if(!next.ymcc.thirdStyle)delete ymcc.thirdStyle;
   const merged:Record<string,unknown>={...raw,...next,ymcc};
   delete merged.mouseStatusEnabled;
   return merged;
@@ -79,6 +80,20 @@ function mergeMonitorPreferences(previous:unknown,next:MonitorOutputPreferences)
 function monitorBootEdit(before: unknown, next: unknown, global: unknown, modes: unknown): readonly [object, object] {
   const recovered = legacySwitchedHudTiming(before, modes);
   const [prior, saved] = monitorBootDelta(before, next, global);
+  // The projector receives the transaction's private global copy. A missing
+  // B means the minimal preset, whereas a sparse B is a legacy appearance.
+  // Seed from global, not the running scene, before a first edit or switch.
+  const target = global as Partial<MonitorOutputPreferences> | undefined;
+  const banks = target?.ymccTemplates;
+  if (target && typeof target === 'object' && !Array.isArray(target) &&
+      (target.ymccTemplate === 'A' || !target.ymcc) &&
+      (banks === undefined || (banks && typeof banks === 'object' && !Array.isArray(banks) && banks.B === undefined))) {
+    const beforeB = (prior as Partial<MonitorOutputPreferences>).ymccTemplates?.B;
+    const afterB = (saved as Partial<MonitorOutputPreferences>).ymccTemplates?.B;
+    if (beforeB && afterB && !equalSettingsDocuments(beforeB, afterB)) {
+      target.ymccTemplates = { ...banks, B: normalizeMonitorOutput(target).ymccTemplates!.B! };
+    }
+  }
   if (!recovered) return [prior, saved];
   // Even an explicit return to "always" looks unchanged in the old flat mirror.
   const timing = readMonitorHudVisibility(next) ?? recovered;
@@ -101,11 +116,24 @@ function monitorBootDelta(before: unknown, next: unknown, global: unknown): read
     // A batched timing edit belongs to the shared HUD, not the selected bank.
     return [base, timingChanged && saved.ymccVisibility ? withSharedHudTiming(switched, saved.ymccVisibility) : switched];
   }
-  const globalBank = target?.ymccTemplate ?? prior.ymccTemplate!;
+  // The running scene and the global preset may have different origins.
+  // Project both axes of a moved float, even when only one changed on screen.
+  // These are private normalized comparison copies, not the stored snapshots.
+  if (saved.gamepadStatusPosition && !equalSettingsDocuments(prior.gamepadStatusPosition, saved.gamepadStatusPosition))
+    delete prior.gamepadStatusPosition;
+  if (saved.ymcc.dragX !== undefined && saved.ymcc.dragY !== undefined &&
+      (prior.ymcc.dragX !== saved.ymcc.dragX || prior.ymcc.dragY !== saved.ymcc.dragY)) {
+    for (const appearance of [prior.ymcc, prior.ymccTemplates?.[bank]]) {
+      if (appearance) { delete appearance.dragX; delete appearance.dragY; }
+    }
+  }
+  // The global selector belongs to the saved HUD, never to the live scene.
+  // Match normalizeActiveMonitorOutput for pre-selector configurations.
+  const globalBank = target?.ymccTemplate === 'A' ? 'A' : 'B';
   const view = (p: MonitorOutputPreferences) => {
     const {ymcc,...rest} = p;
     // Creating a partial flat mirror would hide an existing legacy bank.
-    if (target?.ymcc === undefined && target?.ymccTemplates?.[globalBank]) return rest;
+    if (target && target.ymcc === undefined && (globalBank === 'B' || target.ymccTemplates?.[globalBank])) return rest;
     if (bank !== globalBank) return { ...rest, ymcc: { visibility: ymcc.visibility, dragLocked: ymcc.dragLocked } };
     return p;
   };
@@ -125,6 +153,37 @@ export async function saveMonitorEditorChanges(submitted: ReadonlyMap<string, Mo
   let context: string | undefined;
   let retireRtss = false;
   const changed = new Set<string>();
+  // An alert selection owns the complete choice even when part of it
+  // already matched the live scene (e.g. unmuting an enabled child).
+  const project: typeof monitorBootEdit = (before, next, global, modes) => {
+    let [prior, saved] = monitorBootEdit(before, next, global, modes);
+    // Enabling from the visibility dropdown selects a timing too, even if
+    // the disabled scene already held it. A master toggle owns only enabled.
+    if (changed.has('visibility') && (next as MonitorOutputPreferences)?.enabled === true) {
+      const timing = readMonitorHudVisibility(next);
+      if (timing) {
+        const old = prior as Partial<MonitorOutputPreferences>;
+        prior = { ...old, ymccVisibility: undefined,
+          ...(old.ymcc ? { ymcc: { ...old.ymcc, visibility: undefined } } : {}) };
+        saved = (saved as Partial<MonitorOutputPreferences>).ymcc
+          ? withSharedHudTiming(saved, timing) : { ...saved, ymccVisibility: timing };
+      }
+    }
+    const throttle = changed.has('cpuThrottleAlert') || changed.has('throttle');
+    const heat = changed.has('cpuTemperatureAlert') || changed.has('temperature');
+    if (!throttle && !heat) return [prior, saved];
+    const alerts = normalizeMonitorAlerts(next);
+    const explicit: Partial<MonitorOutputPreferences> = {};
+    if (throttle) explicit.cpuThrottleAlert = alerts.cpuThrottleAlert;
+    if (heat) {
+      explicit.cpuTemperatureAlert = alerts.cpuTemperatureAlert;
+      if (alerts.cpuTemperatureAlert) explicit.cpuTemperatureLimit = alerts.cpuTemperatureLimit;
+    }
+    if (explicit.cpuThrottleAlert || explicit.cpuTemperatureAlert) explicit.popupEnabled = alerts.popupEnabled;
+    const comparison = { ...prior } as Record<string, unknown>;
+    for (const key of Object.keys(explicit)) delete comparison[key];
+    return [comparison, { ...saved, ...explicit }];
+  };
   class Unchanged extends Error { constructor(readonly saved: MonitorOutputPreferences) { super(); } }
   const confirms = (saved: MonitorOutputPreferences) => monitorEditorContext(saved) === context &&
     [...changes.values()].every(change => change.matches(saved));
@@ -149,7 +208,7 @@ export async function saveMonitorEditorChanges(submitted: ReadonlyMap<string, Mo
       retireRtss = wasRtss && requested.output === 'ymcc';
       context = monitorEditorContext(requested);
       settings.rtss.monitorOutput = mergeMonitorPreferences(raw, requested);
-    }, settings => selectableMonitorOutput(settings.rtss.monitorOutput), confirms, power, monitorBootEdit);
+    }, settings => selectableMonitorOutput(settings.rtss.monitorOutput), confirms, power, project);
   } catch (error) {
     if (error instanceof Unchanged) {
       if (power) await confirmMonitorSettingsPublication(power);
@@ -354,40 +413,28 @@ export async function readMonitorOutputRuntime(preferences?: MonitorOutputPrefer
     return {applied:!current||visibility==='unknown'?'unknown':visibility==='shown'||visibility==='armed'?'ymcc':'off',
       backend:null,ymccAvailable:current&&available,rtssScale:null,rtssTemplate:null,steam:unavailableSteam('ymcc-output-scope')};
   }
-  const usesSteam=prefs.output!=='rtss';
-  if (usesSteam && !power?.current()) throw new MonitorOutputPublicationUnconfirmed();
-  const templateFor = (layout: string): RtssMonitorTemplate | null => layout === 'YeManOBS-W-1.ovl' ? 'W' : layout === 'YeManOBS-L-1.ovl' ? 'L' : layout === 'YeManOBS-JJ-1.ovl' ? 'J' : null;
-  const processSample = rtssRunning();
-  const [steam, {layout, visible: rtssVisible}, backend, zoom, ymccAvailable] = await Promise.all([
-    usesSteam?steamSettings.get<SteamMonitorState>('monitor', undefined, power?.wire):Promise.resolve(unavailableSteam('rtss-output-scope')),
-    processSample.then(running => readRtssMonitorState(layout => running && templateFor(layout) !== null)),
-    processSample, readRtssZoom(), prefs.output==='rtss'?false:owner?.available(prefs) ?? false,
+  if (!power?.current()) throw new MonitorOutputPublicationUnconfirmed();
+  const [steam, visibility, ymccAvailable, session]=await Promise.all([
+    steamSettings.get<SteamMonitorState>('monitor',undefined,power.wire),readVisibility(),
+    owner?.available(prefs)??false,deckySidebar.get().catch(()=>null)
   ]);
-  const visibility=usesSteam?await readVisibility():'hidden';
-  const visible=visibility==='shown';
-  const rtssTemplate = templateFor(layout);
-  const outputs: AppliedMonitorOutput[] = [];
-  const session=usesSteam?await deckySidebar.get().catch(()=>null):null;
-  if (usesSteam && (!power?.current() || !await confirmSharedPowerPublication(power) || !power.current() || steam.reason === 'steam-monitor-power-expired'))
+  if(!power.current()||!await confirmSharedPowerPublication(power)||!power.current()||steam.reason==='steam-monitor-power-expired')
     throw new MonitorOutputPublicationUnconfirmed();
-  const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;
-  if (usesSteam&&(owner!==adapter||visibility==='unknown'||!steamAbsent&&(!steam.available || !steam.ok || steam.via!=='live' || steam.liveConfirmed!==true))) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
-  if (usesSteam&&!steamAbsent&&steam.position !== 0) outputs.push('steam');
-  // Recheck even when the layout or visibility cannot establish an output.
-  if (!usesSteam && await rtssRunning().catch(() => null) !== backend)
-    return { applied: 'unknown', backend: null, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
-  // Empty.ovl is an explicit no-output layout. Missing or foreign config
-  // on a running RTSS is not proof that its managed output is off.
-  if (prefs.output==='rtss' && backend && !rtssTemplate && layout!=='Empty.ovl')
-    return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
-  if (backend && rtssTemplate) {
-    if (rtssVisible === null) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
-    if (rtssVisible) outputs.push('rtss');
-  }
-  if (visible || visibility === 'armed') outputs.push('ymcc');
-  return { applied: outputs.length === 1 ? outputs[0] : outputs.length ? 'unknown' : 'off', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
+  const absent=session?.steamKnown===true&&session.steamRunning===false;
+  const unknown=owner!==adapter||visibility==='unknown'||!absent&&(!steam.available||!steam.ok||steam.via!=='live'||steam.liveConfirmed!==true);
+  const shown=visibility==='shown'||visibility==='armed',steamShown=!absent&&steam.position!==0;
+  const applied:AppliedMonitorOutput=unknown||shown&&steamShown?'unknown':shown?'ymcc':steamShown?'steam':'off';
+  return {applied,backend:null,ymccAvailable,rtssScale:null,rtssTemplate:null,steam};
 }
 async function requireMonitorCurrent(current?:MonitorOutputCurrent){if(current&&!await current())throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');}
+export async function applySteamMonitorPosition(position:number,current?:MonitorOutputCurrent) {
+  if(current)await requireMonitorCurrent(current);
+  const state = await steamSettings.applyMonitor<SteamMonitorState>({ position },
+    current?.bootContext?{origin:'boot-mode',bootContext:current.bootContext}:{},current?.startupPower?.wire);
+  if(current)await requireMonitorCurrent(current);
+  return { confirmed: state.ok === true && state.available === true && !state.pending && state.applicationConfirmed === true && state.via === 'live' && state.liveConfirmed === true && state.position === position,
+    reason: state.pending ? 'Steam 设置仍排队，需先确认实时应用；未启用另一路。' : 'Steam 未回执实时目标位置。' };
+}
 const outputCoordinator = createMonitorOutputCoordinator({
   ownsYmcc:()=>adapter!==null,
   reportRtssRetirementFailure(reason){ console.warn('旧 RTSS 监控 OSD 关闭未确认：'+reason); },
@@ -410,35 +457,12 @@ const outputCoordinator = createMonitorOutputCoordinator({
     const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;
     return { steamAbsent,ymccOwned:!!adapter,steam: state?.ok === true && state.available === true && state.via === 'live' && state.liveConfirmed === true, ymcc };
   },
-  async ensureRtss(current) {
-    const running=await rtssRunning();if(current)await requireMonitorCurrent(current);
-    if(!running){await toggleRtss(true,current);if(current)await requireMonitorCurrent(current);}
-    const confirmed=await rtssRunning();if(current)await requireMonitorCurrent(current);
-    if(!confirmed)throw Error('RTSS 后台未运行');
-  },
-  async setSteam(position,current) {
-    if(current)await requireMonitorCurrent(current);
-    const state = await steamSettings.applyMonitor<SteamMonitorState>({ position },
-      current?.bootContext?{origin:'boot-mode',bootContext:current.bootContext}:{},current?.startupPower?.wire);
-    if(current)await requireMonitorCurrent(current);
-    return { confirmed: state.ok === true && state.available === true && !state.pending && state.applicationConfirmed === true && state.via === 'live' && state.liveConfirmed === true && state.position === position,
-      reason: state.pending ? 'Steam 设置仍排队，需先确认实时应用；未启用另一路。' : 'Steam 未回执实时目标位置。' };
-  },
-  async setRtss(show, prefs,current) {
-    // setOverlayLayout admits `current` inside the serialized RTSS write.
-    // Do not yield before submitting and let a later OSD action overtake it.
-    const visibilityOnly=!show&&prefs.output==='ymcc';
-    const layout = show ? prefs.rtssTemplate : 'off';
-    const state = await setOverlayLayout(layout, show ? Math.round(prefs.rtssScale / 20) : undefined, current, undefined,
-      visibilityOnly ? { visibilityOnly: true } : undefined);
-    if(current)await requireMonitorCurrent(current);
-    if(visibilityOnly)return {confirmed:state.mode==='hidden'||state.mode==='absent',reason:'RTSS 游戏 OSD 关闭未确认。'};
-    const target = show ? ({ W: 'YeManOBS-W-1.ovl', L: 'YeManOBS-L-1.ovl', J: 'YeManOBS-JJ-1.ovl' })[prefs.rtssTemplate] : 'Empty.ovl';
-    // A stopped RTSS cannot draw; its OFF setting was saved and checked for
-    // the next start. Showing an output still requires a live template ACK.
-    const loaded = state.mode === 'live' ? await readOverlayLayout() : undefined;
-    if(current)await requireMonitorCurrent(current);
-    return { confirmed: state.mode === 'live' ? loaded === target : !show, reason: 'RTSS 模板加载/读回未确认；未继续开启目标。' };
+  // Old monitor selections are normalized to the built-in classic HUD.
+  // No external OSD process, profile, or lifecycle action belongs to this adapter.
+  async ensureRtss(){throw Error('RTSS 监控已迁移');},
+  setSteam: applySteamMonitorPosition,
+  async setRtss(show){
+    return {confirmed:!show,reason:show?'RTSS 监控已迁移':'外部监控未接入'};
   },
   async setYmcc(show, prefs,current) {
     if(current)await requireMonitorCurrent(current);

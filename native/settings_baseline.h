@@ -460,6 +460,12 @@ inline void deactivateRecoveredSteamMonitor(Json& next) {
 }
 inline void deactivateRecoveredState(Json& next) {
     deactivateRecoveredSteamMonitor(next);
+    // Only safe-stop recovery: an upgrade backup or a stale initialization
+    // payload must not re-arm a mode after hardware intent was deactivated.
+    auto& extensions=recoveryObject(next,"extensions");
+    for(const auto* key:{"bootModes","bootModesAppliedBoot","bootModesActiveBoot","bootModesStartupResult",
+        "bootModesClaimWriteId","bootModesDeferredBoot","bootModesGlobalClaimBoot","bootModesIdentityMigration"})
+        extensions.erase(key);
     next["deckyContextCleanup"] = cleanupHistoryUnconfirmed();
     next["deckyBigPictureRecovery"] = cleanupHistoryUnconfirmed();
     auto& startup=recoveryObject(next,"startupDesired");

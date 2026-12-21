@@ -79,10 +79,41 @@ inline Json describeShortcut(const Json& item,const fs::path& file={},const fs::
     }
     return {{"executable",exe},{"name",mediaDisplayTitle(stringField(item,"appname"))},{"shortcutAppId",std::to_string(id)},{"lastPlayed",(std::min)(uint64_t(now()/1000),item.value("lastplaytime",uint64_t{0}))*1000}};
 }
-inline Json shortcutIdentity(const fs::path& file,const std::string& gameId,const fs::path& dataRoot={},const std::string& account={},const std::function<void()>& check={}){
+// Only the selected wallpaper may use an old unmanaged StartGame.vbs card.
+// Keep inventory, launch bindings and background identity workers strict.
+inline Json legacyScriptWallpaper(const Json& item,const fs::path& file,const std::string& account,
+                                  const Store& store,const std::function<void()>& check){
+    namespace launch=custom_steam_library::launch_file;
+    const auto config=file.parent_path();
+    if(!file.is_absolute()||account.empty()||!launch::equal(file.filename().native(),L"shortcuts.vdf")||
+       !launch::equal(config.filename().native(),L"config")||config.parent_path().filename().native()!=wide(account)||
+       !launch::equal(config.parent_path().parent_path().filename().native(),L"userdata"))return {};
+    const auto start=fs::path(launch::unquoted(wide(stringField(item,"startdir"))));
+    if(!launch::absolutePath(start))return {};
+    for(const auto& part:start)if(launch::equal(part.native(),L"steam-launch")||part==L".."||part==L".")return {};
+    const auto script=launch::steamScriptOperand(wide(stringField(item,"exe")),wide(stringField(item,"launchoptions")));
+    if(script.empty()||script.lexically_normal()!=script||script.parent_path()==script.root_path()||
+       !script.root_name().native().ends_with(L":"))return {};
+    const auto attrs=GetFileAttributesW(script.c_str());
+    if(attrs==INVALID_FILE_ATTRIBUTES||(attrs&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)))return {};
+    const auto executable=store.legacyWallpaperPrimary(script.parent_path(),check);
+    if(executable.empty())return {};
+    const auto exact=store.identity(executable);
+    if(!exact.value("verified",false)||!exact.value("appId",0u))return {};
+    if(check)check();
+    return {{"executable",executable},{"name",mediaDisplayTitle(stringField(item,"appname"))},
+            {"shortcutAppId",std::to_string(item.at("appid").get<uint32_t>())},{"localDisplayOnly",true}};
+}
+inline Json shortcutIdentity(const fs::path& file,const std::string& gameId,const fs::path& dataRoot={},const std::string& account={},const std::function<void()>& check={},const Store* displayStore=nullptr){
     if(check)check();const auto wanted=shortcutAppId(gameId);const auto items=readShortcutItems(file,check);Json found=Json::object();
     for(const auto& item:items){if(check)check();if(!item.is_object()||!item.contains("appid")||!item["appid"].is_number_unsigned()||item["appid"].get<uint64_t>()!=wanted)continue;
-        if(!found.empty())throw std::runtime_error("media-shortcut-ambiguous");found=describeShortcut(item,file,dataRoot,account);
+        if(!found.empty())throw std::runtime_error("media-shortcut-ambiguous");
+        try{found=describeShortcut(item,file,dataRoot,account);}
+        catch(const std::runtime_error& error){
+            if(!displayStore||std::string_view(error.what())!="media-shortcut-script-binding-unconfirmed")throw;
+            found=legacyScriptWallpaper(item,file,account,*displayStore,check);
+            if(found.empty())throw;
+        }
     }if(check)check();return found;
 }
 inline Json shortcutInventory(const fs::path& file,const fs::path& dataRoot={},const std::string& account={},const std::function<void()>& check={}){

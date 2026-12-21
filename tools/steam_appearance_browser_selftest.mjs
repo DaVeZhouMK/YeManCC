@@ -91,7 +91,7 @@ if(new URLSearchParams(location.search).has('keyFeedback')){
   withKeyFeedbackInputPower(stamp,undefined,()=>testNativeAction({},action));
  };
 }
-const app=createApp(Page);app.provide('globalRefreshKey',ref(0));app.mount('#app');window.__unmount=()=>app.unmount();window.__move=testMoveFocus;window.__focus=focusGamepadElement;window.__focusables=testFocusables;window.__service=steamAppearance;window.__draft=steamAppearanceDraft;window.__valid=validAppearanceSnapshot;
+const app=createApp(Page);app.provide('globalRefreshKey',ref(0));app.mount('#app');document.querySelector('[data-settings-section="theme"]').click();window.__unmount=()=>app.unmount();window.__move=testMoveFocus;window.__focus=focusGamepadElement;window.__focusables=testFocusables;window.__service=steamAppearance;window.__draft=steamAppearanceDraft;window.__valid=validAppearanceSnapshot;
 // Preview-only adapter: production spatial navigation and actual controls, memory RPC only.
 function previewConfirm(){if(!document.activeElement?.closest('#app,.appearance-editor')){const first=testFocusables()[0];if(first)focusGamepadElement(first);}document.activeElement?.click?.();}
 window.addEventListener('keydown',event=>{if(event.defaultPrevented)return;const moves={ArrowUp:[0,-1],ArrowDown:[0,1],ArrowLeft:[-1,0],ArrowRight:[1,0]};if(moves[event.key]){event.preventDefault();testMoveFocus(...moves[event.key]);}if(event.key==='Enter'){event.preventDefault();previewConfirm();}if(event.key.toLowerCase()==='r'){event.preventDefault();(document.querySelector('.appearance-editor-footer button')||document.querySelector('.appearance-refresh'))?.click();}});

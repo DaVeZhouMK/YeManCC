@@ -40,7 +40,8 @@ inline bool writeText(const pathfs::path& file,const std::wstring& value,
                       const std::function<bool()>& beforeReplace={}){
     const int size=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);
     if(size<=0&&!value.empty())return false;std::string bytes(size,'\0');if(size)WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),static_cast<int>(value.size()),bytes.data(),size,nullptr,nullptr);
-    const auto temporary=file.wstring()+L".ymcc-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+    static volatile LONG writeSequence=0;
+    const auto temporary=file.wstring()+L".ymcc-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(InterlockedIncrement(&writeSequence));
     HANDLE h=CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return false;
     DWORD written=0;const bool ok=WriteFile(h,bytes.data(),size,&written,nullptr)&&written==size&&FlushFileBuffers(h);CloseHandle(h);
     bool admitted=ok;
@@ -83,9 +84,33 @@ struct Startup {
             return read(latest)&&latest==text&&(!current||current());
         });
     }
+    // Capture malformed input as bytes too. A service request can outlive an
+    // edit to the shared logon file, including creation of an empty file.
+    static bool rawCommand(const pathfs::path& path,std::string& bytes,bool& exists){
+        HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        if(h==INVALID_HANDLE_VALUE){
+            const auto error=GetLastError();
+            exists=false;bytes.clear();
+            return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND;
+        }
+        struct Close { HANDLE h; ~Close(){CloseHandle(h);} } close{h};
+        BY_HANDLE_FILE_INFORMATION info{};
+        if(!GetFileInformationByHandle(h,&info)||(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||
+           info.nFileSizeHigh||info.nFileSizeLow>1024u*1024u)return false;
+        exists=true;bytes.resize(info.nFileSizeLow);
+        DWORD read=0;
+        return bytes.empty()||(ReadFile(h,bytes.data(),info.nFileSizeLow,&read,nullptr)&&read==info.nFileSizeLow);
+    }
     bool set(bool on,bool repairCommand=false,const std::function<bool()>& current={})const{
         if(current&&!current())return false;
         std::wstring text;if(command.empty()||file.empty())return false;
+        std::string original;bool existed=false;
+        if(!rawCommand(file,original,existed))return false;
+        const auto unchanged=[&]{
+            if(current&&!current())return false;
+            std::string latest;bool exists=false;
+            return rawCommand(file,latest,exists)&&exists==existed&&latest==original;
+        };
         const bool readable=read(text);
         if(!readable){
             // Explicit four-mode repair may replace malformed text only after
@@ -99,7 +124,9 @@ struct Startup {
             if(!repairCommand)return false;
             static volatile LONG backupSequence=0;
             const auto backup=file.wstring()+L".ymcc-before-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(InterlockedIncrement(&backupSequence));
-            if((current&&!current())||!CopyFileW(file.c_str(),backup.c_str(),TRUE))return false;
+            if(!unchanged()||!CopyFileW(file.c_str(),backup.c_str(),TRUE))return false;
+            std::string copied;bool present=false;
+            if(!rawCommand(backup,copied,present)||!present||copied!=original)return false;
         }
         if(!on){
             // Absence is the inverse of creating the advanced logon entry. Do
@@ -107,13 +134,13 @@ struct Startup {
             const auto attr=GetFileAttributesW(file.c_str());
             if(attr==INVALID_FILE_ATTRIBUTES){const auto error=GetLastError();return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND;}
             if(attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))return false;
-            if((current&&!current())||!DeleteFileW(file.c_str()))return false;
+            if(!unchanged()||!DeleteFileW(file.c_str()))return false;
             const auto observed=GetFileAttributesW(file.c_str());
             const auto error=GetLastError();
             return observed==INVALID_FILE_ATTRIBUTES&&(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND);
         }
         const auto expected=command+L"\r\n";
-        if(!writeText(file,expected,current))return false;
+        if(!writeText(file,expected,unchanged))return false;
         std::wstring observed;return read(observed)&&observed==expected;
     }
 };

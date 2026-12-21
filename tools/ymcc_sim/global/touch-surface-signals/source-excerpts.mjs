@@ -11,7 +11,7 @@ export function generateTouchExcerpts(repoRoot){
  const generated={
   'touch-core.inc':take(source,paths[0],'Core-config-contact-transport',first,end)+'\n}\n',
   'touch-policy.inc':fn(source,paths[0],'inline Config getConfig()')+'\n'+fn(source,paths[0],'inline bool permitted(Mode mode)'),
-  'touch-button-policy.inc':[fn(buttons,'native/screen_button_overlay.h','inline bool buttonPermitted(const Config& cfg,int index)'),fn(buttons,'native/screen_button_overlay.h','inline unsigned buttonFeedbackMask()'),fn(buttons,'native/screen_button_overlay.h','inline bool buttonsVisible()')].join('\n'),
+  'touch-button-policy.inc':[fn(buttons,'native/screen_button_overlay.h','inline bool buttonPermitted(const Config& cfg,int index) {'),fn(buttons,'native/screen_button_overlay.h','inline unsigned buttonFeedbackMask()'),fn(buttons,'native/screen_button_overlay.h','inline bool buttonsVisible()')].join('\n'),
   'touch-autohide-state.inc':fn(source,paths[0],'struct AutoHideState {')+';',
   'touch-state.inc':take(source,paths[0],'output-ownership-state',source.indexOf('inline unsigned sentKeys=0;'),source.indexOf('#ifdef YMCC_SCREEN_NATIVE_INPUT_CANDIDATE',source.indexOf('inline unsigned sentKeys=0;'))),
  };
@@ -26,26 +26,40 @@ export function generateTouchExcerpts(repoRoot){
  if(!/^inline std::atomic<bool> radialHapticContact\{false\};\r?\ninline std::atomic<bool> monitorHapticContact\{false\};(?:[ \t]*\/\/[^\r\n]*)?\r?\n$/.test(hapticState))throw Error('TOUCH_HAPTIC_STATE_SHAPE_CHANGED');
  generated['touch-output.inc']=qualify([take(source,paths[0],'actual-haptic-contact-state',hapticAt,hapticUntil),fn(source,paths[0],'inline void outputHaptic(const Action& a)'),fn(source,paths[0],'inline void output('),fn(source,paths[0],'inline void releaseMappedState()'),fn(source,paths[0],'inline void release()')]);
  generated['touch-configure.inc']=qualify([
+  fn(source,paths[0],'inline bool padsNeedRefresh(const Config& cfg)'),
   fn(buttons,'native/screen_button_overlay.h','inline bool buttonsNeedRefresh('),
   fn(buttons,'native/screen_button_overlay.h','inline unsigned buttonsOpenInputSources()'),
   fn(buttons,'native/screen_button_overlay.h','inline void buttonsQuiesce()'),
   fn(source,paths[0],'inline bool configure('),fn(source,paths[0],'inline void quiesce()'),
   fn(source,paths[0],'inline ExitInputCheck checkExitInputs()'),fn(source,paths[0],'inline void confirmExitInputs()'),
   fn(source,paths[0],'inline Json exitInputReleaseState()'),fn(source,paths[0],'inline void shutdown()')]);
- generated['touch-owner.inc']=qualify([take(owner,paths[1],'owner-epoch-state',owner.indexOf('inline constexpr UINT kOwnerRebindMessage'),owner.indexOf('struct NativeStartupPolicy')),fn(owner,paths[1],'inline bool onOwnerThread(HWND window)')])+'\n#include "screen_touchpad_resume.h"\n'+qualify([fn(owner,paths[1],'inline void ownerOnSuspend()'),fn(owner,paths[1],'inline bool queueOwnerResumeRebind()'),fn(owner,paths[1],'inline bool consumeOwnerRebind(UINT_PTR epoch)'),fn(owner,paths[1],'inline void quiesceForOwner()'),fn(owner,paths[1],'inline void shutdownForOwner()')]);
+ generated['touch-owner.inc']=qualify([take(owner,paths[1],'owner-epoch-state',owner.indexOf('inline constexpr UINT kOwnerRebindMessage'),owner.indexOf('struct NativeStartupPolicy')),fn(owner,paths[1],'inline bool onOwnerThread(HWND window)')])+'\n#include "screen_touchpad_resume.h"\n'+qualify([fn(owner,paths[1],'inline void ownerOnSuspend(bool retainResumeBudget=false)'),fn(owner,paths[1],'inline bool queueOwnerResumeRebind()'),fn(owner,paths[1],'inline bool consumeOwnerRebind(UINT_PTR epoch)'),fn(owner,paths[1],'inline void quiesceForOwner()'),fn(owner,paths[1],'inline void shutdownForOwner()')]);
  // Core-only old assertion body remains unchanged; GDI destructors are separate counted IO.
  const old=source;
  const line=(anchor)=>{const a=old.indexOf(anchor);if(a<0)throw Error('PARTIAL_SOURCE_ANCHOR_MISSING:'+anchor);return old.slice(a,old.indexOf('\n',a))+'\n';};
  const chunk=(a,b)=>{const at=old.indexOf(a),until=old.indexOf(b,at+a.length);if(at<0||until<0)throw Error('PARTIAL_SOURCE_ANCHOR_MISSING');return old.slice(at,until);};
- let partial='namespace ymcc::screenpads {\n';
+ let partial='namespace ymcc::customtouch {struct Editing {bool load()const{return false;}};inline Editing editing;inline UINT_PTR refreshEpoch=1;inline bool ownsKey(WORD)noexcept{return false;}inline void release(){} inline void releaseMapped(){} inline bool finish(bool,bool){return false;}}\nnamespace ymcc::screenpads {\n';
  for(const name of ['enum class Mode','enum class SummonPosition','enum class StandaloneSpecialMode','enum class Layout','enum class TouchFeedbackMode','struct Config','inline bool nativePad','inline Mode surfaceMode','struct Action'])partial+=line(name);
  partial+='inline int touchFeedbackStrength(TouchFeedbackMode){return 0;}\n'+chunk('struct Pad {','// Fixed-size pure state machine')+chunk('class Core {','    struct Projection')+'};\n'+chunk('inline unsigned sentKeys=0;','inline bool initialized=');
  partial+='inline Core core;inline std::mutex mutex;inline constexpr ULONG_PTR kInjectedTag=0x594d5450;inline HWND windows[2]{};\nstruct FeedbackOnly {void cancel(){}};inline FeedbackOnly feedbackOnlyContacts;struct AutoHide {std::array<UINT32,2> specialContacts{};};inline AutoHide autoHide;\ninline void outputHaptic(const Action&){} inline void buttonsReleaseMapped(){} inline void cursorStop(){} inline void syncOutlineFeedback(){} inline void syncContactVisuals(){} inline void nativeInputCancel(){} inline void buttonsRelease(){} inline void autoHideSync(){}\n';
  partial+=declaration(source,paths[0],'inline bool initialized=false,inputTeardown=false;');
+ partial+='inline bool sharedInputAllowed(){return true;}\n';
  partial+=chunk('inline void output(','// Dual PS surfaces share');
  // This original partial-output consumer does not own a resume timer. Keep
  // that explicit leaf boundary while executing the unchanged suspend body.
- partial+='inline UINT_PTR ownerLifecycleEpoch=1;inline bool ownerRebindQueued=false;\nstruct ResumeBoundary {bool observed=false;};inline ResumeBoundary ownerResumeRecovery;inline void cancelOwnerResumeRecovery(const char*){}\n'+fn(owner,paths[1],'inline void ownerOnSuspend()')+'\n}\n';
+ partial+=`
+struct OwnerResume {bool observed=false,awaitingPower=false;unsigned clean=0;const char* status="";};
+inline OwnerResume ownerResumeRecovery;
+struct OwnerRefresh {bool pending=false,idleSuspended=false;};
+inline OwnerRefresh ownerDisplayRefresh,displayTransitionFence;
+inline bool ownerDisplayReflowInterrupted=false,ownerRebindQueued=false;
+inline UINT_PTR ownerLifecycleEpoch=1,padRefreshEpoch=1,buttonRefreshEpoch=1;
+enum class DisplayExportPhase {WaitingForPowerReady};
+inline void publishOwnerDisplayExport(DisplayExportPhase){}
+inline void cancelOwnerDisplayRefresh(bool){}
+inline void cancelOwnerResumeRecovery(const char*){}
+inline void cancelOwnerVisibilityWork(){}
+`+fn(owner,paths[1],'inline void ownerOnSuspend(bool retainResumeBudget=false)')+'\n}\n';
  generated['screen_touchpad_partial_send_extracted.inc']=partial;
  return {generated,spans};
 }

@@ -324,6 +324,19 @@ public:
             auto action=reopen?Json::object():target(session,mode,installed,deps.loader,
                 origin==Origin::FinalCleanup?&targetGap:nullptr);
             if(reopen&&!deckysession::bigPicture(session,mode))return refuse("decky-bigpicture-state-changed");
+            // A verified failed v4 import has no official registry to pin.
+            // Only the final cleanup child, after a fresh account-confirmed
+            // read, can target it. Ordinary launch and manual targets stay strict.
+            if(origin==Origin::FinalCleanup&&action.is_null()&&targetGap&&
+               std::string_view(targetGap)=="frontend-proof-missing"&&deps.loader=="v4.0.0"&&
+               mode.value("deckyBackendProbeGap",Json{})=="loader-not-present"&&
+               mode.value("deckyInterruptedBuild",Json{})==installed&&session.account&&
+               deckysession::positiveAccount(mode.value("observedAccount",Json{}))==session.account&&
+               !mode.contains("deckyBackendConnected")&&!mode.contains("deckyHooksInstalled")&&
+               !mode.contains("deckyClientConnected")){
+                action={{"expectedFrontendBuild",nullptr},{"installedFrontendBuild",installed},
+                    {"loaderVersion",deps.loader},{"interruptedDeckyImport",true}};
+            }
             if(!reopen&&action.is_null()){
                 auto result=refuse("decky-repair-context-changed");
                 // Explain a no-op from facts already read by this child. Never retry a read or change its verdict.

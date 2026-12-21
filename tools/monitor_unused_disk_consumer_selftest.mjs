@@ -4,13 +4,15 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {createRequire} from 'node:module';
-import {pathToFileURL} from 'node:url';
+import {withMonitorModelOutput,importMonitorBundle,readPinnedMonitorJson,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 
 const root=process.cwd();
-const out=path.resolve(process.env.YMCC_HWINFO_DISK_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-group-plan-20261016');
+const inputDir=process.env.YMCC_HWINFO_DISK_INPUT??'../../../Build/Tasks/YMCC-Steam-HUD-Probe/hwinfo-group-plan-20261016';
+const payload=readPinnedMonitorJson(path.join(inputDir,'DISK-DATA-EQUIVALENCE-RESULT.json'),49683,'d5b4836869590a47a87413de635dbe62839514ae407f4f8d359709bdd822864f');
+await withMonitorModelOutput(process.env.YMCC_HWINFO_DISK_OUT,'unused-disk-consumer',async out=>{
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const sources=['monitorData','monitorHudModel','monitorHudFreshness','desktopHudProtocol','monitorHudProtocol'];
-const mocks={
+const mocks={'./powerLifecycleState':'export const getSharedPowerLifecycle=()=>null,onSharedPowerLifecycle=()=>()=>{},sharedPowerOperationKey=()=>undefined,sharedPowerWriteScope=()=>null;',
   './ipc':'export const isNativeRuntime=false;export const invoke=()=>{throw Error("Unexpected IPC")};export const on=()=>()=>{};',
   './api':'export const fs={};export const windowApi={};',
   './monitorAppliedTdp':'export const advanceMonitorTdpDisplay=()=>{};export const subscribeMonitorTdpState=()=>()=>{};'
@@ -19,10 +21,8 @@ const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:sources.ma
   b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:undefined);
   b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));
 }}]});
-const modulePath=path.join(out,'consumer.mjs');
-fs.writeFileSync(modulePath,bundle.outputFiles[0].text);
-const m=await import(pathToFileURL(modulePath).href);
-const raw=JSON.parse(fs.readFileSync(path.join(out,'DISK-DATA-EQUIVALENCE-RESULT.json'),'utf8'));
+const m=await importMonitorBundle(bundle,'unused-disk-consumer');
+const raw=payload;
 const checks=[],now=1700000000000;
 const noIO=()=>{throw Error('Unexpected sensor IO or timer')};
 function model(top,at=now){
@@ -52,5 +52,6 @@ check('disk-group removal cannot refresh expired ordinary readings',()=>{
 });
 check('preserved FileSystem readings still expire at their own original deadline',()=>{const d=model(raw.packets['all-32-instances'].after),end=d.freshUntil.fileSystem;assert(end>now);const expired=m.ageHudData(d,end);assert.equal(expired.values.diskRead,null);assert.equal(expired.values.diskWrite,null)});
 const result={ok:true,checks:checks.length,cases:checks,hardwareReads:false,newTimers:false,actualUnifiedHubAndProtocols:true,sourceSha256:Object.fromEntries(sources.map(n=>[n,crypto.createHash('sha256').update(fs.readFileSync(path.join(root,'src/bridge',n+'.ts'))).digest('hex')]))};
-fs.writeFileSync(path.join(out,'DISK-CONSUMER-RESULT.json'),JSON.stringify(result,null,2)+'\n');
+if(out)fs.writeFileSync(path.join(out,'DISK-CONSUMER-RESULT.json'),monitorReportJson(result,{trailingNewline:true}),{flag:'wx'});
 console.log(JSON.stringify({ok:true,checks:checks.length},null,2));
+});

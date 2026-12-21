@@ -334,7 +334,11 @@ static std::mutex g_powerResumeReadyMx;
 struct FixtureKernelRevocationPort { void revoke() noexcept {} };
 static FixtureKernelRevocationPort g_recoveryPowerBoundary,g_sharedPowerRevocations;
 #include "ready_lifecycle.inc"
-namespace sleepBatteryHistory { static void completed(const json&, ULONGLONG) noexcept {} }
+static void sgBluetoothWake(bool) noexcept {}
+namespace sleepBatteryHistory {
+static void classicWake(ULONGLONG,ULONGLONG,int,int) noexcept {}
+template<class Latest> static void completed(const json&,ULONGLONG,bool,const Latest&,ULONGLONG,ULONGLONG,ULONGLONG) noexcept {}
+}
 #include "sgKernelPowerEventCallback.inc"
 static void sgAbortSleepIntent(const char*,ULONGLONG=0);
 #include "sgRenewCancellationReady.inc"
@@ -784,6 +788,39 @@ int main(int argc,char** argv){try{
         }
 #endif
         const auto emit=[](EventInput value){incoming=value;sgKernelPowerEventCallback(EvtSubscribeActionDeliver,nullptr,reinterpret_cast<EVT_HANDLE>(1));};
+        if(selectedEvent.starts_with("button-")){
+            failKernelWakePost=true;
+            const auto current=currentPowerGeneration(),prior=current-1;
+            g_sgTask={};g_sgTask.generation=current;
+            g_sgTask.standaloneEntry=selectedEvent=="button-no-owner"?0:200;
+            g_sgTask.standaloneSequence=g_sleepPowerDispatch.observedSleepBoundarySequence();
+            g_sgTask.standaloneSerial=g_sharedPowerSuspendSerial.load();
+            g_sgKernelCycles.record(506,{200,prior,1,0,false,false,0,{1,2}});
+            ymcc::sleeppower::KernelCycleSample negative{400,prior,1,20,false,true,0,
+                {1,selectedEvent=="button-wrong-id"?3ULL:2ULL,4}};
+            g_sgKernelCycles.recognizeIdleDisplayExit(negative,true,0,0);
+            negative.sessionUs=0;g_sgKernelCycles.record(507,negative);
+            const bool existing=selectedEvent=="button-current-first";
+            if(existing)sgPostKernelWake(g_hwnd,current,500,WM_SG_S0_WAKE,5);
+            if(selectedEvent=="button-pre-advance")g_powerGeneration=prior;
+            sgPostKernelWake(g_hwnd,prior,400,WM_SG_S0_WAKE,1);
+            g_powerGeneration=current;
+            if(selectedEvent=="button-newer-generation")++g_powerGeneration;
+            if(selectedEvent=="button-newer-entry")g_sgKernelCycles.record(506,{450,current,1});
+            if(selectedEvent=="button-s4")g_sgKernelSystemWake=450;
+            if(selectedEvent=="button-replaced")g_sgLastPowerButtonSleepIntentFileTime=300;
+            if(selectedEvent=="button-serial")++g_sharedPowerSuspendSerial;
+            if(selectedEvent=="button-pbt")g_sleepPowerDispatch.callback(PBT_APMSUSPEND,500,[](const auto&){return true;},350);
+            const bool signaled=WaitForSingleObject(g_sleepPowerDispatch.receiptWakeHandle(),0)==WAIT_OBJECT_0;
+            sgRedeliverS4Wake(g_hwnd);sgRedeliverS4Wake(g_hwnd);
+            const bool deliver=existing||selectedEvent=="button-pre-advance"||selectedEvent=="button-post-advance";
+            const bool ok=kernelWakeReplays==(deliver?1U:0U)&&(!deliver||(signaled&&replayMessage==WM_SG_S0_WAKE&&
+                replayArgument==(existing?5U:1U)&&replayOriginal==(existing?500:400)));
+            std::cout<<json({{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",kernelWakePosts>0},
+                {"safe",ok},{"normal",ok},{"posts",kernelWakePosts},{"replays",kernelWakeReplays},
+                {"ownerWakeSignaled",signaled},{"original",replayOriginal},{"physicalCalls",0}}).dump()<<std::endl;
+            return ok?0:2;
+        }
         if(selectedEvent.starts_with("handoff-")||selectedEvent=="ordinary-equal-failed"){
             const bool posted=selectedEvent=="handoff-equal-posted";
             const bool older=selectedEvent=="handoff-older-failed";

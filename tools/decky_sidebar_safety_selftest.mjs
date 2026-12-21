@@ -59,15 +59,17 @@ check('ordinary and startup bridge writes retain provenance and legacy ordinary 
  await wake.exports.wakePassword.set(true,{powerAdmission});await wake.exports.wakePassword.set(false,{origin:'boot-mode',powerAdmission});
  const recovery={exports:{}};
  vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/sleepRecovery.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module:recovery,exports:recovery.exports,Error,require:name=>{if(name==='./bootModeGlobalPreferences')return preferences.exports;assert.equal(name,'./ipc');return {isNativeRuntime:true,invoke:(...v)=>{calls.push(v);return Promise.resolve(true);}};}});
- await recovery.exports.setAutomaticSleepRecovery(true);await recovery.exports.setAutomaticSleepRecovery(false,{origin:'boot-mode'});
+ const permit={current:()=>true,wire:stamp};
+ await assert.rejects(recovery.exports.setAutomaticSleepRecovery(true,{}, {...permit,current:()=>false}),/电源状态已改变/);
+ await recovery.exports.setAutomaticSleepRecovery(true,{},permit);await recovery.exports.setAutomaticSleepRecovery(false,{origin:'boot-mode'},permit);
  assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(start).map(([method,args])=>({method,args})))),[
   {method:'deckySidebar.setEnabled',args:{enabled:false}},
   {method:'deckySidebar.setEnabled',args:{enabled:true,origin:'boot-mode',...stamp}},
   {method:'power.lifecycle',args:{}},
   {method:'power.wakePassword.set',args:{enabled:true,...powerAdmission}},
   {method:'power.wakePassword.set',args:{enabled:false,origin:'boot-mode',...powerAdmission}},
-  {method:'sleepRecovery.autoSet',args:{enabled:true}},
-  {method:'sleepRecovery.autoSet',args:{enabled:false,origin:'boot-mode'}},
+  {method:'sleepRecovery.autoSet',args:{enabled:true,...stamp}},
+  {method:'sleepRecovery.autoSet',args:{enabled:false,origin:'boot-mode',...stamp}},
  ]);
  const context={input:{revision:8,outputTarget:{persona:'elite'}},extensions:{bootModes:{schema:1,revision:3,current:'steam'}}};
  const original=structuredClone(context),options={origin:'boot-mode',bootContext:context};

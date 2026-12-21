@@ -42,8 +42,8 @@ const msvc='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/To
 const childEnv=bootFixtureChildEnvironment(scratch.root);
 const env={...childEnv,INCLUDE:[msvc+'/include',sdk+'/Include/'+version+'/um',sdk+'/Include/'+version+'/shared',sdk+'/Include/'+version+'/ucrt',sdk+'/Include/'+version+'/winrt',sdk+'/Include/'+version+'/cppwinrt',repo+'/deps/json',repo+'/native'].join(';'),LIB:[msvc+'/lib/x64',sdk+'/Lib/'+version+'/um/x64',sdk+'/Lib/'+version+'/ucrt/x64'].join(';'),PATH:[msvc+'/bin/Hostx64/x64','C:/Windows/System32',process.env.PATH].join(';')};
 const header=fs.readFileSync(path.join(repo,'native/input_startup_policy.h'),'utf8'),cpp=fs.readFileSync(path.join(repo,'tools/input_startup_policy_native_selftest.cpp'),'utf8');
-const marker='initializeInputStartup(input, preferences, session, !preserve)';assert(header.includes(marker));
-const variants=[['current',header,true],['negative-process-replay',header.replace(marker,'initializeInputStartup(input, preferences, session, true)'),false]];
+const marker='initializeInputStartup(input, resetRuntime ? json::object() : preferences, session)';assert(header.includes(marker));
+const variants=[['current',header,true],['negative-process-replay',header.replace(marker,'initializeInputStartup(input, preferences, session)'),false]];
 const runs=[];
 for(const [name,source,pass] of variants){
  const dir=stages[name];fs.writeFileSync(path.join(dir,'input_startup_policy.h'),source);const file=path.join(dir,'consumer.cpp'),exe=binary(name,'.exe');fs.writeFileSync(file,cpp);

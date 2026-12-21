@@ -1,4 +1,5 @@
 .shortcut-notice{--notice-opacity:.8;--notice-base:var(--bg-solid);box-sizing:border-box;position:relative;display:flex;flex-direction:column;justify-content:center;width:459px;min-height:153px;padding:24px;color:var(--text);background:color-mix(in srgb,var(--notice-base) calc(var(--notice-opacity) * 100%),transparent);border:1px solid color-mix(in srgb,var(--accent) calc(var(--notice-opacity) * 44%),transparent);border-radius:18px;box-shadow:0 8px 24px rgb(0 0 0 / calc(var(--notice-opacity) * .25));pointer-events:none;font-family:'Segoe UI','Microsoft YaHei UI',sans-serif;font-variant-numeric:tabular-nums;isolation:isolate}
+.shortcut-notice--thermal{--accent:#ff9561}
 .shortcut-notice--compact{min-height:96px;padding:20px 24px}
 .shortcut-notice-head{display:grid;grid-template-columns:33px minmax(0,1fr) auto;align-items:center;gap:13px;min-width:0}
 .shortcut-notice-icon{display:block;width:33px;height:33px;fill:none;stroke:var(--accent);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}

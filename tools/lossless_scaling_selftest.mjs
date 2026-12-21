@@ -911,13 +911,13 @@ await check('refused OFF never sends an ON or focus request on status refresh',a
 await check('same-name matching is case-insensitive, exact-path first, and ambiguous duplicates fail closed',()=>{const list=profiles.parseLsProfiles(xml);assert.equal(profiles.matchLsProfile(list,'d:/games/A.EXE').title,'A');assert.equal(profiles.matchLsProfile(list,'Q:/Moved/a.exe').title,'A');const duplicate=profiles.parseLsProfiles(xml.replace('</GameProfiles>',profile('A2','Q:\\Other\\a.exe')+'</GameProfiles>'));assert.equal(profiles.matchLsProfile(duplicate,'D:/Games/a.exe').title,'A');assert.throws(()=>profiles.matchLsProfile(duplicate,'Z:/Other/a.exe'),/同名 EXE/);});
 await check(mirrorOwnerCase,async()=>{
  const game={pid:101,processCreated:'native-created',path:'D:\\Games\\a.exe'};let current=game,calls=0,released=0;
- const key={gameMirrorIdentity:g=>g?JSON.stringify(g):''},shared={getLosslessGameState:async()=>({xml,profile:{path:game.path},enabled:false,configuredEnabled:true,controlAvailable:true,running:false}),setLosslessScalingEnabled:async(p,on,checkpoint)=>{checkpoint();assert.equal(p,game.path);assert.equal(on,true);calls++;return {confirmed:true,notice:'original-owner'};},onLosslessScalingChanged:()=>()=>{}};
+ const key={gameMirrorIdentity:g=>g?JSON.stringify(g):''},shared={getLosslessGameState:async()=>({xml,profile:{path:game.path},enabled:false,configuredEnabled:true,controlAvailable:true,running:false}),setLosslessScalingEnabled:async(p,on,checkpoint)=>{checkpoint();assert.equal(p,game.path);assert.equal(on,true);assert.equal(checkpoint.yOptions.frame,'LSFG4');calls++;return {confirmed:true,notice:'original-owner'};},onLosslessScalingChanged:()=>()=>{}};
  const power={known:true,generation:1,phase:'ready',hardwareWritesAllowed:true,
   suspendSerial:0,observedNotificationSequence:1,publicationRevision:1};
  const authority=load(fs.readFileSync(path.join(root,'src/bridge/powerLifecycleState.ts'),'utf8'),{'./ipc':{}});
  const gameActionPermit=authority.captureSharedPowerPublicationPermit(()=>power);
  assert.ok(gameActionPermit);
- const adapter=load(fs.readFileSync(path.join(root,'src/bridge/losslessScaling.ts'),'utf8'),{'./deckyLosslessState':{waitForDeckyLosslessAction:async(run,checkpoint)=>({pending:false,result:await run(checkpoint)}),deckyLosslessText:value=>value},'./api':{powerLifecycle:{get:async()=>({...power})}},'./quickapp':shared,'./gamePolicyTarget':{getPolicyGame:()=>current},'./deckyGameActions':key,'./quickActionLock':{tryAcquireQuickAction:()=>()=>released++}});
+ const adapter=load(fs.readFileSync(path.join(root,'src/bridge/losslessScaling.ts'),'utf8'),{'../components/yLosslessOptions':{ySettings:path=>path===game.path?{frame:'LSFG4'}:undefined},'./deckyLosslessState':{waitForDeckyLosslessAction:async(run,checkpoint)=>({pending:false,result:await run(checkpoint)}),deckyLosslessText:value=>value},'./api':{powerLifecycle:{get:async()=>({...power})}},'./quickapp':shared,'./gamePolicyTarget':{getPolicyGame:()=>current},'./deckyGameActions':key,'./quickActionLock':{tryAcquireQuickAction:()=>()=>released++}});
  const context={gameIdentity:JSON.stringify(game),gameAdmission:{lossless:xml},generation:1,gameActionPermit,checkpoint:()=>{}};assert.equal((await adapter.setLosslessFromMirror({field:'losslessScaling',value:'on'},context)).applied,true);assert.equal(calls,1);assert.equal(released,1);
  current={...game,pid:102};await assert.rejects(adapter.setLosslessFromMirror({field:'losslessScaling',value:'on'},context),/UNCONFIRMED/);assert.equal(calls,1);
  const thin=fs.readFileSync(path.join(root,'src/bridge/losslessScaling.ts'),'utf8');for(const token of ['shell.run','shell.execute','writeTextFile','AutoScale>','UIAutomationClient','InvokePattern'])assert.ok(!thin.includes(token),token);
@@ -1122,7 +1122,7 @@ await check('action power: old Y-panel target preflight cannot enter the origina
  let valid=true,released=0,calls=0,finish,refreshes=0;
  const held=new Promise(resolve=>finish=resolve),permit={current:()=>valid},busy={value:false};
  const run=load(pageHandler('src/components/GameQuickActions.vue','runLosslessScaling')+'\nmodule.exports=runLosslessScaling;',{}, {
-  props:{open:true},disposed:false,targetEpoch:1,taskViewSessionEpoch:1,busy,
+  props:{open:true},disposed:false,targetEpoch:1,taskViewSessionEpoch:1,busy,getSettingsGeneration:()=>1,
   disabledForAction:{value:false},targetGame:{value:{path:actionTarget}},losslessReading:{value:false},losslessState:{value:{controlAvailable:true,profile:{}}},
   tryAcquireQuickAction:()=>()=>released++,status:()=>{},ensureTarget:()=>held,assertActionTarget:()=>{},isActionTargetCurrent:()=>true,
   setLosslessScalingEnabled:()=>calls++,removeLosslessGameProfile:()=>calls++,refreshLosslessState:()=>refreshes++

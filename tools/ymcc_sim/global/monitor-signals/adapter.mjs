@@ -27,11 +27,11 @@ export function getMonitorAdapters(){return [{
 
  profiles:['desktop','full'],blockedExitCodes:[10],scope:'behavioral-mock',resultFiles:['monitor/result.json'],
 
- evidenceInputs:[...tests.map(t=>t.source),...approvedProductFiles,...CLOCK_BEFORE_RELATIVE_FILES.map(file=>CLOCK_BEFORE_ROOT+'/'+file),
+ evidenceInputs:['tools/fixtures/hwinfo_fixture_output.mjs','tools/boot_modes_fixture/harness.mjs',...tests.map(t=>t.source),...approvedProductFiles,...CLOCK_BEFORE_RELATIVE_FILES.map(file=>CLOCK_BEFORE_ROOT+'/'+file),
 
   ...['common.mjs','adapt.mjs','audit-runtime.mjs','worker.mjs','adapter.mjs','clock-baseline.json','review-lock.json','receipt-probe.mjs','process.mjs','runner-checks.mjs'].map(f=>'tools/ymcc_sim/global/monitor-signals/'+f)],
 
- referenceInputs:['src/bridge/ipc.ts','src/bridge/api.ts','src/bridge/monitorNoticeHost.ts','src/bridge/gamePolicyTarget.ts',
+ referenceInputs:['src/bridge/powerLifecycleState.ts','src/bridge/settingsRepository.ts','src/bridge/bootModeGlobalPreferences.ts','src/bridge/monitorOutputCoordinator.ts','src/bridge/ipc.ts','src/bridge/api.ts','src/bridge/monitorNoticeHost.ts','src/bridge/gamePolicyTarget.ts',
 
   'src/bridge/monitorOutput.ts','src/bridge/desktopHudOwner.ts','src/bridge/monitorHudCarrierRouter.ts','src/bridge/monitorHudClock.ts','src/bridge/monitorGameLogo.ts'],
 

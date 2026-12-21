@@ -72,6 +72,49 @@ const cases=[];
 const filterAt=process.argv.indexOf('--filter'),filter=filterAt<0?null:process.argv[filterAt+1],notRun=[];
 assert(filterAt<0||filter,'--filter requires a case-name substring');
 async function check(name,run){if(filter&&!name.includes(filter)||process.argv.includes('--profile-actions-only')&&!name.startsWith('Decky全局')&&!name.startsWith('主线入口约定')){notRun.push(name);return;}try{await run();cases.push({name,pass:true})}catch(e){cases.push({name,pass:false,error:e.stack})}}
+for(const scope of ['global','dedicated','effective'])for(const access of ['ensure','read-only'])for(const reset of [true,false]){
+ await check('settings generation receipt: last FPS read '+[scope,access,reset?'reset':'current'].join(' '),async()=>{
+  const ports={generation:1};let hits=0;
+  ports.frameRateService=({repository})=>{
+   const read=async()=>{
+    const pair=frames.frameRatePair((await repository.readSettingsSection('rtss')).frameRates);
+    hits++;if(reset)ports.generation++;
+    return pair;
+   };
+   return {...frames,loadGlobalFrameRates:read,ensureGlobalFrameRates:read};
+  };
+  const f=createPerformanceMemoryFixture({dedicated:scope!=='global',gameActive:true,ports});
+  const result=await f.schedule.getContinuousPerformanceSnapshot(scope,undefined,undefined,access)
+   .then(value=>({value}),error=>({error}));
+  assert.equal(hits,1);
+  if(reset)assert.ok(result.error,'returned mixed-generation controls and FPS');
+  else {assert.ifError(result.error);assert.equal(result.value.identity.generation,1);}
+ });
+}
+for(const dedicated of [false,true])for(const [kind,port,patch] of [
+ ['smt-off','onCorePolicyCall',{hyperThreadMode:'off'}],
+ ['smt-clear','onCorePolicyCall',{hyperThreadMode:'on'}],
+ ['scheme','onSelectedScheme',{powerScheme:'bal'}],
+ ['tdp','onTdpAccepted',{tdp:16}],
+ ['cpu','afterCpuWrite',{tdp:16}]
+])for(const reset of [false,true])await check('settings generation receipt: '+[dedicated?'dedicated':'global',kind,reset?'reset':'current'].join(' '),async()=>{
+ const ports={generation:1}, f=createPerformanceMemoryFixture({dedicated,gameActive:true,ports});
+ const scope=dedicated?'dedicated':'global';
+ const before=await f.schedule.getContinuousPerformanceSnapshot(scope);
+ let hits=0;
+ ports[port]=()=>{hits++;if(reset)ports.generation++;};
+ const result=await f.schedule.updateContinuousPerformanceControls(before.identity,patch).then(value=>({value}),error=>({error}));
+ assert.equal(hits,1,'must reach the selected terminal exactly once');
+ if(reset){
+  assert.ok(result.error,'old command acknowledged generation '+result.value?.identity.generation);
+  assert.equal(result.value,undefined);
+  const fresh=await f.schedule.getContinuousPerformanceSnapshot(scope);
+  assert.equal(fresh.identity.generation,2,'a new read must remain usable');
+ }else{
+  assert.ifError(result.error);
+  assert.equal(result.value.identity.generation,1);
+ }
+});
 await check('TDP consistency: actual Vue failed30W save distinguishes durable target from unconfirmed write',async()=>{
  const ports={beforeTdpWrite:()=>{throw Error('fixture offline')}},f=createPerformanceMemoryFixture({mode:'auto',ports}),editor=vueEditor(f,'global');
  const saved=await editor.commit({tdp:30});assert.equal(saved.bank.tdp,30);assert.equal(saved.tdpWriteReceipt.ok,false);

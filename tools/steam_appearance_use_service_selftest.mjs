@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';import {buildSync,transformSync} from 'esbuild';
+import {singleFixtureFile} from './fixtures/single_fixture_file.mjs';
+
+await singleFixtureFile(async save=>{
 let clock=0;
 const preferenceModule={exports:{}};vm.runInNewContext(buildSync({entryPoints:[path.resolve(import.meta.dirname,'../src/bridge/bootModeGlobalPreferences.ts')],bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text,{module:preferenceModule,exports:preferenceModule.exports,structuredClone,TextEncoder});
 const module={exports:{}};
@@ -735,4 +738,8 @@ await check('manual draft blocks without Ready and retires a stale lease before 
  assert.equal(f.lastAdmission.expectedPowerPublicationRevision,11);
  assert.equal(f.preferencePower.wire.powerPublicationRevision,11);
 });
-const result={ok:true,passed:cases.length,cases,comparisons,actualSteamOperations:0,actualCssOperations:0};if(process.argv[2])fs.writeFileSync(process.argv[2],JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
+const result={ok:true,passed:cases.length,cases,comparisons,actualSteamOperations:0,actualCssOperations:0};
+const report=JSON.stringify(result,null,2);
+save(report);
+console.log(report);
+});

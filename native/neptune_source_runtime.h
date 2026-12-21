@@ -47,6 +47,7 @@ struct Sample {
 struct PadFeedback {
     touchhaptic::SourceToken token{};
     ULONGLONG tick{};
+    sleeppower::SharedPowerV1 publication{};
     neptune_input::PadCue left{},right{};
 };
 struct PadCounters {
@@ -58,12 +59,14 @@ inline PadCounters padCounts[2];
 inline std::atomic<unsigned> padReports{0},padForwarded{0};
 inline PadFeedback observePads(const Sample& prev,const Sample& sample) noexcept {
     using namespace neptune_input;
-    PadFeedback event{{touchhaptic::Backend::Neptune,sample.revision,sample.identity,sample.power,4,sample.topology},sample.tick};
+    PadFeedback event{{touchhaptic::Backend::Neptune,sample.revision,sample.identity,sample.power,4,sample.topology},
+                      sample.tick,sample.publication};
     ++padReports;
     // Resynchronize silently if the first frame after a source break already has a finger down.
     if (!prev.tick || sample.tick<prev.tick || sample.tick-prev.tick>maxAgeMs ||
         prev.revision!=sample.revision || prev.power!=sample.power || prev.identity!=sample.identity ||
-        prev.topology!=sample.topology || prev.rawGeneration!=sample.rawGeneration) return event;
+        prev.topology!=sample.topology || prev.rawGeneration!=sample.rawGeneration ||
+        !sleeppower::samePowerRevocation(prev.publication,sample.publication)) return event;
     const auto observe=[](unsigned i,const Pad& from,const Pad& to) {
         auto& counters=padCounts[i];
         if (!from.touch && to.touch) ++counters.contacts;

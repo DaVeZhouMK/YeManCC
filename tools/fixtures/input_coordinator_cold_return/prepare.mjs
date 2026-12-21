@@ -169,7 +169,11 @@ export async function prepareColdSources({repo,out,selection='original-cold-envi
   const hidden=hide.slice(0,hideBody)+'\n return coldRepairPsReopenApply(transactionId,powerCycle);\n'+hide.slice(hideBody);
   inert=once(inert,hide,hidden);localLeaves.push({symbol:hideSymbol,beforeSha256:sha(hide),afterSha256:sha(hidden),scope:'Reuse the offline GPD successor hide journal with unavailable optional refresh inventory'});
  }
- for(const [symbol,body]of [['inputHostTargetReturnMachineBinding','return coldBinding();'],['hidHideCliWriterRecordPath','return coldWriterPath();'],['hidHideCliWriterMachineBinding','return coldBinding();'],['inputHostTargetReturnColdAbsence','return coldAbsence(knownIds);'],['inputHostTargetReturnColdHidden','return coldHidden(hidden);'],['inputHostTargetReturnProbePhysicalWriter','return coldProbe(owner);'],['inputHostTargetReturnVerifyPhysicalPath','return coldProof(root,target);'],['hidHideRun','return coldCli(arguments,output,exitCodeOut);']]){const old=extract(inert,symbol).code,next=old.slice(0,old.indexOf('{')+1)+'\n'+body+'\n}';inert=once(inert,old,next);localLeaves.push({symbol,beforeSha256:sha(old),afterSha256:sha(next),scope:'Existing cold OS/helper input endpoint only'});}
+ for(const [symbol,body]of [['inputHostTargetReturnMachineBinding','return coldBinding();'],['hidHideCliWriterRecordPath','return coldWriterPath();'],['hidHideCliWriterMachineBinding','return coldBinding();'],['inputHostTargetReturnColdAbsence','return coldAbsence(knownIds);'],['inputHostTargetReturnColdHidden','return coldHidden(hidden);'],['inputHostTargetReturnProbePhysicalWriter','return coldProbe(owner);'],['inputHostTargetReturnVerifyPhysicalPath','return coldProof(root,target);'],['hidHideRun','return coldCli(arguments,output,exitCodeOut);']]){const old=extract(inert,symbol).code,signatureEnd=old.indexOf(')');
+  // The census now has a default recordedRoot={} argument before the body.
+  const open=old.indexOf('{',signatureEnd);
+  assert(signatureEnd>0 && open>signatureEnd, 'missing cold leaf body: '+symbol);
+  const next=old.slice(0,open+1)+'\n'+body+'\n}';inert=once(inert,old,next);localLeaves.push({symbol,beforeSha256:sha(old),afterSha256:sha(next),scope:'Existing cold OS/helper input endpoint only'});}
  const bootSymbol='bootModeStartupIdentity',bootIdentity=extract(inert,bootSymbol).code;
  const bootBody=bootIdentity.indexOf('{')+1;
  const bootOverride=bootIdentity.slice(0,bootBody)+'\n if(!coldRepairBootIdentity.empty())return coldRepairBootIdentity;\n'+bootIdentity.slice(bootBody);
@@ -184,13 +188,13 @@ export async function prepareColdSources({repo,out,selection='original-cold-envi
  if(source.includes('struct ColdEnvironment'))assert.equal(extract(inert,'ColdEnvironment','struct').code,coldStruct);
  for(const name of ['inputHostTargetReturnColdPassLocked','inputHostTargetReturnQueueColdStartup'])assert.equal(extract(inert,name).code,extract(source,name).code,'actual cold algorithm body changed');
  if(selection==='foreground-matrix'){
-  const ui=fs.readFileSync(path.join(snapshot,'native/background_controller_ui_runtime.h'),'utf8'),fse=extract(ui,'fseActive').code;
+  const ui=fs.readFileSync(path.join(snapshot,'native/background_controller_ui_runtime.h'),'utf8'),fse=extract(ui,'queryFseActive').code;
   const modeled=once(once(fse,'const auto now=GetTickCount64();','const auto now=fixtureMatrixClock;'),
     'ymcc::bootmode::readInputActive()','std::optional<bool>{fixtureMatrixFse}');
   const adapter=path.join(snapshot,'native/background_controller_ui_runtime.fixture.h');
   fs.writeFileSync(adapter,once(ui,fse,modeled),{flag:'wx'});
   inert=once(inert,'#include "background_controller_ui_runtime.h"','#include "background_controller_ui_runtime.fixture.h"');
-  localLeaves.push({symbol:'fseActive',beforeSha256:sha(fse),afterSha256:sha(modeled),adapter,scope:'Only FSE platform and monotonic clock observations replaced; original cache and reader gate execute'});
+  localLeaves.push({symbol:'queryFseActive',beforeSha256:sha(fse),afterSha256:sha(modeled),adapter,scope:'Only FSE platform and monotonic clock observations replaced; original cache and reader gate execute'});
  }
  fs.writeFileSync(path.join(snapshot,'native/main.inert.cpp'),inert,{flag:'wx'});
  const baseText=fs.readFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/fixture.cpp'),'utf8'),runtimeRoots=configurations.map(name=>path.join(out,name,'private-files')),runtimeRoot=runtimeRoots[0];

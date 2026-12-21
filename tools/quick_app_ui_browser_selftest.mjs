@@ -231,6 +231,8 @@ try {
   assert.equal(await page.evaluate(async()=> (await window.__repository.readSettingsSection('quickApps')).apps.length),7,'Saved reactive apps must remain readable from repository cache');
   const preserved = await page.evaluate(() => window.__fixture.apps.slice(0, 6));
   assert.deepEqual(preserved, Array.from({ length: 6 }, (_, i) => ({ name: '测试应用 ' + (i + 1), path: 'C:/fixture/app' + (i + 1) + '.exe', futureField: { keep: i } })));
+  const oldGrant=await page.evaluate(()=>JSON.parse(window.__fixture.files[window.__settingsFile]).quickApps.apps.at(-1).id);
+  assert.ok(oldGrant,'new quick applications need an identity for delayed boot checks');
   cases.push('Add app retains all six saved entries and unknown fields, writes once');
   await page.getByRole('button', { name: '+ 添加应用', exact: true }).click();
   assert.equal(await page.locator('.launch-card').count(), 7);
@@ -248,6 +250,12 @@ try {
   await page.waitForFunction(() => document.querySelectorAll('.launch-card').length === 6);
   assert.equal(await page.evaluate(()=>JSON.parse(window.__fixture.files[window.__settingsFile]).quickApps.apps.length),6);
   cases.push('Delete app still works after card relocation and is durably saved');
+  await page.getByRole('button',{name:'+ 添加应用',exact:true}).click();
+  await page.waitForFunction(()=>document.querySelectorAll('.launch-card').length===7);
+  const replacement=await page.evaluate(()=>JSON.parse(window.__fixture.files[window.__settingsFile]).quickApps.apps.at(-1));
+  assert.equal(replacement.path,'C:/fixture/added.exe');
+  assert.ok(replacement.id&&replacement.id!==oldGrant,'same path re-added must not inherit the queued identity');
+  cases.push('Deleting and re-adding the same path creates a fresh boot identity');
   await page.evaluate(() => {const doc=JSON.parse(window.__fixture.files[window.__settingsFile]);doc.quickApps.apps=[];window.__fixture.files[window.__settingsFile]=JSON.stringify(doc);window.__repository.clearSettingsCache();window.__remountPage();});
   await page.waitForFunction(() => document.querySelectorAll('.launch-card').length === 0);
   assert.equal(await page.getByRole('button', { name: '+ 添加应用', exact: true }).count(), 1);

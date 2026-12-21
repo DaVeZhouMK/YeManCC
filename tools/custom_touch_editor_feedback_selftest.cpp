@@ -227,6 +227,25 @@ static void run(HDESK desktop){
 
 int wmain(int argc,wchar_t** argv){
     if(argc!=2)return 2;
+    {
+        struct Frame {unsigned screenButtons=2,buttons=0;short lxShort=0,lyShort=0,rxShort=0,ryShort=0;
+            int rawLtByte=0,rawRtByte=0;float ltRaw=0,rtRaw=0,lt=0,rt=0;};
+        auto guide=std::make_shared<ct::Item>();
+        guide->kind=ct::guideKind;guide->contact=1;guide->generation=ct::inputGeneration;guide->pressed=true;
+        ct::items={guide};
+        auto frame=[](){ct::rebuildPadLocked();Frame f;ct::merge(f,ct::pad);return f;};
+        check("guide-held",frame().screenButtons==3&&ct::hasPadInput.load()&&frame().screenButtons==3);
+        guide->contact=0;
+        check("guide-up",frame().screenButtons==2&&!ct::hasPadInput.load());
+        guide->contact=2;guide->feedbackOnly=true;
+        check("guide-feedback-only",frame().screenButtons==2);
+        guide->feedbackOnly=false;guide->generation++;
+        check("guide-stale",frame().screenButtons==2);
+        guide->generation=ct::inputGeneration;guide->kind=9;
+        const auto menu=frame();
+        check("menu-independent",menu.buttons==0x10&&menu.screenButtons==2);
+        ct::items.clear();ct::rebuildPadLocked();
+    }
     const auto before=inputDesktop();
     const auto name=L"YMCC_CustomTouchFeedback_"+std::to_wstring(GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);

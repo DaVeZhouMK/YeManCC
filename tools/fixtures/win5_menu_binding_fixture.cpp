@@ -25,10 +25,16 @@ static int g_shortcutRecordingMask=0,g_curW=0,g_curPad=0;
 static std::mutex g_win5MenuProofMx,g_hidHidePhysicalIdentityMx;
 static struct Proof {Source source;std::wstring path;int portKind;UsbId usb{0x045e,0x028e};}g_win5MenuUsbProof{{37044315,185,2,22,29,0,2,6},L"xusb",0};
 static struct Identity {bool resolved;std::string baseContainerDevicePath,sourcePath;}g_hidHidePhysicalIdentity{true,"xusb","hid"};
-struct Win5MenuSample {Source source;Reading reading=Reading::Unavailable;};
+namespace ymcc::sleeppower {
+struct SharedPowerV1 {uint64_t generation,suspendSerial,observedNotificationSequence;};
+static bool powerAdmitted(const SharedPowerV1& v){return v.generation!=0;}
+}
+#include "sample.inc"
 static Win5MenuSample g_win5MenuSample{g_win5MenuUsbProof.source,Reading::Up};
-static bool win5MenuSourceCurrent(const Source& s){return s.valid()&&s==g_win5MenuUsbProof.source;}
+static Source liveSource{};
+static bool win5MenuSourceCurrent(const Source& s){return s.valid()&&s==(liveSource.valid()?liveSource:g_win5MenuUsbProof.source);}
 static Route route=Route::Gpd;
+static Route embeddedGuideRoute(){return route;}
 static const char* embeddedGuideCode(){return codeFor(route);}
 static bool win5MenuBoard(){return route!=Route::None;}
 static bool gamepadUiInputEligible(){return true;}
@@ -40,14 +46,21 @@ static int nativeOemKeyMask(bool){return 0;}
 static void emitShortcutRecordingInput(const json& j){check(j["inputs"][0]["code"]==embeddedGuideCode() && j["released"]==true,"recorder id");++captures;}
 static void win5MenuRecordingDiagnostic(const char*,const char*){}
 static bool win5MenuDiagnosticEnabled(){return true;}
-static void appendNativeLifecycleLog(const char*,const json&){}
+static unsigned rogClickReceipts=0;
+static void appendNativeLifecycleLog(const char* event,const json& data){
+ if(std::string_view(event)=="win5-menu-action" && data.value("keyId","")==rogKey){
+  check(data.value("accepted",false)&&data.value("windowStage","")=="main-presentable","ROG Guide synchronous outcome");++rogClickReceipts;
+ }
+}
 static std::wstring U2W(const std::string& s){return {s.begin(),s.end()};}
 static bool deviceInterfaceUsbInstance(const wchar_t* p,std::wstring& id){id=rootMismatch&&std::wstring_view(p)==L"hid"?L"bad":L"embedded";return true;}
 struct Rule {uint64_t requiredMask=shortcutBit;std::string trigger="press";};
 static Rule g_nativeKeyboardShortcuts[2];
 struct Tokens {uint64_t requiredMask=0,win5MenuRevision=0,win5MenuTick=0;uintptr_t win5MenuForeground=0;Source win5MenuSource;};
 static Tokens oemProducerTokensFor(uint64_t){return {};}
-static bool nativeKeyboardShortcutDispatch(const Rule&,uint64_t epoch,int,int,const Tokens& t){
+static bool nativeKeyboardShortcutDispatch(const Rule&,uint64_t epoch,int,int,const Tokens& t,int,const char** stage){
+ check((stage!=nullptr)==(route==Route::XboxAlly),"only ROG Guide requests a window stage");
+ if(stage)*stage="main-presentable";
  check(epoch==g_oemShortcutEdgeEpoch&&t.requiredMask==shortcutBit&&win5MenuActionSourceCurrent(t.win5MenuSource,t.win5MenuRevision,t.win5MenuTick,t.win5MenuForeground),"tokens");
  ++calls;return true;
 }
@@ -88,22 +101,150 @@ static HRESULT WINAPI GameInputCreate(IGameInput** a){*a=&apiPort;return S_OK;}
 #define GetTickCount64() tick
 #define GetForegroundWindow() reinterpret_cast<HWND>(fg)
 #include "gpd_menu_fse.h"
-#include "consume.inc"
-namespace ymcc::sleeppower {
-struct SharedPowerV1 {uint64_t generation,suspendSerial,observedNotificationSequence;};
-static bool powerAdmitted(const SharedPowerV1& v){return v.generation!=0;}
+static unsigned observed=0;
+static void nativeOneXOemObserve(uint64_t mask,const char* via,const ymcc::sleeppower::SharedPowerV1* scope){
+ check(!mask&&route==Route::XboxAlly&&std::string_view(via)=="rog-embedded-guide"&&scope&&
+       g_win5MenuSample.source.matchesPower(scope->generation,scope->suspendSerial,scope->observedNotificationSequence),"ROG preview scope");
+ ++observed;
 }
+#include "consume.inc"
+
 static unsigned g_xinputSemanticSlot=0,g_xinputVirtualEndpointMask=0,g_xinputSlotUnknownMask=0;
 static unsigned g_xinputSlotIdentityResolvedEpoch[4]{2};
 struct Feedback {
- Source capture(unsigned,uint64_t){return g_win5MenuUsbProof.source;}
- std::wstring physicalPath(unsigned,uint64_t){return L"xusb";}
+ struct Sample {uint64_t episode;bool valid,legacyFallback;};
+ bool valid=true,legacy=false;
+ Sample capture(unsigned,uint64_t){return {liveSource.valid()?liveSource.episode:g_win5MenuUsbProof.source.episode,valid,legacy};}
+ std::wstring_view physicalPath(unsigned,uint64_t){return L"xusb";}
 } g_xinputFeedbackIdentity[4];
 static void win5MenuConfirmUsbAsync(const Source&,std::wstring_view){}
 #include "publish.inc"
 static void readMenu(int dt=20){tick+=dt;win5MenuShortcutConsume();}
 static void edge(bool down,IGameInputDevice* p=&pad,uint64_t age=0){tick+=10;check(callback!=nullptr,"no registration");callback(77,cookie,p,tick*1000-age,down?1:0,down?0:1);}
 static void tap(){edge(true);readMenu();edge(false);readMenu();}
+// Feed the production read-side ownership code separately from the UI sample.
+// No USB access, FSE platform call, new worker, or callback from this read.
+static std::atomic<uint64_t> g_inputHostVirtualIntentRevision{22};
+static bool busGuide(bool stable=true){
+ const bool live=true,g_xinputSpecialButton=true,rogRawInputSubstitution=false,publishUi=false;
+ const bool usedCommonHid=false,usedPhysicalReader=false;
+ const char* inputSource="xinput";
+ const unsigned g_xinputPrimarySlot=0;
+ const DWORD admittedMask=1;
+ struct {unsigned sequence=0;} commonHidRead;
+ struct {WORD wButtons=0x1000;} busPad;
+ const auto diagnosticReadPower=liveSource.power;
+ const unsigned diagnosticReadTopology=static_cast<unsigned>(liveSource.topology),diagnosticReadIdentity=static_cast<unsigned>(liveSource.identity);
+ const ymcc::sleeppower::SharedPowerV1 diagnosticReadSharedPower{liveSource.power,liveSource.suspendSerial,liveSource.notificationSequence};
+ const uint64_t probeNow=++tick;
+ const struct {bool readContextStable;} statusSourceWindow{stable};
+ #define pad busPad
+ #include "ownership.inc"
+ #undef pad
+ const auto buttons=physicalButtons(busPad.wButtons,true,false,rogGuideOwned&&stable);
+ check((buttons&~0x0400)==0x1000,"A preserved");
+ return !(buttons&0x0400);
+}
+static void testPendingGuide(){
+ using Probe=Win5GuideProbe;
+ route=Route::XboxAlly;
+ g_win5MenuRuleDemand=true;
+ liveSource={37044315,185,2,22,29,0,2,6};
+ auto sample=[](Probe level){
+  std::array<Win5GuideRead,4> reads{};reads[0].status=level;
+  win5MenuPublishSample(true,reads,{37044315,2,6},37044315,185,2,22,1);
+  readMenu();drain();
+ };
+ auto prime=[&](unsigned product=0x1b4cu,Probe initial=Probe::Up){
+  g_win5MenuUsbProof={};
+  sample(initial);
+  check(!g_win5MenuSample.source.valid()&&!callback,"no listener or authority before confirmation");
+  g_win5MenuUsbProof={liveSource,L"xusb",0,{0x0b05u,product}};
+  fixtureInfo.vendorId=0x0b05;fixtureInfo.productId=product;
+ };
+ for(bool fse:{false,true})for(unsigned product:{0x1b4cu,0x1abeu}){
+  fixtureFse=fse;
+  for(bool alreadyUp:{false,true}){
+   const int before=calls;
+   prime(product);
+   check(busGuide()&&busGuide()&&before==calls,"only filter, do not dispatch on BUS");
+   sample(alreadyUp?Probe::Up:Probe::Down);
+   check(calls==before+(alreadyUp?1:0),"use real first DOWN and actual release");
+   sample(Probe::Up);sample(Probe::Up);
+   check(calls==before+1,"one action after USB confirmation");
+   sample(Probe::Down);check(busGuide(),"steady state still filters");sample(Probe::Up);
+   check(calls==before+2,"steady state one action");
+   sample(Probe::Up);
+   const int prior=calls;
+   tick+=7;
+   check(busGuide()&&busGuide()&&calls==prior,"steady UI gap filters, no BUS dispatch");
+   sample(Probe::Up);sample(Probe::Up);
+   check(calls==prior+1,"steady BUS-only DOWN plus real UI release fires once");
+   check(busGuide(),"BUS down before held UI level");sample(Probe::Down);
+   check(calls==prior+1,"held UI level is not release");
+   sample(Probe::Up);sample(Probe::Up);
+   check(calls==prior+2,"BUS plus UI held becomes one press");
+   if(fse){
+    check(busGuide(),"BUS before callback");edge(true);edge(false);sample(Probe::Up);sample(Probe::Up);
+    check(calls==prior+3,"coalesce callback and BUS down");
+    check(busGuide(),"BUS pending delayed callback");sample(Probe::Up);
+    edge(true,&pad,26000);edge(false,&pad,22000);sample(Probe::Up);
+    check(calls==prior+4,"late callback pair cannot replay BUS click");
+   }
+   const int guard=calls;
+   sample(Probe::Up);check(busGuide(),"physical press before focus loss");++fg;sample(Probe::Up);
+   sample(Probe::Up);check(busGuide(),"physical press before rebind");++g_oemShortcutEdgeEpoch;sample(Probe::Up);
+   sample(Probe::Up);check(busGuide(),"physical press before missing ordinal");sample(Probe::OrdinalFailed);sample(Probe::Up);
+   sample(Probe::Up);check(busGuide(),"physical press before missing device");sample(Probe::CanonicalFailed);sample(Probe::Up);
+   sample(Probe::Up);check(!busGuide(false),"inconsistent BUS read");sample(Probe::Up);
+   sample(Probe::Up);check(busGuide(),"physical press before long sampling gap");tick+=ShortPress::maximumSampleGapMs;sample(Probe::Up);
+   sample(Probe::Up);++fg;check(busGuide(),"Guide while focus is elsewhere");--fg;sample(Probe::Up);
+   sample(Probe::Up);g_inputReleaseRequired=true;check(busGuide(),"Guide under release barrier");g_inputReleaseRequired=false;sample(Probe::Up);
+   sample(Probe::Up);g_shortcutRecordingActive=true;check(busGuide(),"Guide during recording");g_shortcutRecordingActive=false;sample(Probe::Up);
+   check(calls==guard,"no stale, detached, foreground, recording or release-barrier replay");
+  }
+  const int before=calls;
+  prime(product);sample(Probe::Down);sample(Probe::Up);
+  check(calls==before+1,"confirmed first UI down uses real pending neutral");
+  prime(product,Probe::Down);check(!busGuide(),"held before USB is not a fresh press");
+  sample(Probe::Down);sample(Probe::Up);
+  check(calls==before+1,"no invented neutral");
+ }
+ fixtureFse=false;
+ const int before=calls;
+ auto& usb=g_win5MenuUsbProof;
+ prime();usb.portKind=1;check(!busGuide(),"external port");
+ prime();usb.portKind=-1;check(!busGuide(),"unknown port");
+ prime();usb.path=L"other";check(!busGuide(),"different path");
+ prime();usb.usb={0x045e,0x028e};check(!busGuide(),"different family");
+ prime();usb.source.episode++;check(!busGuide(),"old episode");
+ prime();usb.source.notificationSequence++;check(!busGuide(),"obsolete notification");
+ prime();usb.source.suspendSerial++;check(!busGuide(),"obsolete sleep");
+ prime();usb.source.identity++;check(!busGuide(),"changed identity");
+ prime();usb.source.slot++;check(!busGuide(),"different slot");
+ prime();usb.source.power++;check(!busGuide(),"different power");
+ prime();usb.source.topology++;check(!busGuide(),"different topology");
+ prime();usb.source.intent++;check(!busGuide(),"other virtual intent");
+ prime();g_xinputSlotUnknownMask=1;check(!busGuide(),"unknown slot");g_xinputSlotUnknownMask=0;
+ prime();g_xinputVirtualEndpointMask=1;check(!busGuide(),"virtual slot");g_xinputVirtualEndpointMask=0;
+ prime();g_xinputFeedbackIdentity[0].valid=false;check(!busGuide(),"invalid feedback");g_xinputFeedbackIdentity[0].valid=true;
+ prime();g_xinputFeedbackIdentity[0].legacy=true;check(!busGuide(),"pathless provider");g_xinputFeedbackIdentity[0].legacy=false;
+ prime();++fg;check(!busGuide(),"foreground changed");
+ prime();++g_oemShortcutEdgeEpoch;check(!busGuide(),"rule changed");
+ prime();g_win5MenuRuleDemand=false;check(!busGuide(),"no rule");g_win5MenuRuleDemand=true;
+ prime();g_shortcutRecordingActive=true;check(!busGuide(),"recorder");g_shortcutRecordingActive=false;
+ prime();g_inputReleaseRequired=true;check(!busGuide(),"reset barrier");g_inputReleaseRequired=false;
+ prime();tick+=ShortPress::maximumSampleGapMs;check(!busGuide(),"expired");
+ prime();check(!busGuide(false),"unstable read");sample(Probe::Up);
+ prime();check(busGuide(),"down before losing foreground");++fg;sample(Probe::Up);
+ prime();check(busGuide(),"down before rule change");++g_oemShortcutEdgeEpoch;sample(Probe::Up);
+ prime();check(busGuide(),"down before FSE change");fixtureFse=true;sample(Probe::Up);fixtureFse=false;
+ prime();check(busGuide(),"down before invalid sample");sample(Probe::CanonicalFailed);sample(Probe::Up);
+ prime();check(busGuide(),"down before lost ordinal");sample(Probe::OrdinalFailed);sample(Probe::Up);
+ prime();check(busGuide(),"down before timeout");tick+=ShortPress::maximumSampleGapMs;sample(Probe::Up);
+ check(calls==before,"no action after loss or replacement");
+ g_win5MenuRuleDemand=false;readMenu();drain();
+}
 int main(){
  readMenu();check(!work&&!loads,"desktop zero GameInput");
  g_win5MenuSample.reading=Reading::Down;readMenu();g_win5MenuSample.reading=Reading::Up;readMenu();check(calls==1,"desktop");
@@ -162,7 +303,15 @@ int main(){
   check(captures==was+1&&calls==previous+4,"model code recorded without dispatch");
   g_shortcutRecordingActive=false;g_win5MenuRuleDemand=false;readMenu();drain();
   check(!callback&&!refs,"no listener when disabled");
+  const auto beforeObserver=observed;
+  sample(Probe::Up);sample(Probe::Down);sample(Probe::Up);sample(Probe::Up);
+  check(!callback&&!refs&&calls==previous+4&&captures==was+1,"preview has no callback or dispatch authority");
+  check(observed==beforeObserver+(family==Route::XboxAlly?1u:0u),"unbound ROG physical Guide counted once");
+  g_xinputVirtualEndpointMask=1;sample(Probe::Down);sample(Probe::Up);g_xinputVirtualEndpointMask=0;
+  check(observed==beforeObserver+(family==Route::XboxAlly?1u:0u),"virtual Guide never counted");
  }
+ check(rogClickReceipts>0,"Guide actions observed for ROG");
+ testPendingGuide();
  gpdMenuFse::shutdown();check(!refs&&!callback,"shutdown");
  std::cout<<checks<<" checks; dispatch="<<calls<<" record="<<captures<<" loads="<<loads<<" registrations="<<registered<<" handles="<<refs<<"\n";
 }

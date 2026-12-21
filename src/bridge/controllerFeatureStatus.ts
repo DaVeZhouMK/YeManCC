@@ -1,4 +1,5 @@
 import { normalizeOemKeysSnapshot, type OemKeysSnapshot, type OemSpecialKey } from './controllerShortcutRules';
+import { controllerOemDisplayCatalog } from './controllerOemPresentation';
 import { isUiPowerReady, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 
 /** Scoped receipts carry the range their producers captured before UI delivery. */
@@ -6,7 +7,8 @@ export function oemObservationCurrent(raw: unknown, power: SharedPowerLifecycleS
   if (!power || !isUiPowerReady(power) || power.publicationAdmissionReused) return false;
   const receipt = raw as { familyId?: unknown; route?: unknown; inputReceiptPowerScope?: unknown;
     inputReceiptPowerPublicationRevision?: unknown } | null;
-  if (receipt?.familyId !== 'msi-claw' && receipt?.route !== 'keyboard-chord' &&
+  const rog = receipt?.familyId === 'asus-rog-ally' || receipt?.familyId === 'asus-rog-ally-x';
+  if (!rog && receipt?.familyId !== 'msi-claw' && receipt?.route !== 'keyboard-chord' &&
       receipt?.route !== 'gpd-hid' && receipt?.route !== 'onex-hid' &&
       receipt?.route !== 'onex-x2-rear' && receipt?.route !== 'onex-x2-home-click') return true;
   const scope = sharedPowerWriteScope(power);
@@ -15,7 +17,7 @@ export function oemObservationCurrent(raw: unknown, power: SharedPowerLifecycleS
   // Older Native builds supply only the scope. A stamped receipt must match
   // the publication it originally observed, including after a local denial.
   return Array.isArray(wire) && wire.length === 3 && scope !== null && scope.every((n, i) => n === wire[i]) &&
-    (revision === undefined || (typeof revision === 'number' && Number.isSafeInteger(revision) &&
+    ((!rog && revision === undefined) || (typeof revision === 'number' && Number.isSafeInteger(revision) &&
       revision >= 0 && revision === power.publicationRevision));
 }
 
@@ -59,13 +61,31 @@ export function normalizeOemInputUsage(raw: unknown): OemInputUsage | null {
       failed: requested && f.pending === false && f.lastOutcomeKnown === true && f.lastOutcomeOk === false },
   };
 }
+/** A shared signal is kept separately from both physical buttons. */
+export function rogSharedVolumeObserved(raw: unknown, usage?: OemKeysSnapshot | null): boolean {
+  if (!usage?.supported || !raw || typeof raw !== 'object') return false;
+  const v = raw as Record<string, unknown>;
+  return v.schemaVersion === 1 && v.route === 'rog-shared-volume' && Array.isArray(v.observedKeys) &&
+    v.observedKeys.length === 0 && v.familyId === usage.familyId && v.deviceClass === usage.deviceClass &&
+    ((usage.familyId === 'asus-rog-ally-x' && usage.deviceClass === 'HandheldCompanion.Devices.XboxROGAllyX') ||
+     (usage.familyId === 'asus-rog-ally' && usage.deviceClass === 'HandheldCompanion.Devices.XboxROGAlly')) &&
+    ['cc', 'lib', 'rog-xbox-guide'].every(id => usage.keys.some(k => k.keyId === id && k.captureImplemented !== false));
+}
 /** OEM edge receipt: model-interpreted input, never a physical-origin or held-state claim. */
 export function oneXOemObservationKeys(raw: unknown, usage?: OemKeysSnapshot | null): string[] {
   if (!usage?.deviceClass || !usage.supported || !raw || typeof raw !== 'object') return [];
   const msi = usage.familyId === 'msi-claw';
-  if (!msi && usage.familyId !== 'onexplayer' && usage.familyId !== 'ayanero' && usage.familyId !== 'aokzoe' && usage.familyId !== 'gpd') return [];
+  const rog = (usage.familyId === 'asus-rog-ally-x' && usage.deviceClass === 'HandheldCompanion.Devices.XboxROGAllyX') ||
+    (usage.familyId === 'asus-rog-ally' && usage.deviceClass === 'HandheldCompanion.Devices.XboxROGAlly');
+  if (!rog && !msi && usage.familyId !== 'onexplayer' && usage.familyId !== 'ayanero' && usage.familyId !== 'aokzoe' && usage.familyId !== 'gpd') return [];
   const value = raw as Record<string, unknown>;
   if (value.schemaVersion !== 1 || value.familyId !== usage.familyId || value.deviceClass !== usage.deviceClass || !Array.isArray(value.observedKeys)) return [];
+  if (rog) {
+    const [key] = value.observedKeys;
+    if (value.observedKeys.length !== 1 || !usage.keys.some(k => k.keyId === 'rog-xbox-guide')) return [];
+    if (value.route === 'rog-embedded-guide' ? key !== 'rog-xbox-guide' :
+        (value.route !== 'rog-hid-click' && value.route !== 'rog-keyboard' && value.route !== 'rog-consumer') || (key !== 'cc' && key !== 'lib')) return [];
+  }
   if (msi && value.route !== 'msi-dinput') return [];
   const known = new Set(usage.keys.filter(key => key.captureImplemented !== false && (!msi || key.keyId === 'm1' || key.keyId === 'm2')).map(key => key.keyId));
   return [...new Set(value.observedKeys.filter((key): key is string => typeof key === 'string' && known.has(key)))];
@@ -73,6 +93,8 @@ export function oneXOemObservationKeys(raw: unknown, usage?: OemKeysSnapshot | n
 export interface ControllerFeatureStatus {
   id: 'back' | 'dedicated' | 'gyro'; name: string; value: string; hint: string;
   tone: 'on' | 'off' | 'warning' | 'pending'; detail: string;
+  /** Distinct physical keys observed / registered. Omitted for unknown catalogs and gyro. */
+  keyCount?: string;
 }
 export interface ControllerFeatureContext {
   usage?: OemInputUsage | null;
@@ -96,20 +118,22 @@ function keysStatus(id: 'back' | 'dedicated', context: ControllerFeatureContext)
   if (deck) {
     const names = id === 'back' ? ['L4', 'R4', 'L5', 'R5'] : ['Steam', 'QAM'];
     const pressed = names.filter(key => deck.pressed.includes(key));
-    return { ...base, tone: deck.current && pressed.length ? 'on' : 'pending',
-      value: !deck.current ? '等待输入' : pressed.length ? '已收到 ' + pressed.length + '/' + names.length : '待按键确认',
+    const keyCount = pressed.length + '/' + names.length;
+    return { ...base, keyCount, tone: deck.current && pressed.length ? 'on' : 'pending',
+      value: !deck.current ? '等待输入' : pressed.length ? '已收到 ' + keyCount : '待按键确认',
       hint: deck.current ? 'Neptune 原生采集已接入' : '查询时没有新鲜报告',
       detail: '原生按键：' + names.join('、') + '。本次运行已收到：' + (pressed.join('、') || '暂无') +
         '。按键信号仅说明设备上报，快捷动作和游戏响应需另行确认。' };
   }
   if (!usage || !usage.supported) return base;
-  const keys = usage.keys.filter(key => (key.backIndex !== null) === (id === 'back'));
+  const keys = controllerOemDisplayCatalog(undefined, usage).keys.filter(key => (key.backIndex !== null) === (id === 'back'));
   if (!keys.length) return { ...base, tone: 'off', value: '无适配', hint: '本机总库未登记', detail: '当前机型总库没有登记这类按键，不能据此断言硬件不存在。' };
   const implemented = keys.filter(key => key.captureImplemented !== false);
   const observed = implemented.filter(key => context.observedKeys?.includes(key.keyId));
   const names = (list: OemSpecialKey[]) => list.map(key => key.label).join('、');
   const physicalIds = (list: OemSpecialKey[]) => [...new Set(list.flatMap(key => key.physicalKeyIds?.length ? key.physicalKeyIds : [key.keyId]))];
   const physical = physicalIds(keys), implementedPhysical = physicalIds(implemented), observedPhysical = physicalIds(observed);
+  const keyCount = observedPhysical.length + '/' + physical.length;
   const physicalNames = (ids: string[]) => ids.map(id => keys.find(key => key.keyId === id)?.label || id).join('、');
   const registration = physical.length < keys.length
     ? '实体按键：' + physicalNames(physical) + '。组合与长按不额外计数。可识别操作：' + names(keys) + '。'
@@ -132,20 +156,26 @@ function keysStatus(id: 'back' | 'dedicated', context: ControllerFeatureContext)
       (qsFallback ? 'QS仍可尝试已有Win+G／Win+Tab兼容采集，是否由本机固件输出需按键确认；CLAW仍需WMI事件。' : '') +
       '是否受官方软件影响需结合日志确认。' : '';
   const detail = registration + output + mappingDetail + wmiDetail + frontendDetail(usage) + '收到按键信号不等于快捷动作已执行或游戏已收到。';
-  if (!implemented.length) return { ...base, tone: 'warning', value: '采集未接入', hint: '仅有机型登记', detail };
-  if (observed.length) return { ...base, tone: 'on', value: '已收到 ' + observedPhysical.length + '/' + physical.length,
+  const status = { ...base, keyCount, detail };
+  if (!implemented.length) return { ...status, tone: 'warning', value: '采集未接入', hint: '仅有机型登记' };
+  if (id === 'dedicated' && context.observedKeys?.includes('rog-shared-volume') &&
+      (usage.familyId === 'asus-rog-ally-x' || usage.familyId === 'asus-rog-ally')) {
+    return { ...status, tone: 'on', value: '已收到共用音量减', keyCount: observed.length ? keyCount + '＋共用' : '共用',
+      hint: '控制中心和媒体库使用同一信号', detail: '可单独确认的按键 ' + keyCount + '。两键共用音量减，无法判断按下了哪一颗。' + detail };
+  }
+  if (observed.length) return { ...status, tone: 'on', value: '已收到 ' + keyCount,
     hint: '本页已收到按键信号', detail: '本页当前模式曾收到：' + names(observed) + '。' + detail };
   if (wmiMissing) {
-    if (qsFallback) return { ...base, tone: 'warning', value: '待按键确认', hint: 'QS有兼容采集路线', detail };
-    return { ...base, tone: usage.runtime.msiWmiState === 3 ? 'warning' : 'pending',
+    if (qsFallback) return { ...status, tone: 'warning', value: '待按键确认', hint: 'QS有兼容采集路线' };
+    return { ...status, tone: usage.runtime.msiWmiState === 3 ? 'warning' : 'pending',
       value: usage.runtime.msiWmiState === 3 ? '采集受阻' : '等待采集',
-      hint: usage.runtime.msiWmiState === 3 ? '官方事件订阅失败' : '等待官方按键事件', detail };
+      hint: usage.runtime.msiWmiState === 3 ? '官方事件订阅失败' : '等待官方按键事件' };
   }
   if (implemented.every(key => key.physicalForm === 'keyboard-vk') && !keyboardReady) {
-    return { ...base, value: '等待采集', hint: '键盘采集尚未就绪', detail };
+    return { ...status, value: '等待采集', hint: '键盘采集尚未就绪' };
   }
-  return { ...base, tone: implemented.length < keys.length ? 'warning' : 'pending', value: '待按键确认',
-    hint: implementedPhysical.length < physical.length ? implementedPhysical.length + '/' + physical.length + ' 键已接入' : '采集路线已接入', detail };
+  return { ...status, tone: implemented.length < keys.length ? 'warning' : 'pending', value: '待按键确认',
+    hint: implementedPhysical.length < physical.length ? implementedPhysical.length + '/' + physical.length + ' 键已接入' : '采集路线已接入' };
 }
 export function controllerFeatureStatuses(context: ControllerFeatureContext): ControllerFeatureStatus[] {
   const gyro: ControllerFeatureStatus = { id: 'gyro', name: '陀螺仪', value: '需虚拟手柄', hint: '本机模式未接入', tone: 'warning',

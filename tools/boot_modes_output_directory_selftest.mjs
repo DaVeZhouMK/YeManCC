@@ -7,6 +7,145 @@ import {bootFixtureChildEnvironment, captureBootFixturePng, createBootFileScratc
 
 const workspace = 'G:/YeManCC-Work';
 // Directed only: do not turn the normal output controls into native builds.
+if (process.argv[2] === '--file-ui-storage') {
+  assert.equal(process.argv.length,3);
+  const {gunzipSync}=await import('node:zlib');
+  const {createHash}=await import('node:crypto');
+  const {createDiskEvidence,readDiskEvidence,bundleUiEvidence,publishDiskReport}=await import('./boot_modes_fixture/diskSettings.mjs');
+  const {withMotionOutput}=await import('./fixtures/hc_reviewed_calibration/toolchain.mjs');
+  await withMotionOutput(workspace,undefined,async out=>{
+    const packed=createDiskEvidence(out,true);
+    const loose=createDiskEvidence(out,false);
+    const values=[
+      ['selected-settings.json',Buffer.from([0xef,0xbb,0xbf,123,125,13,10])],
+      ['file-trace.json','[]'],
+      ['persisted/yeman-settings.json',Buffer.alloc(120000,32)],
+      ['persisted/yeman-settings.json.corrupt-native-12-34-5',Buffer.from([255,0,128])],
+    ];
+    for(const [name,raw] of values){
+      packed.save(name,raw);
+      loose.save(name,raw);
+    }
+    const receipt=packed.receipt(),file=path.join(out,receipt.archive);
+    const bytes=fs.readFileSync(file);
+    assert.equal(receipt.packed,bytes.length);
+    assert.equal(receipt.sha256,createHash('sha256').update(bytes).digest('hex'));
+    assert(receipt.packed<receipt.bytes);
+    const rows=gunzipSync(bytes).toString().trimEnd().split('\n').map(line=>JSON.parse(line));
+    assert.equal(rows.length,values.length);
+    for(const [index,row] of rows.entries()){
+      assert.equal(row.path,values[index][0]);
+      assert.deepEqual(Buffer.from(row.base64,'base64'),fs.readFileSync(path.join(out,row.path)));
+    }
+    assert.throws(()=>packed.save('file-trace.json','error'),/Repeated disk artifact/);
+    assert.throws(()=>packed.save('persisted/../outside',''),/single leaf/);
+    assert.throws(()=>createDiskEvidence(out,true).save('file-trace.json','error'),/EEXIST/);
+    assert.throws(()=>packed.save('huge.json',Buffer.alloc(16*1024*1024)),/per-case budget/);
+    assert.deepEqual(fs.readFileSync(file),bytes);
+    const restored=readDiskEvidence(out,receipt);
+    for(const [name,raw] of values)assert.deepEqual(restored.get(name),Buffer.from(raw));
+    assert.throws(()=>packed.save('FILE-TRACE.json','x'),/Repeated disk artifact/);
+    assert.throws(()=>readDiskEvidence(out,{...receipt,files:2}),/Expected values/);
+    assert.throws(()=>readDiskEvidence(out,{...receipt,bytes:0}),/Expected values/);
+    const changed=Buffer.from(bytes);changed[0]^=1;
+    fs.writeFileSync(file,changed);
+    assert.throws(()=>readDiskEvidence(out,receipt),/Disk evidence digest/);
+    assert.throws(()=>packed.save('extra.json',''),/content changed/);
+    assert.deepEqual(fs.readFileSync(file),changed);
+    const cases=['720-one','800-two'].map((name,i)=>{
+      const dir=path.join(out,'files',name);
+      fs.mkdirSync(dir,{recursive:true});
+      const evidence=createDiskEvidence(dir,true);
+      evidence.save('marker.json','case-'+i);
+      return {height:Number(name.slice(0,3)),pass:true,name,fileEvidence:evidence.receipt()};
+    });
+    const report={pass:true,assertions:cases};
+    assert.equal(bundleUiEvidence(out,{...report,pass:false}),undefined);
+    assert.throws(()=>bundleUiEvidence(out,{...report,assertions:[cases[0],cases[0]]}),/Invalid case name/);
+    const pending=[],name='bundle-receipt.json';
+    const bundle=bundleUiEvidence(out,report,pending);
+    const originals=()=>cases.forEach(row=>assert(fs.existsSync(path.join(out,'files',row.name,row.fileEvidence.archive))));
+    originals();
+    assert.throws(()=>publishDiskReport(out,name,report,pending,()=>{throw Error('receipt blocked');}),/receipt blocked/);
+    originals();
+    assert.throws(()=>publishDiskReport(out,name,report,pending,(d,n)=>writeBootFixtureFile(d,n,'{}')),/readback mismatch/);
+    originals();
+    publishDiskReport(out,name,{...report,pass:false},pending,writeBootFixtureFile);
+    originals();
+    const broken={verify(){throw Error('last group mismatch');},retire(){assert.fail('premature cleanup');}};
+    assert.throws(()=>publishDiskReport(out,name,report,[...pending,broken],writeBootFixtureFile),/last group mismatch/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(out,name),'utf8')).pass,false);
+    originals();
+    let published=false;
+    const late={verify(){if(published)throw Error('post-write change');},retire(){assert.fail('premature cleanup');}};
+    assert.throws(()=>publishDiskReport(out,name,{...report},[...pending,late],(...args)=>{
+      writeBootFixtureFile(...args);published=true;
+    }),/post-write change/);
+    const rejected=JSON.parse(fs.readFileSync(path.join(out,name),'utf8'));
+    assert.equal(rejected.pass,false);
+    assert.match(rejected.evidenceFailure,/post-write change/);
+    originals();
+    publishDiskReport(out,name,report,pending,writeBootFixtureFile);
+    assert.equal(bundle.cases,2);
+    for(const [i,row] of cases.entries()){
+      const dir=path.join(out,'files',row.name);
+      assert(!fs.existsSync(dir));
+      assert.equal(readDiskEvidence(dir,row.fileEvidence).get('marker.json').toString(),'case-'+i);
+      assert.throws(()=>readDiskEvidence(dir,cases[1-i].fileEvidence));
+    }
+    const blob=path.join(out,'files',bundle.archive);
+    fs.truncateSync(blob,bundle.packed-1);
+    assert.throws(()=>readDiskEvidence(path.join(out,'files',cases[0].name),cases[0].fileEvidence));
+    console.log(JSON.stringify(receipt));
+  });
+  process.exit(0);
+}
+if (process.argv[2] === '--all-module-storage') {
+  assert.equal(process.argv.length,3);
+  const {gunzipSync}=await import('node:zlib');
+  const {runtimeBundle}=await import('./boot_modes_fixture/harness.mjs');
+  const {prepareDiskSettings}=await import('./boot_modes_fixture/diskSettings.mjs');
+  const {verifyAllBootModuleStorage}=await import('./boot_modes_fixture/legacyOrigin.mjs');
+  const {withMotionOutput}=await import('./fixtures/hc_reviewed_calibration/toolchain.mjs');
+  await withMotionOutput(workspace,undefined,async out=>{
+    const native=prepareDiskSettings(path.join(out,'native'),{storageRoot:out,tempRoot:out});
+    try {
+      const run=async(name,keepCopies)=>{
+        // Each run changes the mock settings. Compare fresh instances.
+        const env=await runtimeBundle(out,{inMemory:true});
+        try {
+          return await verifyAllBootModuleStorage({...env,native,storageRoot:path.join(out,name),keepCopies});
+        } finally { env.releaseRuntime?.(); }
+      };
+      const packed=await run('packed',false), files=await run('files',true);
+      const archive=path.join(out,'packed','persisted.jsonl.gz');
+      const records=gunzipSync(fs.readFileSync(archive),{maxOutputLength:16*1024*1024})
+        .toString().trimEnd().split('\n').map(line=>JSON.parse(line));
+      assert.equal(records.length,98);
+      assert.equal(packed.rows.length,56);
+      assert.equal(files.rows.length,56);
+      assert(!fs.existsSync(path.join(out,'packed','persisted')));
+      let bytes=0,count=0;
+      for(const [i,row] of files.rows.entries())for(const [j,commit] of row.completed.entries()){
+        const actual=packed.rows[i].completed[j].fileEvidence;
+        const record=records[count++];
+        assert.equal(actual.archive,archive);
+        assert.equal(actual.line,count);
+        assert.deepEqual([record.mode,record.module,record.stage],[row.mode,row.module,commit.stage]);
+        for(const key of ['main','backup']){
+          const raw=fs.readFileSync(commit.fileEvidence[key]);
+          assert(raw.equals(Buffer.from(record[key])),key+' mismatch at line '+count);
+          bytes+=raw.length;
+        }
+      }
+      assert.equal(count,records.length);
+      const packedBytes=fs.statSync(archive).size;
+      assert(packedBytes<bytes);
+      console.log(JSON.stringify({rows:packed.rows.length,count,bytes,packedBytes}));
+    } finally { await native.close(); }
+  });
+  process.exit(0);
+}
 if (process.argv[2] === '--browser-owner-storage') {
   assert.equal(process.argv.length,3);
   const {withBootBrowserScratch}=await import('./boot_modes_fixture/harness.mjs');
@@ -144,6 +283,32 @@ if (process.argv[2] === '--browser-owner-storage') {
       return JSON.parse(fs.readFileSync(path.join(dir,'EXPLICIT-STARTUP-NATIVE-WIRES.json'),'utf8'));
     };
     const packed=read('packed'),separate=read('separate','--keep-startup-wires');
+    const {readStartupWires}=await import('./boot_modes_fixture/startupWires.mjs');
+    const fromPacked=rows=>readStartupWires(path.join(owned.root,'packed'),rows);
+    const fromFiles=rows=>readStartupWires(path.join(owned.root,'separate'),rows);
+    assert.deepEqual(fromPacked(packed),fromFiles(separate));
+    const portable=packed;
+    const legacy=packed.map(row=>({...row,archive:path.join(owned.root,'packed',row.archive)}));
+    assert.deepEqual(fromPacked(legacy),fromFiles(separate));
+    const relocated=path.join(owned.root,'relocated');
+    fs.mkdirSync(relocated);
+    fs.copyFileSync(legacy[0].archive,path.join(relocated,portable[0].archive),fs.constants.COPYFILE_EXCL);
+    assert.deepEqual(readStartupWires(relocated,portable),fromFiles(separate));
+    assert.throws(()=>readStartupWires(relocated,legacy),/path mismatch/);
+    assert.throws(()=>readStartupWires(relocated,portable.map(row=>({...row,archive:'../packed/'+row.archive}))),/path mismatch/);
+    assert.deepEqual(fromFiles(separate.map(row=>({...row,file:path.basename(row.file)}))),fromPacked(packed));
+    const {gzipSync}=await import('node:zlib');
+    const restored=separate.map(row=>({...row,file:path.join(relocated,path.basename(row.file))}));
+    const historical=Object.fromEntries(separate.map(row=>[path.basename(row.file),fs.readFileSync(row.file,'utf8')]));
+    fs.writeFileSync(path.join(relocated,'startup-controller.legacy.json.gz'),gzipSync(JSON.stringify(historical)),{flag:'wx'});
+    assert.deepEqual(readStartupWires(relocated,restored),fromPacked(packed));
+    fs.writeFileSync(restored[0].file,'{}',{flag:'wx'});
+    assert.throws(()=>readStartupWires(relocated,restored),/Conflicting archived wire/);
+    assert.throws(()=>readStartupWires(path.join(owned.root,'packed'),packed,1),/Startup file size/);
+    const wrongLine=structuredClone(packed);wrongLine[0].line=2;
+    assert.throws(()=>fromPacked(wrongLine),/index mismatch/);
+    const wrongPath=structuredClone(separate);wrongPath[0].file=separate[1].file;
+    assert.throws(()=>fromFiles(wrongPath),/path mismatch/);
     const archive=path.join(owned.root,'packed','startup-controller.jsonl.gz');
     const lines=gunzipSync(fs.readFileSync(archive)).toString('utf8').split('\n');
     assert.equal(lines.pop(),'');
@@ -154,7 +319,7 @@ if (process.argv[2] === '--browser-owner-storage') {
     for(const [index,{archive:source,line,...record}] of packed.entries()){
       const {file,...expected}=separate[index];
       assert.deepEqual(record,expected);
-      assert.equal(source,archive);
+      assert.equal(source,path.basename(archive));
       assert.equal(line,index+1);
       assert.equal(lines[index],fs.readFileSync(file,'utf8'));
     }
@@ -181,6 +346,15 @@ if (process.argv[2] === '--browser-owner-storage') {
     assert.equal(partial.status,'INCOMPLETE');
     assert.equal(partial.pass,false);
     assert.equal(partial.completed.length,3);
+    const loose=path.join(owned.root,'failed-separate');
+    const interrupted=spawnSync(process.execPath,['--import=data:text/javascript;base64,'+Buffer.from(inject).toString('base64'),
+      'tools/boot_modes_selftest.mjs','--out-dir',loose,'--case',name,'--keep-startup-wires'],
+      {cwd:repo,env,windowsHide:true,encoding:'utf8',timeout:60000});
+    assert.ifError(interrupted.error);
+    assert.equal(interrupted.status,1);
+    assert.match(JSON.parse(fs.readFileSync(path.join(loose,'boot-modes-runtime.json'))).assertions[0].error,/controlled fourth controller failure/);
+    assert.equal(fs.readdirSync(loose).filter(x=>x.startsWith('startup-controller-')).length,3);
+    assert(!fs.existsSync(path.join(loose,'startup-controller.incomplete.json.gz')));
     for(const [index,{settings,...metadata}] of partial.completed.entries()){
       const {file,...expected}=separate[index];
       assert.deepEqual(metadata,expected);
@@ -408,6 +582,22 @@ if (process.argv[2] === '--browser-owner-storage') {
   assert.notEqual(memory,await importBootMemoryModule('boot-runtime',bytes));
   assert.throws(memory.fail,error=>error.message==='controlled boot failure'&&error.stack.length<4096&&
     error.stack.includes('ymcc-fixture://boot-runtime/'+digest+'.mjs:2:')&&!error.stack.includes('data:text/javascript'));
+  // Concurrent loads must not share mutable state or route unrelated imports.
+  const concurrent=Buffer.from('export const state=[];export const url=import.meta.url;');
+  const [left,right,builtin]=await Promise.all([
+    importBootMemoryModule('boot-runtime',concurrent),
+    importBootMemoryModule('boot-runtime',concurrent),
+    import('node:path')
+  ]);
+  left.state.push(1);
+  assert.deepEqual(right.state,[]);
+  assert.notEqual(left.url,right.url);
+  assert.equal(builtin.default,path);
+  await assert.rejects(importBootMemoryModule('boot-runtime',Buffer.from('throw Error("controlled evaluation failure")')),
+    /controlled evaluation failure/);
+  const afterFailure=await importBootMemoryModule('boot-runtime',concurrent);
+  assert.deepEqual(afterFailure.state,[]);
+  assert.notEqual(afterFailure.url,left.url);
   const cases = process.argv[2] === '--mouse-runtime-storage' ? [
     'legacy input references never promote a running mouse template into another mode',
     'legacy global origin never launches missing inherited software or fabricates input activation',
@@ -568,6 +758,24 @@ if (process.argv[2] === '--browser-owner-storage') {
       const failed = read(late);
       assert.equal(failed.actualRows,failed.selectedNames.length);
       assert.equal(failed.complete,false);
+
+      const blocked=path.join(owned.root,'blocked-report');
+      const report=path.join(blocked,'MONITOR-GENERATION.json');
+      const link=fs.linkSync;
+      fs.linkSync=(src,dest)=>{
+        if(dest===report)throw Error('controlled receipt publication failure');
+        return link(src,dest);
+      };
+      try{
+        await assert.rejects(runMonitorGeneration(blocked,single,{native}),/controlled receipt publication failure/);
+      }finally{fs.linkSync=link;}
+      assert(!fs.existsSync(report));
+      assert(!fs.readdirSync(blocked).some(name=>name.endsWith('.part')));
+      const preserved=path.join(blocked,'global-on-current');
+      assert(fs.existsSync(path.join(preserved,'file-trace.json')));
+      for(const leaf of ['yeman-settings.json','yeman-settings.json.bak']){
+        assert.equal(hash(path.join(preserved,'PowerControl',leaf)),hash(path.join(preserved,'persisted',leaf)));
+      }
       assert(native.sourceIntake().every(row=>row.unchanged));
     } finally {
       const closing=native.close();

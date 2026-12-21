@@ -2,7 +2,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 namespace YeManBatteryHost;
-internal sealed record Preference(int Schema,string IdentityKey,string RouteId,int Target,bool Managed);
+internal sealed record Preference(int Schema,string IdentityKey,string RouteId,int Target,bool Managed)
+{
+    // Bound by ReloadStore to this identity (including BIOS/EC) and route.
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ThresholdWriteVerified {get;init;}
+}
 internal sealed record Recovery(int Schema,string IdentityKey,string RouteId,int? OriginalRaw,int? OwnedRaw,bool Software)
 {
     // Forward-compatible annotations survive updates to the same owned journal.
@@ -90,6 +95,17 @@ internal sealed class Controller
     readonly Route? route;
     readonly YeManFanBackend.Capabilities.BatteryCapabilityBinding<Route>? capability;
     readonly Func<IChargeProvider> open;
+    readonly bool probeFirmware;
+    readonly Policy.Compatibility firmwareMatch;
+    int? initialCandidateLimit;
+    bool thresholdChangeSeen;
+    bool NeedsExternalChange=>firmwareMatch==Policy.Compatibility.AdjacentEc&&FirstThresholdWrite&&!thresholdChangeSeen;
+    void ResetCandidate()
+    {
+        if(firmwareMatch!=Policy.Compatibility.AdjacentEc)return;
+        initialCandidateLimit=null;thresholdChangeSeen=false;
+    }
+    bool FirstThresholdWrite=>probeFirmware&&preference?.ThresholdWriteVerified!=true;
     readonly Func<(bool Present,bool Ac,int? Percent)> power;
     readonly Store store;
     readonly Func<bool> ready;
@@ -113,6 +129,13 @@ internal sealed class Controller
     {
         this.batteryPresentForAdmission=batteryPresentForAdmission;
         this.identity=identity;this.store=store;capability=Policy.ResolveCapability(identity);route=capability?.Consumer;open=()=>factory(route??throw new IOException("未知机型"));this.power=power??WindowsFacts.Power;
+        firmwareMatch=route is null?Policy.Compatibility.None:Policy.ClassifyFirmware(route,identity);
+        probeFirmware=route is not null&&(Policy.RequiresThresholdProbe(route,identity)||firmwareMatch!=Policy.Compatibility.None);
+        if(route is not null&&route.RouteId==EcProvider.X2MiniProRouteId)
+            TraceLog.Write("charge-compatibility",new {route=route.RouteId,identity.Bios,identity.EcMajor,identity.EcMinor,
+                decision=firmwareMatch!=Policy.Compatibility.None?firmwareMatch.ToString():
+                    probeFirmware?"field-probe":Policy.FirmwareAllowed(route,identity)?"reviewed":"rejected",
+                address="0x04E5",providerOpened=false,writeAttempted=false});
         this.ready=ready??(static ()=>true);this.requestCurrent=requestCurrent??(static ()=>true);
         ReloadStore();
     }
@@ -209,6 +232,7 @@ internal sealed class Controller
         catch(Exception e)when(!denied){StorageFailure(e);throw;}
         recovery=null;journalUnresolved=false;
     }
+    bool MsiChargeRoute=>route?.RouteId is "msi-claw-wmi" or "msi-claw-cg3em-ap";
     int PauseRaw=>route?.RouteId=="ayaneo-ceii-bypass"?1:0x55;
     int ResumeRaw=>route?.RouteId=="ayaneo-ceii-bypass"?0x65:0xaa;
     string Fence(Reading? reading)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{session}|{identity.Key}|{revision}|{reading?.Raw}")));
@@ -219,7 +243,19 @@ internal sealed class Controller
     {
         bool closed;
         public bool CanReadLimit=>provider.CanReadLimit;
-        public Reading Read()=>provider.Read();
+        public Reading Read()
+        {
+            var first=provider.Read();
+            if(!owner.probeFirmware)return first;
+            if(!provider.CanReadLimit||first.Raw is not int raw||first.Limit!=raw||
+               !Policy.ValueAllowed(owner.route!,raw))
+                throw new IOException("充电上限读数不在支持的档位内");
+            owner.RequireAvailable();
+            var second=provider.Read();
+            owner.RequireAvailable();
+            if(second!=first)throw new IOException("充电上限读数不稳定，请重新读取");
+            return first;
+        }
         public void Write(int value,Reading before)=>Write(value,before,null);
         internal void Write(int value,Reading before,Action? requireOperationAdmission)
         {
@@ -283,8 +319,16 @@ internal sealed class Controller
     {
         RequireRequestCurrent();
         if(route is null)throw new IOException(Policy.Unavailable(identity));
-        if(!(batteryPresentForAdmission?.Invoke()??power().Present))throw new IOException("未检测到内置电池");
-        if(!Policy.FirmwareAllowed(route,identity))
+        if(!(batteryPresentForAdmission?.Invoke()??power().Present))
+        {
+            ResetCandidate();
+            if(route.RouteId==EcProvider.X2MiniProRouteId)
+                TraceLog.Write("charge-firmware-battery-absent",new {route=route.RouteId,identity.Bios,identity.EcMajor,identity.EcMinor,
+                    eligibility=probeFirmware?"probe":Policy.FirmwareAllowed(route,identity)?"reviewed":"unsupported",
+                    batteryPresent=false});
+            throw new IOException("未检测到内置电池");
+        }
+        if(!probeFirmware&&!Policy.FirmwareAllowed(route,identity))
         {
             // Reuse the identity facts already collected for this consumer. A
             // rejected route never opens an EC endpoint merely for diagnostics.
@@ -305,11 +349,11 @@ internal sealed class Controller
     {
         lock(gate)return ReadLocked(out _);
     }
-    internal Snapshot ReadForGet(Action? requireReadAdmission)
+    internal Snapshot ReadForGet(Action? requireReadAdmission,bool settingsObservation=false)
     {
-        lock(gate)return ReadLocked(out _,reportThroughGetResult:true,requireReadAdmission:requireReadAdmission);
+        lock(gate)return ReadLocked(out _,reportThroughGetResult:true,requireReadAdmission:requireReadAdmission,settingsObservation:settingsObservation);
     }
-    Snapshot ReadLocked(out bool transportReadFailed,bool reportThroughGetResult=false,Action? requireReadAdmission=null)
+    Snapshot ReadLocked(out bool transportReadFailed,bool reportThroughGetResult=false,Action? requireReadAdmission=null,bool settingsObservation=false)
     {
         transportReadFailed=false;
         try
@@ -333,15 +377,36 @@ internal sealed class Controller
             // The sampled observation may outlive its original Ready publication.
             // Do not adopt it into the new session's conflict or verification state.
             requireReadAdmission?.Invoke();
-            if(canReadLimit&&!conflict)verification=read.Limit is null?"unknown":"readback";
+            if(NeedsExternalChange&&!conflict)
+            {
+                // Only foreground settings observations count. Boot restore, Apply
+                // preflight, error recovery and the two samples of one read do not.
+                if(settingsObservation&&read.Limit is int current)
+                {
+                    initialCandidateLimit??=current;
+                    thresholdChangeSeen=current!=initialCandidateLimit;
+                }
+                if(NeedsExternalChange)
+                {
+                    TraceLog.Write("charge-compatibility-observation",new {identity.Bios,identity.EcMajor,identity.EcMinor,
+                        threshold=read.Limit,matchingReads=2,writeAttempted=false});
+                    return State(true,false,read,"请用原厂工具更改一次充电上限，退出原厂工具后重新进入此页") with
+                        {Verification="probe-observe",Choices=[]};
+                }
+            }
+            if(canReadLimit&&!conflict)verification=read.Limit is null?"unknown":FirstThresholdWrite?"probe-readback":"readback";
+            if(probeFirmware)TraceLog.Write("charge-firmware-probe",new {route=route!.RouteId,identity.Bios,identity.EcMajor,identity.EcMinor,
+                threshold=read.Limit,matchingReads=2,writeVerified=!FirstThresholdWrite,writeAttempted=false});
             if(active&&expectedRaw!=read.Raw){active=false;conflict=true;warning="充电状态被其他程序修改，软件限充已暂停";verification="conflict";revision++;}
             return State(true,!conflict,read);
         }
-        catch(Exception e){TraceLog.Error("controller-read-error",e);return State(false,false,null,e.Message);}
+        catch(Exception e){ResetCandidate();TraceLog.Error("controller-read-error",e);return State(false,false,null,e.Message);}
     }
     public Snapshot Apply(string fence,int target)=>Apply(fence,target,out _);
     internal Snapshot Apply(string fence,int target,Action? requireOperationAdmission)=>Apply(fence,target,out _,requireOperationAdmission);
-    Snapshot Apply(string fence,int target,out bool transportReadFailed,Action? requireOperationAdmission=null)
+    internal Snapshot ApplyFromSettings(string fence,int target,Action? requireOperationAdmission)=>
+        Apply(fence,target,out _,requireOperationAdmission,manual:true);
+    Snapshot Apply(string fence,int target,out bool transportReadFailed,Action? requireOperationAdmission=null,bool manual=false)
     {
         lock(gate)
         {
@@ -351,6 +416,10 @@ internal sealed class Controller
             try
             {
                 requireOperationAdmission?.Invoke();EnsureJournal();RequireAvailable();if(route is null||!Policy.ValueAllowed(route,target))return State(false,false,null,"此机型不支持所选充电档位");
+                if(NeedsExternalChange)
+                    return State(false,false,null,"尚未观察到原厂充电上限变化");
+                if(FirstThresholdWrite&&!manual)
+                    return State(false,false,null,"当前固件首次限充需在设置页手动应用");
                 transportReadFailed=true;
                 using var p=OpenOwnedProvider();var observed=p.Read();
                 transportReadFailed=false;
@@ -358,6 +427,14 @@ internal sealed class Controller
                 before=observed; // Keep preflight rejection separate from an uncertain submitted write.
                 if(fence!=Fence(before))return State(false,!conflict,before,"充电状态已更新，请确认当前值后重新应用");
                 if(conflict)throw new IOException("存在未解决的充电恢复记录，请先停止软件限充或核对厂商设置");
+                // A boot-mode set can arrive independently of StartSaved. A flag-only
+                // MSI response must not grant either path unattended write access.
+                if(MsiChargeRoute&&before.Limit is null&&!manual)
+                {
+                    TraceLog.Write("msi-charge-manual-required",new {route.RouteId,identity.BoardProduct,
+                        before.Raw,target,writeAttempted=false});
+                    return State(false,true,before,"当前充电上限未知，请在设置页手动应用") with {Verification="unknown"};
+                }
                 if(route.Software)
                 {
                     if(active && expectedRaw!=before.Raw)throw new IOException("充电状态已被其他程序修改，请先停止软件限充");
@@ -369,7 +446,10 @@ internal sealed class Controller
                     active=true;expectedRaw=before.Raw;warning="";verification="software-active";revision++;
                     TickLocked(requireOperationAdmission);var result=Read();return result with {Ok=!conflict&&result.Ok};
                 }
-                var desired=new Preference(1,identity.Key,route.RouteId,target,true);
+                if(FirstThresholdWrite&&before.Limit==target)
+                    return State(false,true,before,"请先选择与当前不同的档位，写入并回读后才可自动恢复");
+                var desired=new Preference(1,identity.Key,route.RouteId,target,true)
+                    {ThresholdWriteVerified=probeFirmware};
                 if(p.CanReadLimit&&before.Limit==target)
                 {
                     void RequirePreferenceCommit()
@@ -397,8 +477,25 @@ internal sealed class Controller
                 p.Write(target,before,requireOperationAdmission);
                 var after=p.Read();
                 RequireAvailable(); // Preserve the unconfirmed journal if readback crossed a power revocation.
+                if(MsiChargeRoute)
+                {
+                    requireOperationAdmission?.Invoke();
+                    TraceLog.Write("msi-charge-readback",new {route.RouteId,identity.BoardProduct,identity.Bios,
+                        beforeRaw=before.Raw,target,afterRaw=after.Raw,after.Limit,manual,
+                        matched=after.Limit==target,physicalCutoffVerified=false},true);
+                }
                 if(p.CanReadLimit&&after.Limit!=target)throw new IOException("写入后回读不一致；显示实际值，请检查厂商软件是否同时控制充电");
-                store.Save(SettingsFile,desired);preference=desired;ClearRecovery();
+                if(probeFirmware)
+                {
+                    requireOperationAdmission?.Invoke();
+                    TraceLog.Write("charge-firmware-verified",new {route=route.RouteId,identity.Bios,identity.EcMajor,identity.EcMinor,
+                        before=before.Limit,target,after=after.Limit,manual,scope="EC threshold readback"},true);
+                    store.Save(SettingsFile,desired,()=>{RequireAvailable();requireOperationAdmission?.Invoke();});
+                }
+                else if(MsiChargeRoute)
+                    store.Save(SettingsFile,desired,()=>{RequireAvailable();requireOperationAdmission?.Invoke();});
+                else store.Save(SettingsFile,desired);
+                preference=desired;ClearRecovery();
                 verification=p.CanReadLimit?"readback":"acknowledged";warning="";revision++;
                 return State(true,true,after);
             }
@@ -557,7 +654,7 @@ internal sealed class Controller
             bool restoring=recovery is {Software:true};
             if(restoring){RestoreOwned();conflict=false;}
             else if(recovery is not null){conflict=true;warning="上次充电设置结果未确认，请重新读取并确认";return false;}
-            if(conflict||preference?.Managed!=true)return false;
+            if(conflict||preference?.Managed!=true||FirstThresholdWrite)return false;
             var s=ReadLocked(out var transportReadFailed,requireReadAdmission:requireReadAdmission);
             requireReadAdmission?.Invoke();
             if(!s.Supported)return !restoring&&transportReadFailed;
@@ -570,7 +667,7 @@ internal sealed class Controller
                 if(p.CanReadLimit&&s.CurrentLimit is null)
                 {
                     warning="当前充电上限未知，未自动恢复；请手动选择档位后应用";
-                    if(route?.RouteId=="msi-claw-cg3em-ap")TraceLog.Write("saved-charge-restore-skipped",new {route.RouteId,s.RequestedLimit,s.Verification,reason="current-limit-unknown",writeAttempted=false},true);
+                    if(MsiChargeRoute)TraceLog.Write("saved-charge-restore-skipped",new {route!.RouteId,s.RequestedLimit,s.Verification,reason="current-limit-unknown",writeAttempted=false},true);
                     return false;
                 }
             }
@@ -583,7 +680,7 @@ internal sealed class Controller
     public void Suspend()
     {
         suspended=true;
-        lock(gate){resumeCleanupPending=resumeAdmissionDeferred=false;resumeCleanupAttempts=0;active=false;try{RestoreOwned();}catch(Exception e){warning=e.Message;conflict=true;}}
+        lock(gate){ResetCandidate();resumeCleanupPending=resumeAdmissionDeferred=false;resumeCleanupAttempts=0;active=false;try{RestoreOwned();}catch(Exception e){warning=e.Message;conflict=true;}}
     }
     void RetryResumeCleanup()
     {
@@ -627,13 +724,13 @@ internal sealed class Controller
             suspended=false;
             // Keep actual channel debt; retry only its exact owner, at most three existing-tick attempts.
             if(route?.Software==true){resumeCleanupPending=resumeAdmissionDeferred=true;resumeCleanupAttempts=0;RetryResumeCleanup();}
-            else if(wasSuspended&&route?.RouteId=="msi-claw-cg3em-ap"&&preference?.Managed==true&&
+            else if(wasSuspended&&MsiChargeRoute&&preference?.Managed==true&&
                 !invalidStore&&!conflict&&recovery is null&&providerCleanupDebt.Count==0&&ready())
             {
                 // Capture the same-process boundary without turning an unknown or externally changed value into write permission.
                 var s=Read();
                 bool current=ready()&&!suspended;
-                TraceLog.Write("saved-charge-resume-observation",new {route.RouteId,s.RequestedLimit,
+                TraceLog.Write("saved-charge-resume-observation",new {route!.RouteId,s.RequestedLimit,
                     currentLimit=current?s.CurrentLimit:null,
                     outcome=!current?"power-revoked":!s.Ok||!s.Supported?"read-unavailable":
                         s.CurrentLimit is null?"current-limit-unknown":s.CurrentLimit==s.RequestedLimit?"matches-saved":"differs-from-saved",

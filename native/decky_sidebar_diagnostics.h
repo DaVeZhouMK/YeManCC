@@ -594,7 +594,8 @@ inline Json record(const std::string& event,const Json& detail) {
         const auto scope=detail.find("scope");
         const auto source=detail.find("source");
         if(scope!=detail.end()&&source!=detail.end()&&source->is_string()&&
-           ((*scope=="qam-open"&&(*source=="open-or-legacy"||*source=="probe-result"))||
+           ((*scope=="frontend-boot"&&ymcc::deckyhealth::frontendFault(source->get_ref<const std::string&>()))||
+            (*scope=="qam-open"&&(*source=="open-or-legacy"||*source=="probe-result"))||
             (*scope=="steam-menu-completion"&&(*source=="ymcc-quick-access"||*source=="ymcc-steam-button")))){
             result["source"]=*source;
             const auto wait=detail.find("readSlotWaitMs"),coalesced=detail.find("readCoalesced"),inFlight=detail.find("readInFlight");
@@ -1050,7 +1051,7 @@ inline Json record(const std::string& event,const Json& detail) {
         for(const auto* key:{"resourceCacheAvailable","resourceRepairAttempted","resourceWorkerDestroyed","resourceMaintenanceDeferred"})if(detail.contains(key)&&detail[key].is_boolean())result[key]=detail[key];
         if(detail.contains("resourcesRepaired")&&detail["resourcesRepaired"].is_number_unsigned()&&detail["resourcesRepaired"]<=7)result["resourcesRepaired"]=detail["resourcesRepaired"];
         if(detail.contains("resourceRepairReason")&&detail["resourceRepairReason"].is_string()){const auto reason=detail["resourceRepairReason"].get<std::string>();if(reason.size()<=96&&reason.starts_with("resource-cache-")&&reason.find_first_not_of("abcdefghijklmnopqrstuvwxyz-")==std::string::npos)result["resourceRepairReason"]=reason;}
-        if(detail.contains("managedPackageSource")&&detail["managedPackageSource"].is_string()){const auto source=detail["managedPackageSource"].get<std::string>();if(source=="receipt"||source=="package"||source=="legacy")result["managedPackageSource"]=source;}
+        if(detail.contains("managedPackageSource")&&detail["managedPackageSource"].is_string()){const auto source=detail["managedPackageSource"].get<std::string>();if(source=="receipt"||source=="package"||source=="legacy"||source=="receipt-after-stale-package"||source=="package-after-stale-receipt")result["managedPackageSource"]=source;}
         if(detail.contains("managedPackageVerified")&&detail["managedPackageVerified"].is_boolean())result["managedPackageVerified"]=detail["managedPackageVerified"];
         if(detail.contains("loaderHashMatched")&&detail["loaderHashMatched"].is_boolean())result["loaderHashMatched"]=detail["loaderHashMatched"];
         if(detail.value("loaderOrigin",Json())=="official-release")result["loaderOrigin"]="official-release";

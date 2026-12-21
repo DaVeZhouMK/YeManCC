@@ -39,6 +39,8 @@ static std::function<void()> mirrorDuringWrite;
 static bool mirrorMutationDeferred=false;static unsigned mirrorWrites=0;static std::string mirrorContent;
 static bool g_guardEnabled=true,g_sgPauseResume=true,g_sgRetryEntryFailure=true,g_sgRetrySleepTimeout=true,g_sgResleepEnabled=true;
 static std::string g_sgMode="custom";
+// Config ownership tests never enumerate a physical radio.
+namespace sleepBluetoothPolicy { static void prepare() noexcept {} }
 static std::atomic<bool> g_sgFactMonitorEnabled{false},g_sleepRecoveryAutoEnabled{false};
 static struct {bool isolated=false;} g_aiFanMockSession;
 enum class SgRetryKind{None,SleepTimeout,UnexpectedWake};

@@ -7,7 +7,7 @@ await withHwinfoFixtureOutput(process.env.YMCC_PRESENTED_TARGET_OUT,'presented-t
 assert.equal(fs.readdirSync(out).length,0,'Presented target output must be empty');
 const removedBuildFiles=[];
 const builds=[];
-const pinInputs=()=>Object.fromEntries(['native/main.cpp','native/monitor_presented_target.h','native/monitor_parse_reuse.h','native/monitor_hw_text.h','native/monitor_temperature.h','native/monitor_gpu_memory_evidence.h','native/monitor_frame_output.h','native/monitor_lossless_output.h','tools/monitor_presented_target_selftest.mjs','tools/monitor_presented_target_selftest.cpp','tools/monitor_lossless_window_selftest.cpp','tools/fixtures/monitor_lossless_window_seam.h','tools/monitor_memory_publication_selftest.mjs','native/monitor_frame_time.h','native/monitor_freshness.h','tools/fixtures/hwinfo_fixture_output.mjs',
+const pinInputs=()=>Object.fromEntries(['native/main.cpp','native/monitor_presented_target.h','native/monitor_parse_reuse.h','native/monitor_hw_text.h','native/monitor_temperature.h','native/monitor_gpu_memory_evidence.h','native/monitor_frame_output.h','native/monitor_lossless_output.h','native/monitor_rtss_frame.h','tools/monitor_presented_target_selftest.mjs','tools/monitor_presented_target_selftest.cpp','tools/monitor_lossless_window_selftest.cpp','tools/fixtures/monitor_lossless_window_seam.h','tools/monitor_memory_publication_selftest.mjs','native/monitor_frame_time.h','native/monitor_freshness.h','tools/fixtures/hwinfo_fixture_output.mjs',
  'tools/fixtures/monitor_linked_build.mjs','tools/fixtures/monitor_workspace_msvc.mjs','tools/fixtures/baseline_build_storage.mjs','tools/boot_modes_fixture/harness.mjs','deps/json/json.hpp'].map(file=>[file,crypto.createHash('sha256').update(fs.readFileSync(root+'/'+file)).digest('hex')]));
 const sourceHashes=pinInputs(),source=fs.readFileSync(root+'/native/main.cpp','utf8');
 assert.equal(crypto.createHash('sha256').update(source).digest('hex'),sourceHashes['native/main.cpp']);
@@ -41,15 +41,16 @@ const results={};for(const side of before?['before','after']:['after']){
  const start=main.indexOf('            frameOutput.bind(game.pid,game.processCreated,nowMs);'),end=main.indexOf('            if (game.pid && game.processCreated)',start);assert(start>=0&&end>start);
  const branch=main.slice(start,end).replace('ymcc::monitorlossless::findOutput(', 'ymcc::monitorlossless::targetFindOutput(').replace('if (!collectionPowerCurrent()) continue;', 'if (!collectionPowerCurrent()) return;');
  const topCall=cut(main,'            (void)nativeMonitorTopPayloadText(hw, ac, hasBattery, batteryPercent, remain,','            monitorWriteSnapshotGuarded(MONITOR_TOP_JSON,');
- const controlBinding=topCall.match(/^ +(.+),\r?\n +game\.processCreated, gameNameUtf8\(\), &monitorTopText\);/m)?.[1];
+ const controlBinding=topCall.match(/^ +(.+),\r?\n +game\.processCreated, gameNameUtf8\(\), &monitorTopText(?:, original\.is_null\(\)\?nullptr:&original)?\);/m)?.[1];
  assert(controlBinding,'Expected the Displayed control PID expression from the top monitor call');
- const shared=main.includes('bool displayedTargetMatches = fps &&') ?
+ const shared=(main.includes('bool displayedTargetMatches = fps &&') || main.includes('auto displayedTarget = fps &&')) ?
    cut(main,'        const bool hasDisplayed = hw.displayedSensorIndex','        if (top) {') : '';
- if(side==='after')assert(shared.includes('targetMatches(hw.displayedTargetCaption.data(), game.name)'));
+ if(side==='after')assert(shared.includes('match(hw.displayedTargetCaption.data(), game.name)'));
  cpp+='\n'+fs.readFileSync(root+'/tools/monitor_presented_target_selftest.cpp','utf8')
   .replace('// TARGET_WORKER_HARDWARE_BRANCH',(shared?'const bool fps=true, top=false;\n'+shared:'')+branch)
   .replace('return /* TOP_CONTROL_PID */ 0;', (shared?'const bool top=true;\n'+shared:'')+'return /* TOP_CONTROL_PID */ 0;')
   .replace('/* TOP_CONTROL_PID */ 0',controlBinding);
+ if(side==='after')cpp='#define YMCC_TEST_LS_GAME_FRAMES 1\n'+cpp;
  if(side==='after'&&process.argv.includes('--live-background'))cpp='#define YMCC_CHECK_LIVE_BACKGROUND 1\n'+cpp;
  const {run,removed,finish}=runMonitorBuild(dir,'target',cpp);
  builds.push({side,finish});

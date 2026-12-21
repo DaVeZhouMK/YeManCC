@@ -41,6 +41,7 @@ const signatures = [
   'static std::wstring domainLogPath(const char* domain) {',
   'static int domainLogStreamIndex(const char* domain) {',
   'static void flushDomainLogs(bool closeStreams) {',
+  'template<class Detail>\nstatic void appendDomainLogRecord(',
   'static void appendDomainLog(const char* domain, const char* event, const json& detail) {'
 ];
 const functions = signatures.map(s => extract(main, s));
@@ -86,13 +87,13 @@ for (const variant of Object.keys(namespaceSets)) {
   bound += functions.map(f => f.replaceAll('ymcc::logging::', `${variant}::logging::`)).join('\n') + '\n}\n';
 }
 save('bound_domain_calls.h', bound);
-const events = [...new Set([...main.matchAll(/appendDomainLog\(\s*"(?:gyro|virtual|focus)"\s*,\s*"([^"\\]+)"/g)].map(m => m[1]))].sort();
+const events = [...new Set([...main.matchAll(/appendDomainLog(?:Record)?\(\s*"(?:gyro|virtual|focus)"\s*,\s*"([^"\\]+)"/g)].map(m => m[1]))].sort();
 if (events.length < 20) throw new Error(`Unexpectedly small direct event corpus: ${events.length}`);
 save('bound_events.h', `static const std::vector<std::string> directEvents = ${JSON.stringify(events).replace(/^\[/, '{').replace(/\]$/, '}')};\n`);
 save('bound-events.json', JSON.stringify(events, null, 2) + '\n');
 const checks = {};
 const check = (name, pass) => { checks[name] = !!pass; };
-const append = functions.at(-1);
+const append = functions.find(body => body.includes('static void appendDomainLogRecord('));
 const entryMainBytes = fs.readFileSync(path.join(entry, 'main.cpp'));
 const entryMain = entryMainBytes.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 const reviewedSignatures = [...signatures,
@@ -112,7 +113,13 @@ const reviewedSignatures = [...signatures,
 const reviewedFunctions = reviewedSignatures.map(signature => {
   // Keep older baseline snapshots readable across this diagnostic-only signature change.
   const entrySignature = entryMain.includes(signature) ? signature : signature.replace('const json& observed', 'json detail');
-  const before = extract(entryMain, entrySignature), now = extract(main, signature);
+  const now = extract(main, signature);
+  // Older snapshots have just the wrapper signature. Record the added body as drift.
+  if (signature.includes('appendDomainLogRecord(') && !entryMain.includes(signature)) {
+    return { signature, entrySha256: null, currentSha256: sha(now), unchanged: false,
+      currentLine: main.slice(0, main.indexOf(signature)).split('\n').length };
+  }
+  const before = extract(entryMain, entrySignature);
   return { signature, entrySha256: sha(before), currentSha256: sha(now), unchanged: before === now,
     currentLine: main.slice(0, main.indexOf(signature)).split('\n').length };
 });
@@ -132,7 +139,7 @@ check('entry-buffer-unchanged', bufferBytes.equals(namespaceSets.baseline.buffer
 check('entry-policy-unchanged', policyBytes.equals(namespaceSets.baseline.policy));
 check('off-before-path-and-json', append.indexOf('!domainLogEnabled(domain)') < append.indexOf('domainLogPath(') && append.indexOf('!domainLogEnabled(domain)') < append.indexOf('json line'));
 check('locked-gate-recheck', append.indexOf('std::lock_guard') < append.indexOf('if (!domainLogEnabled(domain)) return;'));
-check('append-uses-policy-and-retains-failure-flags', append.includes('detailNeedsImmediateFlush') && append.includes('line["ok"].is_boolean()') && append.includes('line["success"].is_boolean()'));
+check('append-uses-policy-and-retains-failure-flags', append.includes('detailNeedsImmediateFlush') && append.includes('detail["ok"].is_boolean()') && append.includes('detail["success"].is_boolean()'));
 const nativeFlush = extract(main, 'static void flushNativeLifecycleLogs(bool closeDetail) {');
 check('native-flush-includes-domain-and-tdp', nativeFlush.includes('flushDomainLogs(closeDetail);') && nativeFlush.includes('flushTdpObservationLogs(closeDetail);'));
 const clear = extract(main, 'ipc_on("logs.domainClear", [](const json& a) -> json {');
