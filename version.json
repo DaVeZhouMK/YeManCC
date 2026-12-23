@@ -1,9 +1,13 @@
 {
-  "version": "0.0.54",
-  "notes": "改进开机显示模式及小黄鸭启动兼容性，优化性能监控、电池信息、手柄输入和睡眠唤醒处理。",
-  "sha256": "",
-  "publishedAt": "",
-  "package": "Packages/YeManCC.zip",
-  "releaseMode": "fast",
-  "fixtureValidation": "NOT_RUN"
+    "version":  "0.0.54",
+    "notes":  "改进开机显示模式及小黄鸭启动兼容性，优化性能监控、电池信息、手柄输入和睡眠唤醒处理。",
+    "sha256":  "078E2EC41AAD61D068158645A44116702E56FE6DE9D05D80BC87E4EACDDB73A7",
+    "packageBytes":  115710244,
+    "publishedAt":  "2026-12-23",
+    "buildId":  "8d536842dd7a26bc1dc1dfe934501b5ecf51cddfc72fb6bc213852d29fed0dda",
+    "nativeSha256":  "934958683cdaf3669c87bf2be46e4ef60a77c80b3b00a16de3956231c3ff8cf7",
+    "pluginSha256":  "1cd281a2db1ccd37244fb439478695f77036cc9f1e2a7cfb8cdadb4d2d512e9c",
+    "package":  "Packages/YeManCC.zip",
+    "releaseMode":  "fast",
+    "fixtureValidation":  "NOT_RUN"
 }
