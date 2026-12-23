@@ -36,6 +36,25 @@ export function makeFreshCalibrationFixtureOutput(workspace, output) {
  return out;
 }
 // The explicit output is newly allocated and retained. Both modes own child temp.
+// For direct compiler/native invocations only. Keep both explicit subtrees
+// and automatic scratch intact when a child has no terminal receipt.
+export async function withTrackedMotionOutput(workspace, requested, run) {
+ const {spawnSync}=await import('node:child_process');
+ let terminal=true;
+ function execute(...args){
+  assert(terminal,'Previous motion fixture child unconfirmed');
+  terminal=false;
+  const result=spawnSync(...args);
+  terminal=Number.isInteger(result.status)&&!result.signal&&!result.error;
+  if(!terminal)throw result.error??Error('Motion fixture child unconfirmed');
+  return result;
+ }
+ const ready=()=>terminal;
+ const invoke=(dir,keep)=>run(dir,keep,execute,ready);
+ if(requested===undefined)return withCalibrationRun(workspace,true,dir=>invoke(dir,false),ready);
+ return withMotionOutput(workspace,requested,invoke);
+}
+
 export async function withMotionOutput(workspace, requested, run) {
  if(requested===undefined)return withCalibrationRun(workspace,true,out=>run(out,false));
  const {withFreshFixtureOutput}=await import('../hwinfo_fixture_output.mjs');
@@ -54,7 +73,7 @@ export async function withMotionOutput(workspace, requested, run) {
 }
 // Retained outputs have their own caller and lifetime. Only our temporary leaf
 // can be retired here, even when setup fails before the fixture's try block.
-export async function withCalibrationRun(workspace,temporary,run){
+export async function withCalibrationRun(workspace,temporary,run,canRetire=()=>true){
  if(!temporary)return run();
  const {withStandaloneOutputWriter,checkContents,withFinalCheck}=await import('../hwinfo_fixture_output.mjs');
  const {fixtureScratchParent}=await import('../../boot_modes_fixture/harness.mjs');
@@ -74,6 +93,7 @@ export async function withCalibrationRun(workspace,temporary,run){
    let attempted=false;
    const retire=()=>{
      assert(!attempted&&path.dirname(out)===parent,'Invalid calibration scratch');
+     if(!canRetire())throw Error('FIXTURE_STORAGE_CHILD_UNCONFIRMED: '+out);
      attempted=true;
      const usage=checkContents(out);
      const reclaimed=reclaimOwnedFixtureScratch(workspace,out,identity,'calibration scratch');
@@ -161,4 +181,33 @@ export function calibrationToolchainPreamble(vcvars,{boundInheritedPath=false}={
  const libs=['ucrt','um'].map(f=>path.join(sdk,'Lib',version,f,'x64')).join(';');
  const boundedPath=[path.join(windows,'System32'),windows,path.join(windows,'System32/Wbem'),path.join(windows,'System32/WindowsPowerShell/v1.0')].join(';');
  return ['@echo off',...(boundInheritedPath?[`set "PATH=${boundedPath}"`]:[]),`call "${vcvars}" >nul`,'if errorlevel 1 exit /b 1',`set "PATH=${path.join(windows,'System32')};${windows};%VCToolsInstallDir%bin\\Hostx64\\x64;%PATH%"`,`set "WindowsSdkDir=${sdk}/"`,`set "WindowsSDKVersion=${version}/"`,`set "INCLUDE=${include};%INCLUDE%"`,`set "LIB=${libs};%LIB%"`].join('\r\n')+'\r\n';
+}
+
+// Formal controller jobs own a short, independently verified workspace.
+// Standalone invocations default to bounded, automatically reclaimed Sim scratch.
+export async function withControllerSignalOutput(root,requested,run){
+ const workspace=path.resolve(root,'../../..');
+ assert(!path.relative('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC',root),'Expected sole mainline');
+ const owned=path.join(workspace,'Testing/YMCC/Evidence/VC-CaptureReceipt23/t');
+ if(requested && /^r-[a-z0-9]{6}\/j[0-9]{2}\/o$/i.test(path.relative(owned,requested).split(path.sep).join('/'))){
+  const owner=path.resolve(requested,'../../owner.json');
+  assert.equal(path.relative(fs.realpathSync(owner),owner),'');
+  const record=JSON.parse(fs.readFileSync(owner,'utf8'));
+  assert(record.kind==='controller-signal-evidence-owned-workspace' && record.repository===root &&
+    record.root===path.dirname(owner) && record.pid===process.ppid,'Invalid controller fixture workspace owner');
+  return run(makeFreshCalibrationFixtureOutput(workspace,requested),true,null);
+ }else{
+  const {monitorWorkspaceMsvc}=await import('../monitor_workspace_msvc.mjs');
+  if(requested!==undefined)return withMotionOutput(workspace,requested,(out,keep)=>run(out,keep,monitorWorkspaceMsvc));
+  const {spawnSync}=await import('node:child_process');
+  let terminal=true;
+  function trackedSpawn(...args){
+   assert(terminal,'Prior controller fixture child not confirmed terminal');
+   terminal=false;
+   const child=spawnSync(...args);
+   terminal=Number.isInteger(child.status)&&!child.signal&&!child.error;
+   return child;
+  }
+  return withCalibrationRun(workspace,true,out=>run(out,false,monitorWorkspaceMsvc,trackedSpawn),()=>terminal);
+ }
 }

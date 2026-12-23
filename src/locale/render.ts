@@ -25,11 +25,22 @@ export function applyAppearance() {
     root.toggleAttribute('data-face', !!font)
     root.style.setProperty('--face', font === 1 ? 'DengXian, Arial, sans-serif' : 'Georgia, SimSun, serif')
   }, {immediate: true})
+  // A peer editor must not recreate a reset key or echo stale preferences.
+  let syncing = false
   watch(prefs, value => {
+    if (syncing) return
     try { localStorage.setItem(key, JSON.stringify(value)) } catch { /* session only */ }
-  })
+  }, { flush: 'sync' })
   window.addEventListener('storage', event => {
-    if (event.key === key) Object.assign(prefs, read(event.newValue))
+    if (event.key !== key && event.key !== null) return
+    let raw: string | null
+    try {
+      if (event.storageArea !== localStorage) return
+      // Another edit can already have superseded this queued notification.
+      raw = localStorage.getItem(key)
+    } catch { return }
+    syncing = true
+    try { Object.assign(prefs, read(raw)) } finally { syncing = false }
   })
 }
 

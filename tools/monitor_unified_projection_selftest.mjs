@@ -5,25 +5,44 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
+await withMonitorModelOutput(null,'unified-projection',async()=>{
 const root = process.cwd();
-const out = path.resolve(process.env.YMCC_UNIFIED_PROJECTION_OUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/unified-internal-data-20261017/projection');
-fs.mkdirSync(out, { recursive: true });
+// Both bundles and the detailed report stay off disk.
 const { build } = createRequire(root + '/package.json')('esbuild');
 const files = ['monitorHudModel', 'monitorTopProjection'];
-const sources = Object.fromEntries(files.map(name => [path.resolve('src/bridge/' + name + '.ts'), fs.readFileSync('tools/fixtures/unified_internal_' + name + '_before_20261017.ts', 'utf8')]));
+const historical = new Map(files.map(name => [path.resolve('src/bridge/' + name + '.ts'),
+  path.resolve('tools/fixtures/unified_internal_' + name + '_before_20261017.ts')]));
+const baseline = {
+  monitorHudModel:'9b3f40a8d5c88f8e4e849d5de34aedf789346a088ad8c3a693eed6eb140ce5bd',
+  monitorTopProjection:'f652f39de3e265dffd818ab111fcbe2ad12bf73783d25cbc756e8e48d98afb62',
+};
+const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const captured = new Map();
+function verifyInputs() {
+  for (const [file,bytes] of captured) assert(bytes.equals(fs.readFileSync(file)), 'projection input changed: '+file);
+}
 const pins = {};
 async function load(side) {
-  const result = await build({ stdin: { contents: "export * from './src/bridge/monitorHudModel';export * from './src/bridge/monitorTopProjection';export * from './src/bridge/monitorCoreTiles';", resolveDir: root, loader: 'ts' }, bundle: true, platform: 'node', format: 'esm', write: false, metafile: true,
-    plugins: [{ name: 'frozen-before', setup(b) { if (side === 'before') b.onLoad({ filter: /\.ts$/ }, a => sources[a.path] === undefined ? null : { contents: sources[a.path], loader: 'ts', resolveDir: path.dirname(a.path) }); } }] });
-  const file = path.join(out, side + '.mjs'); fs.writeFileSync(file, result.outputFiles[0].text);
   pins[side] = {};
-  for (const input of Object.keys(result.metafile.inputs)) {
-    if (!fs.existsSync(input)) continue;
-    const bytes = side === 'before' && sources[path.resolve(input)] !== undefined ? sources[path.resolve(input)] : fs.readFileSync(input);
-    pins[side][input] = crypto.createHash('sha256').update(bytes).digest('hex');
-  }
-  return import(pathToFileURL(file).href + '?' + Date.now());
+  const result = await build({ stdin: { contents: "export * from './src/bridge/monitorHudModel';export * from './src/bridge/monitorTopProjection';export * from './src/bridge/monitorCoreTiles';", resolveDir: root, loader: 'ts' }, bundle: true, platform: 'node', format: 'esm', write: false, metafile: true,
+    plugins: [{ name: 'projection-sources', setup(b) {
+      b.onLoad({ filter: /\.ts$/ }, ({path:file}) => {
+        const source = side==='before' && historical.has(file) ? historical.get(file) : file;
+        if (!captured.has(source)) captured.set(source,fs.readFileSync(source));
+        const contents = captured.get(source);
+        if (source!==file) assert.equal(digest(contents.toString('utf8').replaceAll('\r\n','\n')),
+          baseline[path.basename(file,'.ts')], 'historical projection changed: '+source);
+        pins[side][path.relative(root,file).split(path.sep).join('/')]=digest(contents);
+        return {contents,loader:'ts',resolveDir:path.dirname(file)};
+      });
+    } }] });
+  const code = result.outputFiles[0].text + '\n//# sourceURL=ymcc-projection-' + side + '.mjs';
+  assert.deepEqual(Object.keys(pins[side]).sort(),Object.keys(result.metafile.inputs).filter(k=>k!=='<stdin>').sort());
+  verifyInputs();
+  for (const file of files) assert(pins[side]['src/bridge/' + file + '.ts'], 'missing projection: ' + file);
+  return import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
 }
 const before = await load('before'), after = await load('after');
 const now = 1710000000000;
@@ -40,11 +59,51 @@ function base() {
     fps: { ts: now, fps: 117, fpsSource: 'hwinfo-presented', fpsObservedAt: now, fpsValidUntil: now + 5000, fpsPollPeriodMs: 2000, fps1: 85, fps1Source: 'hwinfo-presented-1percent-low', fps1ObservedAt: now, fps1ValidUntil: now + 5000, fps1PollPeriodMs: 2000,
       gpu: 90, packagePower: 30, game: 'Cyberpunk2077.exe', pid: 2077, processCreated: '2026-10-17T00:00:00Z', frametime: 8.54, frameTimeSource: 'hwinfo-presented-avg', frameTimeTs: now, frameTimeValidUntil: now + 5000, frameTimePollPeriodMs: 2000, frameTimes: Array.from({ length: 120 }, (_, i) => 8 + (i % 9) / 10) } };
 }
-let comparisons = 0;
+let comparisons = 0, mismatches = 0;
+const differences = new Map();
+// Diagnose exact schema evolution independently. Never waive raw parity or
+// authorize performance measurements from this classification.
+const classification = {topShape:0,hudMetadata:0,gpuDeadlineRetired:0,unexplained:0};
+function classify(kind, current, historical, input) {
+  if (!current || !historical) return isDeepStrictEqual(current,historical) ? 'unchanged' : 'unexplained';
+  const top = input?.top;
+  if (kind === 'top') {
+    const expected = {...historical,thermalThrottleNow:historical.hwDown ? -1 : top?.thermalThrottleNow};
+    return isDeepStrictEqual(current,expected) ? 'topShape' : 'unexplained';
+  }
+  const name = top?.gpuSelectionPresent !== false && typeof top?.gpuName === 'string'
+    ? top.gpuName.replace(/[\u0000-\u001f\u007f]/g,'').trim().slice(0,128) : '';
+  const expected = {...historical,cpuName:'',gpuName:name};
+  if (Number.isSafeInteger(input?.session) && input.session > 0) expected.hardwareSession=input.session;
+  if (Object.hasOwn(historical,'fpsObservedAt')) expected.fpsSource=input?.fps?.fpsSource;
+  if (!Object.hasOwn(historical.freshUntil,'hardware') && Number.isSafeInteger(top?.ts)
+      && top.ts>0 && historical.freshUntil.gpu===top.ts+6000) {
+    expected.freshUntil={...historical.freshUntil};
+    delete expected.freshUntil.gpu;
+    return isDeepStrictEqual(current,expected) ? 'gpuDeadlineRetired' : 'unexplained';
+  }
+  return isDeepStrictEqual(current,expected) ? 'hudMetadata' : 'unexplained';
+}
+function compareOutput(kind, current, historical, label, input) {
+  const category=classify(kind,current,historical,input);
+  // Returning the old shape can itself mean a newly required field was lost.
+  if (isDeepStrictEqual(current, historical)) {
+    if (category==='unexplained') ++classification.unexplained;
+    return;
+  }
+  ++mismatches;
+  ++classification[category];
+  const keys = new Set([...Object.keys(current ?? {}), ...Object.keys(historical ?? {})]);
+  const fields = [...keys].filter(k => Object.hasOwn(current ?? {}, k) !== Object.hasOwn(historical ?? {}, k)
+    || !isDeepStrictEqual(current?.[k], historical?.[k]));
+  const signature = kind + ':' + (fields.sort().join(',') || 'shape');
+  if (!differences.has(signature) && differences.size < 16) differences.set(signature, {first:label, count:0});
+  if (differences.has(signature)) ++differences.get(signature).count;
+}
 function compare(input, time, label, tdp = null) {
   const original = structuredClone(input);
-  assert.deepStrictEqual(after.projectTopMonitorView(input, time), before.projectTopMonitorView(input, time), 'top: ' + label);
-  assert.deepStrictEqual(after.hudFromUniformSnapshot(input, time, tdp, false), before.hudFromUniformSnapshot(input, time, tdp, false), 'HUD: ' + label);
+  compareOutput('top', after.projectTopMonitorView(input, time), before.projectTopMonitorView(input, time), label, input);
+  compareOutput('HUD', after.hudFromUniformSnapshot(input, time, tdp, false), before.hudFromUniformSnapshot(input, time, tdp, false), label, input);
   assert.deepStrictEqual(input, original, 'source mutation: ' + label);
   ++comparisons;
 }
@@ -52,6 +111,30 @@ const times = [-1, 0, 100, 4999, 5000, 5999, 6000, 6001, 20000].map(age => now +
 const values = [undefined, null, false, true, -100, -1, -.01, 0, .05, 1, 76, 100, 101, 1000001, NaN, Infinity, -Infinity, '', '75', {}, [], now - 6000, now - 5999, now, now + 1];
 for (const time of times) compare(base(), time, 'base-' + time);
 compare(null, now, 'null');
+// Negative controls: historical equality is not sufficient for the current schema.
+{
+  const input=base();
+  const oldTop=before.projectTopMonitorView(input,now);
+  const oldHud=before.hudFromUniformSnapshot(input,now,null,false);
+  assert.equal(classify('top',oldTop,oldTop,input),'unexplained');
+  assert.equal(classify('HUD',oldHud,oldHud,input),'unexplained');
+  const prior=before.hudFromUniformSnapshot(input,now-1,null,false);
+  const current=after.hudFromUniformSnapshot(input,now-1,null,false);
+  assert.equal(classify('HUD',current,prior,input),'gpuDeadlineRetired');
+  const stale={...current,freshUntil:{...current.freshUntil,gpu:prior.freshUntil.gpu}};
+  assert.equal(classify('HUD',stale,prior,input),'unexplained');
+}
+for (const throttle of [-1,0,1]) {
+  const sample=base();
+  sample.top.thermalThrottleNow=throttle;
+  assert.equal(after.projectTopMonitorView(sample,now+20000),null);
+  for (const down of [false,true]) {
+    sample.hwDown=sample.top.hwDown=down;
+    const projected=after.projectTopMonitorView(sample,now);
+    assert.equal(projected.thermalThrottleNow,down ? -1 : throttle);
+    compare(sample,now,'thermal-'+throttle+'-'+down);
+  }
+}
 for (const scope of ['top', 'fps']) {
   for (const key of Object.keys(base()[scope])) {
     for (const value of values) {
@@ -88,6 +171,11 @@ for (const [side, mod] of Object.entries({ before, after })) {
 }
 assert(work.before.coreSamples >= 128 && work.before.frameSamples >= 120);
 assert.equal(work.after.coreSamples, 0); assert.equal(work.after.frameSamples, 0); assert.equal(work.after.memoryFields, 8);
+verifyInputs();
+if (mismatches || classification.unexplained) {
+  console.log(JSON.stringify({ok:false, comparisons, mismatches, classification, work, differences:Object.fromEntries(differences), sourcePins:pins, timings:null}));
+  assert.fail('Projection parity failed; timing skipped');
+}
 // Shared projections still process all HUD data; explicit cross-device parity is above.
 const bench = [];
 let sink = 0;
@@ -105,5 +193,6 @@ for (let round = 0; round < 9; ++round) for (const scenario of scenarios) for (c
 const median = a => [...a].sort((a, b) => a - b)[Math.floor(a.length / 2)];
 const timings = Object.fromEntries(scenarios.map(scenario => [scenario.id, Object.fromEntries(['top', 'hud'].map(kind => { const a = bench.filter(x => x.scenario === scenario.id && x.kind === kind); return [kind, { pairedMedianRatio: median(a.map(x => x.after / x.before)), improvedPairs: a.filter(x => x.after < x.before).length, pairs: a.length }]; }))]));
 const result = { ok: true, comparisons, work, timings, bench, sourcePins: pins, sink, scope: 'Actual production projection functions, deterministic snapshots and isolated function timing. No live process CPU utilization measurement or game test.' };
-fs.writeFileSync(path.join(out, 'RESULT.json'), JSON.stringify(result, null, 2));
-console.log(JSON.stringify({ ok: true, comparisons, work, timings }, null, 2));
+verifyInputs();
+console.log(JSON.stringify(result));
+});

@@ -239,16 +239,17 @@ await check('actual Y-panel buttons open close remove and reopen using the share
  try{
   await ui.refresh();let toggle=ui.find('lossless-scaling');
   assert.equal(toggle.props['data-gp-col'],'1');
-  assert.match(ui.text(toggle),/一键插帧-小黄鸭.*未运行/);assert.equal(toggle.props.disabled,false);
+  assert.match(ui.text(toggle),/小黄鸭插帧启动/);assert.equal(toggle.props.disabled,false);
   assert.equal(ui.navigate('lossless-scaling',1),'speed-factor');assert.equal(ui.navigate('speed-factor',-1),'lossless-scaling');
   toggle.props.onClick();assert.equal(ui.find('lossless-scaling').props.disabled,true);
   toggle.props.onClick();await flush();await ui.refresh();toggle=ui.find('lossless-scaling');
   assert.equal(owner.stats().events.filter(e=>e==='original-launch').length,1);
-  assert.equal(owner.stats().running,true);assert.match(ui.text(toggle),/已运行/);
-  toggle.props.onClick();let menu=ui.losslessMenu();assert.equal(menu.props.disabled,false);
-  await menu.props.onAction('off',null);await ui.refresh();assert.equal(owner.stats().running,false);assert.equal(owner.stats().profilePresent,true);
+  assert.equal(owner.stats().running,true);assert.match(ui.text(toggle),/小黄鸭插帧停止/);
+  toggle.props.onClick();await flush();await ui.refresh();assert.equal(owner.stats().running,false);assert.equal(owner.stats().profilePresent,true);
   ui.find('lossless-scaling').props.onClick();await flush();await ui.refresh();
-  ui.find('lossless-scaling').props.onClick();menu=ui.losslessMenu();assert.equal(menu.props.removable,true);
+  ui.find('lossless-settings').props.onClick();const settings=ui.losslessSettings();
+  assert.equal(settings.props.manage,true);settings.props.onManage({});
+  const menu=ui.losslessMenu();assert.equal(menu.props.disabled,false);assert.equal(menu.props.removable,true);
   await menu.props.onAction('remove',null);await ui.refresh();assert.equal(owner.stats().profilePresent,false);assert.equal(ui.losslessMenu(),undefined);
   toggle=ui.find('lossless-scaling');assert.equal(toggle.props.disabled,false);toggle.props.onClick();await flush();await ui.refresh();
   assert.equal(owner.stats().running,true);assert.equal(owner.stats().profilePresent,true);assert.equal(ui.events.filter(e=>e[0]==='status'&&e[1].error).length,0);

@@ -110,8 +110,8 @@ f.invoke=async(command,args={},options)=>{
 const b=await build({absWorkingDir:root,stdin:{resolveDir:root,loader:'ts',contents:`export {startMonitorHudHost} from './src/bridge/monitorHudHost.ts';
  export {IpcPostError} from './src/bridge/ipc.ts';
  export {createMonitorCpuNameSource,subscribeMonitorCpuName} from './src/bridge/monitorHardwareMetadata.ts';
- export {normalizeMonitorOutput,monitorEditorContext,HUD_METRICS} from './src/bridge/monitorHudModel.ts';
- export {monitorOutputCoordinator,saveMonitorOutputPreferences,saveMonitorEditorChanges,onMonitorOutputPreferencesChanged} from './src/bridge/monitorOutput.ts';
+ export {normalizeMonitorOutput,monitorEditorContext,HUD_METRICS,setCpuAlert} from './src/bridge/monitorHudModel.ts';
+ export {monitorOutputCoordinator,saveMonitorOutputPreferences,saveMonitorEditorChanges,onMonitorOutputPreferencesChanged,onMonitorOutputApplied} from './src/bridge/monitorOutput.ts';
  export {acquireMonitorDemand,monitorDemandConfirmed} from './src/bridge/monitorData.ts';`},bundle:true,platform:'node',format:'esm',write:false,
  plugins:[{name:'inert-edges',setup(b){b.onLoad({filter:/\.ts$/},a=>{const k=path.relative(root,a.path).replaceAll('\\','/');return mocks[k]?{contents:mocks[k],loader:'ts',resolveDir:path.dirname(a.path)}:undefined})}}]});
 const m=await import('data:text/javascript;base64,'+Buffer.from(b.outputFiles[0].contents).toString('base64'));
@@ -319,6 +319,41 @@ try{
   assert(f.native&&f.native.id!==priorCarrier.id);assert.deepEqual(status(),[true,true,false]);
   assert(f.calls.filter(c=>c.command==='desktopHud.frame').every(c=>!Object.hasOwn(c.args.frame,'mouseMode')&&!Object.hasOwn(c.args.frame.preferences,'mouseStatusEnabled')));
  });
+ // A hot editor save updates alerts without restarting the display. A
+ // subsequent carrier recovery must not publish the pre-edit alert snapshot.
+ const alertValues=p=>[p.popupEnabled,p.cpuThrottleAlert,p.cpuTemperatureAlert,p.cpuTemperatureLimit];
+ const recoveredAlerts=[];
+ const stopAlerts=m.onMonitorOutputApplied((p,result,intent)=>{
+  if(result.ok&&intent?.recovery)recoveredAlerts.push(alertValues(p));
+ });
+ try{
+  const heat=async(enabled,limit)=>{
+   const context=m.monitorEditorContext(m.normalizeMonitorOutput(f.settings.rtss.monitorOutput));
+   await m.saveMonitorEditorChanges(new Map([['cpuTemperatureAlert',{context,
+    update:p=>m.setCpuAlert(p,'cpuTemperatureAlert',enabled,limit),
+    matches:p=>p.cpuTemperatureAlert===enabled&&(!enabled||(p.popupEnabled&&p.cpuTemperatureLimit===limit))}]]));
+  };
+  await heat(true,95);
+  await editSwitch('cpuThrottleAlert',true);
+  for(const [action,expected] of [
+   ['enabled',[true,true,true,95]],['muted',[false,true,true,95]],
+   ['new threshold',[true,true,true,85]],['temperature off',[true,true,false,85]],
+   ['disabled',[true,false,false,85]]]){
+   if(action==='muted')await editSwitch('popupEnabled',false);
+   if(action==='new threshold')await heat(true,85);
+   if(action==='temperature off')await heat(false);
+   if(action==='disabled')await editSwitch('cpuThrottleAlert',false);
+   await flush();
+   assert.deepEqual(alertValues(f.settings.rtss.monitorOutput),expected);
+   const closing={...f.native},before=recoveredAlerts.length;
+   f.native=null;f.emit('desktopHud.closed',closing);await flush();
+   check('carrier recovery retains both CPU alerts, limit and popup: '+action,()=>{
+    assert(f.native&&f.native.id!==closing.id);
+    assert.deepEqual(recoveredAlerts.slice(before),[expected]);
+   });
+  }
+ }finally{stopAlerts();}
+ await editSwitch('cpuTemperatureLimit',90);
  const hidden=(await editSwitch('enabled',false)).saved;
  assert((await m.monitorOutputCoordinator.apply(hidden)).ok);
  await editSwitch('gamepadStatusEnabled',true);await flush();

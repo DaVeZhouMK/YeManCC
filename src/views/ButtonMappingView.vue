@@ -15,8 +15,11 @@ import {tryAcquireQuickAction} from '@/bridge/quickActionLock';
 import {focusGamepadElement} from '@/gamepad/focus';
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import UsbipUpgradeStatus from '@/components/UsbipUpgradeStatus.vue';
+import { needsSteam, orderedControllerOptions } from '@/bridge/controllerPersona';
+import { gyroPresetSwitchPatch } from '@/bridge/gyroPresetModel';
+import { feedbackOnSwitch } from '@/bridge/keyFeedback';
 import { useVirtualTargetPolicy } from '@/bridge/virtualTargetPolicyState';
-import { virtualTargetOptions, virtualTargetSelectionError, requireVirtualTargetAllowed, STEAM_DECK_SELF_OUTPUT_MESSAGE } from '@/bridge/virtualTargetPolicy';
+import { virtualTargetSelectionError } from '@/bridge/virtualTargetPolicy';
 import { computed, nextTick, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import ControllerShortcutsCard from '@/components/ControllerShortcutsCard.vue';
@@ -224,7 +227,8 @@ function refreshTargetWait(): void {
   const view = startProtectionView.read(now);
   startProtectionLocked.value = view.locked;
   if (targetBusy.value && targetOperationDeadline !== null && view.requestId > targetOperationInitialRequestId) {
-    const observedDeadline = view.deadline ?? (view.expired || view.terminal ? now : null);
+    // The terminal device receipt may arrive before the settings ACK. It is not a timeout.
+    const observedDeadline = view.deadline ?? (view.expired ? now : null);
     if (observedDeadline !== null) targetOperationDeadline = Math.min(targetOperationDeadline, observedDeadline);
   }
   if (view.expired && view.requestId !== lastProtectionExpiryRequest) {
@@ -397,7 +401,21 @@ const displayTargetEnabled = computed(() => shortcutRuntime.value?.virtualEnable
 watch([displayTargetEnabled, displayPersona, () => oemUsage.value?.familyId, () => oemUsage.value?.deviceClass], () => {
   observedOemKeys.value = []; physicalGyroSupported.value = null;
 }, { flush: 'sync' });
-const visiblePersonaOptions = computed(() => basePersonaOptions);
+const outputHeader = ref<HTMLElement|null>(null);
+const steamOnline = computed(() => virtualOutputRuntime.value?.steamRunning);
+const visiblePersonaOptions = computed(() => orderedControllerOptions(steamOnline.value));
+const physicalDeck = computed(() => virtualTargetPolicy.value?.steamDeckSelfOutputBlocked === true);
+const directDeck = computed(() => physicalDeck.value && !displayTargetEnabled.value &&
+  displayPersona.value === 'disabled' && snapshot.value?.gyroMotion.activePreset === 'steam');
+const channelStatus = computed<VirtualOutputPresentation>(() => directDeck.value && virtualOutputStatus.value.text === '虚拟手柄-未开启'
+  ? {tone:'off',text:'内置直连',detail:'Steam Deck 真机手柄'} : virtualOutputStatus.value);
+const selectedOutput = computed(() => directDeck.value ? 'steamdeck' : displayPersona.value);
+const linkEnabled = computed(() => snapshot.value?.gyroMotion.virtualPadLink !== false);
+function toggleLink(event: MouseEvent) {
+  if (!snapshot.value || gameLocked.value || startProtectionLocked.value) return;
+  feedbackOnSwitch(event, !linkEnabled.value, () => linkEnabled.value,
+    (value, accepted) => void saveControllerOwnership('virtualPadLink', value, accepted));
+}
 // 2026-09-30 用户裁决：背部按键气泡不再写死固定说明，改为如实
 // 反馈当前输出人格的真实能力（陀螺仪走不走虚拟手柄、背键能识别几个）。口径与实现对齐：
 //   背键：steamdeck → InputHost BuildSteamDeckState 只置 LeftPaddle/RightPaddle
@@ -463,9 +481,10 @@ function publishInputEditor(editor: GameInputEditor): void {
   inputEditor.value = editor;
   applyInputSnapshot(editor.input);
 }
-async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'externalControllerPriority', requested: boolean, accepted: () => void): Promise<void> {
-  const isolation = field === 'frontendIsolationEnabled';
-  const read = (input: InputSettingsSnapshot) => isolation
+async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'externalControllerPriority' | 'virtualPadLink', requested: boolean, accepted: () => void): Promise<void> {
+  const link = field === 'virtualPadLink';
+  const isolation = field !== 'externalControllerPriority';
+  const read = (input: InputSettingsSnapshot) => link ? input.gyroMotion.virtualPadLink !== false : isolation
     ? input.ownership?.frontendIsolationEnabled !== false : input.ownership?.externalControllerPriority === true;
   const baseline = !requested;
   if (!snapshot.value || read(snapshot.value) !== baseline || frontendIsolationBusy.value || externalPriorityBusy.value ||
@@ -495,7 +514,7 @@ async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'exte
   if (!current()) return;
   const busy = isolation ? frontendIsolationBusy : externalPriorityBusy;
   const error = isolation ? frontendIsolationError : externalPriorityError;
-  const name = isolation ? '呼出隔离' : '外置优先';
+  const name = link ? '陀螺仪联动' : isolation ? '呼出隔离' : '外置优先';
   const conflict = `${name}设置已被其他操作更新，请重试`;
   const failed = `${name}保存失败，请重试`;
   error.value = '';
@@ -503,7 +522,7 @@ async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'exte
   const stopVisibility = onUiVisibilityChange(state => { if (!state.visible) presentationRetired = true; });
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await compareAndSwapInputSettings(snapshot.value.revision, { ownership: { [field]: requested } },
+      const result = await compareAndSwapInputSettings(snapshot.value.revision, link ? { gyroMotion: { virtualPadLink: requested } } : { ownership: { [field]: requested } },
         latest => current() && (!isolation || !startProtectionLocked.value) && (!latest || read(latest.input) === baseline),
         { powerPublication: powerPublication ?? undefined });
       // A successful commit may outlive this interaction. A new scope reads its own state.
@@ -535,7 +554,7 @@ async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'exte
 }
 const saveFrontendIsolation = (value: boolean, accepted: () => void) => saveControllerOwnership('frontendIsolationEnabled', value, accepted);
 const saveExternalPriority = (value: boolean, accepted: () => void) => saveControllerOwnership('externalControllerPriority', value, accepted);
-async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, accepted?: () => void): Promise<void> {   // 批112
+async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, accepted?: () => void, direct = false): Promise<void> {   // 批112
   refreshTargetWait();
   if (gameLocked.value || !snapshot.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
   if (targetBusy.value || startProtectionLocked.value) return;
@@ -561,7 +580,15 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
       outputTarget: { buttonMappingEnabled: nextEnabled, persona: nextPersona },
     };
     // 切回本机手柄时陀螺仪也必须停，否则 native 仍会因 gyroEnabled 继续请求虚拟目标。
-    if (nextPersona === 'disabled') {
+    // Direct is a physical Steam route, never a request to emulate the host.
+    if (direct || (nextPersona === 'elite' && snapshot.value.gyroMotion.activePreset === 'steam') ||
+        (directDeck.value && nextPersona !== 'steamdeck')) {
+      const kind = direct ? 'steam' : 'fps';
+      const power = direct || (nextEnabled && (gyroEnabled.value || (linkEnabled.value && !targetEnabled.value)));
+      (patch.outputTarget as Record<string, unknown>).gyroEnabled = power;
+      patch.gyroMotion = { ...gyroPresetSwitchPatch(kind, snapshot.value.gyroMotion),
+        outputMode: 'virtual-stick', enabled: power };
+    } else if (nextPersona === 'disabled') {
       (patch.outputTarget as Record<string, unknown>).gyroEnabled = false;
       patch.gyroMotion = { enabled: false };
     } else if (nextEnabled && snapshot.value.gyroMotion?.virtualPadLink !== false &&
@@ -574,11 +601,14 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
     // Read the committed revision once when returning to the physical source.
     // All player switches, including OFF, share the same bounded admission.
     const editor = nextPersona === 'disabled' ? await readGameInputEditor() : editorAtRequest;
+    if (!current()) return;
+    if ((direct || (nextPersona === 'disabled' && directDeck.value)) &&
+        editor.input.revision !== editorAtRequest.input.revision) { await loadTarget(); return; }
     if (!current() || editor.ownerEpoch !== editorAtRequest.ownerEpoch ||
       editor.target.generation !== editorAtRequest.target.generation) return;
     const result = await saveGameInputEditor(editor, patch, () => current() &&
       !startProtectionLocked.value &&
-      !controllerTargetSelectionError(nextPersona, nextEnabled), permit ?? undefined);
+      (!direct || physicalDeck.value) && !controllerTargetSelectionError(nextPersona, nextEnabled), permit ?? undefined);
     if (!await confirmPower() || !current()) return;
     if (result.ok === false) {
       if (result.reason === 'virtual-start-protection-active') {
@@ -625,12 +655,13 @@ function onPersona(value: string | number, event: MouseEvent): void {
       !controllerRoot.value?.contains(button) || !isControlAvailable(button) || !gamepadTargetInCurrentLayer(button)) return;
   refreshTargetWait();
   if (gameLocked.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
-  const next = isControllerPersona(value) ? value : 'disabled';   // 批112
+  const direct = physicalDeck.value && value === 'steamdeck';
+  const next = !direct && isControllerPersona(value) ? value : 'disabled';   // 批112
   if (targetBusy.value || startProtectionLocked.value) return;
   if (controllerTargetSelectionError(next)) return;
   const enabled = next !== 'disabled';
   // Returning from a runtime override changes the visible choice even if the setting already matches.
-  const changed = next !== displayPersona.value || enabled !== displayTargetEnabled.value;
+  const changed = direct !== directDeck.value || next !== displayPersona.value || enabled !== displayTargetEnabled.value;
   const origin = changed ? captureKeyFeedbackPopupActivation(event) : null;
   const presentation = personaPresentation;
   void saveTarget(enabled, next, origin ? () => {
@@ -639,7 +670,7 @@ function onPersona(value: string | number, event: MouseEvent): void {
       button.closest('[inert], [hidden], [aria-hidden="true"]') || !gamepadTargetInCurrentLayer(button) ||
       !button.getClientRects().length || getComputedStyle(button).visibility !== 'visible') return;
     sendKeyFeedback('DefaultOk', button, origin);
-  } : undefined);
+  } : undefined, direct);
 }
 onMounted(() => {
   channelStatusMounted = true;
@@ -847,28 +878,32 @@ function closeShortcutEditor(restoreFocus: boolean): void {
           <span>{{ recoveryFallbackState === 2 ? '已请求物理兜底（读回：物理可用）。' : '已请求物理兜底（读回结果见日志）。' }}请重新开关虚拟手柄或切换人格重试。</span>
         </div>
         <p v-if="frontendIsolationError" id="frontend-isolation-status" class="field-hint" role="alert">{{ frontendIsolationError }}</p>
+        <div class="output-heading">
+          <div ref="outputHeader"/>
+          <span :class="{online:steamOnline}">{{steamOnline===true?'● Steam 已开启':steamOnline===false?'● 未检测到 Steam':'● Steam 待确认'}}</span>
+        </div>
         <div class="persona-actions">
           <button
             v-for="o in visiblePersonaOptions"
             :key="o.value"
             type="button"
             class="persona-btn"
-            :class="{ active: o.value === displayPersona }"
+            :class="{ active: o.value === selectedOutput, offline:steamOnline===false && needsSteam(o.value) }"
             :data-gp-initial-focus="o.value === 'disabled' ? 'true' : undefined"
-            :disabled="gameLocked || (targetBusy || startProtectionLocked) || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy || !snapshot || !!controllerTargetSelectionError(o.value)"
-            :title="controllerTargetSelectionError(o.value)"
+            :disabled="gameLocked || (targetBusy || startProtectionLocked) || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy || !snapshot || (!(physicalDeck && o.value==='steamdeck') && !!controllerTargetSelectionError(o.value))"
+            :title="physicalDeck && o.value==='steamdeck'?'内置直连':controllerTargetSelectionError(o.value)"
             data-key-feedback-own-cue
             @click="onPersona(o.value, $event)"
           >{{ o.label }}</button>
         </div>
 <p v-if="startProtectionLocked || targetProtectionNotice" class="field-hint" role="status" aria-live="polite">{{ targetProtectionNotice || '手柄切换处理中，请稍候。' }}</p>
+        <div v-if="steamOnline===false && needsSteam(selectedOutput)" class="steam-advisory" role="status">未检测到 Steam，可能无法使用</div>
         <div class="controller-preview-row">
-          <ControllerChannelStatus :status="virtualOutputStatus" :gyro-supported="personaCapability.gyro" :gyro-enabled="shortcutRuntime?.gyroEnabled ?? gyroEnabled" :back-buttons="personaCapability.backButtons" :deck-motion-current="deckMotionCurrent" :physical-gyro-supported="physicalGyroSupported" :physical-back-buttons="physicalBackButtons" :physical-back-buttons-captured="physicalBackButtonsCaptured" :usage="oemUsage" :virtual-enabled="displayTargetEnabled" :persona="displayPersona" :observed-keys="observedOemKeys" @inspect-keys="readPhysicalChannelCapabilities">
+          <ControllerChannelStatus :header="outputHeader" :link-enabled="linkEnabled" :toggle-link="toggleLink" :status="channelStatus" :gyro-supported="personaCapability.gyro" :gyro-enabled="shortcutRuntime?.gyroEnabled ?? gyroEnabled" :back-buttons="personaCapability.backButtons" :deck-motion-current="deckMotionCurrent" :physical-gyro-supported="physicalGyroSupported" :physical-back-buttons="physicalBackButtons" :physical-back-buttons-captured="physicalBackButtonsCaptured" :usage="oemUsage" :virtual-enabled="displayTargetEnabled" :persona="displayPersona" :observed-keys="observedOemKeys" @inspect-keys="readPhysicalChannelCapabilities">
             <div ref="controllerPreviewHost" class="controller-preview-host" aria-label="现有手柄实时预览"/>
           </ControllerChannelStatus>
         </div>
       </div>
-      <p v-if="virtualTargetPolicy?.steamDeckSelfOutputBlocked" role="status" class="field-hint">{{ STEAM_DECK_SELF_OUTPUT_MESSAGE }}</p>
       <!-- 背键映射（2026-09-24 operator 裁决：去掉开关、改为**常开**。
            输出人格支持背键位即生效（native 侧同日常开）；真 Deck 物理机仍不挂。
            2026-09-27 用户裁决：提示小字不再显示。
@@ -906,6 +941,10 @@ function closeShortcutEditor(restoreFocus: boolean): void {
 .environment-note{display:grid;gap:3px;margin:-2px 0 9px;padding:8px 9px;border:1px solid rgba(255,255,255,.08);border-radius:var(--radius-ctrl);background:var(--bg-input)}.environment-note strong{color:var(--text);font-size:11px}.environment-note span{color:var(--text-dim);font-size:10px;line-height:1.45}
 .controller-mouse-active{display:inline-flex;align-items:center;gap:5px;color:var(--accent);font-size:10px;white-space:nowrap;}
 .environment-instructions{overflow-wrap:anywhere}
+.output-heading{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;font-size:13px;color:var(--text-dim)}
+.output-heading .online{color:#65d8bb}
+.persona-actions .persona-btn.offline{color:var(--text-dim);background:var(--bg-input)}
+.steam-advisory{margin-top:6px;padding:8px 10px;background:#322b21;color:#ffd394;border-radius:7px;font-size:14px}
 </style>
 
 <style>

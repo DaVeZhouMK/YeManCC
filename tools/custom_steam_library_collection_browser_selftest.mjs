@@ -273,6 +273,23 @@ try {
     for(let i=0;i<6;i++)next.library.games.push({...structuredClone(fixtureGame),directoryName:'AAA '+i,gameDirectory:'G:/Fixture/AAA '+i,primaryExecutable:'G:/Fixture/AAA '+i+'/Game.exe'});
     next.steamPlan.items=next.library.games.map(game=>({...game,status:'waiting-steam-verification'}));
     applyLibrarySnapshot(next);await frames();check(libraryScrollTop()===0,'Top view followed displaced first card');`);
+  await test('native-game-title-and-search-use-current-steam-manifest', `
+    const game={gameDirectory:'G:/Fixture/Steam/BlackMythWukong',directoryName:'BlackMythWukong',
+      primaryExecutable:'G:/Fixture/Steam/BlackMythWukong/b1-Win64-Shipping.exe',primaryProductName:'b1',
+      primaryFileDescription:'b1',status:'ready',steamNative:true,nativeSteamAppId:2358720,
+      nativeSteam:{appId:2358720,manifestName:'Black Myth: Wukong'}};
+    fixtureSnapshot={config:{roots:[],automaticScrapingEnabled:false},library:{games:[game]},
+      manualOverrides:{items:{}},steamPlan:{items:[],summary:{}},steamAccounts:{accounts:[]}};
+    applyLibrarySnapshot(structuredClone(fixtureSnapshot));activeTab='native-steam';renderLibrary();await frames();
+    const search=$('#library-search');
+    for(const term of ['Black Myth: Wukong','b1','BlackMythWukong','unrelated title','']){
+      search.value=term;search.dispatchEvent(new Event('input',{bubbles:true}));await frames();
+      const cards=libraryCards();
+      if(term==='unrelated title'){check(!cards.length,'Unrelated search exposed native card');continue;}
+      check(cards.length===1&&cards[0].querySelector('.game-card-name').textContent==='Black Myth: Wukong','Wrong title or hidden card: '+term);
+      check(cards[0].dataset.directory===keyFor(game)&&confirmedMediaAppId(mergedGames()[0])==='2358720','Title change altered card identity');
+    }
+  `);
   await test('native-steam-partial-scan-shows-read-only-retained-cards', `
     const pending={...structuredClone(fixtureGame),gameDirectory:'G:/Fixture/Steam/Pending',primaryProductName:'Pending native',steamNative:true,nativeSteamAppId:610,nativeSteamScanUnconfirmed:true};
     const live={...structuredClone(fixtureGame),gameDirectory:'G:/Fixture/Steam/Live',primaryProductName:'Live native',steamNative:true,nativeSteamAppId:611};

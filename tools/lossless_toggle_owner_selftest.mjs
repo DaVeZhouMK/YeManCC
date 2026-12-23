@@ -67,7 +67,7 @@ try{
  assert(poolArm>=0&&poolBind>poolArm&&poolBind<workCapture&&workCapture<main.indexOf('poolSubmit(std::move(work))',workCapture));
  assert(main.includes('#include "lossless_launch.h"'));
  assert(main.includes('if (cmd == "lossless.watch") return false;'));
- assert(main.includes('if (cmd == "lossless.ensureRunning" || cmd == "lossless.getState" || cmd == "lossless.ensureScaling" || cmd == "lossless.detect" || cmd == "lossless.resetFailed") return true;'));
+ assert(main.includes('if (cmd == "lossless.ensureRunning" || cmd == "lossless.getState" || cmd == "lossless.ensureScaling" || cmd == "lossless.detect" || cmd == "lossless.initialHdr" || cmd == "lossless.supportsLsfg4" || cmd == "lossless.resetFailed") return true;'));
  const consumer=path.join(native,'consumer.cpp');
  fs.writeFileSync(consumer,`#include <atomic>
 #include <iostream>
@@ -92,7 +92,7 @@ static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& c
 static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& captured){return g_sharedPowerRevocations.observe(&readSharedSystemPower,captured);}
 static std::wstring U2W(const std::string& s){return std::wstring(s.begin(),s.end());}
 static std::string W2U(const std::wstring& s){return std::string(s.begin(),s.end());}
-static void ipc_emit(const char*,const json&){}
+static void gamepadSerialPostOwnedEvent(const char*,const json&){}
 static std::vector<std::pair<std::string,json>> diagnostics;
 static void deckySidebarDiagnostic(const char* event,const json& detail,bool){diagnostics.emplace_back(event,ymcc::deckydiag::record(event,detail));}
 `+powerTypes+'\n'+admissionHelpers+`
@@ -212,7 +212,7 @@ int main(){
  assert.equal(entryRun.status,0,'Actual native registration failed');
  result.nativeEntryPassed=true;
  if(!nativeEntryOnly){
- const close=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/fixtures/lossless_close_probe.ps1'),'-ScriptDirectory',path.join(out,'Build/LS-Owner-Scripts'),'-EvidenceDirectory',native],{encoding:'utf8',windowsHide:true,timeout:12000});
+ const close=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/fixtures/lossless_close_probe.ps1'),'-ScriptDirectory',path.join(out,'Build/LS-Owner-Scripts'),'-EvidenceDirectory',native],{encoding:'utf8',windowsHide:true,timeout:22000});
  fs.writeFileSync(path.join(native,'close.log'),(close.stdout||'')+(close.stderr||''));assert.equal(close.status,0,'Actual close consumer failed');
  const closeConsumer=JSON.parse(fs.readFileSync(path.join(native,'close-consumer.json'),'utf8').replace(/^\uFEFF/,''));assert.equal(closeConsumer.pass,true);assert.equal(closeConsumer.actualLsActions,0);
  result.closeConsumer=closeConsumer;

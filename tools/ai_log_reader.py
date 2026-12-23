@@ -4352,6 +4352,54 @@ def metadata_payload_records(records, name, role):
         yield row
 
 
+_MOTION_CADENCE_V1 = {
+    'input-capture.jsonl': 'frame-detail-and-events',
+    'gyro-motion-samples.log': 'periodic-status',
+    'monitor-detail.log': 'gated-monitor-snapshots',
+    'gyro-motion.log': 'events-or-legacy-mixed',
+    'controller-motion-evidence.json': 'export-snapshot',
+}
+
+
+def _cadence_row_class(role, row):
+    # Fixed vocabulary only. A file role cannot classify every retained line.
+    if role == 'frame-detail-and-events':
+        kind = row.get('kind')
+        if not isinstance(kind,str) or not kind.strip():
+            return 'unclassified'
+        return kind if kind in ('sample','controller-family-imu','sample-queue-drop') else 'other'
+    event = row.get('event')
+    if not isinstance(event,str) or not event.strip():
+        return 'unclassified'
+    if role in ('periodic-status','events-or-legacy-mixed'):
+        return 'gyro-status-second' if event == 'gyro-status-second' else 'other'
+    if role == 'gated-monitor-snapshots' and event == 'monitor-data-snapshot':
+        return event if row.get('lane') == 'high-frequency' else 'unclassified'
+    return 'other'
+
+
+def _index_cadence(begin, indexed, validation):
+    # A file role, not a measured frequency. Never infer an omitted declaration.
+    if indexed is None or 'cadenceV1' not in indexed:
+        return
+    name = begin['entry']
+    if not begin['indexMatched'] or not validation.get('schemaKnown'):
+        begin['indexCadenceIssueV1'] = 'unverified-member-or-schema'
+        return
+    if 'container' in begin or any(c in name for c in ('/', '\\', '!')):
+        begin['indexCadenceIssueV1'] = 'not-root-member'
+        return
+    stream = canonical_name(name)
+    role = _MOTION_CADENCE_V1.get(stream)
+    if (not role or indexed['cadenceV1'] != role or indexed.get('stream',stream) != stream
+            or (role == 'export-snapshot' and name != stream)
+            or indexed.get('sourceScope','YMCC-export-evidence') != 'YMCC-export-evidence'
+            or begin['formatDiffersFromIndex']):
+        begin['indexCadenceIssueV1'] = 'role-or-stream-conflict'
+        return
+    begin['indexDeclaredCadenceV1'] = role
+
+
 def validated_ai_index(data, *, validation_info=None):
     """Return a complete typed index or reject it without a partial prefix.
 
@@ -4724,6 +4772,11 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                 steam_export_context = _reader_manifest_export_operation(
                     archive, expected.get((EXPORT_MANIFEST_NAME, 0)), require_index_entry=bool(indexes))
             operation = steam_export_context[1]
+            cadence_names = collections.Counter(i.filename.casefold() for i in archive.infolist()
+                                                if not i.is_dir()) if not index_only and any(
+                'cadenceV1' in entry for entry in expected.values()) else {}
+            cadence_writer = ((str(operation['writerPid']), operation['writerProcessCreation100ns'])
+                              if operation and cadence_names.get(EXPORT_MANIFEST_NAME.casefold()) == 1 else None)
             host_fatal_birth = operation['writerProcessCreation100ns'] if operation else None
             if include_steam_current_receipt_comparison and operation is not None and steam_current_count == 1:
                 info = archive.getinfo(_STEAM_CURRENT_MEMBER)
@@ -4880,6 +4933,7 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                        'bytes': len(data), 'sha256': digest, 'indexMatched': indexed is not None and not index_mismatch,
                        'indexDeclaredFormat': indexed.get('format') if indexed else None,
                        'formatDiffersFromIndex': bool(indexed and indexed.get('format') and indexed['format'] != fmt), **metadata}
+                _index_cadence(begin, indexed, index_validation)
                 if role:
                     begin.update(evidenceRole=role, runtimeEvent=False, fileIdNamespace='ai-reader-envelope')
                 if omit_slog:
@@ -4890,6 +4944,11 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                     begin.update(indexTrustValid=False, indexVerification='unavailable-invalid-index')
                 if index_validation.get('schemaKnown') is False:
                     begin.update(indexSchemaKnown=False, indexSchema=None)
+                # Count decoded physical objects, not sensor packets, packed offers or events.
+                cadence_role = begin.get('indexDeclaredCadenceV1')
+                cadence_rows = (collections.defaultdict(collections.Counter)
+                                if not index_only and fmt == 'json-lines' and cadence_role else None)
+                member_writer = cadence_writer if cadence_rows is not None and cadence_names.get(name.casefold()) == 1 else None
                 yield begin
                 counts = collections.Counter()
                 invalid_member = None
@@ -4939,6 +4998,11 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                     switch_pad_other_latest, switch_pad_other_pending = {}, {}
                     for row in payload:
                         counts[row['record']] += 1
+                        if cadence_rows is not None and row['record']=='json_record' and isinstance(row['value'],dict):
+                            value = row['value']
+                            relation = _reported_writer_bucket(value.get('writerPid'),
+                                value.get('writerProcessCreation100ns'),member_writer)
+                            cadence_rows[relation][_cadence_row_class(cadence_role,value)] += 1
                         if read_host_fatal and row['line'] != last_host_fatal_line:
                             last_host_fatal_line = row['line']
                             line_kind = _key_feedback_line_kind(row)
@@ -5881,6 +5945,12 @@ def iter_ai_records(path, *, index_only=False, retain_index_mismatches=False, bi
                        'records': dict(counts), 'retainedFileComplete': True, 'processSessionComplete': None,
                        'payloadIncluded': not index_only and not metadata.get('containerOnly') and not omit_slog,
                        'payloadDelegatedToNested': metadata.get('containerOnly', False)}
+                if cadence_rows is not None:
+                    totals = {key:sum(group.values()) for key,group in cadence_rows.items()}
+                    end['cadenceWriterRowsV1'] = dict(parsedObjectRows=sum(totals.values()),
+                        byRelation=totals, classesByRelation={key:dict(group) for key,group in cadence_rows.items()},
+                        scope='Retained parsed object rows by reported PID and birth; '
+                        'not represented offers, current activity, rate or session completeness.')
                 if omit_slog:
                     end.update(endsWithNewline=None, payloadOmissionReason='opaque-uu-slog', runtimeEvent=False)
                 if role:

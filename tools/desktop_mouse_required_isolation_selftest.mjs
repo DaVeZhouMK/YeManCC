@@ -49,10 +49,11 @@ fs.writeFileSync(path.join(dir, 'fixture.cpp'), `
 #include "desktop_mouse_fse_recovery.h"
 #include <cstdio>
 #include "native_foreground_source_policy.h"
-enum class YmccFamily { Other, MsiClaw };
+enum class YmccFamily { Other, MsiClaw, Rog };
 static auto profile = ymcc::nativeForeground::Profile::Gpd;
 [[maybe_unused]] static auto nativeForegroundProfile() { return profile; }
 static struct { std::string deviceClass,manufacturer,product; YmccFamily family{}; bool resolved=false; } g_machineIdentity;
+static bool ymccIsRogFamily(){return g_machineIdentity.family==YmccFamily::Rog;}
 static ymcc::mousePolicy::VirtualTakeover g_desktopMouseTakeover;
 static std::atomic<bool> g_exitRequested{false},g_desktopMouseBackendSelected{true};
 static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{1},g_desktopMouseSafety{1};
@@ -79,7 +80,7 @@ struct NativeDesktopMouseRequest {
     static constexpr unsigned kStartupProofTimeoutReturned=64;
     static constexpr unsigned kExternalGapReturned=128;
     static constexpr unsigned kEarlyTopologyReturned=256,kRootRebindReturned=512;
-    mutable std::atomic<std::uint64_t> rootReturnedAt{0};
+    mutable std::atomic<std::uint64_t> rootReturnedAt{0},desktopResumeAt{0};
     static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned|kExternalGapReturned|kEarlyTopologyReturned|kRootRebindReturned;
     mutable std::atomic<bool> externalStartupGap{false};
     static constexpr std::uint64_t kStartupTimeoutMs = 12000;
@@ -98,6 +99,20 @@ struct NativeDesktopMouseRequest {
 };
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest, g_nativeDesktopMouseRefreshed;
 static bool focusCurrent=true;
+static unsigned resumeWakes=0;
+static struct Policy {void desktopResumed(){++resumeWakes;}} g_mousePolicy;
+${extract(main,'desktopMouseDesktopReturn').code}
+namespace ymcc::keyboardEvents {enum class SourceId{ReturnToDesktop};}
+static void keyboardModifierObserveSelfSend(ymcc::keyboardEvents::SourceId,INPUT*,UINT,UINT){}
+static HWND g_hwnd=nullptr;
+static void hideWindowAnimated(HWND){}
+static UINT insertedCount=4;
+static UINT fixtureSend(UINT count,INPUT*,int){return count==4?insertedCount:count;}
+#define IsWindow(hwnd) ((hwnd)!=nullptr)
+#define SendInput fixtureSend
+${extract(main,'returnToDesktop').code}
+#undef SendInput
+#undef IsWindow
 static bool nativeDesktopMouseColdFocusCurrent(const NativeDesktopMouseRequest&,bool=false,bool=false) noexcept { return focusCurrent; }
 static void nativeDesktopMouseSetRequest(std::shared_ptr<const NativeDesktopMouseRequest> request) { g_nativeDesktopMouseRequest.store(std::move(request)); }
 static std::atomic<bool> g_externalPriorityPolicyEnabled{false},g_externalPriorityVirtualSuspended{false};
@@ -374,10 +389,15 @@ int main() {
         g_nativeDesktopMouseRequest.store(failed);
         failed->reconnect=saved;
     }
-    for(unsigned scenario=0;scenario<8;++scenario){
+    for(unsigned scenario=0;scenario<9;++scenario){
         auto retired=std::make_shared<Request>();
         retired->power=fixturePower;retired->route=L"physical";retired->input=-1;
         retired->visibilityStarted=scenario!=4;retired->refreshVetoRetrySpent=scenario==5;
+        if(scenario==8){
+            retired->refreshVetoRetrySpent=true;
+            retired->externalLoan=activeLoan;g_externalPriorityPolicyEnabled=true;
+            g_externalPriorityVirtualSuspended=true;g_externalPriorityDesktopMouseLoan=activeLoan;
+        }
         if(scenario==6)retired->mode=2;
         if(scenario==1)retired->reconnect=Request::kSummonReturnHandoff;
         g_nativeDesktopMouseRequest=retired;
@@ -388,6 +408,56 @@ int main() {
         msiNativeForegroundClearLeaseLocked();
         if(scenario>=2){
             if((retired->reconnect.load()&Request::kRootRebindReturned)||inputWakes!=wakes)return 110;
+            if(scenario==5||scenario==8){
+                const auto prior=g_desktopMouseFocusIdentity.load();
+                auto shell=std::make_shared<DesktopMouseFocusIdentity>();
+                shell->epoch=g_desktopMouseFocusEpoch.load();shell->context.identityKnown=true;
+                shell->context.desktop=true;shell->context.explorer=true;g_desktopMouseFocusIdentity=shell;
+                candidate->sampleTick.value=++fixtureTick;
+                if(nativeDesktopMouseStartCandidate(retired,fixturePower))return 116;
+                const auto beforeResume=resumeWakes;
+                insertedCount=2;
+                if(returnToDesktop([]{return true;})||resumeWakes!=beforeResume||retired->desktopResumeAt)return 125;
+                insertedCount=4;int calls=0;
+                if(returnToDesktop([&]{return ++calls<3;})||resumeWakes!=beforeResume||retired->desktopResumeAt)return 126;
+                g_mousePolicyMode=0;
+                if(!returnToDesktop([]{return true;})||resumeWakes!=beforeResume||retired->desktopResumeAt)return 127;
+                g_mousePolicyMode=1;
+                if(!returnToDesktop([]{return true;})||resumeWakes!=beforeResume+1||retired->desktopResumeAt!=fixtureTick)return 128;
+                if(nativeDesktopMouseStartCandidate(retired,fixturePower))return 117;
+                g_nativeDesktopMouseVisibilityEpoch=1;candidate->sampleTick.value=++fixtureTick;
+                if(nativeDesktopMouseStartCandidate(retired,fixturePower))return 129;
+                g_nativeDesktopMouseVisibilityEpoch=2;
+                candidate->sampleTick.value=++fixtureTick;
+                shell->context.explorer=false;
+                if(nativeDesktopMouseStartCandidate(retired,fixturePower))return 118;
+                shell->context.explorer=true;
+                candidate->route=L"other";
+                if(nativeDesktopMouseStartCandidate(retired,fixturePower))return 119;
+                candidate->route=L"PHYSICAL";
+                fixtureTick+=4001;
+                if(nativeDesktopMouseStartCandidate(retired,fixturePower))return 120;
+                retired->desktopResumeAt=fixtureTick;
+                candidate->sampleTick.value=++fixtureTick;
+                if(scenario==8){
+                    g_externalPriorityDesktopMouseLoan=std::make_shared<ymcc::externalpad::DesktopMouseLoan>();
+                    if(prepareReconnect([]{return true;})!=0||pendingStage!="external-priority-owner"||
+                       g_nativeDesktopMouseRequest.load()!=retired)return 123;
+                    g_externalPriorityDesktopMouseLoan=activeLoan;
+                }
+                if(prepareReconnect([]{return true;})!=0||pendingStage!="submitted")return 121;
+                const auto nextRequest=g_nativeDesktopMouseRequest.load();
+                if(nextRequest==retired||nextRequest->desktopResumeAt||!nextRequest->refreshVetoRetrySpent||nativeDesktopMouseClaimOutput())return 122;
+                if(scenario==8){
+                    if(nextRequest->externalLoan!=activeLoan)return 124;
+                    nextRequest->input=-1;nextRequest->rootReturnedAt=fixtureTick;
+                    nextRequest->reconnect=Request::kLeaseReturned;candidate->sampleTick.value=++fixtureTick;
+                    if(nativeDesktopMouseStartCandidate(nextRequest,fixturePower))return 130;
+                    g_externalPriorityPolicyEnabled=false;g_externalPriorityVirtualSuspended=false;
+                    g_externalPriorityDesktopMouseLoan.store({});
+                }
+                g_desktopMouseFocusIdentity=prior;
+            }
             continue;
         }
         if(inputWakes!=wakes+1||retired->rootReturnedAt!=fixtureTick)return 111;
@@ -544,7 +614,21 @@ int main() {
     if(nativeDesktopMouseSupported())return 83;
     g_machineIdentity.resolved=true;g_desktopMouseBackendSelected=false;
     if(nativeDesktopMouseSupported())return 84;
-    g_desktopMouseBackendSelected=true;g_machineIdentity.family=YmccFamily::Other;
+    g_machineIdentity.family=YmccFamily::Rog;
+    g_machineIdentity.manufacturer="ASUSTeK COMPUTER INC.";
+    g_machineIdentity.product="RC73XA";
+    if(nativeDesktopMouseSupported())return 85;
+    g_desktopMouseBackendSelected=true;
+    for(const char* board:{"RC71L","RC72LA","RC73XA","RC73YA"}){
+        g_machineIdentity.product=board;
+        if(!nativeDesktopMouseSupported() || nativeDesktopMouseClaimOutput())return 86;
+    }
+    g_machineIdentity.product="RC73XAB";
+    if(nativeDesktopMouseSupported())return 87;
+    g_machineIdentity.product="RC73XA";g_machineIdentity.resolved=false;
+    if(nativeDesktopMouseSupported())return 88;
+    g_machineIdentity.resolved=true;g_machineIdentity.family=YmccFamily::Other;
+    if(nativeDesktopMouseSupported())return 89;
     return 0;
 }
 `, { flag: 'wx' });

@@ -184,7 +184,9 @@ internal static class Probe
   device.Report=Vector();sample=Observer().Capture(ctl,true);d=sample.LastSteamDeckPadReport!.Value;
   Check("no-driver-Steam-or-atomic-delivery-claim",!d.SteamConsumptionProven&&!d.TransferCompletedProven&&!d.AtomicWithHostFrame);
   string json=JsonSerializer.Serialize(d);Check("snapshot-has-no-raw-bytes-or-key-content",!json.Contains("RawBytes")&&!json.Contains("ButtonsMask"));
-  File.WriteAllText(args[0],JsonSerializer.Serialize(new{ok=Failed==0,checks=Cases.Count,cases=Cases,decodeAllocatedBytes=allocated,allocationWindows,signalAllocationWindows=SignalAllocationWindows,actualSdkLoaded=false,actualControllersCreated=0,actualDeviceReads=0,fieldFlickerVerified=false},new JsonSerializerOptions{WriteIndented=true}));return Failed==0?0:3;
+  var serializedReceipt=JsonSerializer.Serialize(new{ok=Failed==0,checks=Cases.Count,cases=Cases,decodeAllocatedBytes=allocated,allocationWindows,signalAllocationWindows=SignalAllocationWindows,actualSdkLoaded=false,actualControllersCreated=0,actualDeviceReads=0,fieldFlickerVerified=false},new JsonSerializerOptions{WriteIndented=args[0]!="--stdout"});
+  if(args[0]=="--stdout")System.Console.Write(serializedReceipt);else File.WriteAllText(args[0],serializedReceipt);
+  return Failed==0?0:3;
  }
 }
 namespace FakeSdk

@@ -34,7 +34,7 @@ function template(value:string|number){
   const source=props.value.preferences as unknown as MonitorOutputPreferences;
   const next=switchMonitorHudTemplate(source,value);
   const target=source?.ymccTemplates?.[value];
-  if(next.ymcc.layout!=='steamOs' && target && target.dragLocked===undefined && typeof source?.ymcc?.dragLocked==='boolean'){
+  if(target && target.dragLocked===undefined && typeof source?.ymcc?.dragLocked==='boolean'){
     next.ymcc.dragLocked=source.ymcc.dragLocked;
     if(next.ymccTemplates?.[value])next.ymccTemplates[value].dragLocked=source.ymcc.dragLocked;
   }
@@ -49,7 +49,6 @@ function updateTiming(value:string|number) {
 }
 const timingOptions=computed(()=>props.scene?visibility.filter(x=>x.value==='off'||x.value===prefs.value.ymccVisibility):visibility);
 function editPlacement(edit:(appearance:MonitorOutputPreferences['ymcc'])=>void){
-  if(mode.value==='steamOs')return;
   change(p=>{
     edit(p.ymcc);
     // An explicit position/lock selection supersedes older drag events,
@@ -113,12 +112,12 @@ onBeforeUnmount(()=>{alive=false});
     <label>监控出现<Dropdown aria-label="监控出现" width="100%" :disabled="disabled" :options="timingOptions" :model-value="prefs.enabled?prefs.ymccVisibility:'off'" @update:model-value="updateTiming"/></label>
     <label>屏幕准星<Dropdown width="100%" :disabled="disabled" :model-value="prefs.ymcc.crosshair" aria-label="屏幕准星" :options="[...HUD_CROSSHAIRS]" @update:model-value="v=>change(p=>p.ymcc.crosshair=HUD_CROSSHAIRS.find(x=>x.value===v)!.value)"/></label>
    </div>
-   <div class="three"><button type="button" v-for="[key,label] in keys" :key="key" :disabled="disabled||scene&&key==='popupEnabled'||mode==='steamOs'&&key==='dragLocked'" :aria-pressed="key==='dragLocked'?prefs.ymcc.dragLocked:prefs[key]" @click="toggle(key)"><i/>{{label}}</button></div>
+   <div class="three"><button type="button" v-for="[key,label] in keys" :key="key" :disabled="disabled||scene&&key==='popupEnabled'" :aria-pressed="key==='dragLocked'?prefs.ymcc.dragLocked:prefs[key]" @click="toggle(key)"><i/>{{label}}</button></div>
    <div class="pair">
     <Slider v-if="prefs.gamepadStatusEnabled" label="映射大小" :disabled="disabled" :model-value="prefs.gamepadStatusScale" unit="%" :min="50" :max="200" :step="10" @update:model-value="v=>change(p=>p.gamepadStatusScale=v)"/>
     <Slider v-else-if="!fixedLayout" label="面板大小" :disabled="disabled" :model-value="Math.round(prefs.ymcc.scale*100)" unit="%" :min="50" :max="150" :step="5" @update:model-value="v=>change(p=>p.ymcc.scale=v/100)"/>
     <Dropdown v-if="prefs.gamepadStatusEnabled" :disabled="disabled" :options="appearances" :model-value="prefs.gamepadStatusAppearance" width="100%" aria-label="手柄映射外观" @update:model-value="v=>change(p=>p.gamepadStatusAppearance=appearances.find(x=>x.value===v)!.value)"/>
-    <Dropdown v-else :disabled="disabled||mode==='steamOs'" :options="[...HUD_POSITIONS]" :model-value="prefs.ymcc.position" width="100%" aria-label="监控位置" @update:model-value="setPosition"/>
+    <Dropdown v-else :disabled="disabled" :options="[...HUD_POSITIONS]" :model-value="prefs.ymcc.position" width="100%" aria-label="监控位置" @update:model-value="setPosition"/>
    </div>
   </section>
   <section>

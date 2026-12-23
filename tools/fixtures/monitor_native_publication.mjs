@@ -87,6 +87,7 @@ export function runPublicationParser({variable,name,receipt,buildSource,verify,r
   const provided=recordedRows?process.env.YMCC_MONITOR_MACHINE_ROWS:undefined;
   const external=provided===undefined?null:resolveHwinfoInput(provided);
   const validated=external?recordedInput(external):null;
+  const child=trackChild();
   const summary=withHwinfoFixtureOutput(explicit,name,out=>{
     const publish=(file,bytes)=>{
       assert(Buffer.byteLength(bytes)<=reportLimit,'Parser output exceeds 1 MiB: '+file);
@@ -113,7 +114,7 @@ export function runPublicationParser({variable,name,receipt,buildSource,verify,r
     let log='',raw,published=false,failure;
     try{
       const {vc,env}=monitorWorkspaceMsvc(work);
-      const invoke=(file,args,timeout,cwd=work)=>spawnSync(file,args,{
+      const invoke=(file,args,timeout,cwd=work)=>child.run(file,args,{
         cwd,env,timeout,windowsHide:true,encoding:'utf8',maxBuffer:3e6,
       });
       const gen=invoke(process.execPath,[generator,'--emit-source'],30000,root);
@@ -181,11 +182,11 @@ export function runPublicationParser({variable,name,receipt,buildSource,verify,r
         const marker=Buffer.from('[log truncated: retaining last bytes]\n');
         publish(logFile,bytes.length>reportLimit?Buffer.concat([marker,bytes.subarray(marker.length-reportLimit)]):bytes);
       }catch(error){errors.push(error);}
-      try{scratch?.remove();}catch(error){errors.push(error);}
+      try{if(!child.pending())scratch?.remove();}catch(error){errors.push(error);}
       if(errors.length)throw new AggregateError(failure?[failure,...errors]:errors,
         (failure?failure.message+'; ':'')+'Parser evidence or cleanup failed',{cause:failure??errors[0]});
     }
-  });
+  },{retainScratch:child.pending});
   console.log(JSON.stringify(summary));
   return summary;
 }
@@ -198,6 +199,7 @@ export function publishFixture({variable, name, stem, executable, receipt, consu
   if (replay ? requested || live : process.argv.length !== 2 || !requested) {
     throw Error('Use --replay without output/live flags, or set ' + variable + ' to an empty workspace directory');
   }
+  let childTerminal=true;
   return withHwinfoFixtureOutput(requested, name, (out, inherited) => {
     assert.equal(fs.readdirSync(out).length, 0, 'Native monitor fixture requires an empty output directory');
     const write = (file, body) => fs.writeFileSync(path.join(out, file), body, {flag:'wx'});
@@ -211,10 +213,18 @@ export function publishFixture({variable, name, stem, executable, receipt, consu
             key.toUpperCase()===variable.replace(/_OUT$/,'_INPUT')) delete env[key];
       }
       env.NODE_DISABLE_COMPILE_CACHE='1';
-      env[variable]=out;
+      // The parent owns scratch and the writer lock. HUD consumers only
+      // need the pinned native input, never a second writer or a disk report.
+      if (name==='gpu'||name==='voltage') {
+        delete env[variable];
+        env[variable.replace(/_OUT$/,'_INPUT')]=path.join(out,receipt);
+      } else env[variable]=out;
       const run=(program,args,cwd,env,timeout)=>{
+        childTerminal=false;
         const child=spawnSync(program,args,{cwd,env,timeout,windowsHide:true,stdio:'inherit'});
+        childTerminal=Number.isInteger(child.status)&&!child.signal&&!child.error;
         if(child.error)throw child.error;
+        assert(childTerminal,name+' replay child termination unconfirmed');
         assert.equal(child.status,0,name+' replay failed: '+args.join(' '));
       };
       const deadline=performance.now()+60000;
@@ -242,7 +252,7 @@ export function publishFixture({variable, name, stem, executable, receipt, consu
     ].join('\r\n');
     write(batch, command);
     console.log(path.join(out, batch));
-  });
+  },{retainScratch:()=>!childTerminal});
 }
 
 // Reuse the production publisher and the original frozen comparison harness.
@@ -266,7 +276,7 @@ export function runTopPayload(kind,baselineHash,script){
   const worker=current.slice(start,end);
   assert.match(worker,/cpuUsageValid,\s*static_cast<long long>\(nowEpochMs\),\s*&coreUsage\s*[,)]/,
     'ordinary collector transfers its exact local array');
-  const headers=['monitor_hw_text','monitor_voltage','monitor_memory_network','monitor_presented_target']
+  const headers=['monitor_hw_text','monitor_voltage','monitor_memory_network','monitor_presented_target','monitor_game_rates']
     .map(name=>'#include "__ROOT__/native/'+name+'.h"').join('\n');
   const unit=template.replace('__STRUCTURE__',()=>headers+'\n'+structure)
     .replace('__BEFORE__',()=>old).replace('__AFTER__',()=>publisher).replaceAll('__ROOT__',()=>source);
@@ -277,6 +287,7 @@ export function runTopPayload(kind,baselineHash,script){
   assert.equal(inputs[baseline],baselineHash);
   assert(current===read(main)&&old===read(baseline)&&template===read(fixture));
   const explicit=process.env.YMCC_TOP_PAYLOAD_OUT;
+  const child=trackChild();
   const result=withHwinfoFixtureOutput(explicit,'top-payload',out=>{
     for(const name of ['RESULT.json','SOURCE-PINS.json']){
       assert(!fs.lstatSync(path.join(out,name),{throwIfNoEntry:false}),'Report already exists: '+name);
@@ -291,7 +302,7 @@ export function runTopPayload(kind,baselineHash,script){
       function invoke(command,args){
         const timeout=Math.floor(deadline-performance.now());
         assert(timeout>0,'Top payload budget exhausted');
-        const run=spawnSync(command,args,{windowsHide:true,cwd,env,encoding:'utf8',timeout,maxBuffer:3e6});
+        const run=child.run(command,args,{windowsHide:true,cwd,env,encoding:'utf8',timeout,maxBuffer:3e6});
         assert.ifError(run.error);
         assert.equal(run.status,0,((run.stdout||'')+(run.stderr||'')).slice(0,3500));
       }
@@ -310,7 +321,21 @@ export function runTopPayload(kind,baselineHash,script){
         fs.writeFileSync(path.join(out,'RESULT.json'),raw,{flag:'wx'});
       }
       return value;
-    }finally{scratch?.remove();}
-  });
+    }finally{if(!child.pending())scratch?.remove();}
+  },{retainScratch:child.pending});
   console.log(JSON.stringify(result,null,2));
+}
+
+// A timeout or missing exit status is not a receipt. Keep the scratch and
+// never read a potentially live child's output as a completed result.
+function trackChild(){
+  let pending=false;
+  return {pending:()=>pending,run(...args){
+    assert(!pending,'Previous monitor child still unconfirmed');
+    pending=true;
+    const result=spawnSync(...args);
+    pending=!Number.isInteger(result.status)||!!result.signal||!!result.error;
+    if(pending)throw result.error??Error('Monitor child termination unconfirmed');
+    return result;
+  }};
 }

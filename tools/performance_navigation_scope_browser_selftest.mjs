@@ -1,7 +1,21 @@
-import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {createRequire} from 'node:module';import {createPerformancePreviewServer} from './lib/continuousPerformancePreview.mjs';
-const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_continuous_ui.cjs')('playwright'),out=process.argv[2];fs.mkdirSync(out,{recursive:true});const report={pass:false,cases:[],routes:[],errors:[]},server=await createPerformancePreviewServer(0,{realNavigation:true});let browser;
+import assert from 'node:assert/strict';import path from 'node:path';import {createRequire} from 'node:module';import {createPerformancePreviewServer} from './lib/continuousPerformancePreview.mjs';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+import {fixtureBrowserExecutable} from './fixtures/hwinfo_fixture_output.mjs';
+import {launchBootBrowser,displayOwnerDirectory,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+assert(process.argv.length<=3);
+const requested=process.argv[2]||null;
+const runtime=displayOwnerDirectory(process.env.YMCC_UI_BROWSER_MODULE_DIR||path.resolve(import.meta.dirname,'../../../../Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
+const {chromium}=createRequire(path.join(runtime,'_continuous_ui.cjs'))('playwright');
+const executablePath=fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE);
+await withBrowserFixtureOutput(requested,async out=>{
+const report={pass:false,cases:[],routes:[],errors:[]};
+const server=await createPerformancePreviewServer(0,{realNavigation:true,simulationPower:true});
+let session;
 try{
- browser=await chromium.launch({channel:'msedge',headless:true});const page=await browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>report.errors.push(e.stack));
+ session=await launchBootBrowser(()=>chromium,{executablePath});
+ const page=await session.browser.newPage({serviceWorkers:'block',viewport:{width:1280,height:720}});page.on('pageerror',e=>{report.errors.push(e.stack);console.error(e.message.slice(0,240));});
+ const origin='http://127.0.0.1:'+server.address().port;
+ await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
  const move=async(dx,dy)=>{await page.evaluate(({dx,dy})=>__move(dx,dy),{dx,dy});return page.evaluate(()=>({row:document.activeElement.dataset.gpRow,col:document.activeElement.dataset.gpCol,menu:document.activeElement.closest('[data-gp-game-row]')?.dataset.gpGameRow,inPanel:!!document.activeElement.closest('[data-gp-performance-panel]'),text:document.activeElement.getAttribute('aria-label')||document.activeElement.textContent}));};
  for(const dedicated of [false,true])for(const uniform of [false,true]){
   await page.goto('http://127.0.0.1:'+server.address().port+'/?dedicated='+(dedicated?'1':'0')+'&uniform='+(uniform?'1':'0'));await page.waitForSelector('.continuous-performance .limits-bubble');
@@ -16,12 +30,39 @@ try{
      const index=rows[i].indexOf(item);for(const [dx,expected]of [[-1,rows[i][index-1]],[1,rows[i][index+1]]]){await select(item);const target=await move(dx,0);assert.equal(Number(target.row),expected?.row??item.row);assert.equal(Number(target.col),expected?.col??item.col);}
      if(i>0){await select(item);const target=await move(0,-1);assert.equal(Number(target.row),rows[i-1][0].row);}if(i+1<rows.length){await select(item);const target=await move(0,1);assert.equal(Number(target.row),rows[i+1][0].row);}
     }
-    const last=rows.at(-1),left=last[0],right=last.at(-1);if(dedicated){
-     await select(left);const bottomLeft=await move(0,1);assert.equal(bottomLeft.menu,uniform?'custom-input-gyro':'custom-input-pad');await page.locator('[data-gp-game-row="custom-input-pad"]').focus();const back=await move(0,-1);assert.equal(Number(back.row),left.row);assert.equal(Number(back.col),left.col);
-     await select(right);const bottom=await move(0,1);assert.equal(bottom.menu,'custom-input-gyro');assert.equal((await move(0,-1)).row,String(right.row));
-     await page.locator('[data-gp-custom-actions] button').nth(1).focus();assert.equal((await move(0,-1)).menu,'custom-input-gyro');await page.locator('[data-gp-game-row="rules-entry"]').focus();const outer=await move(0,-1);assert.equal(outer.menu,'custom-actions');
+    if(dedicated){
+     // Uniform hardware can expose just one last-row control. Its rendered
+     // center, not the CPU topology flag, determines the nearest input.
+     const last=rows.at(-1);
+     const geometry=await page.evaluate(last=>{
+      const center=el=>{const r=el.getBoundingClientRect();if(!r.width)throw Error('Hidden candidate');return r.x+r.width/2;};
+      return {
+       controls:last.map(({row,col})=>center(document.querySelector('.continuous-performance [data-gp-row="'+row+'"][data-gp-col="'+col+'"]'))),
+       inputs:['custom-input-pad','custom-input-gyro'].map(menu=>({menu,x:center(document.querySelector('[data-gp-game-row="'+menu+'"]'))}))
+      };
+     },last);
+     const {controls,inputs}=geometry;
+     assert(controls.length&&inputs[0].x<inputs[1].x);
+     for(const [index,item] of last.entries()){
+      await select(item);
+      const expected=controls[index]>(inputs[0].x+inputs[1].x)/2?inputs[1]:inputs[0];
+      assert.equal((await move(0,1)).menu,expected.menu,JSON.stringify({uniform,height,mode,item,geometry}));
+     }
+     // These preview buttons declare distinct game rows. Horizontal input
+     // must not cross their row keys; reach each from its action column.
+     for(const [index,{menu,x}] of inputs.entries()){
+      await page.locator('[data-gp-custom-actions] button').nth(index).focus();
+      assert.equal((await move(0,-1)).menu,menu);
+      for(const dx of [-1,1])assert.equal((await move(dx,0)).menu,menu);
+      const target=await move(0,-1);
+      const distances=controls.map(center=>Math.abs(x-center));
+      const expected=last[distances.indexOf(Math.min(...distances))];
+      assert(target.inPanel);
+      assert.deepEqual([target.row,target.col],[String(expected.row),String(expected.col)]);
+     }
+     await page.locator('[data-gp-game-row="rules-entry"]').focus();const outer=await move(0,-1);assert.equal(outer.menu,'custom-actions');
     }
-    if(!uniform&&height===720)await page.screenshot({path:path.join(out,'navigation-'+(dedicated?'dedicated':'global')+'-'+mode+'-1280x720.png'),fullPage:true});
+    if(requested&&!uniform&&height===720)writeBootFixtureFile(out,'navigation-'+(dedicated?'dedicated':'global')+'-'+mode+'-1280x720.png',await page.screenshot({fullPage:true}));
     report.routes.push({dedicated,uniform,height,mode,rows:rows.map(row=>row.map(v=>[v.row,v.col]))});
    }
   }
@@ -41,6 +82,10 @@ try{
  }
  report.cases.push('Production native-action dispatcher: unarmed directions only navigate;A arms/commits, B cancels without escaping the page, latest externalTDP survives cancellation, dropdownB only closes, AC/DC and global/dedicated storage stay isolated');
  report.cases.push('Production moveFocus with real focusables/performance/menu resolvers: entry/panel/pad/gyro/action/rules boundaries and both directions across16 configurations');
- assert.deepEqual(report.errors,[]);report.pass=true;
-}catch(error){report.failure=error.stack;throw error;}finally{await browser?.close();await new Promise(resolve=>server.close(resolve));fs.writeFileSync(path.join(out,'navigation-scope-verification.json'),JSON.stringify(report,null,2));}
+ assert.equal(report.routes.length,16);assert.deepEqual(report.errors,[]);report.pass=true;
+}catch(error){report.failure=error.stack;throw error;}finally{
+ try{await session?.close();}finally{await new Promise(resolve=>server.close(resolve));}
+ if(requested)writeBootFixtureFile(out,'navigation-scope-verification.json',JSON.stringify(report,null,2));
+}
 console.log(JSON.stringify({pass:report.pass,configurations:report.routes.length,cases:report.cases,errors:report.errors},null,2));
+});

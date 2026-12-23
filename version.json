@@ -1,13 +1,9 @@
 {
-    "version":  "0.0.53",
-    "notes":  "改进旧配置迁移、四种开机模式和小黄鸭设置兼容性，优化弱网下载、更新恢复和手柄模块升级。",
-    "sha256":  "BD94A11B6B9B6DACBCBF78AB17C86F879A0FAFF1BA1839DD428DBC486A626D77",
-    "packageBytes":  115556455,
-    "publishedAt":  "2026-12-21",
-    "buildId":  "1f8e2fd9a837e69b523cde98aad4b4d5ca1693dee2af3f4b33ffdb51721b18f0",
-    "nativeSha256":  "2f235ace2faac862c4fd5f348dca349b4b08ff9d50ca2c31e5042ceaa02b0c7d",
-    "pluginSha256":  "23503bf921cd35aebafadfa052c77a267b0506a71e3ee4925bcd036041aa8bc4",
-    "package":  "Packages/YeManCC.zip",
-    "releaseMode":  "fast",
-    "fixtureValidation":  "NOT_RUN"
+  "version": "0.0.54",
+  "notes": "改进开机显示模式及小黄鸭启动兼容性，优化性能监控、电池信息、手柄输入和睡眠唤醒处理。",
+  "sha256": "",
+  "publishedAt": "",
+  "package": "Packages/YeManCC.zip",
+  "releaseMode": "fast",
+  "fixtureValidation": "NOT_RUN"
 }

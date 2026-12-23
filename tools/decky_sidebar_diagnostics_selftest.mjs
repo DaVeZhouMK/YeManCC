@@ -84,6 +84,11 @@ check('launch-linked-token failure names the actual session stage and preserves 
 check('launch-elevated desktop explains the missing ordinary token without demanding more admin rights',()=>{const text=module.exports.deckySidebarDescription({enabled:true,phase:'failed',reason:'launch-failed',error:5,launchStage:'shell-token-elevated'});assert.match(text,/Windows 桌面/);assert.match(text,/没有可用的普通权限/);assert.match(text,/shell-token-elevated/);assert.doesNotMatch(text,/未以管理员权限运行/);});
 check('launch-unknown token metadata is not fabricated as a Steam installation failure',()=>{const text=module.exports.deckySidebarDescription({enabled:true,phase:'failed',reason:'launch-failed',error:5,launchStage:'caller-token-elevation-type'});assert.match(text,/令牌类型/);assert.match(text,/caller-token-elevation-type/);assert.doesNotMatch(text,/重装|更新 Steam/);});
 check('launch-foreign session is accurately refused',()=>{const text=module.exports.deckySidebarDescription({enabled:true,phase:'failed',reason:'launch-failed',error:5,launchStage:'shell-token-identity'});assert.match(text,/用户或登录会话不同/);assert.match(text,/停止加载器启动/);assert.match(text,/shell-token-identity/);});
+check('resource timeout allows bounded retry, incomplete cleanup stays stopped',()=>{
+ const describe=reason=>module.exports.deckySidebarDescription({enabled:true,phase:'unavailable',reason});
+ assert.match(describe('resource-worker-deadline'),/有限自动重试/);
+ assert.match(describe('resource-worker-cleanup-incomplete'),/已停止本次启动/);
+});
 check('Steam-present listener-not-ready is a bounded startup wait, not a demand to restart again',()=>{const text=module.exports.deckySidebarDescription({enabled:true,phase:'unavailable',reason:'live-debug-unavailable',bindingRetry:true,bindingAttempts:1});assert.match(text,/有限连接重试/);assert.ok(!text.includes('请正常重启'));});
 check('hash mismatch and a read-only followup failure preserve reason rather than report success',()=>{assert.match(format(new Error('resource-hash-mismatch'),null),/校验失败/);assert.match(format(new Error('resource-missing'),{ready:true,reason:'ready'}),/加载器资源尚未部署/);});
 check('unknown failure is visible and does not initiate hidden setup/retries',()=>{assert.match(format(new Error('loader-start-failed')),/loader-start-failed/);});

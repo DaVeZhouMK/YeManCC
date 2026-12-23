@@ -35,7 +35,55 @@ static HRESULT networkAccelerationTaskValidate(IRegisteredTask* task, unsigned s
     return hr;
 }
 
-static bool readNetworkAccelerationTasks(NetworkAccelerationTasks& facts, const std::function<bool()>& current = {}) {
+// The existing pure startup read already has validated task handles. Capture
+// scheduler history there, not on wake, login admission, mutation or rollback.
+// Last result may belong to a previous logon; it is never a readiness signal.
+struct NetworkAccelerationBootHistory {
+    struct Sample {
+        TASK_STATE state{};
+        DATE last{};
+        LONG result{};
+        HRESULT stateHr=E_PENDING, lastHr=E_PENDING, resultHr=E_PENDING;
+        void read(IRegisteredTask& task) noexcept {
+            stateHr=task.get_State(&state);
+            lastHr=task.get_LastRunTime(&last);
+            resultHr=task.get_LastTaskResult(&result);
+        }
+        json describe() const {
+            json value;
+            if(stateHr==S_OK)value["state"]=static_cast<int>(state);
+            else value["stateHr"]=stateHr;
+            SYSTEMTIME time{};
+            if(lastHr==S_OK && last>0 && VariantTimeToSystemTime(last,&time)){
+                char text[40]{};
+                snprintf(text,sizeof(text),"%04u-%02u-%02uT%02u:%02u:%02u",time.wYear,time.wMonth,time.wDay,
+                    time.wHour,time.wMinute,time.wSecond);
+                value["lastRunLocal"]=text;
+            }else value["lastRunHr"]=lastHr;
+            if(resultHr==S_OK)value["lastResult"]=result;
+            else value["lastResultHr"]=resultHr;
+            return value;
+        }
+    };
+    std::array<Sample,2> samples{};
+    void report(const NetworkAccelerationTasks& facts, bool ok, DWORD error) const noexcept {
+        try {
+            json log={{"scope","first-task-read-not-execution"},{"ok",ok}};
+            if(!ok)log["win32Error"]=error;
+            else for(unsigned slot=0;slot<samples.size();++slot){
+                const unsigned bit=1u<<slot;
+                auto& row=log[slot==0?"v15":"legacy"];
+                row["definition"]=!(facts.present&bit)?"absent":(facts.coordinated&bit)?"worker":"direct-cli";
+                row["enabled"]=(facts.enabled&bit)!=0;
+                if(facts.enabled&bit)row["scheduler"]=samples[slot].describe();
+            }
+            appendNativeLifecycleLog("network-acceleration-boot",log);
+        } catch(...) {} // Diagnostics cannot veto or authorize a task.
+    }
+};
+
+static bool readNetworkAccelerationTasks(NetworkAccelerationTasks& facts, const std::function<bool()>& current = {},
+    NetworkAccelerationBootHistory* history = nullptr) {
     facts = {};
     const auto allowed=[&] {
         if(!current||current())return true;
@@ -52,7 +100,10 @@ static bool readNetworkAccelerationTasks(NetworkAccelerationTasks& facts, const 
             const auto hr = networkAccelerationTaskValidate(task, slot, enabled, kind);
             if (!allowed()) return false;
             if (FAILED(hr)) { SetLastError(static_cast<DWORD>(hr)); return false; }
-            if (enabled != VARIANT_FALSE) facts.enabled |= 1u << slot;
+            if (enabled != VARIANT_FALSE) {
+                facts.enabled |= 1u << slot;
+                if(history && slot<history->samples.size())history->samples[slot].read(*task);
+            }
             if (kind == ymcc::networklogon::Action::Coordinated) facts.coordinated |= 1u << slot;
             return true;
         }, exists)) return false;
@@ -128,12 +179,25 @@ static json networkAccelerationBootTask(const json& args,const PowerPolicyWriteS
     const auto retired = networkAccelerationBootRetired;
     const auto current = [&]() noexcept {return !g_exitRequested.load(std::memory_order_acquire)&&power.publicationCurrent();};
     if (!current()) return retired(false);
-    std::lock_guard<std::mutex> lock(g_networkAccelerationTaskMutex);
+    std::unique_lock<std::mutex> lock(g_networkAccelerationTaskMutex);
     if (!current()) return retired(false);
+    static bool observed=false, reportedError=false; // guarded by the task mutex
+    NetworkAccelerationBootHistory history;
+    const bool observe=!mutating && !observed;
     NetworkAccelerationTasks before;
-    if (!readNetworkAccelerationTasks(before,current)) {
+    if (!readNetworkAccelerationTasks(before,current,observe?&history:nullptr)) {
         const auto error=GetLastError();
+        if(observe && !reportedError && current()){
+            reportedError=true;
+            lock.unlock();
+            history.report(before,false,error);
+        }
         return current()?json{{"ok", false}, {"win32Error", error}}:retired(false);
+    }
+    if(observe && current()){
+        observed=true;
+        lock.unlock();
+        history.report(before,true,ERROR_SUCCESS);
     }
     const auto result = [&](unsigned enabled) -> json {
         return {{"ok", true}, {"present", before.present}, {"enabled", enabled}, {"coordinated", before.coordinated}};

@@ -147,6 +147,7 @@ def run_ephemeral(parser,workspace,args,script,prefix,*,output_flag='--output-di
     scratch=scratch_parent(parser,workspace)
     owned=Path(tempfile.mkdtemp(prefix=prefix,dir=scratch))
     identity=owned.lstat()
+    may_remove=True
     try:
         checked_output(parser,workspace,owned)
         command=[sys.executable,'-B',str(script),output_flag,str(owned/'run')]
@@ -156,12 +157,25 @@ def run_ephemeral(parser,workspace,args,script,prefix,*,output_flag='--output-di
                 if value is not True:command.append(os.fspath(value))
         child_env=os.environ.copy()
         bind_output_environment(owned,child_env)
-        return subprocess.call(command,env=child_env)
+        # An interrupted wait is not an exit receipt. A compiler or its
+        # descendant may still own files even if Python killed its direct child.
+        may_remove=False
+        try:
+            result=subprocess.call(command,env=child_env)
+            if type(result) is not int:
+                raise RuntimeError('FIXTURE_CHILD_EXIT_UNCONFIRMED')
+        except BaseException as error:
+            if hasattr(error,'add_note'):
+                error.add_note(f'FIXTURE_CHILD_UNCONFIRMED: scratch retained at {owned}')
+            raise
+        may_remove=True
+        return result
     finally:
-        if (owned.parent!=scratch or checked_output(parser,workspace,owned).resolve(strict=True)!=owned or
-                not os.path.samestat(identity,owned.lstat())):
-            raise RuntimeError(f'refusing to clean relocated or replaced scratch: {owned}')
-        shutil.rmtree(owned)
+        if may_remove:
+            if (owned.parent!=scratch or checked_output(parser,workspace,owned).resolve(strict=True)!=owned or
+                    not os.path.samestat(identity,owned.lstat())):
+                raise RuntimeError(f'refusing to clean relocated or replaced scratch: {owned}')
+            shutil.rmtree(owned)
 
 
 def private_output(workspace,script,args):

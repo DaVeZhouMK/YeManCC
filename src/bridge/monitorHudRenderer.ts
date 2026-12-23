@@ -118,7 +118,7 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
       return appearance===previous?'reused':geometryChanged?'measuring':'updated';
     },
     setPlacement(p:HudDragPlacement){
-      if(disposed||preferences.value.ymcc.layout==='steamOs')return;preferences.value={...preferences.value,ymcc:{...preferences.value.ymcc,dragX:p.dragX,dragY:p.dragY,...p}};
+      if(disposed)return;preferences.value={...preferences.value,ymcc:{...preferences.value.ymcc,dragX:p.dragX,dragY:p.dragY,...p}};
     },
     setViewport(next:HudViewport):boolean{
       if(disposed||!validHudViewport(next))return false;

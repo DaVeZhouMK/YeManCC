@@ -3,6 +3,43 @@ import fs from 'node:fs';
 import ts from 'typescript';
 import { parse } from 'vue/compiler-sfc';
 import { runInNewContext } from 'node:vm';
+// An editor observing another view's reset must not write preferences back.
+{
+ const vue=await import('vue');
+ const key='ymcc.appearance.v1', writes=[];
+ const initial=JSON.stringify({size:110,font:2,lang:'en'});
+ let raw=initial,listener,unavailable=false;
+ const localStorage={getItem(k){assert.equal(k,key);if(unavailable)throw Error('offline');return raw;},
+  setItem(k,v){assert.equal(k,key);writes.push(v);raw=v;}};
+ const root={style:{setProperty(){}},toggleAttribute(){}};
+ const ctx={exports:{},localStorage,document:{documentElement:root},
+  window:{addEventListener(name,cb){assert.equal(name,'storage');listener=cb;}},
+  require:name=>name==='vue'?vue:{}};
+ const source=fs.readFileSync(new URL('../src/locale/render.ts',import.meta.url),'utf8');
+ runInNewContext(ts.transpile(source,{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}),ctx);
+ const {prefs,applyAppearance}=ctx.exports;
+ applyAppearance();
+ const notify=async(newValue,storageArea=localStorage,eventKey=key)=>{
+  listener({key:eventKey,newValue,storageArea});await vue.nextTick();
+ };
+ assert.equal(root.lang,'en');
+ raw=null;await notify(null);
+ assert.equal(root.lang,'zh-CN');assert.equal(prefs.size,100);assert.equal(prefs.font,0);
+ assert.equal(raw,null,'editor recreated cleared appearance after reset');
+ raw=JSON.stringify({size:90,font:1,lang:'en',future:42});
+ await notify(null); // Older deletion arrives after a new choice.
+ assert.equal(root.lang,'en');assert.equal(prefs.size,90);assert.equal(prefs.font,1);
+ await notify(initial);assert.equal(prefs.size,90);
+ raw=null;
+ await notify(null,{});await notify(null,localStorage,'another-key');
+ assert.equal(root.lang,'en');
+ unavailable=true;await notify(null);assert.equal(root.lang,'en');unavailable=false;
+ await notify(null,localStorage,null);assert.equal(root.lang,'zh-CN');
+ assert.deepEqual(writes,[]);
+ prefs.size=110;await vue.nextTick();
+ assert.deepEqual(writes,[JSON.stringify({size:110,font:0,lang:'zh-CN'})]);
+ console.log('PASS appearance reset, late storage notifications, inaccessible storage and subsequent local edit');
+}
 const file = new URL('../src/views/SettingsView.vue', import.meta.url);
 const ast = ts.createSourceFile('SettingsView.ts', parse(fs.readFileSync(file,'utf8')).descriptor.scriptSetup.content, ts.ScriptTarget.Latest,true);
 const selected = new Set(['onFloatingSummonChange','onFxSoundRepairChange','onVideoBatteryPauseChange','changeScopedUiSwitch','reconcileScopedUiSwitches']);
@@ -12,9 +49,9 @@ const appPowerAst=ts.createSourceFile('App.vue.ts',parse(fs.readFileSync(new URL
 const bootWaitFunction=appPowerAst.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='waitForBootModePower');
 assert(bootWaitFunction);
 const bootWaitCode=ts.transpile(bootWaitFunction.getText(appPowerAst),{target:ts.ScriptTarget.ES2022});
-for(const mode of ['immediate','late-ready','ready-before-old-reply','same-scope-republication','suspend-without-ready','timeout','abort','abort-during-read','rejected-claim']){
+for(const mode of ['immediate','late-ready','ready-before-old-reply','same-scope-republication','suspend-without-ready','timeout','abort','abort-during-read','rejected-claim','read-lost','read-persistent','read-denied','read-expired','read-aborted','read-retired']){
  const lifetime=new AbortController(),attempts=[];
- let operation=['immediate','ready-before-old-reply','same-scope-republication','suspend-without-ready','abort-during-read','rejected-claim'].includes(mode)?1:0;
+ let operation=['immediate','ready-before-old-reply','same-scope-republication','suspend-without-ready','abort-during-read','rejected-claim'].includes(mode)||mode.startsWith('read-')?1:0;
  let publication=1;
  let listener,deadline,unsubscribed=0,cleared=0;
  const capture=()=>{
@@ -22,8 +59,8 @@ for(const mode of ['immediate','late-ready','ready-before-old-reply','same-scope
   return key?{operationKey:String(key),wire:{powerScope:[key,0,1],powerPublicationRevision:revision},
    current:()=>operation===key&&publication===revision}:null;
  };
- const confirm=(wire,signal)=>new Promise(resolve=>{
-  attempts.push({scope:wire.powerScope,publication:wire.powerPublicationRevision,signal,resolve});
+ const confirm=(wire,signal)=>new Promise((resolve,reject)=>{
+  attempts.push({scope:wire.powerScope,publication:wire.powerPublicationRevision,signal,resolve,reject});
   signal.addEventListener('abort',()=>resolve(false),{once:true});
  });
  const ctx={AbortController,resumeLifecycleActive:true,captureSharedPowerPublicationPermit:capture,
@@ -52,6 +89,27 @@ for(const mode of ['immediate','late-ready','ready-before-old-reply','same-scope
   operation=0;listener();assert(attempts[0].signal.aborted,'Suspend must retire the old confirmation before the next Ready');
   await flush();assert.equal(attempts.length,1);
   operation=2;publication=2;listener();
+ }
+ if(mode.startsWith('read-')){
+  if(mode==='read-denied')attempts[0].resolve(false);
+  else attempts[0].reject(Error('lost power reply'));
+  if(mode==='read-expired')deadline();
+  if(mode==='read-aborted')lifetime.abort();
+  if(mode==='read-retired'){publication=2;listener();}
+  await flush();
+  const retried=['read-lost','read-persistent','read-retired'].includes(mode);
+  assert.equal(attempts.length,retried?2:1,mode);
+  if(mode==='read-retired')assert.equal(attempts[1].publication,2);
+  if(mode==='read-persistent')attempts[1].reject(Error('lost again'));
+  else if(retried)attempts[1].resolve(true);
+  await flush();listener?.();await flush();
+  assert.equal(attempts.length,retried?2:1,'no third read on the same publication');
+  deadline();
+  const result=await pending;
+  assert.equal(result?.wire.powerPublicationRevision,mode==='read-retired'?2:mode==='read-lost'?1:undefined);
+  assert.equal(unsubscribed,1);assert.equal(cleared,1);
+  console.log('PASS App boot Ready gate '+mode);
+  continue;
  }
  if(mode==='timeout')deadline();
  else if(mode.startsWith('abort'))lifetime.abort();
@@ -946,7 +1004,7 @@ for(const [label,batteryPercent,current,next,ready,initiallySuspended,finalStati
     if(mode.startsWith('new-'))data[added]='game';
     if(mode==='changed')data[old]='edited';
     failRead=mode==='read-failure';
-    return {ok:mode!=='unconfirmed',allSettingsReset:true,backups:['memory'],backupReady:mode!=='backup-failure'};
+    return {ok:mode!=='unconfirmed',allSettingsReset:true,backups:['memory.ui.before-user-reset-42-1000-1'],backupReady:mode!=='backup-failure'};
    }}};
   runInNewContext(resetCode,ctx);
   const run=ctx.exports.resetAllUserSettings({current:()=>true,wire:{}},()=>true);
@@ -997,15 +1055,24 @@ for(const [label,batteryPercent,current,next,ready,initiallySuspended,finalStati
 
 // Exercise the production queue, API and IPC with a reset that commits before
 // the renderer knows its outcome. Only the storage and host reply are simulated.
-for(const full of [true,false])for(const mode of ['lost','malformed','accepted','directory']){
+for(const full of [true,false])for(const mode of ['lost','malformed','accepted','directory','primary-readback',
+ ...(full?['missing-ui','other-ui','bad-ui','main-only','wrong-type','mixed-reset','duplicate-ui','normalized-ui']:[])]){
+ const archived=mode==='accepted'||mode==='normalized-ui';
+ const unconfirmedLocal=full&&!archived&&!['lost','malformed','directory','primary-readback'].includes(mode);
  const sent=defer(),finish=defer(),key='ymcc.y.lossless.v1:game';
  const localStorage={[key]:'old',getItem(k){return this[k]??null;},removeItem(k){delete this[k];}};
  const powerScope=[7,3,19],permit={current:()=>true,wire:{powerScope,powerPublicationRevision:11}};
  const f=createSettingsFixture(bw,defaults,undefined,{localStorage,resetSettings:async args=>{
   sent.release(args);await finish.task;
   if(mode==='lost')throw Error('reset reply lost');
+  if(mode==='primary-readback')throw Error('Cannot verify reset primary settings');
   if(mode==='malformed')return {ok:true};
-  return {ok:true,allSettingsReset:full,backupReady:true,backups:['archive'],protectedDataRecovered:!full};
+  const suffix='.before-user-reset-42-1000-1',ui=args.path+'.ui'+suffix;
+  const backups=mode==='missing-ui'?[]:mode==='other-ui'?['Q:/other/yeman-settings.json.ui'+suffix]:
+   mode==='bad-ui'?[ui+'.tmp']:mode==='main-only'?[args.path+suffix]:mode==='wrong-type'?[null,1]:
+   mode==='mixed-reset'?[args.path+suffix,args.path+'.ui.before-user-reset-42-999-1']:mode==='duplicate-ui'?[ui,ui]:
+   mode==='normalized-ui'?[ui.toUpperCase().replace(/\\/g,'/')]:full?[args.path+suffix,ui]:[args.path+suffix];
+  return {ok:true,allSettingsReset:full,backupReady:true,backups,protectedDataRecovered:!full};
  }});
  await f.repo.loadSettings();
  const before=f.repo.getSettingsGeneration();
@@ -1031,8 +1098,9 @@ for(const full of [true,false])for(const mode of ['lost','malformed','accepted',
  assert.equal(mutations,0,label);assert.equal(f.state.writes.length,writes,label);
  assert.equal(f.document().extensions.bootModes,undefined,label);
  assert.equal(f.repo.getSettingsGeneration(),before+1,label);
- assert.equal(receipt.status,mode==='accepted'?'fulfilled':'rejected',label);
- assert.equal(localStorage[key],mode==='accepted'&&full?undefined:'old',label);
+ assert.equal(receipt.status,archived||unconfirmedLocal?'fulfilled':'rejected',label);
+ assert.equal(localStorage[key],archived&&full?undefined:'old',label);
+ if(full&&receipt.status==='fulfilled')assert.equal(receipt.value.localReady,archived,label);
  if(mode!=='directory'){
   await f.repo.updateSettings(doc=>{doc.cpu.ccdMode=1;});
   assert.equal(f.document().cpu.ccdMode,1,label+' blocked a new edit after settlement');

@@ -17,7 +17,7 @@ async function fixture(options={}){
  const life={controlReady:false,state:'starting',hasControlIntent:false,recoveryActive:false,start:async()=>{calls.push('start');return start.promise;},apply:async()=>{calls.push('apply');life.hasControlIntent=true;await apply.promise;life.state='ready';life.controlReady=true;return {state:'Ready'};},applyPreset:async()=>{calls.push('preset');life.hasControlIntent=true;life.state='ready';life.controlReady=true;return {state:'Ready'};},disable:async()=>{calls.push('disable');await options.disableWait;life.hasControlIntent=false;life.controlReady=false;life.state='awaiting-control';return {state:'AwaitingControl'};}};
  const feature={FAN_IMPORT_ENABLED:true,FAN_FORCE_PREVIEW:false,fanFeatureEnabled:{value:true},fanControlActive:{get value(){return fan.active;}},getFanFeatureSettings:()=>({preset:fan.preset}),getFanPresetCurve:()=>[{tempC:0,dutyPercent:0},{tempC:100,dutyPercent:90}],saveFanCurve:async(_,preset)=>{fan.preset=preset;},setFanControlActive:value=>{fan.active=value;},setFanNavigationDuty:()=>{},recordFanHandshake:async()=>{}};
  host=await createMirrorHostFixture({scopedAudioPower:options.scopedAudioPower,initial:options.initial??{version:1,entries:{},rtss:{}},readHooks:options.readHooks??{},fanOwner:{lifecycle:life,featureBindings:feature,close:async()=>{}},invoke:async(command,args)=>{if(command==='deckySidebar.mirrorAttach')return {connected:false};if(command==='deckySidebar.mirrorReply'){socket.emit('message',args.message);return true;}if(command==='input.shortcutRuntime.clear'){host.counts.shortcutClears=(host.counts.shortcutClears||0)+1;return options.clearReply??true;}throw Error('Unmocked IO '+command);}});
- if(!options.withGame)host.state.game=null;host.state.input.gyroMotion={enabled:false,preset:'fps'};host.ready();
+ if(!options.withGame)host.state.game=null;host.state.input.gyroMotion={enabled:false,preset:'fps'};options.setup?.(host);host.ready();
  const client=new MirrorClient({bootstrap:()=>({runId,endpoint:'ws://127.0.0.1:12345/mirror',token:'INERT-TEST-ONLY'}),socket:()=>socket,clientId:'controls34',schedule:(action,delay)=>{timers.set(++counter,{action,due:now+delay});return counter;},cancel:id=>timers.delete(id)});
  client.setVisible(true);socket.emit('open');await flush();
  const advance=async ms=>{now+=ms;for(const[id,t]of[...timers])if(t.due<=now){timers.delete(id);t.action();}await flush();};
@@ -475,5 +475,109 @@ for(const withGame of [false,true])await check('gyro parameter edits through the
   assert.equal(f.host.memory.stats().fakeWrites,0);
  }finally{f.stop()}
 });
+// Use the real client, relay, host and global input owner; Steam's game card
+// is display metadata, not a controller target or proof of input readiness.
+for(const withGame of [false,true])await check('Decky Steam input ownership and Xbox fallback; game='+withGame,async()=>{
+ const f=await fixture({withGame,setup:host=>{
+  host.state.input.gyroMotion={enabled:true,activePreset:'steam',preset:'steam',virtualPadLink:false,
+    presets:{fps:{motionMode:'suppress',motionTrigger:'RT',gyroWeight:1.8},custom:{sensitivity:4.2},steam:{motionMode:'toggle',motionTrigger:'LB'}}};
+  host.state.input.outputTarget.gyroEnabled=true;
+ }});
+ try{
+  const snap=()=>f.client.snapshot().snapshot;
+  const send=async(field,value)=>{const op=f.client.mutate(withGame?'game.setField':'global.setField',{field,value},snap());await flush();return op;};
+  assert.equal(f.host.counts.inputSaves,0);
+  assert.equal((await send('padPersona','elite')).saved,true);
+  const input=f.host.state.input;
+  assert.equal(input.gyroMotion.activePreset,'fps');
+  assert.equal(input.gyroMotion.preset,'fps');
+  assert.equal(input.gyroMotion.motionMode,'on');assert.equal(input.gyroMotion.motionTrigger,'RT');
+  assert.equal(input.outputTarget.gyroEnabled,true);assert.equal(input.gyroMotion.virtualPadLink,false);
+  assert.equal(snap().global.tuning.preset,'fps');
+  assert(!snap().global.fields.gyroPreset.choices.some(c=>c.data==='steam'));
+  await assert.rejects(send('gyroPreset','steam'));assert.equal(f.host.counts.inputSaves,1);
+  await send('gyroPreset','custom');
+  assert.equal(f.host.state.input.gyroMotion.sensitivity,4.2);
+  await send('padPersona','dualsense-edge');await send('gyroPreset','steam');
+  assert.equal(f.host.state.input.gyroMotion.motionTrigger,null);
+  assert.equal(f.host.state.input.gyroMotion.aimingSightsTrigger,null);
+  assert.equal(snap().global.tuning,undefined);
+  assert.equal(f.host.counts.inputSaves,4);assert.equal(f.host.counts.shortcutClears,4);
+  assert.equal(f.host.memory.stats().fakeWrites,0);
+ }finally{f.stop()}
+});
+await check('Decky physical Steam Deck direct route never creates a virtual Deck',async()=>{
+ const f=await fixture({setup:host=>{
+  host.state.virtualPolicy={steamDeckSelfOutputBlocked:true,reason:'physical-steamdeck-self-output-blocked'};
+  host.state.input.outputTarget={persona:'disabled',buttonMappingEnabled:false,gyroEnabled:false};
+ }});
+ try{
+  const snap=()=>f.client.snapshot().snapshot;
+  const send=async(field,value)=>{const op=f.client.mutate('global.setField',{field,value},snap());await flush();return op;};
+  assert(snap().global.fields.padPersona.choices.some(c=>c.data==='steamdeck-direct'&&!c.disabled));
+  await assert.rejects(send('padPersona','steamdeck'));assert.equal(f.host.counts.inputSaves,0);
+  await send('padPersona','steamdeck-direct');
+  assert.equal(f.host.state.input.outputTarget.persona,'disabled');assert.equal(f.host.state.input.outputTarget.buttonMappingEnabled,false);
+  assert.equal(f.host.state.input.gyroMotion.activePreset,'steam');assert.equal(f.host.state.input.gyroMotion.motionTrigger,null);
+  assert.equal(snap().global.fields.padPersona.value,'steamdeck-direct');
+  assert.equal(snap().virtualController.text,'内置直连');
+  assert.equal(snap().global.fields.gyroEnabled.value,'on');
+  assert.equal(snap().global.fields.gyroPreset.supported,false);
+  await assert.rejects(send('gyroPreset','custom'));
+  await send('gyroEnabled','off');assert.equal(f.host.state.input.gyroMotion.enabled,false);
+  await send('gyroEnabled','on');assert.equal(f.host.state.input.outputTarget.gyroEnabled,true);
+  await send('padPersona','disabled');assert.equal(f.host.state.input.gyroMotion.activePreset,'fps');
+  assert.equal(snap().global.fields.padPersona.value,'disabled');assert.equal(f.host.state.input.outputTarget.gyroEnabled,false);
+  await send('padPersona','steamdeck-direct');await send('padPersona','dualsense-edge');
+  assert.equal(f.host.state.input.gyroMotion.activePreset,'fps');assert.equal(f.host.state.input.outputTarget.buttonMappingEnabled,true);
+  assert.equal(f.host.counts.joyxoff,0);
+  assert.equal(f.host.counts.inputSaves,6);assert.equal(f.host.counts.shortcutClears,6);
+ }finally{f.stop()}
+});
+await check('Decky direct selection is rejected after machine policy changes',async()=>{
+ const f=await fixture({setup:host=>{host.state.virtualPolicy={steamDeckSelfOutputBlocked:true,reason:'physical-steamdeck-self-output-blocked'};}});
+ try{
+  const snap=f.client.snapshot().snapshot;
+  assert(snap.global.fields.padPersona.choices.some(o=>o.data==='steamdeck'&&o.disabled));
+  f.host.state.virtualPolicy=null;
+  const p=f.client.mutate('global.setField',{field:'padPersona',value:'steamdeck-direct'},snap);
+  await flush();await assert.rejects(p);assert.equal(f.host.counts.inputSaves,0);
+ }finally{f.stop()}
+});
+await check('Decky direct selection needs current machine policy, not a Steam card',async()=>{
+ const f=await fixture();
+ try{
+  const request=f.client.mutate('global.setField',{field:'padPersona',value:'steamdeck-direct'},f.client.snapshot().snapshot);
+  await flush();await assert.rejects(request);assert.equal(f.host.counts.inputSaves,0);
+ }finally{f.stop()}
+});
+await check('Decky old Xbox Steam preset projects FPS without hydration writes and repairs on explicit edit',async()=>{
+ const f=await fixture({setup:host=>{
+  host.state.input.outputTarget={persona:'elite',buttonMappingEnabled:true,gyroEnabled:true};
+  host.state.input.gyroMotion={enabled:true,activePreset:'steam',preset:'steam',motionTrigger:null,motionMode:'off',virtualPadLink:false};
+ }});
+ try{
+  const snap=f.client.snapshot().snapshot;
+  assert.equal(snap.global.fields.gyroPreset.value,'fps');assert.equal(f.host.counts.inputSaves,0);
+  assert.equal(f.host.state.input.gyroMotion.activePreset,'steam');
+  const p=f.client.mutate('global.setField',{field:'gyro.gyroWeight',value:'1.7'},snap);await flush();await p;
+  assert.equal(f.host.state.input.gyroMotion.activePreset,'fps');
+  assert.equal(f.host.state.input.gyroMotion.motionTrigger,'LT');
+  assert.equal(f.host.state.input.gyroMotion.gyroWeight,1.7);
+  assert.equal(f.host.state.input.gyroMotion.presets.fps.motionTrigger,'LT');
+  assert.equal(f.host.state.input.gyroMotion.presets.fps.gyroWeight,1.7);
+  assert.equal(f.host.state.input.gyroMotion.presets.steam.motionTrigger,null);
+  assert.equal(f.host.counts.inputSaves,1);assert.equal(f.host.counts.shortcutClears,1);
+ }finally{f.stop()}
+});
+await check('Decky Steam presence disagreement is not proof of offline or working input',async()=>{
+ const f=await fixture({setup:host=>host.setControllerFrame({virtualOutput:{requestedPersona:'steamdeck',state:'active',steamRunning:false,startProtection:{requestId:1,phase:'success',locked:false,persona:'steamdeck'}}})});
+ try{
+  const view=f.client.snapshot().snapshot.virtualController;
+  assert.equal(view.tone,'pending');assert.match(view.text,/Steam.*待确认/);
+  assert.equal(f.host.counts.inputSaves,0);
+ }finally{f.stop()}
+});
+
 if(selectedCase)assert.deepEqual(results,[selectedCase],'Unknown Controls34 case');
 if(!audioOnly)fs.writeFileSync(path.join(task,frameOnly?'validation/CONTROLS34-FRAME-ONLY.json':'validation/CONTROLS34-CLIENT-HOST.json'),JSON.stringify({status:'passed',cases:results.length,results,actualProductionClientHostRelay:true,memoryIOOnly:true,realFanOrGyroWrites:0,realConfigurationWrites:0},null,2));console.log('Controls34 client/host PASS '+results.length);

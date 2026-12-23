@@ -13,7 +13,7 @@ $resources=@($assembly.GetManifestResourceNames() | Where-Object { $_ -like 'ear
 if($resources.Count -ne 2 -or 'early.EarlyStart.exe' -notin $resources -or 'early.Cassia.dll' -notin $resources){throw 'Wrong installer resources'}
 
 function Test-EarlyStartCase([string]$CaseName,[bool]$Installed,[string[]]$Files,[string[]]$Expected,[bool]$Failure=$false){
- $state=@{installed=$Installed;files=@{};queries=0;events=[Collections.Generic.List[string]]::new()}
+ $state=@{installed=$Installed;files=@{};queries=0;commandChecked=$false;events=[Collections.Generic.List[string]]::new()}
  foreach($file in $Files){$state.files[$file]=$true}
  $registered=[Func[bool]]{
   $state.queries++
@@ -47,12 +47,13 @@ function Test-EarlyStartCase([string]$CaseName,[bool]$Installed,[string[]]$Files
   if($command.FileName -ne $utility -or $command.Arguments -cne '".\EarlyStart.exe"' -or
      $command.WorkingDirectory -ne 'C:\EarlyStart' -or $command.UseShellExecute -or !$command.CreateNoWindow -or
      !$state.files.ContainsKey($exe) -or !$state.files.ContainsKey($dll)){throw 'unexpected command or missing file'}
+  $state.commandChecked=$true
   if($CaseName -eq 'exit-failure'){throw 'nonzero exit'}
   if($CaseName -ne 'unconfirmed'){$state.installed=$true}
   if($CaseName -eq 'disappeared'){$state.files.Remove($dll)}
  }
  $failed=$false
- try{$null=$core.Invoke($null,@($registered,$matches,$directory,$copy,$check,$register))}
+ try{$receipt=$core.Invoke($null,@($registered,$matches,$directory,$copy,$check,$register))}
  catch{
   $failed=$true
   if(!$Failure){throw}
@@ -60,12 +61,19 @@ function Test-EarlyStartCase([string]$CaseName,[bool]$Installed,[string[]]$Files
      ($_.Exception.ToString() -notmatch 'Cassia\.dll' -or $_.Exception.ToString() -notmatch 'C:\\EarlyStart')){throw}
  }
  if($failed -ne $Failure -or ($state.events -join '|') -ne ($Expected -join '|')){throw "Unexpected outcome for $CaseName ($failed) $($state.events)"}
+ # A command validation error is not evidence of the intended registration failure.
+ if(('register' -in $Expected) -ne $state.commandChecked){throw "Registration command not confirmed: $CaseName"}
+ if(!$failed -and ([string]::IsNullOrWhiteSpace($receipt) -or !$state.installed -or
+    !$state.files.ContainsKey($exe) -or !$state.files.ContainsKey($dll))){throw "Incomplete final state: $CaseName"}
  Write-Output "PASS $CaseName"
 }
 Test-EarlyStartCase fresh $false @() @('dir',$dll,$exe,'register')
 Test-EarlyStartCase existing $true @($exe,$dll) @()
 Test-EarlyStartCase missing-library $true @($exe) @('dir',$dll)
 Test-EarlyStartCase missing-image $true @($dll) @('dir',$exe)
+Test-EarlyStartCase missing-both $true @() @('dir',$dll,$exe)
+Test-EarlyStartCase resume-after-library $false @($dll) @('dir',$exe,'register')
+Test-EarlyStartCase resume-after-image $false @($exe) @('dir',$dll,'register')
 Test-EarlyStartCase retry $false @($exe,$dll) @('dir','register')
 Test-EarlyStartCase unknown $false @() @() $true
 Test-EarlyStartCase conflict $false @($dll) @() $true

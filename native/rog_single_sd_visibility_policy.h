@@ -6,7 +6,7 @@
 namespace ymcc::rogSingleSdVisibility {
 struct Facts {
     bool sourceFeature = false, rogFamily = false, virtualEnabled = false;
-    bool steamDeck = false, exiting = false, sourceResolved = false;
+    bool matchedOutput = false, exiting = false, sourceResolved = false;
     bool sourceVirtual = false, visibilityKnown = false, inverseOff = false;
     std::size_t sourceCount = 0;
     unsigned vendor = 0, product = 0, usagePage = 0, usage = 0;
@@ -43,7 +43,7 @@ inline bool interfaceMatchesInstance(const std::string& path, const std::string&
     return derived == upper(instance);
 }
 inline bool selectedHidOnly(const Facts& f, const std::vector<std::string>& original) {
-    if (!f.sourceFeature || !f.rogFamily || !f.virtualEnabled || !f.steamDeck || f.exiting ||
+    if (!f.sourceFeature || !f.rogFamily || !f.virtualEnabled || !f.matchedOutput || f.exiting ||
         !f.sourceResolved || f.sourceVirtual || !f.visibilityKnown || !f.inverseOff ||
         f.sourceCount != 1 || f.vendor != 0x0b05 || f.product != 0x1b4c ||
         f.usagePage != 1 || f.usage != 5 || original.size() != 2) return false;

@@ -147,13 +147,12 @@ function Assert-ExportIsFresh([string]$ProjectRoot, [string]$WorkspaceRoot) {
   if ($nativeLatest -gt $nativeProduct.Add($tolerance)) {
     $stale += "native 源码 ($($nativeLatest.ToString('o')) UTC) 晚于 YeManCC.exe 产物 ($($nativeProduct.ToString('o')) UTC) —— 产物未包含最新源码"
   }
-  # Auxiliary RTSS binaries are part of the same native source ABI. An old
-  # bridge/helper must not be combined with a fresh YeManCC.exe.
-  foreach ($name in @('YMCCRtssProfileHelper.exe','YMCCOverlayBridge.dll')) {
+  # Never pair a fresh YeManCC.exe with stale logon or RTSS helpers.
+  foreach ($name in @('YMCCNetworkLogonWorker.exe','YMCCRtssProfileHelper.exe','YMCCOverlayBridge.dll')) {
     $binary = Join-Path $WorkspaceRoot ('Build\App\Native\' + $name)
-    if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "RTSS build dependency missing: $binary" }
+    if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Native build dependency missing: $binary" }
     if ($nativeLatest -gt (Get-Item -LiteralPath $binary).LastWriteTimeUtc.Add($tolerance)) {
-      $stale += "RTSS build dependency is older than native sources: $binary"
+      $stale += "Native build dependency is older than native sources: $binary"
     }
   }
   # The observer has a tools/ translation unit; native-directory freshness alone
@@ -655,6 +654,7 @@ $requiredBuild = @(
   (Join-Path $BuildNative 'YeManCC.exe'),
   (Join-Path $BuildNative 'native-build-identity.json'),
   (Join-Path $BuildNative 'YeManRecoveryService.exe'),
+  (Join-Path $BuildNative 'YMCCNetworkLogonWorker.exe'),
   (Join-Path $BuildNative 'YeManControllerVisibilityProbe.exe'),
   (Join-Path $BuildNative 'YMCCRtssProfileHelper.exe'),
   (Join-Path $BuildNative 'YMCCOverlayBridge.dll')
@@ -721,6 +721,7 @@ if ($includeLocalKeyFeedbackAudio) {
 Copy-Item -LiteralPath (Join-Path $BuildNative 'YeManCC.exe') -Destination (Join-Path $StagingYeManCC 'YeManCC.exe') -Force
 Copy-Item -LiteralPath (Join-Path $BuildNative 'native-build-identity.json') -Destination (Join-Path $StagingYeManCC 'native-build-identity.json') -Force
 Copy-Item -LiteralPath (Join-Path $BuildNative 'YeManRecoveryService.exe') -Destination (Join-Path $StagingYeManCC 'YeManRecoveryService.exe') -Force
+Copy-Item -LiteralPath (Join-Path $BuildNative 'YMCCNetworkLogonWorker.exe') -Destination (Join-Path $StagingYeManCC 'YMCCNetworkLogonWorker.exe') -Force
 Copy-Item -LiteralPath (Join-Path $BuildNative 'YeManControllerVisibilityProbe.exe') -Destination (Join-Path $StagingYeManCC 'YeManControllerVisibilityProbe.exe') -Force
 Copy-Item -LiteralPath (Join-Path $BuildNative 'YMCCRtssProfileHelper.exe') -Destination (Join-Path $StagingYeManCC 'YMCCRtssProfileHelper.exe') -Force
 Copy-Item -LiteralPath (Join-Path $BuildNative 'YMCCOverlayBridge.dll') -Destination (Join-Path $StagingYeManCC 'YMCCOverlayBridge.dll') -Force
@@ -878,13 +879,14 @@ Copy-Item -LiteralPath $tdpRuntimeManifestPlan.ManifestPath -Destination (Join-P
 # END TDP_RUNTIME_MANIFEST_PACKAGE
 Assert-MonitorHudWebExport $StagingYeManCC $BuildWeb | Out-Null
 Assert-MonitorHudDeckyExport (Join-Path $StagingPowerControl 'decky\plugins\ymcc-sidebar') $BuildDecky | Out-Null
-$requiredProgram = @('YeManCC.exe', 'native-build-identity.json', 'YeManRecoveryService.exe', 'YeManControllerVisibilityProbe.exe', 'YMCCRtssProfileHelper.exe', 'YMCCOverlayBridge.dll', 'index.html', 'hud-output.html', 'notice-output.html', 'app.config.json', 'version.json', 'YeMan-Support.html', 'update-manifest.json', 'decky-package.json')
+$requiredProgram = @('YeManCC.exe', 'native-build-identity.json', 'YeManRecoveryService.exe', 'YMCCNetworkLogonWorker.exe', 'YeManControllerVisibilityProbe.exe', 'YMCCRtssProfileHelper.exe', 'YMCCOverlayBridge.dll', 'index.html', 'hud-output.html', 'notice-output.html', 'app.config.json', 'version.json', 'YeMan-Support.html', 'update-manifest.json', 'decky-package.json')
 foreach ($name in $requiredProgram) {
   if (-not (Test-Path -LiteralPath (Join-Path $StagingYeManCC $name) -PathType Leaf)) { throw "Release program file is missing: $name" }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $StagingYeManCC 'assets') -PathType Container)) { throw 'Release web assets directory is missing' }
 
 $requiredPowerControl = @(
+  'YeManSteam.bat',
   'TDP',
   'OpenSpeedy\bridge32.exe', 'OpenSpeedy\bridge64.exe',
   'MG-AUTO\memreduct.exe', 'physpanel.exe',
@@ -995,6 +997,15 @@ foreach ($root in $updateLayoutRoots) {
   Copy-DirectoryContents $source $destination
 }
 $UpdateYeManCC = Join-Path $UpdateRoot 'YeManCC'
+# The updater copies both roots. Check the cold-start pair against the same
+# captured payload as the complete ZIP, not just against file names.
+foreach ($record in $exportBuildIdentity.payload) {
+  if ($record.path -notin @('YeManCC/YMCCNetworkLogonWorker.exe','PowerControl/YeManSteam.bat')) { continue }
+  $bootFile = Join-Path $UpdateRoot $record.path
+  if (-not (Test-Path -LiteralPath $bootFile -PathType Leaf) -or (Get-Sha256 $bootFile) -ne $record.sha256) {
+    throw "Update Steam startup file is missing or differs from the build: $($record.path)"
+  }
+}
 $updateVisibilityProbe = Join-Path $UpdateYeManCC 'YeManControllerVisibilityProbe.exe'
 if (-not (Test-Path -LiteralPath $updateVisibilityProbe -PathType Leaf) -or
     (Get-Sha256 $updateVisibilityProbe) -ne (Get-Sha256 (Join-Path $BuildNative 'YeManControllerVisibilityProbe.exe'))) {

@@ -200,6 +200,13 @@ if (process.argv[2] === '--browser-owner-storage') {
     const file=archive();
     assert.equal(file,path.join(owner,'failure.zip'));
     assert.deepEqual(fs.readdirSync(owner),['failure.zip']);
+    const {matchingBootArchive}=await import('./fixtures/hwinfo_fixture_output.mjs');
+    const bytes=fs.readFileSync(file),peer=path.join(path.dirname(owner),'hypothetical-peer');
+    assert.equal(matchingBootArchive(peer,bytes),file);
+    assert.equal(matchingBootArchive(owner,bytes),null);
+    const changed=Buffer.from(bytes);
+    changed[changed.length-1]^=1;
+    assert.equal(matchingBootArchive(peer,changed),null);
     const {archivePowerShell,archiveEnvironment}=await import('./fixtures/fixture_failure_budget.mjs');
     const probe=spawnSync(archivePowerShell,['-NoProfile','-NonInteractive','-Command',`
       $ErrorActionPreference='Stop'
@@ -373,6 +380,27 @@ if (process.argv[2] === '--browser-owner-storage') {
       lstatSync:p=>({isSymbolicLink:()=>link,isDirectory:()=>path.dirname(p)===parent,isFile:()=>true,size})
     });
   };
+  // Infinite directory models: a scan past the first denied entry fails.
+  for(const kind of ['siblings','grouped','loose','read-error']){
+    const parent=path.dirname(current);
+    const cap=kind==='loose'?2049:kind==='read-error'?1:64;
+    let seen=0,opened=0,closed=0;
+    const io={readdirSync(){throw Error('Eager scan');},opendirSync(dir,options){
+      assert.equal(options.bufferSize,16);opened++;
+      let sent=false;
+      return {closeSync(){closed++;},readSync(){
+        if(dir===parent&&kind!=='siblings'){
+          if(sent)return null;
+          sent=true;return {name:kind==='grouped'?'browser-failures':'boot-file-ui-123456'};
+        }
+        assert(++seen<=cap,'Unbounded directory scan');
+        if(kind==='read-error')throw Error('synthetic read failure');
+        return {name:kind==='grouped'?String(seen).padStart(64,'0')+'.zip':'boot-file-ui-'+String(seen).padStart(6,'0')};
+      }};
+    },lstatSync:p=>({isDirectory:()=>path.dirname(p)===parent,isSymbolicLink:()=>false,isFile:()=>p.endsWith('.zip'),size:1,nlink:1})};
+    assert.throws(()=>checkScratchBudget(current,'browser',io),kind==='read-error'?/synthetic read failure/:kind==='loose'?/ENTRY_LIMIT/:/RUN_LIMIT/);
+    assert.equal(seen,cap);assert.equal(opened,closed);
+  }
   assert.equal(budget(63,0).runs,63);
   assert.throws(()=>budget(64,0),/BROWSER_FAILURE_RUN_LIMIT/);
   assert.equal(budget(1,112*1024*1024,1).bytes,112*1024*1024);
@@ -390,8 +418,24 @@ if (process.argv[2] === '--browser-owner-storage') {
   };
   assert.deepEqual(grouped(2,61),{runs:63,entries:2,bytes:2});
   assert.throws(()=>grouped(3,61),/BROWSER_FAILURE_RUN_LIMIT/);
+  assert.equal(grouped(1,0,16*1024*1024).bytes,16*1024*1024);
+  assert.throws(()=>grouped(1,0,0),/BROWSER_FAILURE_INVALID_FILE/);
+  assert.throws(()=>grouped(1,0,16*1024*1024+1),/BROWSER_FAILURE_BYTE_LIMIT/);
+  assert.throws(()=>grouped(8,0,15*1024*1024),/BROWSER_FAILURE_BYTE_LIMIT/);
   assert.throws(()=>grouped(1,0,112*1024*1024+1),/BROWSER_FAILURE_BYTE_LIMIT/);
   assert.throws(()=>grouped(1,0,1,2),/BROWSER_FAILURE_LINK/);
+  for(const [family,prefix] of [['browser','boot-file-ui-'],['boot','hwinfo-boot-']]){
+    const parent=path.dirname(current);
+    const probe=(size,leaf='failure.zip')=>checkScratchBudget(path.join(parent,prefix+'abcdef'),family,{
+      readdirSync:p=>p===parent?[prefix+'123456']:[leaf],
+      lstatSync:p=>({isSymbolicLink:()=>false,isDirectory:()=>path.dirname(p)===parent,
+        isFile:()=>path.dirname(p)!==parent,nlink:1,size})
+    });
+    assert.equal(probe(16*1024*1024).bytes,16*1024*1024);
+    assert.throws(()=>probe(0),/FAILURE_INVALID_FILE/);
+    assert.throws(()=>probe(16*1024*1024+1,'FAILURE.ZIP'),/FAILURE_BYTE_LIMIT/);
+    assert.equal(probe(0,'compile.log').bytes,0);
+  }
   checkBrowserOutputGuards();
   if(process.argv[2]==='--browser-storage')await checkBrowserStorageLifecycle();
 

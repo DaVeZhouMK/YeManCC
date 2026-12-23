@@ -2680,7 +2680,7 @@ function requireSleepPowerAdmission(options: SleepPowerWrite): NonNullable<Sleep
   return original;
 }
 async function assertPowerWriteOwner(options: SleepPowerWrite): Promise<void> {
-  if (options.bootContext) assertBootPreferenceOwner(await loadSettings(), options);
+  if (options.bootContext) assertBootPreferenceOwner(await loadSettings({ requireReady: true }), options);
   requireSleepPowerAdmission(options);
 }
 function runSleepPowerCommand(args: string[], timeoutMs: number, submitted: SleepPowerWrite): Promise<RunResult> {
@@ -3098,17 +3098,27 @@ async function applyPowerValueBatchStrict(ac: boolean, entries: Array<[string, n
     power?.scope,
     power?.publication,
   );
-  const requiredFailures = (result.failed || []).filter(
+  const failed = result?.failed;
+  if (result?.ok === true && result.written === entries.length && Array.isArray(failed) && !failed.length) return;
+  const prefix = `CPU 挡位参数写入失败（${ac ? 'AC' : 'DC'}）：`;
+  if (!Array.isArray(failed) || !failed.length) {
+    throw new Error(prefix + (result?.ok === false ? 'native 未返回失败项' : '写入数量或回执未确认'));
+  }
+  // Only a complete accounting can identify unsupported secondary classes.
+  // A repeated optional failure must not conceal a missing primary result.
+  const pending = new Set(entries.map(([setting]) => setting));
+  if (result.ok !== false || !Number.isInteger(result.written) || result.written < 0 ||
+      result.written + failed.length !== entries.length ||
+      failed.some(item => !item || !pending.delete(item.setting) || !Number.isSafeInteger(item.code) || item.code <= 0))
+    throw new Error(prefix + '批量写入回执不一致');
+  const requiredFailures = failed.filter(
     (failure) => !OPTIONAL_CPU_PROFILE_SETTINGS.has(failure.setting) || ![2, 50, 1168].includes(failure.code),
   );
-  if (!result.ok && (result.failed || []).length === 0) {
-    throw new Error(`CPU 挡位参数写入失败（${ac ? 'AC' : 'DC'}）：native 未返回失败项`);
-  }
   if (requiredFailures.length > 0) {
     const detail = requiredFailures
       .map((failure) => `${failure.setting}:${failure.code}`)
       .join(', ');
-    throw new Error(`CPU 挡位参数写入失败（${ac ? 'AC' : 'DC'}）：${detail}`);
+    throw new Error(prefix + detail);
   }
 }
 
@@ -4325,6 +4335,8 @@ export interface SleepGuardStatus {
   pauseGameOnSleep: boolean;    // 睡眠事务中暂停游戏，按唤醒分类后恢复
   retryOnEntryFailure: boolean; // 明确入睡失败时启动原有重试事务，保留原重试上限，唤醒优先
   retryOnSleepTimeout: boolean; // 电源键 Sleep 意图满240秒仍在运行时启动原有重试事务，默认开启
+  deckS3Shelf: boolean;
+  deckS3Device: boolean;
   retryOnNonUserWake: boolean;  // 有来源证据的异常唤醒时启动原有重试事务，唤醒优先
   wakePasswordEnabled?: boolean; // Remembered UI choice only, default off; never auto-applied.
   joyXoffAutoClose: true;       // 固定开启，不提供用户开关
@@ -4349,6 +4361,8 @@ export async function sleepGuardGet(requireExplicitOptions = false): Promise<Sle
     retryOnEntryFailure: r.retryOnEntryFailure !== false,
     retryOnSleepTimeout: r.retryOnSleepTimeout !== false,
     retryOnNonUserWake: r.retryOnNonUserWake ?? r.resleepEnabled ?? false,
+    deckS3Device: r.deckS3Device === true && typeof r.deckS3Shelf === 'boolean',
+    deckS3Shelf: r.deckS3Shelf === true,
     wakePasswordEnabled: typeof r.wakePasswordEnabled === 'boolean' ? r.wakePasswordEnabled : undefined,
     joyXoffAutoClose: true,
   };
@@ -5379,10 +5393,16 @@ export function healBootMirror(signal: AbortSignal): Promise<void> {
     const guarded = guardBootMirrorPower(power, generation);
     guarded.check();
     if (bootMirrorPreferenceUnconfirmed) return;
-    const startup = await readSettingsSection('startupDesired');
+    const preference = () => readSettingsSection('startupDesired', { requireReady: true });
+    const startup = await preference();
     guarded.check();
     if (startup.bootControlCenter === true && !(await readBootMirrorState(guarded))) {
       guarded.check();
+      // The other window may have disabled startup while the scheduler was
+      // reporting the missing task. Reconfirm only on the repair path.
+      const latest = await preference();
+      guarded.check();
+      if (latest.bootControlCenter !== true) return;
       await toggleTask(BOOT_CONTROL_CENTER_TASK, true, guarded, beforeRegistration);
     }
   }));

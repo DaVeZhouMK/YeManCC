@@ -24,7 +24,7 @@ import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/contr
 import { nearestSpatialTarget } from '@/gamepad/spatial';
 import { GAMEPAD_MAPPING_APPEARANCES, GAMEPAD_MAPPING_SCALE, HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, type HudDataPresetId, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
 import { readMonitorOutputPreferences, saveMonitorEditorChanges, type MonitorEditorChange, saveMonitorHudChoice, onMonitorOutputApplying, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
-import { hudLayoutFields, monitorEditorContext, monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
+import { hudLayoutFields, monitorEditorContext, monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, MonitorVisibilityChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
 import { captureRtssOverlayPower, setRtssZoom } from '@/bridge/yeman';
 import { readPersistedMonitorOutput } from '@/bridge/settingsRepository';
 import { subscribeMonitorSnapshot, subscribeMonitorTdpState, type MonitorSnapshotView, type TdpRuntimeSnapshot } from '@/bridge/monitorData';
@@ -594,13 +594,19 @@ async function applyOutputChoice(accepted: () => void, matches: (value: MonitorO
   const epoch = feedbackEpoch;
   const current = () => active && epoch === feedbackEpoch && owner.current();
   const context = monitorEditorContext(prefs);
+  const enabled = prefs.enabled, timing = prefs.ymccVisibility;
   outputChoiceBusy.value = true;
   failed.value = false;
   try {
     await liveEdits.flush();
     if (!current()) return;
     if (failed.value) return;
-    const { saved } = await saveSelection(key, context, { matches, update }, owner);
+    const { saved } = await saveSelection(key, context, { matches, update,
+      admit: key === 'visibility' ? current => {
+        if (current.enabled !== enabled || current.ymccVisibility !== timing) throw new MonitorVisibilityChanged();
+        return true;
+      } : undefined,
+    }, owner);
     if (!current()) return;
     if (!matches(saved)) throw Error('监控设置保存回读不一致');
     // A failed apply must keep the acknowledged preference available for retry.
@@ -608,6 +614,7 @@ async function applyOutputChoice(accepted: () => void, matches: (value: MonitorO
     await applyMonitorOutput(saved, owner);
   } catch (error) {
     if (current()) {
+      if (error instanceof MonitorVisibilityChanged) refreshPending = true;
       status.value = String(error instanceof Error ? error.message : error);
       failed.value = true;
     }
@@ -655,6 +662,7 @@ function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void, admit?
       }
     } catch (error) {
       if (current()) {
+        if (choice.key === 'visibility' && error instanceof MonitorVisibilityChanged) refreshPending = true;
         if (error instanceof MonitorUnderlayChanged && choice.key === 'underlayImage' && monitorHudChoiceContext(prefs) === context &&
             prefs.ymcc.underlayPreset === 'custom' && (prefs.ymcc.underlayImage ?? '') === choice.from) {
           Object.assign(prefs, normalizeMonitorOutput({...prefs, ymcc: {...prefs.ymcc, underlayImage: error.image}}));
@@ -685,7 +693,7 @@ function chooseVisibility(value: string | number, accepted: () => void) {
   const mode = HUD_VISIBILITIES.find(item => item.value === value)?.value;
   if (!mode && value !== 'off') return;
   // An enabled HUD keeps the existing timing-only write and startup snapshot repair.
-  if (mode && prefs.enabled && !failed.value) return void commitHudChoice({key:'visibility',value:mode},accepted);
+  if (mode && prefs.enabled && !failed.value) return void commitHudChoice({key:'visibility',from:prefs.ymccVisibility ?? 'always',value:mode},accepted);
   if (!mode && !prefs.enabled && !failed.value) return;
   const work = applyOutputChoice(accepted,
     p => mode ? p.enabled && p.ymccVisibility===mode : !p.enabled,
@@ -748,7 +756,6 @@ function commitSwitch(key: string, value: boolean, read: (prefs: MonitorOutputPr
 }
 const readDragLock = (value: MonitorOutputPreferences) => value.ymcc.dragLocked === true;
 function toggleDragLock(event: MouseEvent) {
-  if(outputMode.value==='steamOs')return;
   return feedbackOnSwitch(event, !readDragLock(prefs), () => readDragLock(prefs), (value, accepted) => {
     commitSwitch('dragLocked', value, readDragLock, p => {
       p.ymcc.dragLocked = value;
@@ -1064,7 +1071,6 @@ function chooseMode(v:string|number,event:MouseEvent){
  },()=>confirm('InnerTabs'))
 }
 function lock(value:boolean,accepted:()=>void){
- if(outputMode.value==='steamOs')return
  commitSwitch('dragLocked',value,readDragLock,p=>{
   p.ymcc.dragLocked=value
   p.ymcc.dragRevision=Math.max((p.ymcc.dragRevision??0)+1,Date.now())
@@ -1133,7 +1139,7 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
  <div class="pair"><label>监控出现<Dropdown :model-value="displayMode" aria-label="显示模式" :options="displayModes" :commit="chooseVisibility" :disabled="templateControlsDisabled" retry-current width="100%"/></label>
  <label>屏幕准星<Dropdown :model-value="prefs.ymcc.crosshair??'none'" :commit="chooseCrosshair" :options="HUD_CROSSHAIRS" :disabled="templateControlsDisabled" width="100%"/></label></div>
  <div class="pair monitor-switches">
- <Toggle :model-value="readDragLock(prefs)" label="锁定拖动" :disabled="templateControlsDisabled||outputMode==='steamOs'" :commit="lock"/>
+ <Toggle :model-value="readDragLock(prefs)" label="锁定拖动" :disabled="templateControlsDisabled" :commit="lock"/>
  <Toggle :model-value="prefs.popupEnabled" label="弹出提示" :disabled="templateControlsDisabled" :commit="popupEnabled"/>
  <Toggle :model-value="prefs.gamepadStatusEnabled" label="手柄映射" :disabled="templateControlsDisabled" :commit="gamepadStatusEnabled"/>
  </div>
@@ -1217,7 +1223,7 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
     <button type="button" :aria-pressed="!previewOriginal" data-preview-fit="fit" data-key-feedback-own-cue @click="choosePreviewSize(false,$event)">完整可见</button>
     <button type="button" :aria-pressed="previewOriginal" data-preview-fit="original" data-key-feedback-own-cue @click="choosePreviewSize(true,$event)">原始尺寸</button>
    </div>
-   <div class="monitor-preview-controls"><button type="button" class="action-btn monitor-drag-lock" :class="{'monitor-drag-lock--locked':prefs.ymcc.dragLocked}" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy||outputMode==='steamOs'" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{outputMode==='steamOs'?'锁定拖动':prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button></div>
+   <div class="monitor-preview-controls"><button type="button" class="action-btn monitor-drag-lock" :class="{'monitor-drag-lock--locked':prefs.ymcc.dragLocked}" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button></div>
   </section>
  </template><template #output><section class="card output-card">
       <div class="monitor-output-head">
@@ -1244,7 +1250,7 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
        <label class="monitor-visibility-choice"><span>显示模式</span><Dropdown :model-value="displayMode" :options="displayModes" aria-label="显示模式" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="0" retry-current :commit="chooseVisibility" /></label>
        <label class="monitor-crosshair-choice"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="1" :commit="chooseCrosshair" /></label>
       </div>
-      <button v-if="prefs.output!=='ymcc'&&prefs.gamepadStatusEnabled" type="button" class="action-btn monitor-drag-lock" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy||outputMode==='steamOs'" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{outputMode==='steamOs'?'锁定拖动':prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button>
+      <button v-if="prefs.output!=='ymcc'&&prefs.gamepadStatusEnabled" type="button" class="action-btn monitor-drag-lock" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button>
       <p v-if="failed" class="monitor-feedback monitor-feedback--failed" role="alert">{{ status }}</p>
     </section><div v-if="prefs.output==='rtss'"><section class="card rtss-output-card">
       <h3 class="card-title">RTSS 模板与大小</h3>
@@ -1369,6 +1375,14 @@ const shortLabels:Partial<Record<HudMetricId,string>>={cpuCores:'核心负载图
 .monitor-image-underlay--top .monitor-underlay-actions { min-width: 0; flex: 0; flex-wrap: nowrap; }
 .monitor-image-underlay--top .monitor-underlay-actions > :first-child { flex: 1; min-width: 0; }
 .monitor-output-settings.sectioned-monitor .monitor-image-underlay--top .monitor-underlay-label { font-size: 13px !important; }
+.mhome .links .entry{justify-content:center;text-align:center;padding-inline:6px}
+.mhome .links .entry small{text-align:center}
+.mhome .cpu-alerts .cpu-entry,.mhome .cpu-alerts .cpu-limit :deep(.dd-trigger){justify-content:center;text-align:center;gap:5px;padding-inline:6px}
+.mhome .cpu-alerts span{flex:0 1 auto}
+.mhome .links .entry::after,.mhome .cpu-alerts .cpu-entry::after{content:"";width:18px;flex:0 1 18px}
+.mhome .links .entry::after{width:24px;flex-basis:24px}
+.mhome .links .entry svg{flex:0 0 24px}
+.mhome .links .entry{gap:5px}
 </style>
 <style>
 /* Existing monitor controls retain their real data and handlers. */
@@ -1783,10 +1797,10 @@ em{font-style:normal;background:#fa4753;color:white;border-radius:50%;width:21px
 .cpu-alerts .cpu-limit{min-width:0;border-left:1px solid var(--console-line)}
 .cpu-alerts .cpu-limit :deep(.dd-trigger){border-radius:0 9px 9px 0}
 .cpu-alerts svg{width:18px;height:18px;flex:none;fill:none;stroke:var(--accent);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-.cpu-alerts span{display:flex;flex:1;align-items:center;justify-content:space-between;gap:4px;min-width:0;white-space:nowrap;line-height:1.35}
+.cpu-alerts span{display:flex;flex:1;align-items:center;justify-content:center;gap:8px;min-width:0;white-space:nowrap;line-height:1.35}
 .cpu-alerts small{font-size:13px;font-weight:500;color:var(--text-dim);margin:0}
 .cpu-alerts .enabled small{color:var(--accent)}
-.cpu-alerts .cpu-limit :deep(.dd-caret){margin:0;flex:none}
+.cpu-alerts .cpu-limit :deep(.dd-caret){margin:0;flex:none;width:18px}
 .cpu-alerts .cpu-entry:hover,.cpu-alerts .cpu-limit :deep(.dd-trigger:hover){background:#203043}
 .poll{align-items:stretch}
 .poll :deep(.dd-trigger){position:relative;padding-inline:28px}

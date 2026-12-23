@@ -193,7 +193,9 @@ async function reconcile(): Promise<void> {
         lifecycle.publicationRevision !== getSharedPowerLifecycle()?.publicationRevision) return;
     const config = await loadGameCustomConfig('ensure', { requireReady: true });
     if (!current()) return;
-    const schedule = await loadPerformanceSchedule();
+    // SMT is applied independently of bank suspension and its hardware checkpoints.
+    // Leave the current lease alone and retry if only a display cache is available.
+    const schedule = await loadPerformanceSchedule(undefined, undefined, { requireReady: true });
     if (!current()) return;
     observedSchedule = scheduleSignature(schedule);
     const entry = game ? config.entries[gamePolicyKey(game)] : undefined;
@@ -246,7 +248,7 @@ async function reconcile(): Promise<void> {
     if (!dirty) { await reconcileTdp(); return; }
     // Settings reads can normalize or repair the file. Only the passive
     // template probe after that transaction can release the scheduler early.
-    const globalFrames = await loadGlobalFrameRates(undefined, gameCurrent, () => readPolicyFrameTemplate(gameCurrent));
+    const globalFrames = await loadGlobalFrameRates(undefined, gameCurrent, () => readPolicyFrameTemplate(gameCurrent), { requireReady: true });
     if (!gameCurrent()) return;
     const frameOwner = enabledEntry ? config.rtss?.[gamePolicyKey(game)] : undefined;
     const frames = dedicatedFrameRatePair(frameOwner, globalFrames);

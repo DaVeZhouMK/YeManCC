@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {transformSync} from 'esbuild';
+import {transform} from 'esbuild';
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
+await withMonitorModelOutput(null,'gamepad-host-blur-power',async()=>{
 const read=p=>fs.readFileSync(new URL('../'+p,import.meta.url),'utf8');
 const engine=read('src/gamepad/engine.ts');
 function part(from,to){const a=engine.indexOf(from),b=engine.indexOf(to,a+1);assert(a>=0&&b>a);return engine.slice(a,b);}
 const power=read('src/bridge/powerLifecycleState.ts').split('type Listener=')[0].replace(/^import .*$/gm,'').replace(/^export /gm,'');
 const latch=part('let inputHostTargetActive','const inputOwnerRuntime');
-const receipt=part("  window.addEventListener('input:motion-telemetry'",'  onUiVisibilityChange(');
+const receipt=part("  const observeHostFrame =",'  onUiVisibilityChange(');
 const blur=part("  window.addEventListener('ipc:window.blur'",'  // WM_SETFOCUS');
-const code=transformSync(power+'\n'+latch+'\n'+receipt+blur,{loader:'ts'}).code;
+const code=(await transform(power+'\n'+latch+'\n'+receipt+blur,{loader:'ts'})).code;
 const ready={phase:'ready',known:true,hardwareWritesAllowed:true,generation:4,suspendSerial:2,observedNotificationSequence:8,admissionRevision:1,publicationRevision:30};
 function harness(native=true){
  const handlers=new Map(),stops=[];
@@ -17,8 +19,11 @@ function harness(native=true){
   window:{addEventListener:(name,fn)=>handlers.set(name,fn)},clearSummonState:reason=>stops.push(reason)};
  c.getSharedPowerLifecycle=()=>c.power;
  vm.runInNewContext(code,c);
+ assert.equal(typeof handlers.get('input:motion-telemetry'),'function');
+ assert.equal(handlers.get('ipc:input.hostFrameState'),handlers.get('input:motion-telemetry'));
  const telemetry=(scope,active=true)=>handlers.get('input:motion-telemetry')({detail:{inputReceiptPowerScope:scope,hostFrame:{hostActive:active,firstFrame:active}}});
- return {c,stops,telemetry,blur:()=>handlers.get('ipc:window.blur')()};
+ const compact=(scope,firstFrame)=>handlers.get('ipc:input.hostFrameState')({detail:{inputReceiptPowerScope:scope,hostFrame:{hostActive:true,firstFrame}}});
+ return {c,stops,telemetry,compact,blur:()=>handlers.get('ipc:window.blur')()};
 }
 {
  const f=harness();f.telemetry([4,2,8]);f.c.power.observedNotificationSequence++;f.blur();
@@ -27,6 +32,13 @@ function harness(native=true){
  f.telemetry([4,2,9]);f.blur();assert.deepEqual(f.stops,['blur']);
  f.telemetry([4,2,8],false);f.blur();assert.deepEqual(f.stops,['blur','blur'],'stale neutral cannot erase current target evidence');
  f.telemetry([4,2,9],false);f.blur();assert.equal(f.stops.length,2);
+}
+{
+ const f=harness();
+ f.compact([4,2,8],false);f.blur();assert.deepEqual(f.stops,[]);
+ f.compact([4,2,8],true);f.blur();assert.deepEqual(f.stops,['blur']);
+ f.telemetry([4,2,8],false);f.blur();assert.equal(f.stops.length,1);
+ f.compact([4,2,7],true);f.blur();assert.equal(f.stops.length,1);
 }
 for(const change of [{notificationPending:true},{scopeReadbackPending:true},{known:false},{admissionRevision:2},{generation:5},{suspendSerial:3}]){
  const f=harness();f.telemetry([4,2,8]);Object.assign(f.c.power,change);f.blur();assert.deepEqual(f.stops,[],JSON.stringify(change));
@@ -39,10 +51,10 @@ for(const change of [{notificationPending:true},{scopeReadbackPending:true},{kno
 {
  const f=harness(false);f.telemetry(undefined);f.blur();assert.deepEqual(f.stops,['blur'],'browser fallback unchanged');
 }
-const suppressionCode = transformSync(power + '\n' + part('let mouseModeSuppress', 'let startUsedAsModifier').replace(/^export /gm, '') +
+const suppressionCode = (await transform(power + '\n' + part('let mouseModeSuppress', 'let startUsedAsModifier').replace(/^export /gm, '') +
  '\nconst observeMouseMode = ' + part('  mouseModeCleanup = watchMouseModeState(', '  // 仅检测到手柄')
    .trim().replace(/^mouseModeCleanup = watchMouseModeState\(/, '').replace(/\);$/, '') +
- '\nglobalThis.mouseTest = { observeMouseMode, isMouseModeSuppressed, reconcilePendingMouseMode, capturePermit: captureSharedPowerPublicationPermit };', {loader:'ts'}).code;
+ '\nglobalThis.mouseTest = { observeMouseMode, isMouseModeSuppressed, reconcilePendingMouseMode, capturePermit: captureSharedPowerPublicationPermit };', {loader:'ts'})).code;
 for (const native of [true,false]) {
  const requests=[];
  const c={isNativeRuntime:native,power:{...ready},requestSharedPowerLifecycleScopedReadback:scope=>requests.push(scope)};
@@ -95,9 +107,9 @@ for (const native of [true,false]) {
 }
 const connectionReceipt = part("  window.addEventListener('ipc:gamepad.state'", '  // 插入/切换手柄');
 const powerReconcile = part('    if (engineOpts === opts) {\n      const power = getSharedPowerLifecycle();', '    const scope = gamepadWakeScope(state);');
-const connectionCode = transformSync(power + '\n' + part('function inputPowerScopeFloor(', 'function reconcilePendingMouseMode(') + part('function padPresenceMatchesPower(', '// Native owns the controller state') +
+const connectionCode = (await transform(power + '\n' + part('function inputPowerScopeFloor(', 'function reconcilePendingMouseMode(') + part('function padPresenceMatchesPower(', '// Native owns the controller state') +
  '\nlet gamepadConnected = false;\n' + part('let nativePadConnected = false;', '// This is a native decision mirror') + connectionReceipt +
- '\nglobalThis.presence = () => nativePadPresence; globalThis.connected = hasConnectedPad; globalThis.publish = () => { const opts = engineOpts; ' + powerReconcile + ' };', {loader:'ts'}).code;
+ '\nglobalThis.presence = () => nativePadPresence; globalThis.connected = hasConnectedPad; globalThis.publish = () => { const opts = engineOpts; ' + powerReconcile + ' };', {loader:'ts'})).code;
 for (const native of [true, false]) {
  const handlers = new Map(), readbacks = [];
  const c = { isNativeRuntime: native, power: { ...ready }, engineOpts: null, summonActive: false,
@@ -166,3 +178,4 @@ for (const native of [true, false]) {
 }
 console.log('GAMEPAD_HOST_BLUR_POWER_OK; original scenarios plus Native and browser presence cases; actual handler slices with inert event and window ports');
 
+});

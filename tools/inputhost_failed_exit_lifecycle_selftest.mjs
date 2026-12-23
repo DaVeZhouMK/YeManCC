@@ -1,34 +1,57 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import{fileURLToPath}from'node:url';
 const tool=fileURLToPath(import.meta.url),repo=path.resolve(path.dirname(tool),'..');
-const options=new Map();for(let i=2;i<process.argv.length;i++){const key=process.argv[i];assert(['--root','--out','--before','--source','--pipe-only','--recreate-only'].includes(key)&&!options.has(key),'unknown or repeated option: '+key);if(key==='--pipe-only'||key==='--recreate-only'){options.set(key,true);continue;}const value=process.argv[++i];assert(value&&!value.startsWith('--'),'missing value: '+key);options.set(key,value);}const option=(name,fallback)=>options.get(name)??fallback;const pipeOnly=options.has('--pipe-only');assert(!pipeOnly||(options.has('--out')&&!options.has('--before')&&!options.has('--source')),'pipe-only requires explicit --out and does not read lifecycle snapshots');
-const recreateOnly=options.has('--recreate-only');assert(!recreateOnly||(!pipeOnly&&options.has('--out')&&!options.has('--before')&&!options.has('--root')&&!options.has('--source')),'recreate-only requires explicit --out and uses current production source');
+const options=new Map();for(let i=2;i<process.argv.length;i++){const key=process.argv[i];assert(['--root','--out','--before','--source','--pipe-only','--recreate-only'].includes(key)&&!options.has(key),'unknown or repeated option: '+key);if(key==='--pipe-only'||key==='--recreate-only'){options.set(key,true);continue;}const value=process.argv[++i];assert(value&&!value.startsWith('--'),'missing value: '+key);options.set(key,value);}const option=(name,fallback)=>options.get(name)??fallback;const pipeOnly=options.has('--pipe-only');assert(!pipeOnly||(!options.has('--before')&&!options.has('--source')),'pipe-only does not read lifecycle snapshots');
+const recreateOnly=options.has('--recreate-only');assert(!recreateOnly||(!pipeOnly&&!options.has('--before')&&!options.has('--root')&&!options.has('--source')),'recreate-only uses current production source');
 const base=path.resolve(option('--root',path.join(repo,'../../../Build/Validation/VirtualInput-BugPriority-R103-20261016/failed-exit-integration')));
-const out=path.resolve(option('--out',path.join(base,'current-replay')));if(fs.existsSync(out))throw Error('Use a fresh --out directory: '+out);fs.mkdirSync(out,{recursive:true});
+import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+const workspace=path.resolve(repo,'../../..');
+const requested=options.get('--out');
+function readInput(file){
+ const rel=path.relative(workspace,file);
+ assert(rel&&!path.isAbsolute(rel)&&!rel.startsWith('..'+path.sep)&&rel!=='..','Input outside YMCC workspace');
+ const stat=fs.lstatSync(file);
+ assert(stat.isFile()&&!stat.isSymbolicLink()&&stat.size<=32*1024*1024&&path.relative(file,fs.realpathSync.native(file))==='','Invalid fixture input: '+file);
+ return {file,data:fs.readFileSync(file)};
+}
 const before=path.resolve(option('--before',path.join(base,'before/native/main.cpp'))),now=path.resolve(option('--source',path.join(repo,'native/main.cpp')));
-const sha=x=>crypto.createHash('sha256').update(x).digest('hex');const recreateTemplate=path.join(repo,'tools/fixtures/inputhost_failed_exit_lifecycle/recreate.cpp.in');const inputs=(recreateOnly?[now,tool,recreateTemplate,path.join(repo,'deps/json/json.hpp')]:pipeOnly?[tool]:[before,now,tool,path.join(repo,'tools/fixtures/inputhost_failed_exit_lifecycle/namespace.cpp.in'),path.join(repo,'deps/json/json.hpp')]).map(file=>({file,data:fs.readFileSync(file)}));
+const sha=x=>crypto.createHash('sha256').update(x).digest('hex');const recreateTemplate=path.join(repo,'tools/fixtures/inputhost_failed_exit_lifecycle/recreate.cpp.in');const inputs=(recreateOnly?[now,tool,recreateTemplate,path.join(repo,'deps/json/json.hpp')]:pipeOnly?[tool]:[before,now,tool,path.join(repo,'tools/fixtures/inputhost_failed_exit_lifecycle/namespace.cpp.in'),path.join(repo,'deps/json/json.hpp')]).map(readInput);
+if(!recreateOnly){
+const pipeFixture=path.join(repo,'tools/fixtures/inputhost_failed_exit_lifecycle/pipe-retire.cpp');
+const pipeHeader=path.join(repo,'native/input_host_pipe_transport.h');
+inputs.push(...[pipeFixture,pipeHeader].map(readInput));
+}
+const preamble=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',{boundInheritedPath:true});
+await withMotionOutput(workspace,requested,async out=>{
+ if(/[%"!&|<>^\r\n]/.test(out))throw Error('Invalid compiler output path');
 if(recreateOnly){
  const source=inputs[0].data.toString('utf8');
  const anchors=[...source.matchAll(/^static bool inputHostRecreatePreparedTarget\(bool\* ownedNegativeReceipt = nullptr,/gm)];
  assert.equal(anchors.length,1,'unique current Recreate definition required');
  const body=/^\}/gm;body.lastIndex=anchors[0].index;const end=body.exec(source);assert(end,'current Recreate closing brace required');
  const fragment=source.slice(anchors[0].index,end.index+1);
+ const issues=[...source.matchAll(/^struct InputHostRecreateWrite \{[\s\S]*?^\};/gm)];
+ assert.equal(issues.length,1,'unique current issue guard required');
+ const issue=issues[0][0];
+ fs.writeFileSync(path.join(out,'issue.inc'),issue,{flag:'wx'});
  fs.writeFileSync(path.join(out,'recreate.inc'),fragment,{flag:'wx'});
  fs.writeFileSync(path.join(out,'recreate.cpp'),inputs[2].data,{flag:'wx'});
  fs.writeFileSync(path.join(out,'json.hpp'),inputs[3].data,{flag:'wx'});
  const batch=path.join(out,'recreate.cmd');
- fs.writeFileSync(batch,'@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\nif errorlevel 1 exit /b 1\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX /MT /O2 /DNDEBUG recreate.cpp /Ferecreate.exe\r\nexit /b %errorlevel%\r\n',{flag:'wx'});
+ fs.writeFileSync(batch,preamble+'cl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX /MT /O2 /DNDEBUG recreate.cpp /Ferecreate.exe\r\nexit /b %errorlevel%\r\n',{flag:'wx'});
  const build=spawnSync('cmd.exe',['/d','/c','recreate.cmd'],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});
  fs.writeFileSync(path.join(out,'recreate-build.log'),(build.stdout??'')+(build.stderr??''),{flag:'wx'});
+ if(build.status!==0||build.error)console.error(build.error??(build.stdout+build.stderr));
  const run=build.status===0&&!build.error?spawnSync(path.join(out,'recreate.exe'),[],{cwd:out,encoding:'utf8',windowsHide:true,timeout:10000}):null;
  if(run)fs.writeFileSync(path.join(out,'recreate-run.log'),(run.stdout??'')+(run.stderr??''),{flag:'wx'});
- const expected=['RECREATE-failure-retains-accepted-ownership','RECREATE-failure-does-not-invent-ownership','RECREATE-success-prepares-and-neutralizes','RECREATE-neutral-failure-keeps-ownership','RECREATE-accepted-target-with-unproven-pin-must-not-send-neutral','RECREATE-revoked-neutral-retains-accepted-target-without-write'];
+ const expected=['RECREATE-failure-retains-accepted-ownership','RECREATE-failure-does-not-invent-ownership','RECREATE-success-prepares-and-neutralizes','RECREATE-neutral-failure-keeps-ownership','RECREATE-accepted-target-with-unproven-pin-must-not-send-neutral','RECREATE-revoked-neutral-retains-accepted-target-without-write',
+  'RECREATE-no-write-desktop-takeover','RECREATE-no-write-stale-power','RECREATE-no-write-refused-claim','RECREATE-no-write-throwing-claim','RECREATE-no-write-already-issued','RECREATE-issue-only-once'];
  const observed=run?.stdout?.trim().split(/\r?\n/)??[];
  const unchanged=inputs.every(x=>sha(fs.readFileSync(x.file))===sha(x.data));
- const stagedUnchanged=[['recreate.cpp',inputs[2].data],['json.hpp',inputs[3].data],['recreate.inc',fragment]].every(([f,data])=>sha(fs.readFileSync(path.join(out,f)))===sha(data));
+ const stagedUnchanged=[['recreate.cpp',inputs[2].data],['json.hpp',inputs[3].data],['recreate.inc',fragment],['issue.inc',issue]].every(([f,data])=>sha(fs.readFileSync(path.join(out,f)))===sha(data));
  const pass=unchanged&&stagedUnchanged&&run?.status===0&&!run.error&&JSON.stringify(observed)===JSON.stringify(expected.map(x=>'PASS '+x));
- const result={selection:'recreate-only',pass,fullLifecyclePassed:false,sourceUnchanged:unchanged,stagedUnchanged,inputs:inputs.map(x=>({file:x.file,sha256:sha(x.data)})),fragmentSha256:sha(fragment),buildExit:build.status,runExit:run?.status??null,observed,scope:'Release; actual current Recreate function; inert Host receipts and platform effects; no pipe, product or device execution'};
+ const result={selection:'recreate-only',pass,fullLifecyclePassed:false,sourceUnchanged:unchanged,stagedUnchanged,inputs:inputs.map(x=>({file:x.file,sha256:sha(x.data)})),fragmentSha256:sha(fragment),issueSha256:sha(issue),buildExit:build.status,runExit:run?.status??null,observed,scope:'Release; actual current Recreate function; inert Host receipts and platform effects; no pipe, product or device execution'};
  fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
- console.log(JSON.stringify(result));process.exit(pass?0:1);
+ console.log(JSON.stringify(result));if(!pass)process.exitCode=1;return;
 }
 const mask=s=>s.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,m=>m.replace(/[^\n]/g,' '));
 const sourceRoots=new Map(inputs.slice(0,2).map(x=>[x.file,x.data.toString('utf8')]));
@@ -56,9 +79,6 @@ function extract(input){const {file,data}=input,source=data.toString('utf8');con
  const parts={QUARANTINE_AUTO:autoHelper,QUARANTINE_PROBE:quarantineProbe.code,QUARANTINE_CLEAR:quarantineClear.code,EXPLICIT_REARM:settingRearm.code,AUTO_HELPER_PRESENT:autoMatch?"true":"false",POLICIES:policies,HOLD:hold.code,CLEAR:clear.code,TRANSITION:transition.code,RECREATE:recreate.code,STOP_DECLS:declarations,STOP_TRANSPORT_DECLS:transport,STOP_ORDERED_AND_WAIT:core.code,STOP_RELEASE:release.code,STOP_VISIBILITY:visibility.code,START_QUARANTINE:q.code,START_OLD_PROCESS:old.code,START_POST_OLD:post.code,START_TUPLE:tuple.code,START_ASSIGN:startAssign.code,WRITER_READY:writer.code};
  return {file,sha256:sha(data),autoRecoveryHelperPresent:Boolean(autoMatch),parts,features:{retainLiveOrQuarantine:/if\s*\(g_inputHostProcess\s*!=\s*nullptr\s*\|\|\s*g_inputHostReleaseQuarantined\)/.test(clear.code),retireBeforeWait:core.code.indexOf('if (!shutdownAck)')>=0&&core.code.indexOf('if (!shutdownAck)')<core.code.indexOf('ymStartHostExitWait('),postOldProcessGate:/if\s*\(g_inputHostProcess\)/.test(post.code),recreateRetainsPrior:/if\s*\(recreated\)\s*g_inputHostPrepared\s*=\s*true;/.test(recreate.code),orphanWaitUpdatesExit:/hostExitConfirmed\s*=\s*terminatedWait\s*==\s*WAIT_OBJECT_0;/.test(core.code)}};
 }
-const pipeFixture=path.join(repo,'tools/fixtures/inputhost_failed_exit_lifecycle/pipe-retire.cpp');
-const pipeHeader=path.join(repo,'native/input_host_pipe_transport.h');
-inputs.push(...[pipeFixture,pipeHeader].map(file=>({file,data:fs.readFileSync(file)})));
 fs.mkdirSync(path.join(out,'source/native'),{recursive:true});
 fs.writeFileSync(path.join(out,'source/native/input_host_pipe_transport.h'),inputs.at(-1).data);
 fs.writeFileSync(path.join(out,'pipe-fixture.cpp'),inputs.at(-2).data);
@@ -69,18 +89,19 @@ const fixtureTemplate=inputs[3].data.toString('utf8');function render(which,name
 const cpp='#include <atomic>\n#include <string>\n#include <vector>\n#include <algorithm>\n#include <mutex>\n#include <iostream>\n#include "json.hpp"\nusing json=nlohmann::json;\n'+render(baseline,'Before')+render(current,'Current')+'int main(){auto old=Before::runSuite(),cur=Current::runSuite();json result={{"before",old},{"current",cur},{"realHostOrSdkExecuted",false}};std::cout<<result.dump()<<"\\n";return old.at("failures").get<unsigned>()>0?0:2;}\n';
 fs.writeFileSync(path.join(out,'fixture.cpp'),cpp);fs.writeFileSync(path.join(out,'source-bindings.json'),JSON.stringify({baseline:{file:baseline.file,sha256:baseline.sha256},current:{file:current.file,sha256:current.sha256},bindings},null,2)+'\n');fs.writeFileSync(path.join(out,'source-features.json'),JSON.stringify({baseline:baseline.features,current:current.features},null,2)+'\n');
 fs.mkdirSync(path.join(out,'source'),{recursive:true});fs.writeFileSync(path.join(out,'source/main.cpp'),inputs[1].data);
-for(const mode of ['Release','Checked']){const cmd=path.join(out,mode+'.cmd');fs.writeFileSync(cmd,'@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX '+(mode==='Release'?'/MT /O2 /DNDEBUG':'/MTd /Od /D_DEBUG')+' /I"'+path.join(repo,'deps/json')+'" "'+path.join(out,'fixture.cpp')+'" /Fo"'+path.join(out,mode+'.obj')+'" /Fe"'+path.join(out,mode+'.exe')+'"\r\nexit /b %errorlevel%\r\n');const b=spawnSync('cmd.exe',['/d','/c',cmd],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,mode+'-build.log'),(b.stdout??'')+(b.stderr??''));if(b.status!==0)throw Error(mode+' compile failed; see '+path.join(out,mode+'-build.log'));const r=spawnSync(path.join(out,mode+'.exe'),[],{cwd:out,encoding:'utf8',windowsHide:true,timeout:10000});fs.writeFileSync(path.join(out,mode+'-run.log'),(r.stdout??'')+(r.stderr??''));let result;try{result=JSON.parse(r.stdout.trim());}catch{throw Error(mode+' invalid fixture result');}profiles.push({mode,exit:r.status,result});}
+for(const mode of ['Release','Checked']){const cmd=path.join(out,mode+'.cmd');fs.writeFileSync(cmd,preamble+'cl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX '+(mode==='Release'?'/MT /O2 /DNDEBUG':'/MTd /Od /D_DEBUG')+' /I"'+path.join(repo,'deps/json')+'" "'+path.join(out,'fixture.cpp')+'" /Fo"'+path.join(out,mode+'.obj')+'" /Fe"'+path.join(out,mode+'.exe')+'"\r\nexit /b %errorlevel%\r\n');const b=spawnSync('cmd.exe',['/d','/c',cmd],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,mode+'-build.log'),(b.stdout??'')+(b.stderr??''));if(b.status!==0)throw Error(mode+' compile failed; see '+path.join(out,mode+'-build.log'));const r=spawnSync(path.join(out,mode+'.exe'),[],{cwd:out,encoding:'utf8',windowsHide:true,timeout:10000});fs.writeFileSync(path.join(out,mode+'-run.log'),(r.stdout??'')+(r.stderr??''));let result;try{result=JSON.parse(r.stdout.trim());}catch{throw Error(mode+' invalid fixture result');}profiles.push({mode,exit:r.status,result});}
 }
 const pipeProfiles=[];
 for(const mode of ['Release','Checked']) {
  const batch=path.join(out,'pipe-'+mode+'.cmd');
- fs.writeFileSync(batch,'@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX '+(mode==='Release'?'/MT /O2 /DNDEBUG':'/MTd /Od /D_DEBUG')+' "'+path.join(out,'pipe-fixture.cpp')+'" /Fo"'+path.join(out,'pipe-'+mode+'.obj')+'" /Fe"'+path.join(out,'pipe-'+mode+'.exe')+'"\r\nexit /b %errorlevel%\r\n');
+ fs.writeFileSync(batch,preamble+'cl /nologo /std:c++20 /utf-8 /EHsc /W4 /WX '+(mode==='Release'?'/MT /O2 /DNDEBUG':'/MTd /Od /D_DEBUG')+' "'+path.join(out,'pipe-fixture.cpp')+'" /Fo"'+path.join(out,'pipe-'+mode+'.obj')+'" /Fe"'+path.join(out,'pipe-'+mode+'.exe')+'"\r\nexit /b %errorlevel%\r\n');
  const built=spawnSync('cmd.exe',['/d','/c',batch],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});
  fs.writeFileSync(path.join(out,'pipe-'+mode+'-build.log'),(built.stdout??'')+(built.stderr??''));
- if(built.status!==0)throw Error('pipe '+mode+' build failed');
+ if(built.status!==0)throw Error('pipe '+mode+' build failed: '+(built.error??(built.stdout+built.stderr)));
  const run=spawnSync(path.join(out,'pipe-'+mode+'.exe'),[],{cwd:out,encoding:'utf8',windowsHide:true,timeout:10000});
  fs.writeFileSync(path.join(out,'pipe-'+mode+'-run.log'),(run.stdout??'')+(run.stderr??''));
  pipeProfiles.push({mode,exit:run.status,result:JSON.parse(run.stdout.trim())});
 }
 const stable=inputs.every(x=>sha(fs.readFileSync(x.file))===sha(x.data));const pass=stable&&(pipeOnly||(Object.values(current.features).every(Boolean)&&profiles.every(x=>x.exit===0&&x.result.current.failures===0)))&&pipeProfiles.every(x=>x.exit===0&&x.result.failures===0&&x.result.cases===16&&x.result.blockedBeforeDisconnect===16&&x.result.eofOrDisconnectAfterOwnedClose===16&&x.result.commandsRejectedAfterClose===16);
 const result={at:new Date().toISOString(),pass,selection:pipeOnly?'pipe-only':'full',lifecycleExecuted:!pipeOnly,fullLifecyclePassed:!pipeOnly&&pass,sourceStable:stable,sourceFeatures:current?.features??null,autoRecoveryHelperPresent:current?.autoRecoveryHelperPresent??null,profiles,pipeProfiles,inputs:inputs.map(x=>({file:x.file,sha256:sha(x.data)})),scope:pipeOnly?'Original isolated local named-pipe retirement only; lifecycle fragments NOT_RUN.':'Actual extracted Clear/Recreate/transition functions; exact Stop ordered-command/wait/visibility and Start old-process/post-Stop/new-tuple/process-assignment fragments. EOF and cleanup, liveness, requests, endpoint facts and creation are deterministic inert stubs. Not full native lifecycle, real Host/SDK/device/field self-recovery.',productionChangedByTool:false};fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({pass,selection:pipeOnly?'pipe-only':'full',lifecycleExecuted:!pipeOnly,fullLifecyclePassed:!pipeOnly&&pass,sourceStable:stable,sourceFeatures:current?.features??null,autoRecoveryHelperPresent:current?.autoRecoveryHelperPresent??null,pipeProfiles,profiles:profiles.map(x=>({mode:x.mode,beforeFailures:x.result.before.rows.filter(r=>!r.pass).map(r=>r.name),currentFailures:x.result.current.rows.filter(r=>!r.pass)}))},null,2));if(!pass)process.exitCode=1;
+});

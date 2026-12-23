@@ -72,6 +72,11 @@ $pins|ConvertTo-Json|Set-Content -LiteralPath $manifest
 if((Test-Path $zipPath) -or (Test-Path "$zipPath.pending")){throw 'Unexpected archive'}
 foreach($pin in $pins){if((Get-FileHash -LiteralPath $pin.Path).Hash -ne $pin.Hash){throw 'Source not preserved'}}
 Confirm-DesktopMouseObjectPins $d $objects
+$mismatch=@($objects|ConvertTo-Json|ConvertFrom-Json)
+$mismatch[1].sha256='wrong'
+Reject {Confirm-DesktopMouseObjectPins $d $objects $mismatch} 'linker object changed'
+Reject {Confirm-DesktopMouseObjectPins $d $mismatch $objects} 'linker object changed'
+Reject {Confirm-DesktopMouseObjectPins $d $objects $null} 'Missing desktop object pins'
 foreach($suffix in '.pending',''){
     $prior=$zipPath+$suffix
     $file=[IO.File]::Open($prior,'CreateNew','Write','None')

@@ -133,8 +133,8 @@ export async function maintainNetworkAccelerationStartup(operation: NetworkMaint
 function preferredTask(present: number): number {
     return (present & 1) || (present & 2);
 }
-async function commit(enabled: boolean, generation: number, power: TaskPower, beforeMutation?: () => void,
-    observed?: BootTasks): Promise<void> {
+async function commit(enabled: boolean, generation: number, power: TaskPower,
+    startup?: { preference: boolean | undefined; beforeMutation: () => void; observed?: BootTasks }): Promise<void> {
     const { powerScope, publicationRevision } = power;
     if (publicationRevision === undefined) throw retired();
     const admission = { powerScope, powerPublicationRevision: publicationRevision };
@@ -145,7 +145,7 @@ async function commit(enabled: boolean, generation: number, power: TaskPower, be
     };
     const confirm = async () => { check(); await power.confirm(); check(); };
     check();
-    const before = observed ?? await bootTasks(power);
+    const before = startup?.observed ?? await bootTasks(power);
     check();
     let applied: BootTasks | undefined;
     let created = false;
@@ -153,13 +153,13 @@ async function commit(enabled: boolean, generation: number, power: TaskPower, be
     try {
         if (enabled && !before.present) {
             await confirm();
-            beforeMutation?.();
+            startup?.beforeMutation();
             if (!await createTask(NETWORK_ACCELERATION_BOOT_TASK, powerScope, { check, publicationRevision }))
                 throw new Error('创建网络加速开机任务失败。');
             created = true;
             check();
         }
-        beforeMutation?.();
+        startup?.beforeMutation();
         applied = await bootTasks(power, { enabled });
         check();
         if (enabled ? !applied.enabled || applied.enabled !== preferredTask(applied.present) : applied.enabled !== 0)
@@ -167,6 +167,11 @@ async function commit(enabled: boolean, generation: number, power: TaskPower, be
         assertSettingsGeneration(generation);
         await updateSettings(settings => {
             check();
+            // The task operation crosses IPC. Do not replace a newer choice when
+            // the settings queue reads the document again after that operation.
+            const latest = settings.startupDesired.networkAccelerationOnBoot;
+            if (startup && latest !== startup.preference && latest !== enabled)
+                throw new Error('网络加速开机偏好已变化，已停止旧启动操作。');
             settings.startupDesired = {
                 ...settings.startupDesired,
                 networkAccelerationOnBoot: enabled,
@@ -237,18 +242,23 @@ export async function ensureNetworkAccelerationStartupDefault(signal: AbortSigna
                 assertSettingsGeneration(generation);
                 power.check();
                 // The legacy mirror cannot distinguish an explicit saved choice.
-                if (getSettingsRecoveryState().status !== 'ready') return;
+                const recovery = getSettingsRecoveryState();
+                if (recovery.status !== 'ready' || !recovery.persisted) return;
                 const saved = settings.startupDesired.networkAccelerationOnBoot;
+                // Only an absent preference is a first run. Malformed data must not
+                // register a task or overwrite the user's selection with the default.
+                if (saved !== undefined && typeof saved !== 'boolean')
+                    throw new Error('网络加速开机偏好无效，请在通用开机启动中重新设置。');
                 if (typeof saved === 'boolean') {
                     const current = await bootTasks(power);
                     assertSettingsGeneration(generation);
                     power.check();
                     const desired = saved ? preferredTask(current.present) : 0;
                     if ((saved && !current.present) || current.enabled !== desired)
-                        await commit(saved, generation, power, beforeMutation, current);
+                        await commit(saved, generation, power, { preference: saved, beforeMutation, observed: current });
                     return;
                 }
-                await commit(true, generation, power, beforeMutation);
+                await commit(true, generation, power, { preference: undefined, beforeMutation });
             });
             return;
         } catch (error) {

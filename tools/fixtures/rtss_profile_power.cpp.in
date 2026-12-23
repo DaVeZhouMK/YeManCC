@@ -426,7 +426,10 @@ int wmain(int argc,wchar_t** argv){
     const auto evidenceProfiles=fspath::path(binaryDir)/L"Profiles";
     const auto evidenceConfig=evidenceProfiles/L"Config";
     bool configRedacted=false;
+    json capturedProfile;
+    const auto evidenceGlobal=evidenceProfiles/L"Global";
     if(CreateDirectoryW(evidenceProfiles.c_str(),nullptr)){
+        std::ofstream(evidenceGlobal,std::ios::binary)<<"[Framerate]\r\nLimit=120\r\nLimitDenominator=1\r\n";
         const auto verifyCapture=[&](const std::string& bytes,const char* visibility){
             std::ofstream file(evidenceConfig,std::ios::binary|std::ios::trunc);
             file.write(bytes.data(),static_cast<std::streamsize>(bytes.size()));
@@ -437,7 +440,13 @@ int wmain(int argc,wchar_t** argv){
             std::ifstream after(evidenceConfig,std::ios::binary);
             if(!after||std::string(std::istreambuf_iterator<char>(after),{})!=bytes)return false;
             if(exportView.value("status", "")!=std::string("observed"))return false;
-            const auto& row=exportView.at("files").at(2);
+            const auto& files=exportView.at("files");
+            if(files.size()!=3||files.at(0).at("entry")!="Plugins/Client/OverlayEditor.cfg"||
+               files.at(0).at("status")!="retired"||files.at(0).contains("bytesBase64")||
+               files.at(1).at("entry")!="Profiles/Global"||files.at(1).at("status")!="captured"||
+               !files.at(1).contains("bytesBase64"))return false;
+            if(std::string(visibility)=="enabled")capturedProfile=exportView;
+            const auto& row=files.at(2);
             return row.value("entry", "")==std::string("Profiles/Config")&&
                 row.value("status", "")==std::string("captured")&&row.value("captureComplete",false)&&
                 row.value("metadataStable",false)&&row.value("capturedBytes",std::size_t(0))==bytes.size()&&
@@ -452,8 +461,9 @@ int wmain(int argc,wchar_t** argv){
             configRedacted=verifyCapture("","missing")&&configRedacted;
         }catch(...){configRedacted=false;}
         const bool fileRemoved=DeleteFileW(evidenceConfig.c_str())!=FALSE;
+        const bool globalRemoved=DeleteFileW(evidenceGlobal.c_str())!=FALSE;
         const bool directoryRemoved=RemoveDirectoryW(evidenceProfiles.c_str())!=FALSE;
-        configRedacted=configRedacted&&fileRemoved&&directoryRemoved;
+        configRedacted=configRedacted&&fileRemoved&&globalRemoved&&directoryRemoved;
     }
     check("actual Config capture redacts bytes when visibility is known, malformed, undecodable, or missing",configRedacted);
 #endif
@@ -510,6 +520,7 @@ int wmain(int argc,wchar_t** argv){
     json result={{"ok",ok},{"checks",checks},{"scope","Actual native runner/IPC and profile helper; owned mock SDK DLL and waitable handles. No RTSS process, live profiles or devices."}};
 #if FIXTURE_SCOPED
     result["frameLimitExportSnapshots"]={{"ordinaryReload",ordinaryExport},{"retainedFrameLimit",exported}};
+    result["syntheticProfile"]=capturedProfile;
 #endif
     std::ofstream(fspath::path(argv[2]))<<result.dump(2);
     return ok?0:1;

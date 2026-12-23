@@ -74,6 +74,30 @@ class LogZipDeltaTests(unittest.TestCase):
                 raise RuntimeError('fixture failed')
         self.assertFalse(allocated.exists())
 
+    def test_ephemeral_runner_preserves_unconfirmed_child_and_original_error(self):
+        workspace = output_scope.project_workspace(Path(__file__).absolute().parents[1])
+        for error in (KeyboardInterrupt(), OSError('wait interrupted'), None):
+            with self.subTest(error=error):
+                def child(command, *, env):
+                    Path(command[-1]).mkdir()
+                    (Path(command[-1]) / 'pending.obj').write_bytes(b'still owned')
+                    if error is not None:
+                        raise error
+                    return None
+
+                with patch.object(output_scope, 'scratch_parent', return_value=self.a.parent), \
+                     patch.object(output_scope.subprocess, 'call', side_effect=child), \
+                     self.assertRaises(type(error) if error is not None else RuntimeError) as caught:
+                    output_scope.run_ephemeral(self, workspace, SimpleNamespace(), Path(__file__), 'ymcc-log-wait-')
+                if error is not None:
+                    self.assertIs(caught.exception, error)
+                pending = list(self.a.parent.glob('ymcc-log-wait-*/run/pending.obj'))
+                self.assertEqual(len(pending), 1)
+                self.assertEqual(pending[0].read_bytes(), b'still owned')
+                pending[0].unlink()
+                pending[0].parent.rmdir()
+                pending[0].parent.parent.rmdir()
+
     def test_ephemeral_runner_retires_owned_child_output_on_nonzero_exit(self):
         project = Path(__file__).absolute().parents[1]
         workspace = output_scope.project_workspace(project)

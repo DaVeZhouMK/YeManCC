@@ -2,7 +2,7 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import Dropdown from './Dropdown.vue';
 import { ccdState as ccd, ccdControlAvailable as visible, ccdOptions as options,
-  retryCurrentCcd, selectCcdMode, watchCcdSettingsTopology } from '@/bridge/ccdRuntime';
+  managedCcdVerified, retryCurrentCcd, selectCcdMode, watchCcdSettingsTopology } from '@/bridge/ccdRuntime';
 import { captureKeyFeedbackAction, feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
@@ -23,7 +23,7 @@ const unconfirmedText = computed(() => {
   if (!a) return '';
   return [
     ['无法打开', a.openFailed], ['设置失败', a.setFailed], ['读回不匹配', a.verifyFailed],
-    ['原状态未取得', a.captureFailed ?? 0], ['代次已变化', a.staleAborted ?? 0],
+    ['原状态未取得', a.captureFailed ?? 0], ['游戏策略接管', a.ownerChanged ?? 0], ['代次已变化', a.staleAborted ?? 0],
   ].filter(([, count]) => Number(count) > 0).map(([label, count]) => `${label} ${count}`).join(' · ');
 });
 const resultText = computed(() => {
@@ -31,6 +31,8 @@ const resultText = computed(() => {
   if (!r) return '尚无本次应用回执';
   if (r.applicationState === 'applied') return '首轮目标已回读';
   if (r.applicationState === 'failed') return '已接受请求，目标应用失败';
+  if (r.reason === 'process_inventory_unavailable') return '首轮未取得进程列表';
+  if (managedCcdVerified(r)) return '首轮可管理进程已全部回读匹配';
   if (r.applicationState === 'pending') return '已接受请求，首轮目标尚未全部确认';
   return '已接受请求，应用状态未知';
 });
@@ -117,9 +119,10 @@ onBeforeUnmount(() => {
     </div>
     <div class="cpu-setting-status" role="status" aria-live="polite">
       <span>上次请求：{{ requested }}</span><span>{{ resultText }}</span>
-      <span v-if="receipt">首轮亲和性读回匹配 {{ receipt.affected.verified }} / {{ receipt.affected.attempted }} 个目标</span>
-      <span v-if="unconfirmedText">首轮未确认：{{ unconfirmedText }}</span>
-      <span v-if="receipt">{{ receipt.backgroundRefresh ? '后台继续跟进后续进程；此处显示首轮回执' : '后台跟进未启动' }}</span>
+      <span v-if="receipt && receipt.reason !== 'process_inventory_unavailable'">首轮亲和性读回匹配 {{ receipt.affected.verified }} / {{ receipt.affected.attempted }} 个目标</span>
+      <span v-if="unconfirmedText">{{ managedCcdVerified(receipt) ? '首轮跳过：' : '首轮未确认：' }}{{ unconfirmedText }}</span>
+      <span v-if="receipt?.reason === 'process_inventory_unavailable'">{{ receipt.backgroundRefresh ? '后台已安排补查；此处显示首轮回执' : '后台跟进未启动' }}</span>
+      <span v-else-if="receipt">{{ receipt.mode === 0 ? '全部核心模式不持续限制新进程' : receipt.backgroundRefresh === undefined ? '后台跟进状态未知' : receipt.backgroundRefresh ? '后台继续跟进后续进程；此处显示首轮回执' : '后台跟进未启动' }}</span>
     </div>
     <p v-if="ccd.notice" :class="{ 'cpu-setting-error': ccd.noticeError }" :role="ccd.noticeError ? 'alert' : undefined">{{ ccd.notice }}</p>
     <p class="cpu-setting-hint">选择后点击应用才提交；取消不提交，打开设置不会自动套用。</p>

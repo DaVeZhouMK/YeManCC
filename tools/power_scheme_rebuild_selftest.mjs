@@ -880,6 +880,46 @@ for(const side of ['ac','dc']){
  tests.push({name:'CPU batches bind both sides to the original publication',action:'applyManualPowerParams',pass:true,ipc:f.ipc});
 }
 {
+ const scope=[4,2,8],f=resetFixture({expectedScope:scope});
+ const power={scope,publication:f.power.publicationRevision};
+ const params={acFreq:1800,dcFreq:1700,acAggr:50,dcAggr:45,acTurbo:false,dcTurbo:false};
+ const third=[yeman.PW.G_SCHED3,yeman.PW.G_FREQ3,yeman.PW.G_MIN3];
+ const failed=code=>third.map(setting=>({setting,code}));
+ const arms=[];
+ for(const side of ['ac','dc']){
+  const apply=side==='ac'?yeman.applyManualPowerParams:yeman.applyFloatPowerParams;
+  const submit=()=>apply({...params,sides:[side]},{power});
+  f.coreBatchReceipt=undefined;
+  assert.equal(await submit(),true);
+  const packet=f.ipc.at(-1).args.entries,n=packet.length;
+  assert(third.every(k=>packet.some(entry=>entry.setting===k)));
+  for(const code of [2,50,1168]){
+   f.coreBatchReceipt={ok:false,written:n-3,failed:failed(code)};
+   assert.equal(await submit(),true);
+  }
+  f.coreBatchReceipt={ok:false,written:n-3,failed:failed(13)};
+  await assert.rejects(submit(),/6865:13.*e102:13.*964e:13/);
+  const invalid=[
+   {ok:true,written:n-1,failed:[]},{ok:'false',written:n,failed:[]},
+   {ok:true,written:n},{ok:true,written:n-3,failed:failed(50)},
+   {ok:false,written:n-4,failed:failed(50)},
+   {ok:false,written:n-2,failed:[failed(50)[0],failed(50)[0]]},
+   {ok:false,written:n-1,failed:[{setting:yeman.PW.G_FREQ1,code:50}]},
+   {ok:false,written:n-1,failed:[{setting:yeman.PW.G_MIN3,code:0}]}
+  ];
+  for(const receipt of invalid){
+   f.coreBatchReceipt=receipt;
+   const before=f.ipc.length;
+   await assert.rejects(submit(),/CPU 挡位参数写入失败/);
+   assert.equal(f.ipc.length,before+1,'failed write must not dispatch a fallback');
+  }
+  arms.push({side,invalid:invalid.length});
+ }
+ assert(f.ipc.every(x=>x.cmd==='registry.writePowerBatch'));
+ tests.push({name:'CPU batch counts, per-setting failures and class 2 error 13',action:'applyManualPowerParams',pass:true,arms,ipc:f.ipc});
+}
+
+{
  const f=resetFixture();
  await assert.rejects(yeman.setActiveSchemeForPowerScope(YM,[4,2,8]),/unknown command/);
  assert.deepEqual(f.ipc.map(row=>row.cmd),['power.setActiveScheme']);

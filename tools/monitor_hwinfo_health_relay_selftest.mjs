@@ -91,8 +91,19 @@ const code = String.raw`
 namespace fs = std::filesystem;
 struct Io { int create = 0, writeThrough = 0, flush = 0, moves = 0, moveThrough = 0, replaces = 0; };
 static Io io;
+static unsigned occupied = 0;
+static std::wstring stale[16];
+static unsigned staleCount = 0;
+static std::wstring candidate;
 static HANDLE trackedCreate(LPCWSTR p, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES sa, DWORD d, DWORD f, HANDLE t) {
     ++io.create; io.writeThrough += (f & FILE_FLAG_WRITE_THROUGH) != 0;
+    if (d == CREATE_NEW) candidate = p;
+    if (d == CREATE_NEW && occupied && staleCount < 16) {
+        --occupied;
+        if (fs::exists(p)) std::abort();
+        stale[staleCount++] = p;
+        std::ofstream(fs::path(p), std::ios::binary) << "prior session";
+    }
     return CreateFileW(p, a, s, sa, d, f, t);
 }
 static BOOL trackedFlush(HANDLE f) { ++io.flush; return FlushFileBuffers(f); }
@@ -247,6 +258,78 @@ int main() {
     publishFpsHeartbeat(true, 1796991360623);
     check("FPS heartbeat stays durable", read(MONITOR_FPS_HB) == "{\"ts\":1796991360623}" &&
         io.create == 1 && io.writeThrough == 1 && io.flush == 1 && io.moves == 1 && io.moveThrough == 1);
+    // The same writer commits settings. Simulate an interrupted session
+    // leaving its PID/sequence filename behind before Windows reuses the PID.
+    const std::wstring settings = L"yeman-settings.json";
+    std::ofstream("yeman-settings.json", std::ios::binary) << "old";
+    io = {}; occupied = 2;
+    unsigned prepared = 0;
+    const bool saved = sgWriteFileAtomicFlags(settings, "new", true, [&] { ++prepared; });
+    check("settings collision retries only the exclusive create", saved && prepared == 1 &&
+        io.create == 3 && io.flush == 1 && io.moves == 1 && io.moveThrough == 1 && read(settings) == "new");
+    io = {}; occupied = 1;
+    const bool transient = sgWriteFileAtomicTransient(L"collision-marker", "next");
+    check("transient collision preserves the no-flush path", transient && io.create == 2 &&
+        !io.flush && !io.writeThrough && io.moves == 1 && read(L"collision-marker") == "next");
+    io = {}; occupied = 8;
+    const bool blocked = sgWriteFileAtomic(settings, "blocked");
+    check("bounded collisions keep the committed settings", !blocked && io.create == 8 &&
+        !io.flush && !io.moves && read(settings) == "new");
+    io = {}; occupied = 1;
+    const bool expired = sgWriteFileAtomicFlags(settings, "expired", true, nullptr, [] { return io.create == 0; });
+    check("revocation after collision prevents another create", !expired && io.create == 1 && !io.moves);
+    io = {}; occupied = 0;
+    check("missing parent is not a collision", !sgWriteFileAtomic(L"absent/settings.json", "no") && io.create == 1);
+    check("all collision slots were exercised", staleCount == 12);
+    bool preserved = staleCount > 0;
+    for (unsigned i = 0; i < staleCount; ++i) preserved = preserved && read(stale[i]) == "prior session";
+    check("foreign temp files are never changed or removed", preserved);
+    io = {}; occupied = 1;
+    BY_HANDLE_FILE_INFORMATION installed{}, live{};
+    unsigned validated = 0;
+    const bool committed = sgWriteFileAtomicFlags(settings, "latest", true, nullptr, [] { return true; },
+        &installed, [&] { ++validated; });
+    HANDLE current = CreateFileW(settings.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const bool observed = current != INVALID_HANDLE_VALUE && GetFileInformationByHandle(current, &live);
+    if (current != INVALID_HANDLE_VALUE) CloseHandle(current);
+    check("collision receipt belongs to the replacement file", committed && observed && validated == 1 &&
+        installed.dwVolumeSerialNumber == live.dwVolumeSerialNumber &&
+        installed.nFileIndexHigh == live.nFileIndexHigh && installed.nFileIndexLow == live.nFileIndexLow &&
+        read(settings) == "latest" && staleCount == 13 && read(stale[12]) == "prior session");
+    // A lost authority may either return false or throw while rechecking
+    // the commit. Neither path may leave this transaction's payload behind.
+    enum class Stop { revoked, beforeValidation, inValidation, afterValidation, retry };
+    for (bool durable : {false,true}) for (auto stop : {Stop::revoked, Stop::beforeValidation,
+            Stop::inValidation, Stop::afterValidation, Stop::retry}) {
+        io = {}; candidate.clear(); validated = 0;
+        bool rejected = false, propagated = false;
+        HANDLE held = INVALID_HANDLE_VALUE;
+        if (stop == Stop::retry) {
+            held = CreateFileW(settings.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (held == INVALID_HANDLE_VALUE) return 2;
+        }
+        try {
+            rejected = !sgWriteFileAtomicFlags(settings, "uncommitted", durable, nullptr, [&] {
+                if (candidate.empty()) return true;
+                if (stop == Stop::revoked) return false;
+                if (stop == Stop::beforeValidation || (stop == Stop::afterValidation && validated) ||
+                    (stop == Stop::retry && io.moves)) throw stop;
+                return true;
+            }, durable ? &installed : nullptr, [&] {
+                ++validated;
+                if (stop == Stop::inValidation) throw stop;
+            });
+        } catch (Stop reason) { propagated = reason == stop; }
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+        const char* stage = stop == Stop::revoked ? "revoked" : stop == Stop::beforeValidation ? "before validation" :
+            stop == Stop::inValidation ? "in validation" : stop == Stop::afterValidation ? "after validation" : "replacement retry";
+        const auto label = std::string(durable ? "durable" : "transient") + " cleanup: " + stage;
+        check(label.c_str(), (stop == Stop::revoked ? rejected && !propagated : !rejected && propagated) &&
+            !candidate.empty() && !fs::exists(candidate) && io.moves == (stop == Stop::retry ? 1 : 0) &&
+            io.flush == (durable ? 1 : 0) && !io.replaces && read(settings) == "latest" &&
+            read(stale[12]) == "prior session");
+    }
     return failures ? 1 : 0;
 }
 `;

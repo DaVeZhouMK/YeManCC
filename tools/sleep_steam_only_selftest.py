@@ -142,14 +142,22 @@ queue_module=importlib.util.module_from_spec(queue_spec);queue_spec.loader.exec_
 queue_runtime=(root/'native/steam_original_recovery_runtime.h').read_text('utf-8-sig').replace('\r\n','\n')
 queue_parts={name:queue_module.extract(queue_runtime,r'^static\s+[^;{}]*?\b'+name+r'\s*\([^;{}]*\)\s*\{')[0] for name in ['enqueue','steamOriginalRecoveryWake','steamOriginalRecoveryPowerReady','steamOriginalRecoverySuspend']}
 queue_business_commit=queue_module.extract(queue_runtime,r'^static void steamOriginalRecoveryBusinessCommit\([^;{}]*\)\s*\{')[0]
+queue_hint=queue_module.extract(queue_runtime,r'^struct FirstBindingHint\s*\{',True)[0]
 queue_consumer=r'''
 #include "steam_original_recovery_policy.h"
 namespace SteamOriginalRecovery {
 using Trigger=ymcc::steamOriginal::Trigger;
+using Identity=ymcc::steamOriginal::Identity;
+__FIRST_BINDING_HINT__
 struct Pending {Trigger kind;unsigned long long generation=0,sequence=0,notBeforeTick=0;};
 // Host-state ports only; the event producer and bounded queue bodies are exact.
 struct Control {std::mutex mx;std::condition_variable cv;bool stop=false;std::deque<Pending> pending;
- std::atomic<bool> startupPending{false},enabled{false},active{false};
+ std::atomic<bool> startupPending{false},enabled{false},active{false},ownsRunning{false};
+ FirstBindingHint firstBindingHint{};
+ Identity observedTarget{},observedSteam{},boundGame{},boundSteam{};
+ unsigned long long observedRules=0;
+ bool targetObserved=false,steamObserved=false,bindingQualified=false;
+ std::shared_ptr<SleepSteamRecovery::CaptureRequest> boundSleepRequest;
  std::uint64_t lastQamWakeEdge=0;
  unsigned long long latestPower=0,deferredWake=0,capacityDeferredWake=0,runningLossWakeRelay=0,sequence=0,observationSequence=0;std::shared_ptr<void> observationEvent;};
 static std::shared_ptr<Control> fixtureControl=std::make_shared<Control>();
@@ -163,7 +171,7 @@ __ENQUEUE__
 }
 __EVENTS__
 static unsigned fixturePendingWakeCount(){unsigned count=0;for(const auto& item:SteamOriginalRecovery::fixtureControl->pending)if(item.kind==ymcc::steamOriginal::Trigger::Wake)++count;return count;}
-'''.replace('__ENQUEUE__',queue_parts['enqueue']).replace('__EVENTS__','\n'.join(queue_parts[n] for n in ['steamOriginalRecoveryWake','steamOriginalRecoveryPowerReady','steamOriginalRecoverySuspend'])+'\n'+queue_business_commit)
+'''.replace('__FIRST_BINDING_HINT__',queue_hint).replace('__ENQUEUE__',queue_parts['enqueue']).replace('__EVENTS__','\n'.join(queue_parts[n] for n in ['steamOriginalRecoveryWake','steamOriginalRecoveryPowerReady','steamOriginalRecoverySuspend'])+'\n'+queue_business_commit)
 api=(root/'native/sleep_recovery_api.h').read_text('utf-8-sig')
 tail=api[api.index('struct Tail {'):api.index('struct Leases {')]
 observer_source=(root/'native/steam_session_observer.h').read_text('utf-8-sig').replace('\r\n','\n')
@@ -776,6 +784,7 @@ std::wstring extraForegroundPath;bool extraForegroundAvailable=true;
 
 bool sgReadSleepTarget(SgSleepTarget& t){t=owner;return bool(owner.pid);}
 bool nativeValveReadCurrentTarget(NativeDetectedGame* t){++fixtureValveReadCalls;if(onValveRead)onValveRead();*t=selected;return valveAvailable&&selected.pid;}
+#include "game_application_catalog.h"
 __VALVE_SELECTION__
 bool focusQueryProcessIdentity(DWORD pid,std::wstring* path,ULONGLONG* created){++fixtureWindowsQueries;if(captureIdentityUnavailablePids.count(pid))return false;if(captureProcesses.count(pid)){const auto& g=captureProcesses.at(pid);if(path)*path=g.path;if(created)*created=g.processCreated;return true;}if(extraForegroundPid&&pid==extraForegroundPid){if(!extraForegroundAvailable)return false;if(path)*path=extraForegroundPath;if(created)*created=extraForegroundCreated;return true;}if(pid==steamPid&&steamProcessAvailable){if(created)*created=steamCreated;if(path)*path=steamRoot+L"\\steam.exe";return true;}if(!gameExists||accessDenied||pid!=selected.pid)return false;if(path)*path=selected.path;if(created)*created=selected.processCreated;return true;}
 HANDLE fakeOpen(DWORD access,BOOL,DWORD pid){++fixtureWindowsQueries;if((access&PROCESS_VM_READ)&&captureVmReadDeniedPids.count(pid))return nullptr;if(captureProcesses.count(pid))return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(pid));if(pid==steamPid&&steamProcessAvailable)return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(pid));return gameExists&&!accessDenied&&pid==selected.pid?reinterpret_cast<HANDLE>(static_cast<uintptr_t>(pid)):nullptr;}

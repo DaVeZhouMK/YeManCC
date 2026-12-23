@@ -90,7 +90,12 @@ function addonScopeAdvanced(live: SharedPowerWriteScope | null, old: SharedPower
 function updateAddonPower(power: SharedPowerLifecycleSnapshot) {
   const next = linkedPowerKey(power);
   if (next === addonPowerKey.value) return;
-  if (addonPowerKey.value !== undefined) retireAddonRefresh();
+  if (addonPowerKey.value !== undefined) {
+    retireAddonRefresh();
+    // A new power session may have missed changes to the native startup files.
+    addonConfirmed.value = false;
+    addonRefreshPending = true;
+  }
   addonPowerKey.value = next;
   if (next) {
     const live = sharedPowerWriteScope(power);
@@ -139,9 +144,14 @@ function recheckAddonRecovery(power: SharedPowerLifecycleSnapshot) {
   }
 }
 async function flushAddonRefresh() {
+  // Keep notifications queued across suspend. A read without an admitted
+  // power session must not satisfy the next Ready refresh.
   if (!addonRefreshPending || addonRead || addonEditBusy.value ||
-      !active || !isUiVisible() || (addonRecoveryPending && !addonPowerKey.value)) return;
+      !active || !isUiVisible() || !addonPowerKey.value) return;
   addonRefreshPending = false;
+  // Keep the old labels for layout only. A hidden view can miss a removal or
+  // replacement, and manual launch does not perform an edit-token comparison.
+  addonConfirmed.value = false;
   cancelAddonSettlementTimer();
   const owner = addonRead = new AbortController();
   const request = addonUncertainRequest, key = addonPowerKey.value;

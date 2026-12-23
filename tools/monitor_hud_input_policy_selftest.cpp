@@ -158,18 +158,21 @@ struct CarrierTestAccess {
                 std::printf("classic crosshair=%d saved=%d left=%ld top=%ld width=%ld height=%ld\n",crosshair,placed,actual.left,actual.top,actual.right-actual.left,actual.bottom-actual.top);
             }
         }
-        for(bool crosshair:{false,true}){
+        for(bool crosshair:{false,true})for(bool placed:{false,true})for(bool locked:{false,true}){
             const auto version=s->seq+1;
             Json a={{"layout","steamOs"},{"position",5},{"crosshair",crosshair?"dot":"none"},
-                    {"dragLocked",false},{"dragX",.25},{"dragY",.4},{"dragRevision",version}};
+                    {"dragLocked",locked},{"dragRevision",version}};
+            if(placed){a["dragX"]=.25;a["dragY"]=.4;}
             Json frame={{"hudId",s->id},{"nonce",s->nonce},{"show",true},{"seq",version},{"expiresAt",wallNow()+7000},
                     {"data",{{"source","ymcc-uniform"}}},{"preferences",{{"ymcc",a}}}};
             expect(carrier.frame(s->id,s->nonce,frame),"accept SteamOS bar");
             s->layout=true;s->position=5;s->width=603;s->height=40;
             carrier.refresh(s);
             const auto work=s->placementArea;
-            expect(s->drag.position.locked&&!s->drag.position.placed,"SteamOS rejects unlock and stale drag");
-            expect(s->panel.top==work.top&&s->panel.left==work.left+(work.right-work.left-603)/2,"SteamOS pinned top center");
+            expect(s->drag.position.locked==locked&&s->drag.position.placed==placed,"SteamOS follows shared drag lock");
+            expect(s->panel.top==work.top+(placed?std::lround(.4*(work.bottom-work.top)):0)&&
+                   s->panel.left==work.left+(placed?std::lround(.25*(work.right-work.left)):(work.right-work.left-603)/2),
+                   "SteamOS defaults to flush top center and retains user placement");
         }
         carrier.shutdown();
         return passed;

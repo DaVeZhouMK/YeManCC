@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { transformSync } from 'esbuild';
+import { transform } from 'esbuild';
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
+await withMonitorModelOutput(null,'gamepad-manual-vibration-power',async()=>{
 
 const card = fs.readFileSync(new URL('../src/components/ControllerFeedbackCapabilitiesCard.vue', import.meta.url), 'utf8');
 const api = fs.readFileSync(new URL('../src/bridge/api.ts', import.meta.url), 'utf8');
@@ -9,6 +11,7 @@ const trigger = card.slice(card.indexOf('async function triggerVibration('), car
 const vibrate = api.match(/^  vibrate: [\s\S]*?\n\};/m)?.[0].slice(0, -3);
 assert(trigger.includes('async function triggerVibration(') && vibrate);
 const ready = {known:true, phase:'ready', generation:3, suspendSerial:2, observedNotificationSequence:10, publicationRevision:7};
+const compiled0 = (await transform(`const gamepadFeedback = {${vibrate}}; ${trigger}`, {loader:'ts'})).code;
 const initial = () => {
   const calls = [], timers = new Set(), ref = value => ({value});
   let confirmed = 0;
@@ -32,7 +35,7 @@ const initial = () => {
   };
   context.confirmSharedPowerPublication=async permit=>permit.current();
   vm.createContext(context);
-  vm.runInContext(transformSync(`const gamepadFeedback = {${vibrate}}; ${trigger}`, {loader:'ts'}).code,context);
+  vm.runInContext(compiled0,context);
   return {context,calls,timers,confirmed:() => confirmed};
 };
 const flush = async () => { for(let i=0;i<10;i++) await Promise.resolve(); };
@@ -65,3 +68,4 @@ const expected = {strength:36,feedbackSource:'manual-test',powerScope:[3,2,10],p
   assert.equal(calls.length,1);
 }
 console.log('MANUAL_VIBRATION_POWER_OK cases=3 ports=memory');
+});

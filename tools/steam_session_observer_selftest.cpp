@@ -554,6 +554,41 @@ static void trackerSourceRealCases(const std::wstring& root,const std::wstring& 
     projectionCheck("actual-negative-publication-preserves-full-other-member-observation",dropped&&dropped->status==TrackerStatus::ParserRemoved&&dropped->parsedSource&&dropped->parsedSource->processLifetime.inventory.members.size()==1&&dropped->parsedSource->processLifetime.inventory.members[0].pid==helper.pi.dwProcessId);
     const auto negative=nativeSteamGameTrackerPeek(key,[]{return true;});
     projectionCheck("negative-memory-peek-withholds-old-running-projection",!negative.association&&negative.observation&&negative.observation->status==TrackerStatus::ParserRemoved&&!negative.observation->parsedSource);
+    // Win5: years of prior sessions put the file 4154 bytes past the cap, but
+    // both launch records and the current client reset fit in the final 2 MiB.
+    const auto cap=ymcc::sleepsteam::trackerMaximumBytes;
+    const auto reset="["+at+"] Client version: 1797451042\r\n";
+    const auto retail="["+at+"] AppID 4128400 adding PID "+std::to_string(game.pid)+" as a tracked process \""+W2U(game.path)+"\"\r\n";
+    const auto large=[&](const std::string& suffix){
+        write(std::string(cap+4154-suffix.size(),'x')+suffix);
+        return fresh();
+    };
+    const auto count=fixtureProjectionSourceReads;
+    auto native=large("\n"+other+reset+retail);
+    projectionCheck("win5-retail-exact-client-session-without-pre-reset-member",native&&native->hasHistoricalBinding()&&
+        native->trackerAppId==4128400&&native->fullGameId==4128400&&native->parsedSource&&
+        native->parsedSource->processLifetime.inventory.members.size()==1&&native->observation.truncated&&
+        native->observation.originalBytes==cap+4154&&native->observation.returnedBytes==cap&&fixtureProjectionSourceReads==count+1);
+    auto shortcut=large("\r\n"+reset+original+other);
+    projectionCheck("win5-shortcut-preserves-64bit-id-and-both-scopes",shortcut&&shortcut->hasHistoricalBinding()&&
+        shortcut->fullGameId==full&&shortcut->parsedSource&&shortcut->parsedSource->runningList.inventory.members.size()==2&&
+        shortcut->parsedSource->processLifetime.inventory.members.size()==2&&fixtureProjectionSourceReads==count+2);
+    const auto ended=large("\n"+reset+original+"["+at+"] AppID "+std::to_string(full)+" no longer tracking PID "+std::to_string(game.pid)+", exit code 0\n");
+    projectionCheck("win5-session-drop-invalidates-a-previous-association",ended&&ended->status==TrackerStatus::ParserRemoved&&!nativeSteamGameTrackerPeek(key,[]{return true;}).association);
+    const auto resetAgain=large("\n"+reset+original+reset);
+    projectionCheck("later-client-reset-wins-over-earlier-add",resetAgain&&resetAgain->status==TrackerStatus::ParserUnknown&&!resetAgain->hasHistoricalBinding());
+    const auto refuseSuffix=[&](const std::string& suffix){
+        const auto result=large(suffix);
+        return result&&result->status==TrackerStatus::SourceTruncated&&!result->parsedSource&&!result->hasHistoricalBinding();
+    };
+    projectionCheck("truncated-game-log-cannot-use-an-add-alone",refuseSuffix("\n"+original));
+    projectionCheck("embedded-reset-is-not-a-boundary",refuseSuffix("prefix"+reset+original));
+    projectionCheck("reset-at-cut-is-not-a-proven-line",refuseSuffix(reset+std::string(cap-reset.size()-original.size()-1,'x')+"\n"+original));
+    projectionCheck("malformed-reset-not-admitted",refuseSuffix("\n["+at+"] Client version: 1234x\n"+original));
+    projectionCheck("stale-reset-not-admitted",refuseSuffix("\n[2001-01-01 12:00:00] Client version: 1234\n"+original));
+    projectionCheck("partial-final-row-not-admitted",refuseSuffix("\n"+reset+original+"["+at+"] Remove "));
+    projectionCheck("future-client-reset-not-admitted",refuseSuffix("\n[2099-01-01 12:00:00] Client version: 1234\n"+original));
+    projectionCheck("malformed-later-reset-not-skipped",refuseSuffix("\n"+reset+"["+at+"] Client version: broken\n"+original));
     write(std::string(ymcc::sleepsteam::trackerMaximumBytes+1,'x'));auto truncated=fresh();
     projectionCheck("truncated-source-never-publishes-derived-projections",truncated&&truncated->status==TrackerStatus::SourceTruncated&&!truncated->parsedSource&&!nativeSteamGameTrackerPeek(key,[]{return true;}).association);
     if(!DeleteFileW(file.c_str()))throw std::runtime_error("projection fixture file delete");auto unavailable=fresh();
@@ -732,6 +767,13 @@ static void trackerFreshSourceCases(const std::wstring& root,const std::wstring&
     freshCheck("second-post-pin-equivalent-call-requires-another-physical-pair",second.complete&&fixtureFreshGameReads==before+2&&fixtureFreshConsoleReads==consoleBefore+2);
     auto pure=nativeSteamGameTrackerPeek(key,current);const auto sourceCount=fixtureFreshGameReads,consoleCount=fixtureFreshConsoleReads;
     freshCheck("memory-peek-cannot-supply-fresh-source-or-console",pure.association&&!pure.association->parsedSource&&!pure.currentSource&&fixtureFreshGameReads==sourceCount&&fixtureFreshConsoleReads==consoleCount);
+    const auto withReset=std::string(ymcc::sleepsteam::trackerMaximumBytes+20,'x')+"\n["+at+"] Client version: 1797451042\n"+original+other;
+    write(gameFile,withReset);
+    const auto bounded=facade();
+    freshCheck("fresh-gamelink-client-session-joins-console-once",bounded.complete&&bounded.gameId==std::to_string(full)&&
+        bounded.primary.value("originalAllowed",false)&&bounded.primary.value("nativePrimaryVerified",false)&&
+        bounded.log.value("truncated",false)&&bounded.log.value("clientSessionOffsetInTail",0ULL)>0&&
+        fixtureFreshGameReads==sourceCount+1&&fixtureFreshConsoleReads==consoleCount+1);
     write(gameFile,original+other+"["+at+"] Remove "+std::to_string(full)+" from running list\n");
     auto removed=facade(),lifetime=facade(TrackingScope::ProcessLifetime);
     freshCheck("gamelink-running-and-lifetime-scopes-stay-distinct",removed.complete&&removed.binding.status=="removed"&&removed.gameId.empty()&&!removed.primary.value("originalAllowed",true)&&lifetime.complete&&lifetime.binding.status=="tracked"&&lifetime.primary.value("originalAllowed",false));
@@ -785,6 +827,14 @@ static void steamOnlyLogSourceCases(const std::wstring& root,const std::wstring&
     const auto load=[&](SteamLogKind kind,SteamLogReadPolicy policy,const SteamLogReadAdmission& admit=[](){return true;}){return nativeSteamLogSource(expected,kind,policy,admit);};
     auto complete=load(SteamLogKind::GameProcess,SteamLogReadPolicy::CompleteOnly);
     sourceCheck("complete-source-owns-full-original-inventory-and-binding",complete&&complete->complete&&!complete->diagnosticOnly&&complete->runningInventory.complete&&complete->runningInventory.rows.size()==1&&complete->binding(game.pi.dwProcessId,W2U(gamePath),at,at).status=="tracked");
+    const auto clientLog="\r\n["+at+"] Client version: 1797451042\r\n"+add;
+    write(file,std::string(trackerMaximumBytes+4154-clientLog.size(),'x')+clientLog);
+    auto bounded=load(SteamLogKind::GameProcess,SteamLogReadPolicy::CompleteOnly);
+    sourceCheck("client-session-shared-with-strict-inventory-and-sleep",bounded&&bounded->completeGameProcess()&&
+        bounded->observation.truncated&&bounded->observation.clientSessionOffset==trackerMaximumBytes-clientLog.size()+2&&
+        bounded->lines.size()==2&&bounded->lifetimeInventory.rows.size()==1&&bounded->runningInventory.rows.size()==1&&
+        bounded->binding(game.pi.dwProcessId,W2U(gamePath),at,at).status=="tracked");
+    write(file,add);
     NativeDetectedGame selected;selected.pid=game.pi.dwProcessId;selected.processCreated=gameBirth;selected.path=gamePath;
     g_powerLifecycle=PowerLifecycle::Suspending;auto suspending=load(SteamLogKind::GameProcess,SteamLogReadPolicy::CompleteOnly);
     sourceCheck("suspending-source-does-not-borrow-ready-only-game-scope",suspending->complete&&!nativeGameFactScope(selected,g_gameRulesEpoch.load(),currentPowerGeneration()));

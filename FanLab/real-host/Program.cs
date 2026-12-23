@@ -1650,7 +1650,9 @@ internal sealed class HostDiagnosticLog
         // "1" readable for existing installs so diagnostics never
         // disappear merely because the two processes use different
         // representations of the same explicit user choice.
-        var enabledValue = File.ReadAllText(enabledFlagPath).Trim();
+        // Keep a fresh full BOM-aware read; the flag is normally just "enabled".
+        using var input = new StreamReader(enabledFlagPath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 128);
+        var enabledValue = input.ReadToEnd().Trim();
         return string.Equals(enabledValue, "enabled", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(enabledValue, "1", StringComparison.Ordinal);
     }

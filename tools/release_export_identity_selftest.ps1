@@ -24,7 +24,7 @@ function Fixture {
  Text (Join-Path $project 'version.json') '{"version":"0.0.33"}'
  # Keep the existing Web contract: the required probe replaces the optional CSS fixture.
  foreach($name in @('index.html','hud-output.html','radial-output.html','app.config.json','assets/current.js')){Text (Join-Path $work ('Build/App/Web/'+$name)) ('web-'+$name)}
- foreach($name in @('YeManCC.exe','YeManRecoveryService.exe','YeManControllerVisibilityProbe.exe','YMCCRtssProfileHelper.exe','YMCCOverlayBridge.dll')){Text (Join-Path $work ('Build/App/Native/'+$name)) ('inert-native-'+$name)}
+ foreach($name in @('YeManCC.exe','YeManRecoveryService.exe','YMCCNetworkLogonWorker.exe','YeManControllerVisibilityProbe.exe','YMCCRtssProfileHelper.exe','YMCCOverlayBridge.dll')){Text (Join-Path $work ('Build/App/Native/'+$name)) ('inert-native-'+$name)}
  foreach($name in @('dist/index.js','plugin.json','package.json','LICENSE.decky-api','LICENSE.vue')){Text (Join-Path $work ('Build/App/Decky/plugins/ymcc-sidebar/'+$name)) ('decky-'+$name)}
  foreach($name in @('PluginLoader_noconsole.exe','LICENSE.decky-loader')){Text (Join-Path $project ('PowerControl/decky/'+$name)) ('loader-'+$name)}
  # Include the newer battery export lane with inert bytes; no owner is run.
@@ -388,7 +388,35 @@ Case 'fixture orchestration source identity detects same-length changes without 
  foreach($name in $names){if(@($changed|Where-Object {$_.path-ceq$name}).Count-ne1){throw ('MISSING_CHANGED_ORCHESTRATION_SOURCE: '+$name)}}
  Reject {Assert-ExportBuildIdentity $f.project $f.work} 'EXPORT_SOURCE_CHANGED:'
 }
-Case 'source/build/staging/whole ZIP including identity match' {param($f)$b=Assert-ExportBuildIdentity $f.project $f.work;$r=Assert-ExportArchiveIdentity $f.zip $f.stage $b;if($r.status-ne'passed'-or$r.files-ne33){throw 'Unexpected valid receipt'}}
+Case 'source/build/staging/whole ZIP including identity match' {param($f)$b=Assert-ExportBuildIdentity $f.project $f.work;$r=Assert-ExportArchiveIdentity $f.zip $f.stage $b;if($r.status-ne'passed'-or$r.files-ne35){throw 'Unexpected valid receipt'}}
+Case 'cold Steam BAT and network worker stay paired from build to ZIP' {param($f)
+ $bat='PowerControl/YeManSteam.bat'
+ $worker='YeManCC/YMCCNetworkLogonWorker.exe'
+ $source=Join-Path $f.project $bat
+ $exe=Join-Path $f.work 'Build/App/Native/YMCCNetworkLogonWorker.exe'
+ foreach($relative in @($bat,$worker)){
+  $rows=@($f.build.payload|Where-Object path -CEQ $relative)
+  $file=Join-Path $f.stage $relative
+  if($rows.Count -ne 1 -or $rows[0].sha256 -cne (Get-ExportFileHash $file)){throw "Unbound Steam startup file: $relative"}
+  Alter $file
+  Reject {Assert-ExportStagedBuild $f.stage $f.build -BeforeCompletePackage} "EXPORT_STAGE_MISMATCH: $relative"
+  Reject {Write-ExportInstalledIdentityFromArchive $f.stage $f.zip $f.build (Join-Path $f.root 'backup')} "EXPORT_STAGE_MISMATCH: $relative"
+  Alter $file
+ }
+ Alter $source
+ Reject {Assert-ExportBuildIdentity $f.project $f.work} 'EXPORT_SOURCE_CHANGED:'
+ Alter $source
+ Alter $exe
+ Reject {Assert-ExportBuildIdentity $f.project $f.work} 'EXPORT_BUILD_CHANGED:'
+ Alter $exe
+ $null=Assert-ExportBuildIdentity $f.project $f.work
+ $null=Assert-ExportArchiveIdentity $f.zip $f.stage $f.build
+ Zip-Edit $f $worker delete
+ Reject {Assert-ExportArchiveIdentity $f.zip $f.stage $f.build} "EXPORT_ZIP_MISSING: $worker"
+ Zip-Edit $f $worker add ([IO.File]::ReadAllText($exe))
+ Zip-Edit $f $bat replace 'old startup BAT'
+ Reject {Assert-ExportArchiveIdentity $f.zip $f.stage $f.build} "EXPORT_ZIP_MISMATCH: $bat"
+}
 Case 'development install refreshes stale identity only after matching native web and Decky' {param($f)
  $old='old-development-identity';Text (Join-Path $f.stage 'YeManCC/export-identity.json') $old
  $backup=Join-Path $f.root 'installed-backup'

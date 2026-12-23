@@ -29,6 +29,7 @@ struct Binding {
     HWND target=nullptr,carrier=nullptr;
     DWORD pid=0;
     bool globalProbe=false; // Explicit local global observation route.
+    bool hiddenMonitorAnchor=false; // Exact foreground lifetime only; never a return/game target.
     bool pointerInteractive=false; // Only the bounded UI rectangle receives pointer input.
     bool detachedPointer=false; // Monitor invariant: display tree disabled; separate panel receives pointers.
     bool observationHold=false; // Private display only; physical input remains with the game.

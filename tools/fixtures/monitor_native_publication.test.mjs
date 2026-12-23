@@ -7,13 +7,13 @@ import test from 'node:test';
 import {bootFixtureChildEnvironment,createFixtureCaseScratch,displayOwnerDirectory} from '../boot_modes_fixture/harness.mjs';
 import {runPublicationParser} from './monitor_native_publication.mjs';
 import {readSettingsResult,replaySettings} from './monitor_settings_replay.mjs';
-import {monitorMemoryTemp,monitorReportJson,resolveHwinfoOutput,withBootFixtureOutput,withFreshFixtureOutput,withHwinfoFixtureOutput} from './hwinfo_fixture_output.mjs';
+import {compileFixtureText,monitorMemoryTemp,monitorReportJson,resolveHwinfoOutput,withBootFixtureOutput,withFreshFixtureOutput,withHwinfoFixtureOutput} from './hwinfo_fixture_output.mjs';
 import {openHudReplay} from './monitor_hud_replay.mjs';
 import {replayHudArtifact} from './monitor_hud_artifact.mjs';
 import {replayLayout} from './monitor_layout_replay.mjs';
 import {createHash} from 'node:crypto';
 import {withHudModule} from './monitor_hud_module.mjs';
-import {pinBaselineBuild,pinMonitorBuild} from './baseline_build_storage.mjs';
+import {pinBaselineBuild,pinMonitorBuild,motionCompiler} from './baseline_build_storage.mjs';
 import {verifyBootProjection} from './log_snapshot_boot.mjs';
 
 const control={
@@ -26,6 +26,39 @@ function preserve(t,key){
   delete process.env[key];
   t.after(()=>{if(saved===undefined)delete process.env[key];else process.env[key]=saved;});
 }
+
+test('shared fixture compiler bounds entries and text and restores temp on failure',()=>{
+  const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+  const env=()=>keys.map(k=>process.env[k]);
+  const original=env(),dir=monitorMemoryTemp();
+  let calls=0;
+  const compiler=(text,options)=>{
+    ++calls;
+    assert.deepEqual(env(),keys.map(()=>dir));
+    return {code:JSON.stringify(options)+text};
+  };
+  const run=(s,loader='ts',jsx=false)=>compileFixtureText(compiler,s,loader,jsx);
+  const sample='x\ud800',first=run(sample);
+  assert.equal(run(sample),first);
+  assert.equal(calls,1);
+  assert.notEqual(run('x\ufffd'),first);
+  assert.notEqual(run(sample,'js'),first);
+  assert.notEqual(run(sample,'ts',true),first);
+  assert.throws(()=>compileFixtureText(()=>({code:{}}),sample,'ts',false),/compiler output/);
+  assert.throws(()=>compileFixtureText(()=>{throw Error('injected')},sample,'ts',false),/injected/);
+  assert.deepEqual(env(),original);
+  run('oldest');
+  for(let i=0;i<127;i++)run('entry'+i);
+  let n=calls;run('oldest');assert.equal(calls,n);
+  run('entry127');
+  n=calls;run('oldest');assert.equal(calls,n+1);
+  run(sample);
+  for(let i=0;i<6;i++)run('x'.repeat(400000)+i);
+  n=calls;run(sample);assert.equal(calls,n+1);
+  const oversize='z'.repeat(2097152);
+  n=calls;run(oversize);run(oversize);assert.equal(calls,n+2);
+  assert.deepEqual(env(),original);
+});
 
 test('monitor report counts UTF-8 bytes including the optional final newline',()=>{
   const report={label:'监控'};
@@ -108,17 +141,47 @@ test('monitor object release verifies both objects before deleting either and re
   }
 });
 
+test('motion compiler rejects pre-existing symbols and leaves retained evidence alone',t=>{
+  const owned=createFixtureCaseScratch();
+  t.after(()=>owned.remove());
+  const dir=owned.root,exe=path.join(dir,'mutant.exe');
+  const leaves=['compiler.pdb','mutant.pdb'];
+  let calls=0;
+  const fake=retained=>motionCompiler({retained,spawnSync(){calls++;return {status:0};},
+    logged:(_,r)=>r,success:r=>assert.equal(r.status,0)});
+  for(const name of leaves){
+    const file=path.join(dir,name);
+    fs.writeFileSync(file,'prior',{flag:'wx'});
+    assert.throws(()=>fake(false).compile(['/Zi'],'log',dir,{},exe),/Pre-existing motion debug symbols/);
+    assert.equal(calls,0);
+    assert.equal(fs.readFileSync(file,'utf8'),'prior');
+    fs.unlinkSync(file);
+  }
+  const kept=path.join(dir,leaves[0]);
+  fs.writeFileSync(kept,'retain',{flag:'wx'});
+  assert.equal(fake(true).compile(['/Zi'],'log',dir,{},exe),null);
+  assert.equal(fs.readFileSync(kept,'utf8'),'retain');
+  assert.equal(calls,1);
+});
+
 test('settings baseline retires only the unchanged pair after success',t=>{
   const owned=createFixtureCaseScratch();
   t.after(()=>owned.remove());
-  const pair=label=>{
+  const pair=(label,content='object')=>{
     const dir=path.join(owned.root,label);
     fs.mkdirSync(dir);
     const obj=path.join(dir,'settings-baseline-native.obj'),exe=path.join(dir,'settings-baseline-native.exe');
-    fs.writeFileSync(obj,'object',{flag:'wx'});
+    fs.writeFileSync(obj,content,{flag:'wx'});
     fs.writeFileSync(exe,'program',{flag:'wx'});
     return {obj,exe,build:pinBaselineBuild(dir)};
   };
+  const payload=Buffer.alloc(65536*2+17,0x6a);
+  payload[65536]=0;payload[payload.length-1]=0xff;
+  const large=pair('multi-chunk',payload);
+  const [row]=large.build.releaseObject();
+  assert.equal(row.bytes,payload.length);
+  assert.equal(row.sha256,createHash('sha256').update(payload).digest('hex'));
+  assert.deepEqual(large.build.retire(false).removedObject,row);
   for(const keep of [false,true]){
     const {obj,exe,build}=pair('retire-'+keep);
     build.releaseObject();
@@ -667,6 +730,20 @@ test('calibration scratch bounds startup failure, changed owner and output overf
     fs.writeFileSync(path.join(out,'size'),'12345');
   }),/FIXTURE_STORAGE_RUN_BYTES/);
   assert(!fs.existsSync(dir));
+  // Simulate a lost child receipt without starting a child. Retire only
+  // the empty test-owned directory after proving the next run is refused.
+  let simulatedOwner;
+  try {
+    await assert.rejects(withCalibrationRun(workspace,true,out=>{
+      dir=out;
+      simulatedOwner=fs.lstatSync(out,{bigint:true});
+    },()=>false),/FIXTURE_STORAGE_CHILD_UNCONFIRMED/);
+    assert.deepEqual(vars.map(key=>process.env[key]),previous);
+    assert.deepEqual(fs.readdirSync(dir),[]);
+    await assert.rejects(run(()=>assert.fail()),/FIXTURE_STORAGE_PENDING_SCRATCH/);
+  } finally {
+    if(simulatedOwner&&fs.existsSync(dir))reclaimOwnedFixtureScratch(workspace,dir,simulatedOwner);
+  }
   const originalFailure=Error('injected fixture failure');
   await assert.rejects(run(async out=>{
     dir=out;
@@ -888,6 +965,61 @@ test('monitor scratch overrun survives cleanup and keeps original failure',async
    assert(!fs.existsSync(scratch.root));
   }
  });
+});
+
+test('monitor parser preserves an interrupted generator and refuses another slot',async t=>{
+ const {syncBuiltinESMExports}=await import('node:module');
+ const {reclaimOwnedFixtureScratch}=await import('./hc_reviewed_calibration/toolchain.mjs');
+ const original=childProcess.spawnSync;
+ let dir,identity,calls=0;
+ const stub=t.mock.method(childProcess,'spawnSync',(program,args,options)=>{
+  if(!args.includes('--emit-source'))return original(program,args,options);
+  ++calls;
+  dir=options.env.TEMP;
+  identity=fs.lstatSync(dir,{bigint:true});
+  return {status:null,signal:'SIGTERM',error:Error('injected generator timeout')};
+ });
+ const trial=()=>runPublicationParser({...control,variable:null,name:'amd-csv-after',recordedRows:false});
+ try{
+  syncBuiltinESMExports();
+  assert.throws(trial,/injected generator timeout/);
+  assert(fs.existsSync(dir));
+  assert.throws(trial,/FIXTURE_STORAGE_PENDING_SCRATCH/);
+  assert.equal(calls,1);
+ }finally{
+  stub.mock.restore();syncBuiltinESMExports();
+  if(identity&&fs.existsSync(dir))reclaimOwnedFixtureScratch(path.resolve('../../..'),dir,identity);
+ }
+});
+
+test('monitor publisher refuses a second scratch after unconfirmed child termination',async t=>{
+ const {syncBuiltinESMExports}=await import('node:module');
+ const {publishFixture}=await import('./monitor_native_publication.mjs');
+ const {reclaimOwnedFixtureScratch}=await import('./hc_reviewed_calibration/toolchain.mjs');
+ const variable='YMCC_MONITOR_GPU_OUT',argv=process.argv;
+ preserve(t,variable);preserve(t,'YMCC_SIM_MANAGED_RUN');
+ const original=childProcess.spawnSync;
+ let dir,identity,calls=0;
+ const stub=t.mock.method(childProcess,'spawnSync',(program,args,options)=>{
+  if(path.basename(program).toLowerCase()!=='cl.exe')return original(program,args,options);
+  ++calls;
+  dir=options.cwd;
+  identity=fs.lstatSync(dir,{bigint:true});
+  return {status:null,signal:'SIGTERM',error:Error('injected compiler timeout')};
+ });
+ const trial=()=>publishFixture({variable,name:'gpu',stem:'probe',executable:'probe',
+  receipt:'unused.json',consumer:'unused.mjs',cpp:'// injected timeout'});
+ try{
+  syncBuiltinESMExports();
+  process.argv=[...argv.slice(0,2),'--replay'];
+  assert.throws(trial,/injected compiler timeout/);
+  assert.equal(fs.readFileSync(path.join(dir,'probe.cpp'),'utf8'),'// injected timeout');
+  assert.throws(trial,/FIXTURE_STORAGE_PENDING_SCRATCH/);
+  assert.equal(calls,1);
+ }finally{
+  stub.mock.restore();syncBuiltinESMExports();process.argv=argv;
+  if(identity&&fs.existsSync(dir))reclaimOwnedFixtureScratch(path.resolve('../../..'),dir,identity);
+ }
 });
 
 test('compact native reports refuse a nonempty owner before starting a compiler',t=>{

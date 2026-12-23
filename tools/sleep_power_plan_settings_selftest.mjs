@@ -12,8 +12,11 @@ const withoutPublication = process.argv.includes('--without-sleep-preference-pub
 const compiled = await build({
   stdin: { contents: `export * as repo from './src/bridge/settingsRepository';
     export { stampSettingsBaseline } from './src/bridge/settingsBaseline';
+    export * as fan from './src/bridge/fanFeature';
+    export { ensureDesktopModeStartupDefault } from './src/bridge/desktopModeStartup';
+    export { ensureGameBarControllerStartup, setGameBarControllerEnabled } from './src/bridge/gameBarControllerStartup';
     export { onSharedPowerLifecycle, getSharedPowerLifecycle } from './src/bridge/powerLifecycleState';
-    export { captureStaticWakeAdmission, optimizeSleepPowerPlans, getSleepPowerPlanOptimizationEnabled, setSleepPowerPlanOptimizationEnabled,
+    export { healBootMirror, captureStaticWakeAdmission, optimizeSleepPowerPlans, getSleepPowerPlanOptimizationEnabled, setSleepPowerPlanOptimizationEnabled,
       getStaticWakeAutoScanEnabled, setStaticWakeAutoScanEnabled } from './src/bridge/yeman';`,
     resolveDir: process.cwd(), loader: 'ts' },
   bundle: true, write: false, metafile: true, format: 'cjs', platform: 'browser',
@@ -48,18 +51,32 @@ async function fixture() {
   async function dispatch({ cmd, args }) {
     switch (cmd) {
       case 'power.lifecycle': return fx.power;
+      case 'fanLog.setEnabled':
+        assert.deepEqual(Object.keys(args), []);
+        return { enabled: false };
       case 'settings.location': return { directory, file, backup: `${file}.bak` };
       case 'fs.exists': assert.equal(args.path,file);return true;
       case 'fs.readTextFile': assert.equal(args.path,file);await fx.readGate?.hold();return fx.encoded;
       case 'settings.read':
-        assert.equal(args.path, file);
+        assert.equal(args.path, fx.expectedFile ?? file);
         await fx.readGate?.hold();
         if (fx.readUnavailable) return { stamp: 'fixture-read-fail', readFault: 'unavailable', content: '' };
         return { stamp: fx.encoded, unchanged: args.stamp === fx.encoded, content: fx.encoded };
       case 'settings.write':
         assert.equal(args.path, file);
-        assert.equal(args.baseline.sleep[fx.setting ?? 'sleepPowerPlanOptimizationEnabled'], true);
-        assert.equal(JSON.parse(args.content).sleep[fx.setting ?? 'sleepPowerPlanOptimizationEnabled'], false);
+        if (fx.desktopInit) {
+          const saved=JSON.parse(args.content);
+          assert.equal(saved.startupDesired.desktopModeOnBoot,true);
+          assert.deepEqual(saved.sleep,structuredClone(args.baseline.sleep));
+        } else if (fx.gameBarEdit) {
+          assert.equal(args.baseline.startupDesired.gameBarControllerOnBoot,true);
+          const saved=JSON.parse(args.content);
+          assert.equal(saved.startupDesired.gameBarControllerOnBoot,false);
+          assert.deepEqual(saved.sleep,structuredClone(args.baseline.sleep));
+        } else {
+          assert.equal(args.baseline.sleep[fx.setting ?? 'sleepPowerPlanOptimizationEnabled'], true);
+          assert.equal(JSON.parse(args.content).sleep[fx.setting ?? 'sleepPowerPlanOptimizationEnabled'], false);
+        }
         await fx.ackGate?.hold();
         if (args.powerScope && (fx.power.publicationRevision !== args.powerPublicationRevision ||
             fx.power.suspendSerial !== args.powerScope[1] || fx.power.hardwareWritesAllowed !== true))
@@ -73,6 +90,22 @@ async function fixture() {
       case 'power.listSchemes':
         await fx.listGate?.hold();
         return fx.schemeListReply ?? { ok: true, code: 0, schemes: [scheme.toUpperCase()] };
+      case 'bootTask.controlCenterPresent':
+        return {canonical:true,root:false,canonicalLogonEnabled:true,rootLogonEnabled:false};
+      case 'bootTask.systemLogonState': {
+        assert.equal(args.task,'desktop');
+        if(fx.peerOff){
+          const latest=JSON.parse(fx.encoded);
+          latest.startupDesired.desktopModeOnBoot=false;
+          fx.encoded=JSON.stringify(latest);
+        }
+        return {canonical:{definition:'legacy',taskEnabled:true,triggerEnabled:true},
+          root:{definition:'missing',taskEnabled:false,triggerEnabled:false}};
+      }
+      case 'registry.gameBarController.read': return fx.gameBar ?? 1;
+      case 'registry.gameBarController.write':
+        fx.gameBar=args.enabled?1:0;
+        return true;
       case 'registry.read': return fx.plan.get(`${args.path}|${args.name}`) ?? null;
       case 'shell.run': {
         assert.equal(args.program, 'powercfg');
@@ -135,6 +168,76 @@ async function fixture() {
 }
 
 const cases = [];
+await check('Fan startup after settings reset requires a confirmed curve from the new generation', async ({api,fx})=>{
+  const {repo,fan}=api;
+  const initial=JSON.parse(fx.encoded);
+  initial.startupDesired.fanControl=true;
+  initial.fan.preset='aggressive';
+  fx.encoded=JSON.stringify(initial);
+  await fan.initializeFanFeature();
+  assert.equal(fan.getFanSelectedPreset(),'aggressive');
+  assert.equal(fan.isFanFeatureRequested(),true);
+  repo.clearSettingsCache();
+  assert.equal(fan.isFanFeatureRequested(),false);
+  initial.fan.preset='soft';
+  const custom = [
+    {tempC:0,dutyPercent:5}, {tempC:40,dutyPercent:35},
+    {tempC:70,dutyPercent:70}, {tempC:100,dutyPercent:100},
+  ];
+  initial.fan.presetCurves={soft:custom};
+  initial.fan.nodes=custom;
+  fx.encoded=JSON.stringify(initial);
+  fx.readUnavailable=true;
+  assert.equal(await fan.confirmFanStartupCurve(()=>true),false);
+  assert.equal(fan.isFanFeatureRequested(),false);
+  fx.readUnavailable=false;
+  assert.equal(await fan.confirmFanStartupCurve(()=>true),true);
+  assert.equal(fan.getFanSelectedPreset(),'soft');
+  assert.equal(fan.isFanFeatureRequested(),true);
+  assert.deepEqual(structuredClone(fan.getFanPresetCurve('soft')),custom);
+  const reads=fx.calls.filter(c=>c.cmd==='settings.read').length;
+  assert.equal(await fan.confirmFanStartupCurve(()=>true),true);
+  assert.equal(fx.calls.filter(c=>c.cmd==='settings.read').length,reads);
+  const nextDir=directory+'-other';
+  fx.expectedFile=nextDir+'\\yeman-settings.json';
+  repo.setSettingsDirectory(nextDir);
+  assert.equal(fan.isFanFeatureRequested(),false);
+  initial.fan.preset='balanced';
+  initial.fan.nodes=custom.map(n=>({...n,dutyPercent:Math.min(100,n.dutyPercent+4)}));
+  delete initial.fan.presetCurves;
+  fx.encoded=JSON.stringify(initial);
+  assert.equal(await fan.confirmFanStartupCurve(()=>true),true);
+  assert.equal(fan.getFanSelectedPreset(),'balanced');
+  assert.deepEqual(structuredClone(fan.getFanPresetCurve('balanced')),initial.fan.nodes);
+  assert.equal(fx.calls.filter(c=>c.cmd==='settings.read'&&c.args.path===fx.expectedFile).length,1);
+  // Another window edits the curve, but the settings directory stays the same.
+  const generation=repo.getSettingsGeneration();
+  initial.fan.preset='aggressive';
+  initial.fan.nodes=custom;
+  fx.encoded=JSON.stringify(initial);
+  assert.equal((await repo.readSettingsSection('startupDesired',{retryTransientRead:true})).fanControl,true);
+  assert.equal(repo.getSettingsGeneration(),generation);
+  assert.equal(fan.isFanFeatureRequested(),false,'old curve still authorized after a peer changed the preset');
+  assert.equal(await fan.confirmFanStartupCurve(()=>true),true);
+  assert.equal(fan.getFanSelectedPreset(),'aggressive');
+  assert.deepEqual(structuredClone(fan.getFanPresetCurve('aggressive')),custom);
+  initial.fan.nodes=custom.map(n=>({...n,dutyPercent:Math.min(100,n.dutyPercent+3)}));
+  fx.encoded=JSON.stringify(initial);
+  await repo.readSettingsSection('startupDesired',{retryTransientRead:true});
+  assert.equal(fan.isFanFeatureRequested(),false,'old curve still authorized after an edit of the same preset');
+  assert.equal(await fan.confirmFanStartupCurve(()=>true),true);
+  assert.deepEqual(structuredClone(fan.getFanPresetCurve('aggressive')),initial.fan.nodes);
+  initial.fan.motionEnabled=!initial.fan.motionEnabled;
+  initial.fan.deviceIdentity={model:'fixture'};
+  fx.encoded=JSON.stringify(initial);
+  await repo.readSettingsSection('startupDesired',{retryTransientRead:true});
+  assert.equal(fan.isFanFeatureRequested(),true,'unrelated fan metadata invalidated the curve');
+  const before=fx.calls.length;
+  assert.equal(await fan.confirmFanStartupCurve(()=>true),true);
+  assert.equal(fx.calls.length,before,'unchanged curve needs no extra IPC');
+  assert.equal(fx.durableCommits,0);
+  assert.equal(fx.calls.filter(c=>c.cmd==='settings.write').length,0);
+});
 async function check(name, fn) {
   const f = await fixture();
   try {
@@ -279,6 +382,78 @@ await check('A fallback value cannot enable either preference editor', async ({a
   assert.equal(writes(),0);
 });
 
+await check('Control center auto-repair cannot consume cached ON after a failed read',async({api,fx})=>{
+  const settings=JSON.parse(fx.encoded);
+  assert.equal(settings.startupDesired.bootControlCenter,true);
+  settings.startupDesired.bootControlCenter=false;
+  fx.encoded=JSON.stringify(settings);
+  fx.readUnavailable=true;
+  const heal=()=>api.healBootMirror(new AbortController().signal);
+  const failure=await heal().then(()=>null,e=>e);
+  const probes=()=>fx.calls.filter(c=>c.cmd==='bootTask.controlCenterPresent').length;
+  assert.equal(probes(),0,'cached ON reached automatic task repair');
+  assert.equal(api.repo.getSettingsRecoveryState().source,'cache');
+  assert(failure);
+  fx.readUnavailable=false;
+  await heal();
+  assert.equal(probes(),0);
+  settings.startupDesired.bootControlCenter=true;
+  fx.encoded=JSON.stringify(settings);
+  await heal();
+  assert.equal(probes(),1);
+  assert.equal(fx.durableCommits,0);
+});
+for(const kind of ['invalid','peer-off','first-run','saved-on','saved-off']) await check('Desktop startup migration: '+kind,async({api,fx})=>{
+  const settings=JSON.parse(fx.encoded);
+  fx.desktopInit=true;
+  fx.peerOff=kind==='peer-off';
+  if(kind==='invalid')settings.startupDesired.desktopModeOnBoot='false';
+  if(kind.startsWith('saved-'))settings.startupDesired.desktopModeOnBoot=kind==='saved-on';
+  fx.encoded=JSON.stringify(settings);
+  const start=()=>api.ensureDesktopModeStartupDefault(new AbortController().signal);
+  const error=await start().then(()=>null,e=>e);
+  assert.equal(fx.durableCommits,kind==='first-run'?1:0,'unexpected desktop migration');
+  if(kind==='invalid')assert.match(error?.message??'',/桌面模式开机偏好无效/);
+  else if(kind==='peer-off')assert.match(error?.message??'',/桌面模式开机偏好已变化/);
+  else assert.equal(error,null);
+  if(kind==='first-run'||kind==='peer-off')await start();
+  assert.equal(fx.calls.filter(c=>c.cmd==='bootTask.systemLogonState').length,['first-run','peer-off'].includes(kind)?1:0);
+  assert.equal(fx.calls.filter(c=>c.cmd==='settings.write').length,kind==='first-run'?1:0);
+  assert.equal(JSON.parse(fx.encoded).startupDesired.desktopModeOnBoot,kind==='invalid'?'false':['first-run','saved-on'].includes(kind));
+});
+for (const manual of [false,true]) await check('Game Bar rejects cached startup intent: '+(manual?'manual':'logon'),async({api,fx})=>{
+  const replacement=JSON.parse(fx.encoded);
+  replacement.startupDesired.gameBarControllerOnBoot=true;
+  fx.encoded=JSON.stringify(replacement);
+  fx.readUnavailable=true;
+  const start=()=>manual?api.setGameBarControllerEnabled(false):api.ensureGameBarControllerStartup();
+  const result=await start().then(()=>null,error=>error);
+  const recovery=api.repo.getSettingsRecoveryState();
+  assert.equal(recovery.source,'cache');
+  assert.equal(recovery.persisted,true);
+  assert.equal(fx.calls.filter(({cmd})=>cmd==='registry.gameBarController.write').length,0,'cached OFF replaced live Game Bar ON');
+  assert.equal(fx.calls.filter(({cmd})=>cmd==='settings.write').length,0);
+  assert.match(result?.message??'',/配置尚未确认/);
+  assert.equal(fx.calls.filter(({cmd})=>cmd==='registry.gameBarController.read').length,0);
+  assert.equal(JSON.parse(fx.encoded).startupDesired.gameBarControllerOnBoot,true);
+  fx.readUnavailable=false;
+  fx.gameBarEdit=true;
+  await api.setGameBarControllerEnabled(false);
+  assert.equal(fx.gameBar,0);
+  assert.equal(fx.durableCommits,1);
+  assert.equal(JSON.parse(fx.encoded).startupDesired.gameBarControllerOnBoot,false);
+  assert.equal(fx.calls.filter(({cmd})=>cmd==='registry.gameBarController.write').length,1);
+});
+for(const enabled of [false,true]) await check('Game Bar confirmed logon preference applies once: '+enabled,async({api,fx})=>{
+  const settings=JSON.parse(fx.encoded);
+  settings.startupDesired.gameBarControllerOnBoot=enabled;
+  fx.encoded=JSON.stringify(settings);
+  fx.gameBar=enabled?0:1;
+  await Promise.all([api.ensureGameBarControllerStartup(),api.ensureGameBarControllerStartup()]);
+  assert.equal(fx.gameBar,enabled?1:0);
+  assert.equal(fx.calls.filter(({cmd})=>cmd==='registry.gameBarController.write').length,1);
+  assert.equal(fx.durableCommits,0);
+});
 const wakeTimer = 'bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d';
 const wakeTimerAcPolicy = `SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings\\${wakeTimer}|ACSettingIndex`;
 const wakeTimerAcIndex = `SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\${scheme}\\238c9fa8-0aad-41ed-83f4-97be242c8f20\\${wakeTimer}|ACSettingIndex`;

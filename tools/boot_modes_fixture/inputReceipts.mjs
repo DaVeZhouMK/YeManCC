@@ -42,16 +42,25 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
     doc.boot=id;doc.bootEnabled=true;
     doc.global.input.persona='elite';
     doc.global.input.outputTarget.persona='elite';
-    Object.assign(doc.global.gyro.motion,{enabled:true,outputStick:'left',provider:'old-device',
+    const outputShape=reset?'circle':'default';
+    const curve=[[0,0.75],[0.2,reset?0.1:0.3],[0.8,0.9],[1,0.4]];
+    doc.global.gyro.motion.motionSensitivityArray=structuredClone(curve);
+    Object.assign(doc.global.gyro.motion,{enabled:true,outputStick:'left',outputShape,provider:'old-device',
      calibrationId:'old-id',calibration:{offset:9},controllerSensorIndex:0});
     q.settings.extensions.bootModes=structuredClone(doc);
     const device=reset?{provider:null,calibrationId:null,calibration:null}:
      {provider:'controller',calibrationId:'new-id',calibration:{offset:1},controllerSensorIndex:1};
-    Object.assign(q.settings.input.gyroMotion,structuredClone(device),{enabled:false,outputStick:'right'});
+    Object.assign(q.settings.input.gyroMotion,structuredClone(device),{enabled:false,outputStick:'right',outputShape:reset?'default':'circle'});
     if(reset)delete q.settings.input.gyroMotion.controllerSensorIndex;
     await a.boot.restoreSelectedBootMode();
     const motion=q.settings.input.gyroMotion;
     assert.equal(motion.enabled,true);assert.equal(motion.outputStick,'left');
+    assert.equal(motion.outputShape,outputShape,id);
+    const reopened=(await a.boot.loadBootModes({overviewOnly:true})).document;
+    assert.equal(reopened.activeSnapshot.gyro.motion.outputShape,outputShape,id);
+    assert.equal(reopened.global.gyro.motion.outputShape,outputShape,id);
+    for(const bank of [motion,reopened.activeSnapshot.gyro.motion,reopened.global.gyro.motion])
+     assert.deepEqual(bank.motionSensitivityArray,curve,id+' custom sensitivity');
     for(const key of ['provider','calibrationId','calibration','controllerSensorIndex']){
      assert.deepEqual(motion[key],device[key],key);
      assert.deepEqual(q.settings.extensions.bootModes.activeSnapshot.gyro.motion[key],device[key],key);
@@ -103,7 +112,7 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
  });
  await test('physical Deck never publishes a skipped mouse preset as applied on reopen',async()=>{
   const rows=[];
-  for(const id of ['xbox','steam','xbox-steam'])for(const path of ['immediate','deferred','direct','blocked','available','reconnected']){
+  for(const id of ['global','xbox','steam','xbox-steam'])for(const path of ['immediate','deferred','direct','blocked','available','reconnected','restart']){
    const a=await runtimeBundle(out),q=a.ports;
    try{
     Object.assign(q.settings.gamepad,{mouseBackend:'ymcc',mouseMode:'auto'});
@@ -115,7 +124,21 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
     q.settings.input.outputTarget.persona='disabled';
     const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
     const persona=path==='direct'?'disabled':path==='blocked'?'steamdeck':'elite';
-    doc.scenes[id].overrides.input={persona,mouse:'auto',mouseBackend:'ymcc',desktopMousePreset:2};
+    const choice={persona,mouse:'auto',mouseBackend:'ymcc'};
+    // Global follows gamepad settings; only scene overrides own a desktop preset.
+    const preset=id==='global'?undefined:2;
+    if(id==='global')doc.global.input={...doc.global.input,...choice};
+    else doc.scenes[id].overrides.input={...choice,desktopMousePreset:preset};
+    if(path==='direct'){
+     const gyro={motion:{...doc.global.gyro.motion,enabled:true,activePreset:'steam',preset:'steam'}};
+     if(id==='global')doc.global.gyro=gyro;
+     else doc.scenes[id].overrides.gyro=gyro;
+    }
+    if(path==='restart'){
+     Object.assign(q.settings.input,{startupObservedBoot:'fixture-windows-boot-1',startupRuntimeOff:true});
+     q.state.mouse.desktopMousePreset=3;
+     doc.activeSnapshot.input.desktopMousePreset=3;
+    }
     doc.boot=id;doc.bootEnabled=true;q.settings.extensions.bootModes=structuredClone(doc);
     await a.boot.restoreSelectedBootMode();await settle();
     if(path==='deferred'||path==='reconnected'){
@@ -124,18 +147,28 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
      await q.emitMemoryIpc('mouseMode.changed',{});await settle();
     }
     const saved=q.settings.extensions.bootModes;
-    assert.equal(saved.scenes[id].overrides.input.desktopMousePreset,2);
-    assert.equal(saved.scenes[id].overrides.input.persona,persona);
-    assert.equal(saved.activeSnapshot.input.persona,persona==='elite'?'elite':'disabled');
-    if(persona==='elite')assert.equal(result(q).skipped.some(s=>s.includes('Steam Deck 真机')),!supported);
+    if(path==='restart')assert(!q.calls.some(c=>c.op==='input.cas'));
+    assert.equal(saved.activeSnapshot.input.persona,persona==='elite'&&path!=='restart'?'elite':'disabled');
+    if(persona==='elite'&&path!=='restart')assert.equal(result(q).skipped.some(s=>s.includes('Steam Deck 真机')),!supported);
     assert.equal(result(q).applied.includes('模拟鼠标'),supported);
     assert.equal(q.calls.some(c=>c.op.startsWith('mouse.')),supported);
-    if(supported)assert.equal(q.state.mouse.desktopMousePreset,2);
+    if(supported)assert.equal(q.state.mouse.desktopMousePreset,preset);
     assert.equal(q.ipcListenerCount('mouseMode.changed'),0);
     const reopened=(await a.boot.loadBootModes({overviewOnly:true})).document;
     for(const value of [saved,reopened]){
+     const requested=id==='global'?value.global.input:value.scenes[id].overrides.input;
+     if(path==='direct'){
+      const gyro=id==='global'?value.global.gyro:value.scenes[id].overrides.gyro;
+      assert.equal(gyro.motion.enabled,true);
+      assert.equal(gyro.motion.activePreset,'steam');
+      assert.equal(value.activeSnapshot.gyro.motion.enabled,false);
+     }
+     assert.equal(requested.desktopMousePreset,preset);
+     assert.equal(requested.persona,persona);
+     assert.equal(requested.mouse,id!=='global'&&persona==='steamdeck'?'steamdeck':'auto',id+' '+path+' requested mouse');
+     assert.equal(requested.mouseBackend,'ymcc');
      assert.equal(value.activeSnapshot.input.mouse,supported?'auto':null,id+' '+path+' mouse');
-     assert.equal(value.activeSnapshot.input.desktopMousePreset,supported?2:undefined,id+' '+path+' preset');
+     assert.equal(value.activeSnapshot.input.desktopMousePreset,supported?preset:undefined,id+' '+path+' preset');
     }
     rows.push({id,path});
    }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();}

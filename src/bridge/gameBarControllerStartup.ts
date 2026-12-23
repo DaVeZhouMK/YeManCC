@@ -86,7 +86,9 @@ export function ensureGameBarControllerStartup(signal?: AbortSignal): Promise<vo
         publication(power);
         const settings = await loadSettings();
         current();
-        if (!getSettingsRecoveryState().persisted) throw new Error('配置尚未确认，暂不修改 Game Bar 手柄入口。');
+        // A failed read can return the previous persisted choice as a display cache.
+        const recovery = getSettingsRecoveryState();
+        if (recovery.status !== 'ready' || !recovery.persisted) throw new Error('配置尚未确认，暂不修改 Game Bar 手柄入口。');
         const choice = settings.startupDesired.gameBarControllerOnBoot;
         if (choice !== undefined && typeof choice !== 'boolean') throw new Error('Game Bar 开机偏好无效。');
         await apply(choice === true, power, current, beforeWrite); // Missing preference defaults OFF, including existing installs.
@@ -110,7 +112,8 @@ export async function setGameBarControllerEnabled(enabled: boolean): Promise<voi
         current();
         await loadSettings();
         current();
-        if (!getSettingsRecoveryState().persisted) throw new Error('配置尚未确认，无法保存 Game Bar 手柄入口。');
+        const recovery = getSettingsRecoveryState();
+        if (recovery.status !== 'ready' || !recovery.persisted) throw new Error('配置尚未确认，无法保存 Game Bar 手柄入口。');
         // Durable intent first. A Windows failure is reported and receives no background retry.
         await updateSettings(settings => {
             settings.startupDesired.gameBarControllerOnBoot = enabled;

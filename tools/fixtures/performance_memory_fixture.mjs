@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import {compileFixtureText} from './hwinfo_fixture_output.mjs';
 import { createRequire } from 'node:module';
 const require=createRequire(path.resolve('package.json'));
 const {transformSync}=require('esbuild');
 export function evaluatePerformanceModule(text, imports={}, globals={}, loader='ts') {
   const module={exports:{}};
-  vm.runInNewContext(transformSync(text,{loader,format:'cjs',jsxFactory:'SP_REACT.createElement',jsxFragment:'SP_REACT.Fragment'}).code,{module,exports:module.exports,
+  vm.runInNewContext(compileFixtureText(transformSync,text,loader,true),{module,exports:module.exports,
     require:name=>{ if(name in imports)return imports[name];if(name==='vue')return require('vue');throw Error('Unexpected import '+name); },
     console,structuredClone,TextEncoder,TextDecoder,queueMicrotask,performance,Date,setTimeout,clearTimeout,...globals});
   return module.exports;
@@ -157,7 +158,15 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     './gamePolicyTarget':targets,'./gamedetect':gameDetection,'./settingsSnapshot':snapshots,'./settingsRepository':repo,'./yeman':yeman,'./cpuProfiles':ports.actualCpuProfiles?evaluatePerformanceModule(source('src/bridge/cpuProfiles.ts'),{'./settingsRepository':repo}):{loadCpuProfiles:async()=>({profiles:{}})},
     './api':{powerLifecycle:{get:async(_timeout,signal)=>{const power=ports.lifecycle??defaultPower;await ports.beforeSchedulePowerRead?.(signal);return power}},fs:customFs},
     './frameRateLimits':frameRateService,
-    './autofloat':{reassertContinuousFloatTdp:async()=>{if(!floating)return null;if(!ownerLease||!await ownerLease())return false;return yeman.setTdp(ownerSide,ownerWatts,{isCurrent:()=>ownerLease?.isCurrent?.()!==false})},pauseContinuousFloatForTdpEdit:async()=>{if(!ownerLease)return null;const prior=ownerLease;return {current:()=>ownerLease===prior,accept:(_requested,accepted)=>{ownerWatts=accepted??0},release(){}}},getFloatInfo:()=>({enabled:floating,tdpApplied:ownerWatts,tdpOwnerCurrent:!!ownerLease&&ownerLease.isCurrent?.()!==false,tdpControlObservedAt:ports.floatObservedAt??ports.now??Date.now()}),disableFloat:async()=>{effects.push('stop-float');floating=false;ownerLease=null},updateContinuousFloatCoreRules:()=>effects.push('update-core-rules'),holdContinuousFloatAfterCoreChange:()=>effects.push('hold-core'),enableContinuousFloat:async(_bank,side,_target,current)=>{effects.push('start-float');floating=true;ownerLease=current;ownerSide=side;ownerWatts=_bank.tdp;ports.onFloatTarget?.(side,_target)},cancelPendingRtssSync(){},setFloatRtssLinked(){}}
+    './autofloat':{reassertContinuousFloatTdp:async()=>{if(!floating)return null;if(!ownerLease||!await ownerLease())return false;return yeman.setTdp(ownerSide,ownerWatts,{isCurrent:()=>ownerLease?.isCurrent?.()!==false})},pauseContinuousFloatForTdpEdit:async()=>{if(!ownerLease)return null;const prior=ownerLease;return {current:()=>ownerLease===prior,accept:(_requested,accepted)=>{ownerWatts=accepted??0},release(){}}},getFloatInfo:()=>({enabled:floating,tdpApplied:ownerWatts,tdpOwnerCurrent:!!ownerLease&&ownerLease.isCurrent?.()!==false,tdpControlObservedAt:ports.floatObservedAt??ports.now??Date.now()}),disableFloat:async()=>{effects.push('stop-float');floating=false;ownerLease=null},updateContinuousFloatCoreRules:()=>effects.push('update-core-rules'),holdContinuousFloatAfterCoreChange:()=>effects.push('hold-core'),enableContinuousFloat:async(_bank,side,_target,current,applyCore,_initial,_onAccepted,power)=>{
+      effects.push('start-float');floating=true;ownerLease=current;ownerSide=side;ownerWatts=_bank.tdp;
+      ports.onFloatTarget?.(side,_target);
+      ports.onFloatCore?.(async watts=>{
+        if(ownerLease!==current||!await current())return;
+        ownerWatts=watts;
+        await applyCore(watts,power);
+      });
+    },cancelPendingRtssSync(){},setFloatRtssLinked(){}}
   },{
     AbortController,
     ...(ports.profileReadNow?{Date:class extends Date{static now(){return ports.profileReadNow();}}}:{}),
@@ -194,6 +203,7 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
       const stop=sharedPower.onSharedPowerLifecycle(()=>{});
       try{await new Promise(resolve=>setImmediate(resolve));return await schedule.reconcilePerformanceScheduleTdp();}finally{stop();}
     },
+    capturePowerPermit:sharedPower.captureSharedPowerPublicationPermit,
     beginPowerReadback:sharedPower.beginSharedPowerLifecycleReadback,
     isPowerAdmitted:sharedPower.isSharedPowerLifecycleAdmitted,
     sharedPowerOperationKey:sharedPower.sharedPowerOperationKey,

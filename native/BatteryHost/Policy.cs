@@ -6,6 +6,7 @@ internal sealed record Identity(string Manufacturer, string BoardProduct, string
 {
     public string? BoardManufacturerRaw {get;init;}
     public string? BoardProductRaw {get;init;}
+    public string? LegionSystemVersion {get;init;}
     public string Key => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{Manufacturer}|{BoardProduct}|{SystemProduct}|{Processor}|{Bios}|{EcMajor}|{EcMinor}")));
 }
 internal sealed record MatchRule(string[] Manufacturers, string Field, string[] Values, string DeviceClass, string? ProcessorPattern, string ManufacturerMatch = "normalized-exact", string ValueMatch = "normalized-exact");
@@ -37,7 +38,18 @@ internal static class Policy
         capabilityRoutes=YeManFanBackend.Capabilities.HcBatteryCapabilityCatalog.Bind(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)),Routes,r=>r.RouteId,r=>r.Identity.DeviceClass);
     }
     static string Norm(string value)=>value.Trim().ToUpperInvariant();
-    public static YeManFanBackend.Capabilities.BatteryCapabilityBinding<Route>? ResolveCapability(Identity id)=>capabilityRoutes.Resolve(id.BoardManufacturerRaw??id.Manufacturer,id.BoardProductRaw??id.BoardProduct,id.SystemProduct,id.Processor);
+    // LNVNB161216 alone also occurs on unrelated machines. Never replace a
+    // reported machine type, or infer charge support from an attached gamepad.
+    internal static bool LegionInvalidCandidate(Identity id)=>
+        Norm(id.BoardManufacturerRaw??id.Manufacturer)=="LENOVO" &&
+        Norm(id.BoardProductRaw??id.BoardProduct)=="LNVNB161216" &&
+        Norm(id.SystemProduct)=="INVALID" && Norm(id.Processor)=="AMD RYZEN Z1 EXTREME" &&
+        Regex.IsMatch(Norm(id.Bios),@"\AN3CN[0-9]{2}WW\z",RegexOptions.CultureInvariant);
+    internal static bool LegionInvalidAlias(Identity id)=>LegionInvalidCandidate(id) &&
+        Norm(id.LegionSystemVersion??"")=="LEGION GO 8APU1";
+    public static YeManFanBackend.Capabilities.BatteryCapabilityBinding<Route>? ResolveCapability(Identity id)=>
+        capabilityRoutes.Resolve(id.BoardManufacturerRaw??id.Manufacturer,id.BoardProductRaw??id.BoardProduct,
+            LegionInvalidAlias(id)?"83E1":id.SystemProduct,id.Processor);
     public static Route? Resolve(Identity id)=>ResolveCapability(id)?.Consumer;
     public static bool FirmwareAllowed(Route route,Identity id)
     {

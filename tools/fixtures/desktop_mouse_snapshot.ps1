@@ -39,15 +39,21 @@ function Get-DesktopMouseObjectPins([string]$Directory) {
     }
 }
 
-function Confirm-DesktopMouseObjectPins([string]$Directory,$Expected) {
+function Confirm-DesktopMouseObjectPins([string]$Directory,$Expected,$ReceiptPins) {
     $actual=@(Get-DesktopMouseObjectPins $Directory)
-    if($Expected -isnot [array] -or $Expected.Count -ne 3){throw 'Missing desktop object pins'}
-    for($i=0;$i -lt 3;$i++){
-        $a=$actual[$i];$e=$Expected[$i]
-        if($e.name -isnot [string] -or $e.name -cne $a.name -or
-           ($e.bytes -isnot [int] -and $e.bytes -isnot [long]) -or $e.bytes -ne $a.bytes -or
-           $e.sha256 -isnot [string] -or $e.sha256 -ine $a.sha256){throw 'Desktop linker object changed'}
+    # Compare both authorizations against one observation. Do not reuse it
+    # for retirement: recheck the whole set and each leaf after publication.
+    function Compare-ObjectReceipt($Expected) {
+        if($Expected -isnot [array] -or $Expected.Count -ne 3){throw 'Missing desktop object pins'}
+        for($i=0;$i -lt 3;$i++){
+            $a=$actual[$i];$e=$Expected[$i]
+            if($e.name -isnot [string] -or $e.name -cne $a.name -or
+               ($e.bytes -isnot [int] -and $e.bytes -isnot [long]) -or $e.bytes -ne $a.bytes -or
+               $e.sha256 -isnot [string] -or $e.sha256 -ine $a.sha256){throw 'Desktop linker object changed'}
+        }
     }
+    Compare-ObjectReceipt $Expected
+    if($PSBoundParameters.ContainsKey('ReceiptPins')){Compare-ObjectReceipt $ReceiptPins}
 }
 
 function Compress-DesktopMouseSnapshot([string]$Directory,$ExpectedObjects=$null) {
@@ -81,8 +87,7 @@ function Compress-DesktopMouseSnapshot([string]$Directory,$ExpectedObjects=$null
         $releaseObjects=$null -ne $summary.PSObject.Properties['desktopLinkObjects']
         if($releaseObjects -ne ($null -ne $ExpectedObjects)){throw 'Desktop object authorization mismatch'}
         if($releaseObjects){
-            Confirm-DesktopMouseObjectPins $dir $ExpectedObjects
-            Confirm-DesktopMouseObjectPins $dir $summary.desktopLinkObjects
+            Confirm-DesktopMouseObjectPins $dir $ExpectedObjects $summary.desktopLinkObjects
         }
         $pins=@(Get-Content -LiteralPath $manifest -Raw|ConvertFrom-Json)
         if(!$pins.Count -or $pins.Count -gt 4096){throw 'Snapshot count limit'}

@@ -103,6 +103,23 @@ function open(desktop = false, scoped = false) {
 }
 
 const results = [];
+{
+  const f = open(false,true);
+  for (const bank of ['A','B']) for (const locked of [false,true]) for (const timing of ['always','game-running','game-focused']) {
+    const raw = { ymccTemplate:bank, ymccVisibility:timing, ymcc:{ dragLocked:locked,visibility:'always' },
+      ymccTemplates:{ [bank]:{ font:'mono',scale:1.25,dragLocked:!locked } } };
+    const before = structuredClone(raw);
+    for (const normalize of [f.model.normalizeMonitorOutput,f.model.normalizeHudDisplayPreferences]) {
+      const y = normalize(raw).ymcc;
+      assert.deepEqual([y.dragLocked,y.visibility,y.font,y.scale],[locked,timing,'mono',1.25]);
+      const explicit = normalize({...raw,ymcc:{...raw.ymcc,scale:.85}}).ymcc;
+      assert.equal(explicit.scale,.85);
+      assert.notEqual(explicit.font,'mono','a real flat appearance remains authoritative');
+    }
+    assert.deepEqual(raw,before);
+  }
+  results.push('shared timing and explicit drag lock preserve active bank styling without mutating either template');
+}
 for (const edge of ['current', 'native-suspended', 'new-ready', 'same-scope-new-publication']) {
   const f = open(true, true);
   f.current().gamepadStatusEnabled = true;

@@ -19,7 +19,7 @@ fixture_name='tools/fixtures/sleep_non_user_wake/g3e_manual_wake_dispatch_race.j
 cpp_name='tools/sleep_request_fallback_selftest.cpp'
 reader_name='tools/sleep_non_user_wake_selftest.py'
 header_name='native/sleep_request_fallback.h'
-compile_headers=['deps/json/json.hpp','native/sleep_power_observation.h','native/sleep_power_state.h','native/sleep_kernel_cycle.h','native/sleep_retry_budget.h']
+compile_headers=['deps/json/json.hpp','native/sleep_power_observation.h','native/sleep_power_state.h','native/sleep_kernel_cycle.h','native/sleep_retry_budget.h','native/sleep_deck_s3.h']
 source_names=['native/main.cpp','native/sleep_kernel_cycle_native.inc','native/sleep_timeout_native.inc',header_name,cpp_name,reader_name,fixture_name,
     'tools/sleep_request_fallback_selftest.py','tools/fixtures/sleep_residency/output_scope.py',
     'tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs',

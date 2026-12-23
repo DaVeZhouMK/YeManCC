@@ -3,6 +3,7 @@ import {screenTouchpadDefaults,screenTouchpadProfile} from '@/bridge/screenTouch
 import seed from 'boot-seed';
 import {calls,state,settings} from './runtimePorts';
 import {ccdState} from '@/bridge/ccdRuntime';
+import {getSharedPowerLifecycle,requestSharedPowerLifecycleReconcile} from '@/bridge/powerLifecycleState';
 const copy=cloneBootValue;
 for(const persona of ['disabled','elite','steamdeck','dualsense-edge']) seed.touch.profiles[persona]=screenTouchpadDefaults(screenTouchpadProfile(persona));
 // Dedicated negative replay only: remembered presets may contain pre-activation native defaults.
@@ -29,16 +30,26 @@ const connectionFixture={useMockRows:false,hold:false,release:null as null|(()=>
   Object.assign(ccdState,{capability:copy(state.ccdTopology),mode:2,savedMode:1,saveUnconfirmed:true,
    receipt:{mode:2,generation:7,applicationState:'applied'}});
  },
+ setCcdBusy(value:boolean){ccdState.busy=value;},
  setCcdFailure(reason:string){
   ccdState.capability={...ccdState.capability!,supported:false,available:false,performanceSupported:false,reason,performanceReason:reason};
  },
  setCcdProbeAvailable(available:boolean){state.ccdTopology.available=available;},
  ccdSaved(){return settings.cpu?.ccdMode;},
  setCommonApps(value:unknown){state.commonApps=copy(value);},
+ commonPower:getSharedPowerLifecycle,
+ switchCommonPower(ready:boolean){
+  state.powerLifecycle={known:true,generation:3,suspendSerial:1,observedNotificationSequence:ready?2:1,
+   publicationRevision:ready?3:2,phase:ready?'ready':'suspended',hardwareWritesAllowed:ready,notificationPending:false};
+  requestSharedPowerLifecycleReconcile('fixture-common-startup');
+ },
  failPreparationWrite:false,
  replaceBootChoice(){document={...document,boot:'steam',bootEnabled:true,revision:document.revision+1};},
  replaceInputAtSameRevision(){document.global.input={...document.global.input,mouse:document.global.input.mouse==='off'?'joyxoff':'off'};},
  setWallpaper(enabled:boolean){document.global.steamWallpaper.enabled=enabled;},
+ setGyroFixture(motion:Record<string,unknown>){
+  document.global.gyro.motion=copy(motion);
+ },
  setIncompleteCommon(){
   document.unresolvedGlobal=['softwareLaunch','audioOptimization','display'];
   document.global.softwareLaunch={paths:[],delay:7};

@@ -307,6 +307,8 @@ internal static class Program
   e.Reset();p=Packet(1);for(int i=0;i<2000;i++)Record(e,p);var allocs=new long[3];var timingUs=new double[3];for(int k=0;k<3;k++){long started=System.Diagnostics.Stopwatch.GetTimestamp();long before=GC.GetAllocatedBytesForCurrentThread();for(int i=0;i<100000;i++){BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4),(uint)i);Record(e,p);}allocs[k]=GC.GetAllocatedBytesForCurrentThread()-before;timingUs[k]=System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMicroseconds;}
   Check("steady-state100000-records-no-per-report-heap",allocs[1]==0&&allocs[2]==0);
   var measured=e.Capture();Check("benchmark-mutates-real-observer-state",measured.Reports==302000&&measured.LastSuccessfulReport?.PacketCounter==99999);
-  File.WriteAllText(args[0],JsonSerializer.Serialize(new{ok=bad==0,checks=Cases.Count,cases=Cases,allocationWindows=allocs,signalAllocationWindows=SignalAllocationWindows,timingUsFor100000Reports=timingUs,measuredReports=measured.Reports,actualSdkOrDeviceCalls=0,fieldFlickerVerified=false},new JsonSerializerOptions{WriteIndented=true}));return bad==0?0:3;
+  var serializedReceipt=JsonSerializer.Serialize(new{ok=bad==0,checks=Cases.Count,cases=Cases,allocationWindows=allocs,signalAllocationWindows=SignalAllocationWindows,timingUsFor100000Reports=timingUs,measuredReports=measured.Reports,actualSdkOrDeviceCalls=0,fieldFlickerVerified=false},new JsonSerializerOptions{WriteIndented=args[0]!="--stdout"});
+  if(args[0]=="--stdout")System.Console.Write(serializedReceipt);else File.WriteAllText(args[0],serializedReceipt);
+  return bad==0?0:3;
  }
 }

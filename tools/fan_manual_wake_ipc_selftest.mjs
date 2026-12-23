@@ -78,6 +78,7 @@ const observerModule=`export function makeFanWakeApp(fanHostLifecycle: any, curv
  const readSettingsSection=async<T>()=>{if(settings.readBarrier)await settings.readBarrier;return {fanControl:settings.on};}, readBootModeFanIntent=async()=>null;
  const getFanFeatureSettings=()=>({featureEnabled:true,preset:'balanced'}),getFanPresetCurve=()=>curve;
  const isFanFeatureRequested=()=>getFanFeatureSettings().featureEnabled===true;
+ const confirmFanStartupCurve=async current=>current()&&isFanFeatureRequested();
  const fanDiagnosticLog=()=>{};
  const setFanControlActive=()=>{};
  ${autoStartSource}

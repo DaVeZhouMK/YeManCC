@@ -212,6 +212,14 @@ struct FakeScalePorts {
     std::uint64_t windowBudget(){return 2500;}
     std::uint64_t totalBudget(){return 9000;}
     void pause(){clock+=75;}
+    bool waitForGameReturn(){return requestedRefresh&&requestedReapply&&game.pid&&game.created;}
+    int returnAfter=-1,returnWaits=0;
+    bool revokeWhileWaiting=false;
+    void pauseForGameReturn(){
+        clock+=300;
+        if(++returnWaits==returnAfter)foreground=true;
+        if(revokeWhileWaiting)allowed=false;
+    }
     bool foregroundMatches(){return foreground&&scaleGameMatches(game,foregroundGame)&&(switchAfter<0||observes<=switchAfter);}
     ScaleSnapshot observe(){const auto index=observes++;if(revokeOnObserve)allowed=false;if(replaceOnObserve)identity=false;return sequence.empty()?ScaleSnapshot{}:sequence[(std::min)(std::size_t(index),sequence.size()-1)];}
     ScaleInvoke invokeOnce(){++invokes;return {attempt,accept};}
@@ -377,6 +385,20 @@ static void scaleChecks(){
     require(!selectRuntime({external,external},false).known,"multiple instances never arbitrarily selected");
     require(!selectRuntime({external},true).known,"unreadable candidate never assumed absent");
     const auto off=snap(ScaleButton::Off),count=snap(ScaleButton::Countdown),on=snap(ScaleButton::On);
+    for(int after:{6,13,-1}){
+        FakeScalePorts p;p.foreground=false;p.returnAfter=after;
+        p.requestedRefresh=p.requestedReapply=p.refreshResult.refreshed=true;p.sequence={off,count,on,on};
+        const auto r=ensureScaling(p);
+        if(after>0)require(r.ok&&p.invokes==1&&p.stops==0&&p.refreshes==1&&p.observes==4&&p.returnWaits==after,
+            "late exact foreground takes a fresh profile receipt and invokes only once");
+        else require(r.reason=="target-not-foreground"&&p.clock==4200&&!p.observes&&!p.invokes&&!p.stops&&!p.refreshes,
+            "no UIA reads, focus requests or activation for a foreign foreground");
+    }
+    {FakeScalePorts p;p.requestedRefresh=p.requestedReapply=true;p.foreground=false;p.revokeWhileWaiting=true;
+     require(!ensureScaling(p).ok&&p.returnWaits==1&&!p.observes&&!p.invokes,"revocation ends initial foreground grace");}
+    {FakeScalePorts p;p.requestedRefresh=p.requestedReapply=true;p.foreground=false;p.returnAfter=6;
+     p.sequence={snap(ScaleButton::On,false)};
+     require(ensureScaling(p).reason=="another-profile-active"&&!p.invokes&&!p.stops,"late foreign profile is preserved");}
     {FakeScalePorts p;p.sequence={off,count,count,on};const auto r=ensureScaling(p);require(r.ok&&r.enabled==1&&r.invoked&&p.invokes==1&&p.unlocks==1,"one invoke through native countdown");}
     {FakeScalePorts p;p.sequence={on};for(int i=0;i<25;i++)require(ensureScaling(p).ok,"repeat already on");require(p.invokes==0&&p.unlocks==25,"already on never replays");}
     {FakeScalePorts p;p.sequence={count,count,on};require(ensureScaling(p).ok&&p.invokes==0,"existing countdown only observed");}

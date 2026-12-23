@@ -172,7 +172,20 @@ def verify_report_lane_counts(report):
             build = common.get('runningNativeBuildV1') if isinstance(common,dict) else None
             if not isinstance(build,dict) or not same(entry.get('runningNativeBuildV1'),build):
                 mismatches.append(f'laneAuditDecisionSummary.inputs[{index}].runningNativeBuildV1')
-        from log_lane_audit import neptune_decision_summary
+        from log_lane_audit import monitor_writer_summary, neptune_decision_summary
+        monitor_declared = 'monitorWriterProjectionVersion' in report
+        if monitor_declared and not same(report['monitorWriterProjectionVersion'],1):
+            mismatches.append('monitorWriterProjectionVersion')
+        for index, entry in enumerate(lane['inputs']):
+            if not monitor_declared and 'monitorWriterV1' not in entry:
+                continue
+            field = f'laneAuditDecisionSummary.inputs[{index}].monitorWriterV1'
+            try:
+                monitor = monitor_writer_summary(archives[index])
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return dict(state='invalid-report-structure',field=field,scope=scope)
+            if ('monitorWriterV1' in entry) != (monitor is not None) or not same(entry.get('monitorWriterV1'),monitor):
+                mismatches.append(field)
         motion_declared = 'neptuneMotionProjectionVersion' in report
         motion_version = report.get('neptuneMotionProjectionVersion',3)
         if type(motion_version) is not int or motion_version not in (1,2,3):
@@ -980,6 +993,10 @@ def _verify_warning_parse_boundary(archive, member, boundary, warning):
         actual_by_line = {row['line']: row for row in actual_bytes['observations']}
         if set(lines) != actual_by_line.keys():
             return 'warning-byte-retention-mismatch'
+        adjacent_declared = 'adjacentWriterProbeBytes' in reported_bytes
+        if adjacent_declared and (type(reported_bytes['adjacentWriterProbeBytes']) is not int or
+                                  reported_bytes['adjacentWriterProbeBytes'] != actual_bytes['adjacentWriterProbeBytes']):
+            return 'warning-adjacent-writer-mismatch'
         syntax_declared = 'syntaxShapeProbeBytes' in reported_bytes
         if syntax_declared and (type(reported_bytes['syntaxShapeProbeBytes']) is not int or
                                 reported_bytes['syntaxShapeProbeBytes'] != actual_bytes['syntaxShapeProbeBytes']):
@@ -991,6 +1008,10 @@ def _verify_warning_parse_boundary(archive, member, boundary, warning):
         excerpt_fields = ('prefix', 'suffix', 'retainedExcerptBytes', 'excerptComplete', 'unterminatedEndOfFile')
         for row in reported_bytes['observations']:
             source = actual_by_line[row['line']]
+            if adjacent_declared or 'adjacentWriterRelationV1' in row:
+                field = 'adjacentWriterRelationV1'
+                if (field in source) != (field in row) or source.get(field) != row.get(field):
+                    return 'warning-adjacent-writer-mismatch'
             if syntax_declared or 'syntaxShapeV1' in row:
                 if ('syntaxShapeV1' in source) != ('syntaxShapeV1' in row) or source.get('syntaxShapeV1') != row.get('syntaxShapeV1'):
                     return 'warning-syntax-shape-mismatch'
@@ -4624,6 +4645,221 @@ def verify_controller_veto_copies(report, zip_paths):
                               verified_states=('verified','no-qualified-index'))
 
 
+def verify_monitor_writer(report, zip_paths):
+    from ai_log_reader import MAX_MEMBERS, checked_zip_member_bytes
+    from log_lane_audit import (AUDIT_MANIFEST_NAME, MAX_AUDIT_RECEIPT_BYTES, export_operation_record,
+                                MonitorStaging, load_rows, monitor_buffer_evidence, monitor_tail_separator_evidence)
+    scope = 'Recheck monitor buffer receipt and LF/suffix candidates in the original ZIP; not durability or writer attribution.'
+    if 'monitorWriterReplayVersion' not in report:
+        return dict(state='not-versioned', countsByState={}, scope=scope)
+    version = report['monitorWriterReplayVersion']
+    if type(version) is not int or version not in (1,2):
+        return dict(state='incomplete-or-mismatch',countsByState={'unsupported-monitor-writer-version':1},scope=scope)
+    checks, counts = {}, Counter()
+    for item in report['archives']:
+        sha = item.get('zipSha256')
+        if (not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha) or
+                item.get('memberReadCoverageComplete') is not True or item.get('crcFirstBadEntry') is not None):
+            counts['monitor-writer-unqualified-input'] += 1
+            continue
+        common = item['commonEvidence']
+        expected = {key:common[key] for key in ('monitorBufferEvidenceV1','monitorTailSeparatorEvidence') if key in common}
+        if version == 2 and 'monitorStagingV1' in common:
+            expected['monitorStagingV1'] = common['monitorStagingV1']
+        pending = [(None,None,json.dumps(expected,sort_keys=True))]
+        if sha in checks and checks[sha] != pending:
+            counts['monitor-writer-same-archive-conflict'] += 1
+        checks[sha] = pending
+
+    def verify(archive, _member, expected):
+        if len(archive.infolist()) > MAX_MEMBERS:
+            return 'monitor-writer-member-limit'
+        names = archive.namelist()
+        availability = {}
+        name = 'log-export-availability.json'
+        if names.count(name) == 1:
+            info = archive.getinfo(name)
+            if info.file_size <= MAX_AUDIT_RECEIPT_BYTES:
+                data = checked_zip_member_bytes(info,archive.read(info))
+                try:
+                    doc = evidence_json_loads(data)
+                except (ValueError,RecursionError):
+                    doc = None
+                if isinstance(doc,dict):
+                    availability = doc
+        detail = availability.get('monitorDetail')
+        actual = {}
+        writer = None
+        if isinstance(detail,dict) and 'bufferEvidenceV1' in detail:
+            writer, _, _, _, error, operation = _read_mouse_manifest_context(archive)
+            if error:
+                return 'monitor-writer-manifest-read-failed'
+            folded = Counter(n.casefold() for n in names)
+            if folded[name] != 1 or folded[AUDIT_MANIFEST_NAME.casefold()] != 1:
+                operation = None
+            actual['monitorBufferEvidenceV1'] = monitor_buffer_evidence(
+                detail['bufferEvidenceV1'],operation,export_operation_record(availability))
+        staging = MonitorStaging(names,detail)
+        inspect_rows = version == 2 and staging.result(actual.get('monitorBufferEvidenceV1',{})) is not None
+        has_separator = isinstance(detail,dict) and 'tailSeparatorEvidence' in detail
+        if has_separator or inspect_rows:
+            warnings, members = [], {}
+            receipt = detail.get('tailSeparatorEvidence')
+            if inspect_rows or (isinstance(receipt,dict) and receipt.get('accepted')):
+                # Offset witnesses follow ZIP traversal order, not active/rotation order.
+                occurrences = Counter(names)
+                for info in archive.infolist():
+                    candidate = info.filename
+                    if candidate not in ('monitor-detail.log','monitor-detail.log.1') or occurrences[candidate] != 1:
+                        continue
+                    if info.file_size > 16 * 1024 * 1024:
+                        return 'monitor-writer-byte-budget-exceeded'
+                    data = checked_zip_member_bytes(info,archive.read(info))
+                    members[candidate] = data
+                    rows, quality = load_rows(data,compact_quality=True,retain_rows=inspect_rows)
+                    if inspect_rows:
+                        staging.observe(candidate,rows,writer)
+                    if quality.get('invalidLineByteEvidence'):
+                        warnings.append(dict(file=candidate,invalidLineByteEvidence=quality['invalidLineByteEvidence']))
+            if inspect_rows:
+                actual['monitorStagingV1'] = staging.result(actual['monitorBufferEvidenceV1'])
+            if has_separator:
+                actual['monitorTailSeparatorEvidence'] = monitor_tail_separator_evidence(
+                    availability,names,warnings,read_member=members.__getitem__)
+        return 'verified' if json.dumps(actual,sort_keys=True) == expected else 'monitor-writer-mismatch'
+
+    return _verify_zip_checks(checks,counts,zip_paths,verify,'no-audited-zip-inputs',scope)
+
+
+def _replay_neptune_receipts(archive, names, writer, pid, operation):
+    from ai_log_reader import checked_zip_member_bytes
+    from log_lane_audit import (AUDIT_MANIFEST_NAME, MAX_AUDIT_RECEIPT_BYTES, export_operation_record,
+                                input_capture_queue_evidence, neptune_motion_snapshot, neptune_queue_snapshot)
+    motion_name = 'controller-motion-evidence.json'
+    availability_name = 'log-export-availability.json'
+    members = {i.filename:i for i in archive.infolist() if not i.is_dir()}
+    availability = {}
+    selection = dict(status='unavailable',selectedOccurrence=None)
+    if names[AUDIT_MANIFEST_NAME.casefold()] != 1 or names[availability_name] != 1:
+        operation = None
+    info = members.get(availability_name)
+    if operation and info is not None and info.file_size <= MAX_AUDIT_RECEIPT_BYTES:
+        data = checked_zip_member_bytes(info,archive.read(info))
+        try:
+            receipt = evidence_json_loads(data)
+        except (ValueError,RecursionError):
+            receipt = None
+        if isinstance(receipt,dict):
+            availability = receipt
+            selection.update(status='selected',selectedOccurrence=0)
+    reported = export_operation_record(availability)
+    queue = input_capture_queue_evidence(availability,selection,pid,writer)
+    queue_view = neptune_queue_snapshot(queue,reported,operation)
+    if names[motion_name] > 1:
+        return {'state':'duplicate-member'}, queue_view
+    info = members.get(motion_name)
+    if info is None:
+        return None, queue_view
+    if info.file_size > MAX_AUDIT_RECEIPT_BYTES:
+        return {'state':'over-budget'}, queue_view
+    own = {}
+    motion = neptune_motion_snapshot(checked_zip_member_bytes(info,archive.read(info)),own)
+    if own:
+        if own['state'] != 'reported-process-operation':
+            binding = 'snapshot-' + own['state']
+        elif not operation or reported['state'] != 'reported-process-operation':
+            binding = 'archive-operation-unverified'
+        elif own['reported'] != operation or reported['reported'] != operation:
+            binding = 'operation-mismatch'
+        else:
+            binding = 'reported-operation-matched'
+        motion['operationBindingV1'] = binding
+    return motion, queue_view
+
+
+def verify_neptune_streams(report, zip_paths):
+    from ai_log_reader import MAX_MEMBER, MAX_MEMBERS, MAX_TOTAL, checked_zip_member_bytes
+    from log_lane_audit import (AUDIT_MANIFEST_NAME, NeptuneReportLinks, canonical_log_name,
+                                event_name, gyro_neptune_evidence, load_rows, neptune_capture_evidence)
+    scope = 'Recompute root Neptune rows, links, queue notices and timing; not snapshots or hardware delivery.'
+    if 'neptuneStreamReplayVersion' not in report:
+        return dict(state='not-versioned', countsByState={}, scope=scope)
+    version = report['neptuneStreamReplayVersion']
+    if type(version) is not int or version not in (1,2):
+        return dict(state='incomplete-or-mismatch',countsByState={'unsupported-neptune-version':1},scope=scope)
+    if version == 2:
+        scope = ('Recompute root Neptune rows, links, timing, notices, motion and queue snapshot attribution; '
+                 'not copy receipts, hardware delivery or writer authentication.')
+    checks, counts = {}, Counter()
+    def root_stream(name):
+        return '/' not in name and '\\' not in name and canonical_log_name(name) in (
+            'gyro-motion.log','gyro-motion-samples.log','input-capture.jsonl')
+    def encode(rows, links, timing, notices, snapshot=None):
+        return json.dumps([sorted(rows),links,timing,notices,snapshot if version == 2 else None],sort_keys=True)
+    for item in report['archives']:
+        sha = item.get('zipSha256')
+        if (not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha) or
+                item.get('memberReadCoverageComplete') is not True or item.get('crcFirstBadEntry') is not None):
+            counts['neptune-unqualified-input'] += 1
+            continue
+        common = item['commonEvidence']
+        links = common.get('neptuneReportLinksV1')
+        if links is not None:
+            links = {k:v for k,v in links.items() if k != 'copySnapshotV1' and (version == 2 or k != 'captureQueueSnapshotV1')}
+        rows = [(m['file'],m['archiveEntryOccurrence'],key,m[key]) for m in item['files']
+                if root_stream(m['file']) and not m.get('containerOnly')
+                for key in ('gyroNeptuneEvidenceV1','neptuneCaptureV1') if key in m]
+        expected = encode(rows,links,common.get('neptuneExportTimingV1'),common.get('inputCaptureQueueNoticesV1'),
+                          common.get('neptuneMotionSnapshotV1'))
+        pending = [(None,None,expected)]
+        if sha in checks and checks[sha] != pending:
+            counts['neptune-same-archive-conflict'] += 1
+        checks[sha] = pending
+
+    def verify(archive, _member, expected):
+        if len(archive.infolist()) > MAX_MEMBERS:
+            return 'neptune-member-limit'
+        writer, pid, _, _, error, operation = _read_mouse_manifest_context(archive)
+        if error:
+            return 'neptune-manifest-read-failed'
+        links = NeptuneReportLinks(archive.namelist(),int(operation['startedTickMs']) if operation else None)
+        if links.names[AUDIT_MANIFEST_NAME.casefold()] != 1:
+            writer = None
+        observed, occurrences, total = [], Counter(), 0
+        for member in archive.infolist():
+            name = member.filename
+            if member.is_dir() or not root_stream(name):
+                continue
+            total += member.file_size
+            if member.file_size > MAX_MEMBER or total > MAX_TOTAL:
+                return 'neptune-byte-budget-exceeded'
+            data = checked_zip_member_bytes(member,archive.read(member))
+            rows, _ = load_rows(data,compact_quality=True)
+            if canonical_log_name(name) == 'input-capture.jsonl':
+                key = 'neptuneCaptureV1'
+                view = neptune_capture_evidence(rows,writer,links,name,data=data)
+            else:
+                key = 'gyroNeptuneEvidenceV1'
+                samples = [(i,row) for i,row in rows if event_name(row)=='gyro-status-second']
+                view = gyro_neptune_evidence(samples,writer,links,name) if samples else None
+                if view and links.names[name.casefold()] > 1:
+                    view['ambiguousMemberV1'] = True
+            if view:
+                observed.append((name,occurrences[name],key,view))
+            occurrences[name] += 1
+        joined = links.evidence()
+        snapshot = None
+        if version == 2:
+            snapshot, queue = _replay_neptune_receipts(archive,links.names,writer,pid,operation)
+            if joined is not None:
+                joined['captureQueueSnapshotV1'] = queue
+        actual = encode(observed,joined,links.timing_evidence(),
+                        links.queue_notices() if links.drop_notices else None,snapshot)
+        return 'verified' if actual == expected else 'neptune-stream-mismatch'
+
+    return _verify_zip_checks(checks,counts,zip_paths,verify,'no-audited-zip-inputs',scope)
+
+
 def verify_periodic_sample_counts(report, zip_paths):
     from ai_log_reader import MAX_MEMBER, MAX_MEMBERS, MAX_TOTAL, checked_zip_member_bytes
     from log_lane_audit import (_ROOT_LOG_ROTATION, load_rows, canonical_log_name,
@@ -5790,6 +6026,22 @@ def main():
             result['controllerVetoCopyWitnesses'] = veto_copies
             if result['state'] == 'verified' and veto_copies['state'] == 'incomplete-or-mismatch':
                 result['state'] = 'controller-veto-copies-incomplete-or-mismatch'
+            try:
+                monitor_writer = verify_monitor_writer(report,args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                monitor_writer = dict(state='incomplete-or-mismatch',countsByState={'invalid-monitor-writer-structure':1})
+            if monitor_writer['state'] != 'not-versioned':
+                result['monitorWriterWitnesses'] = monitor_writer
+                if result['state'] == 'verified' and monitor_writer['state'] == 'incomplete-or-mismatch':
+                    result['state'] = 'monitor-writer-incomplete-or-mismatch'
+            try:
+                streams = verify_neptune_streams(report,args.zip)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                streams = dict(state='incomplete-or-mismatch',countsByState={'invalid-neptune-structure':1})
+            if streams['state'] != 'not-versioned':
+                result['neptuneStreams'] = streams
+                if result['state'] == 'verified' and streams['state'] == 'incomplete-or-mismatch':
+                    result['state'] = 'neptune-stream-incomplete-or-mismatch'
             try:
                 samples = verify_periodic_sample_counts(report,args.zip)
             except (AttributeError, KeyError, TypeError, ValueError):

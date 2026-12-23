@@ -5,14 +5,13 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
-// Only the three requested sources are edited. All frozen inputs, mutants,
-// compiler products and receipts go to the external validation directory.
+import {withControllerSignalOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const runner = fileURLToPath(import.meta.url);
 const repo = path.resolve(path.dirname(runner), '..');
-const out = path.resolve(process.env.YMCC_INPUT_TIMER_EVIDENCE_OUT ||
-    'G:/YeManCC-Work/Build/Validation/VC-TIMER-EVIDENCE-20261022/recorder');
+await withControllerSignalOutput(repo,process.env.YMCC_INPUT_TIMER_EVIDENCE_OUT,runFixture);
+function runFixture(out,retained,localCompiler,invokeSync=spawnSync){
 assert.equal(process.platform, 'win32', 'This runner uses the local MSVC vcvars toolchain');
-fs.mkdirSync(out, { recursive: true });
+assert.equal(fs.readdirSync(out).length,0,'Expected empty timer fixture output');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const write = (name, content) => {
     const target = path.join(out, name);
@@ -54,11 +53,11 @@ const receipt = {
         alignment: 'POD, natural member alignment, struct alignment at least 8; no packed/binary wire contract',
     },
 };
-const save = () => json('RESULT.json', receipt);
+const save = () => { if(retained)json('RESULT.json', receipt); };
 const invoke = (exe, args, log, env, cwd = out, timeout = 60000) => {
-    const result = spawnSync(exe, args, { cwd, env, encoding: 'utf8', windowsHide: true,
+    const result = invokeSync(exe, args, { cwd, env, encoding: 'utf8', windowsHide: true,
         timeout, maxBuffer: 8 * 1024 * 1024 });
-    write(log, (result.stdout || '') + (result.stderr || ''));
+    if(retained)write(log, (result.stdout || '') + (result.stderr || ''));
     if (result.error) throw result.error;
     assert.equal(result.signal, null, `${log}: interrupted`);
     return result;
@@ -78,6 +77,10 @@ try {
     baseEnv.Path = [path.join(systemRoot, 'System32'), systemRoot,
         path.join(systemRoot, 'System32/Wbem')].join(';');
     baseEnv.VSCMD_SKIP_SENDTELEMETRY = '1';
+    let compiler,env;
+    if(localCompiler){
+        ({vc:compiler,env}=localCompiler(out));
+    }else{
     const vswhere = path.join(process.env['ProgramFiles(x86)'] || 'C:/Program Files (x86)',
         'Microsoft Visual Studio/Installer/vswhere.exe');
     const discovery = invoke(vswhere, ['-latest', '-products', '*', '-requires',
@@ -95,7 +98,7 @@ try {
     const setup = invoke(path.join(systemRoot, 'System32/cmd.exe'),
         ['/d', '/c', path.join(out, 'compiler-environment.cmd')], 'compiler-environment.log', baseEnv, out, 30000);
     assert.equal(setup.status, 0, 'vcvars environment initialization');
-    const env = { ...baseEnv };
+    env = { ...baseEnv };
     for (const line of setup.stdout.split(/\r?\n/)) {
         const at = line.indexOf('=');
         if (at <= 0) continue;
@@ -106,7 +109,8 @@ try {
     }
     for (const key of Object.keys(env)) if (['cl', '_cl_', 'link', '_link_'].includes(key.toLowerCase())) delete env[key];
     assert.ok(env.VCToolsInstallDir && env.INCLUDE && env.LIB && env.PATH, 'Concrete compiler environment');
-    const compiler = path.join(env.VCToolsInstallDir, 'bin/Hostx64/x64/cl.exe');
+    compiler = path.join(env.VCToolsInstallDir, 'bin/Hostx64/x64/cl.exe');
+    }
     receipt.compiler = { path: compiler, sha256: sha(fs.readFileSync(compiler)),
         vcToolsVersion: env.VCToolsVersion, windowsSdkVersion: env.WindowsSDKVersion,
         initialPathCharacters: baseEnv.Path.length, compilerPathCharacters: env.PATH.length };
@@ -130,6 +134,7 @@ try {
             '/Fo' + path.join(folder, 'selftest.obj'), '/Fd' + path.join(folder, 'compiler.pdb'), '/Fe' + exe,
             '/link', '/INCREMENTAL:NO', '/PDB:' + path.join(folder, 'selftest.pdb')],
         `${mode}/${variant}/build.log`, env, folder);
+        if(!retained && build.status!==0)console.error((build.stdout+build.stderr).slice(-2000));
         assert.equal(build.status, 0, `${mode}/${variant} must compile before its behavior is tested; see build.log`);
         return invoke(exe, [], `${mode}/${variant}/run.log`, env, folder);
     };
@@ -170,4 +175,6 @@ try {
     save();
     console.error(receipt.error);
     process.exitCode = 1;
+}
+
 }

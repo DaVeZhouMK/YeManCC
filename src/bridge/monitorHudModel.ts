@@ -1,5 +1,5 @@
 import { admitGamepadStatusPosition, type GamepadStatusPosition } from './monitorHudDrag';
-import { HUD_VISIBILITIES, readMonitorHudVisibility, type HudVisibility } from './monitorHudVisibility';
+import { HUD_VISIBILITIES, readMonitorHudVisibility, restoredHudMirror, type HudVisibility } from './monitorHudVisibility';
 import { monitorFileSystemDemand } from './monitorNativeDemand';
 import {
   monitorHardwareFresh, monitorCoreFresh, monitorCpuHasProof, monitorCpuFresh,
@@ -285,7 +285,9 @@ export interface MonitorOutputPreferences {
 }
 export type MonitorHudChoiceKey = keyof Pick<HudAppearance,
   'visibility' | 'crosshair' | 'layout' | 'font' | 'fpsFont' | 'underlayPreset'>;
-export type MonitorHudChoice = { [K in MonitorHudChoiceKey]-?: { key: K; value: NonNullable<HudAppearance[K]> } }[MonitorHudChoiceKey]
+type HudStyleChoiceKey = Exclude<MonitorHudChoiceKey, 'visibility'>;
+export type MonitorHudChoice = { [K in HudStyleChoiceKey]-?: { key: K; value: NonNullable<HudAppearance[K]> } }[HudStyleChoiceKey]
+  | { key: 'visibility'; from?: HudVisibility; value: HudVisibility }
   | { key: 'underlayImage'; from: string; value: string }
   | { key: 'dataPreset'; from: HudDataPresetId; value: HudDataPresetId };
 
@@ -298,6 +300,10 @@ export function monitorHudChoiceContext(prefs: MonitorOutputPreferences) {
 }
 export function monitorEditorContext(value: MonitorOutputPreferences) {
   return `${monitorHudChoiceContext(value)}:${value.ymccCarrier}`;
+}
+
+export class MonitorVisibilityChanged extends Error {
+  constructor() { super('监控显示时机已变化，请重新选择'); }
 }
 
 export class MonitorUnderlayChanged extends Error {
@@ -313,6 +319,10 @@ export function applyMonitorHudChoice(current: MonitorOutputPreferences, context
     throw new MonitorUnderlayChanged(current.ymcc.underlayImage ?? '');
   }
   if (choice.key === 'visibility') {
+    // Unlike appearance, timing belongs to both banks. A peer can change it
+    // or turn the HUD off without advancing the template revision.
+    if (choice.from !== undefined && (!current.enabled || current.ymccVisibility !== choice.from))
+      throw new MonitorVisibilityChanged();
     return normalizeMonitorOutput({ ...current, ymccVisibility: choice.value });
   }
   if (choice.key === 'dataPreset') {
@@ -346,7 +356,7 @@ export function matchesMonitorHudChoice(prefs: MonitorOutputPreferences, context
 export type HudDisplayAppearance = Omit<MonitorOutputPreferences['ymcc'], 'dataPresetFields'>;
 export type HudDisplayPreferences = Omit<MonitorOutputPreferences, 'ymcc' | 'ymccTemplates' | 'ymccTemplateResets'> & { ymcc: HudDisplayAppearance };
 export interface HudData {
-  source: 'fixture' | 'ymcc-uniform'; stale: boolean; hardwareSession?: number; freshUntil?: HudFreshUntil; batteryPowerEstimated?: boolean; batteryTimeEstimated?: boolean;
+  source: 'fixture' | 'ymcc-uniform'; stale: boolean; hardwareSession?: number; freshUntil?: HudFreshUntil; batteryPlugged?: boolean; batteryPowerEstimated?: boolean; batteryTimeEstimated?: boolean;
   // Observation/target proofs are copied from the sole publisher for display entrance.
   fpsObservedAt?: number; fpsTarget?: string; fpsSource?: HwinfoFpsSource;
   cpuName?: string; gpuName?: string; // Runtime metadata, not editable hardware identities.
@@ -396,9 +406,9 @@ export const HUD_DEFAULT_TEMPLATE_SCALES = { A: .7, B: .5 } as const;
 export const HUD_DEFAULT_TEMPLATE_LAYOUTS = { A: 'singleRow', B: 'capsule' } as const;
 function styleState(value: unknown): MonitorStyleState {
   const v=record(value);
-  return {layout:normalizeHudLayout(v.layout),position:v.layout==='steamOs'?5:position(v.position,1),scale:bounded(v.scale,v.layout==='steamOs'?1:.6,.2,2),
-    dragLocked:v.layout==='steamOs'||v.dragLocked===true,crosshair:HUD_CROSSHAIRS.find(item=>item.value===v.crosshair)?.value??'none',
-    ...(v.layout!=='steamOs'&&Number.isFinite(v.dragX)&&Number.isFinite(v.dragY)?{dragX:bounded(v.dragX,0,0,1),dragY:bounded(v.dragY,0,0,1)}:{})};
+  return {layout:normalizeHudLayout(v.layout),position:position(v.position,v.layout==='steamOs'?5:1),scale:bounded(v.scale,v.layout==='steamOs'?1:.6,.2,2),
+    dragLocked:v.dragLocked===true,crosshair:HUD_CROSSHAIRS.find(item=>item.value===v.crosshair)?.value??'none',
+    ...(Number.isFinite(v.dragX)&&Number.isFinite(v.dragY)?{dragX:bounded(v.dragX,0,0,1),dragY:bounded(v.dragY,0,0,1)}:{})};
 }
 export function monitorStyle(layout:HudLayout){
   return layout==='steamOs'?'steamOs':layout==='rtssClassic'?'retro':'desktop';
@@ -487,8 +497,8 @@ function normalizeFlatMonitorOutput(raw?: unknown, bank: HudTemplateId = 'A', di
     gamepadStatusScale: Math.round(bounded(r.gamepadStatusScale, GAMEPAD_MAPPING_SCALE.normal,
       GAMEPAD_MAPPING_SCALE.min, GAMEPAD_MAPPING_SCALE.max) / GAMEPAD_MAPPING_SCALE.step) * GAMEPAD_MAPPING_SCALE.step,
     gamepadStatusAppearance: GAMEPAD_MAPPING_APPEARANCES.find(item => item.value === r.gamepadStatusAppearance)?.value ?? 'follow',
-    ymcc: { ...(!displayOnly && record(y.thirdStyle).layout ? {thirdStyle:styleState(y.thirdStyle)} : {}), ...(!displayOnly && record(y.alternateStyle).layout ? {alternateStyle:styleState(y.alternateStyle)} : {}), visibility: HUD_VISIBILITIES.find(item => item.value === y.visibility)?.value ?? 'always', position: y.layout==='steamOs'?5:position(y.position, 1), dragLocked: y.layout==='steamOs'||y.dragLocked === true, dragRevision: typeof y.dragRevision === 'number' && Number.isSafeInteger(y.dragRevision) && y.dragRevision >= 0 ? y.dragRevision : 0,
-      ...(y.layout!=='steamOs' && typeof y.dragX === 'number' && Number.isFinite(y.dragX) && typeof y.dragY === 'number' && Number.isFinite(y.dragY) ? {dragX: bounded(y.dragX, 0, 0, 1), dragY: bounded(y.dragY, 0, 0, 1)} : {}), scale: bounded(y.scale, y.layout==='steamOs'?1:HUD_DEFAULT_TEMPLATE_SCALES[bank], .2, 2), saturation: bounded(y.saturation, 1, 0, 1),
+    ymcc: { ...(!displayOnly && record(y.thirdStyle).layout ? {thirdStyle:styleState(y.thirdStyle)} : {}), ...(!displayOnly && record(y.alternateStyle).layout ? {alternateStyle:styleState(y.alternateStyle)} : {}), visibility: HUD_VISIBILITIES.find(item => item.value === y.visibility)?.value ?? 'always', position: position(y.position,y.layout==='steamOs'?5:1), dragLocked: y.dragLocked === true, dragRevision: typeof y.dragRevision === 'number' && Number.isSafeInteger(y.dragRevision) && y.dragRevision >= 0 ? y.dragRevision : 0,
+      ...(typeof y.dragX === 'number' && Number.isFinite(y.dragX) && typeof y.dragY === 'number' && Number.isFinite(y.dragY) ? {dragX: bounded(y.dragX, 0, 0, 1), dragY: bounded(y.dragY, 0, 0, 1)} : {}), scale: bounded(y.scale, y.layout==='steamOs'?1:HUD_DEFAULT_TEMPLATE_SCALES[bank], .2, 2), saturation: bounded(y.saturation, 1, 0, 1),
       opacity: bounded(y.opacity, HUD_DEFAULT_APPEARANCE.opacity, 0, 1), layout: y.layout == null ? HUD_DEFAULT_TEMPLATE_LAYOUTS[bank] : normalizeHudLayout(y.layout),
       textScale: hudTextScale(y.textScale,1.2), valueScales: hudValueScales(y.valueScales), showCpuName: y.showCpuName===true, showGpuName: y.showGpuName===true,
       font: HUD_FONTS.find(item => item.value === y.font)?.value ?? 'system', fpsFont: HUD_FPS_FONTS.find(item => item.value === y.fpsFont)?.value ?? 'inherit',
@@ -499,7 +509,8 @@ function normalizeFlatMonitorOutput(raw?: unknown, bank: HudTemplateId = 'A', di
 // settings only; transporting a frame never needs both templates or both images.
 function normalizeActiveMonitorOutput<T extends HudDisplayPreferences>(raw: unknown, flat: (raw: unknown, bank: HudTemplateId) => T): T {
   const r=record(raw), selected:HudTemplateId=r.ymccTemplate==='A'?'A':'B';
-  const prefs=flat(raw,selected);
+  const restored=restoredHudMirror(r);
+  const prefs=flat(restored?{...r,ymcc:restored}:raw,selected);
   // Start new configurations in minimal B; preserve explicit saved choices.
   if(!r.ymcc) prefs.ymcc=flat({ymcc:record(r.ymccTemplates)[selected]??(selected==='B'?{...HUD_DEFAULT_APPEARANCE,scale:HUD_DEFAULT_TEMPLATE_SCALES.B,dataPreset:'minimal',fields:hudDataPresetFields('minimal')}:undefined)},selected).ymcc;
   // Legacy documents stored timing in the active appearance. Keep the flat
@@ -676,7 +687,8 @@ export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now
   } else {
     values.clock = null;
   }
-  return { cpuName: hudHardwareName(cpuName), gpuName: top?.gpuSelectionPresent === false ? '' : hudHardwareName(top?.gpuName), source: 'ymcc-uniform', ...(typeof snapshot?.session === 'number' && Number.isSafeInteger(snapshot.session) && snapshot.session > 0 ? {hardwareSession:snapshot.session}:{}), freshUntil,
+  return { ...(top?.ac===1 && top.hasBattery && values.batteryPercent!=null ? {batteryPlugged:true} : {}),
+    cpuName: hudHardwareName(cpuName), gpuName: top?.gpuSelectionPresent === false ? '' : hudHardwareName(top?.gpuName), source: 'ymcc-uniform', ...(typeof snapshot?.session === 'number' && Number.isSafeInteger(snapshot.session) && snapshot.session > 0 ? {hardwareSession:snapshot.session}:{}), freshUntil,
     ...(gameFpsFresh ? { fpsObservedAt: fps!.fpsObservedAt ?? fps!.ts, fpsSource: fps!.fpsSource, fpsTarget: [snapshot!.session, fps!.pid, fps!.processCreated ?? ('legacy-generation:' + snapshot!.generation)].join('|') } : {}), stale: !topFresh && !fpsFresh && !cpuUsageFresh && !(coreFresh && coreUsage.length) && !batteryFresh && !batteryStatusFresh && !fpsLimitFresh && !fanFresh && !(fileFresh&&(values.diskRead!==null||values.diskWrite!==null)), batteryPowerEstimated: batteryFresh && top?.batteryPowerEstimated === true, batteryTimeEstimated: batteryTimeFresh && top?.batteryTimeEstimated === true, values,
     coreUsage, coreLabels: coreFresh ? coreUsageLabels(top?.coreLabels, coreUsage.length) : [], coreClocks: [], frameTimes: frameFresh ? frame!.frameTimes : [] };
 }
@@ -741,7 +753,8 @@ export function boundedHudData(data: HudData, stale = data.stale): HudData {
     return Object.freeze(result) as unknown as Array<number | null>;
   };
   const coreUsage = freezeCoreUsageValues(data.coreUsage);
-  const owned: HudData = { source: data.source, stale, ...(typeof data.hardwareSession === 'number' && Number.isSafeInteger(data.hardwareSession) && data.hardwareSession > 0 ? {hardwareSession:data.hardwareSession}:{}), cpuName:hudHardwareName(data.cpuName), gpuName:hudHardwareName(data.gpuName), gameLogo: normalizeHudUnderlayImage(data.gameLogo), ...(freshUntil === undefined ? {} : { freshUntil }),
+  const owned: HudData = { source: data.source, stale,
+    ...(data.batteryPlugged===true && values.batteryPercent!=null ? {batteryPlugged:true} : {}), ...(typeof data.hardwareSession === 'number' && Number.isSafeInteger(data.hardwareSession) && data.hardwareSession > 0 ? {hardwareSession:data.hardwareSession}:{}), cpuName:hudHardwareName(data.cpuName), gpuName:hudHardwareName(data.gpuName), gameLogo: normalizeHudUnderlayImage(data.gameLogo), ...(freshUntil === undefined ? {} : { freshUntil }),
     ...(!rejectFrames && typeof data.fpsObservedAt === 'number' && Number.isSafeInteger(data.fpsObservedAt) && data.fpsObservedAt > 0 ? { fpsObservedAt: data.fpsObservedAt } : {}),
     ...(hwFpsSource ? { fpsSource: data.fpsSource } : {}),
     ...(!rejectFrames && typeof data.fpsTarget === 'string' && data.fpsTarget.length > 0 && data.fpsTarget.length <= 400 ? { fpsTarget: data.fpsTarget } : {}), batteryPowerEstimated: data.batteryPowerEstimated === true, batteryTimeEstimated: data.batteryTimeEstimated === true, values, coreUsage, coreLabels: freezeCoreUsageLabels(data.coreLabels, coreUsage.length),
@@ -782,7 +795,8 @@ export function sameHudData(a: HudData, b: HudData, fields?: HudMetricToggles): 
   const immutable=boundedOwned.has(a as object)&&boundedOwned.has(b as object);
   if (a.source !== b.source || a.stale !== b.stale || a.hardwareSession !== b.hardwareSession || (a.gameLogo ?? '') !== (b.gameLogo ?? '') || (a.cpuName??'')!==(b.cpuName??'') || (a.gpuName??'')!==(b.gpuName??'')) return false;
   const selected = (id: HudMetricId) => !fields || fields[id];
-  if ((selected('batteryPower') && a.batteryPowerEstimated !== b.batteryPowerEstimated) ||
+  if ((selected('batteryPercent') && a.batteryPlugged !== b.batteryPlugged) ||
+      (selected('batteryPower') && a.batteryPowerEstimated !== b.batteryPowerEstimated) ||
       (selected('batteryTime') && a.batteryTimeEstimated !== b.batteryTimeEstimated)) return false;
   if (!HUD_METRICS.every(metric => !selected(metric.id) || (a.values[metric.id] ?? null) === (b.values[metric.id] ?? null))) return false;
   // Every FPS-family field depends on genuine FPS, including when its own switch is off.
@@ -810,7 +824,8 @@ export function sameHudRenderData(a: HudData, b: HudData, fields: HudMetricToggl
   if (a === b) return true;
   if (a.source !== b.source || a.stale !== b.stale || a.hardwareSession !== b.hardwareSession ||
       (a.gameLogo ?? '') !== (b.gameLogo ?? '') || (a.cpuName ?? '') !== (b.cpuName ?? '') || (a.gpuName ?? '') !== (b.gpuName ?? '')) return false;
-  if ((fields.batteryPower && a.batteryPowerEstimated !== b.batteryPowerEstimated) ||
+  if ((fields.batteryPercent && a.batteryPlugged !== b.batteryPlugged) ||
+      (fields.batteryPower && a.batteryPowerEstimated !== b.batteryPowerEstimated) ||
       (fields.batteryTime && a.batteryTimeEstimated !== b.batteryTimeEstimated)) return false;
   if (!HUD_METRICS.every(metric => !fields[metric.id] || (a.values[metric.id] ?? null) === (b.values[metric.id] ?? null))) return false;
   if (HUD_FPS_FAMILY.some(id => fields[id]) && ((a.values.fps ?? null) !== (b.values.fps ?? null) || a.fpsSource !== b.fpsSource)) return false;

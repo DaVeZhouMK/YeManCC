@@ -10,7 +10,7 @@ import {managedFixtureEnvironment} from './ymcc_sim/global/controller-signal-evi
 import {readInputHostRuntimePool,runtimePoolProbeSource,readRuntimePoolReceipts} from './lib/inputhost_runtime_pool.mjs';
 const SELF=fs.realpathSync.native(fileURLToPath(import.meta.url));
 const repo=path.resolve(path.dirname(SELF),'..');
-const knownCases=['healthy-idle','pipe-break','parent-loss-during-read','parent-loss-during-write','parent-loss-during-connect','pipe-break-log-blocked','handle-exception-log-blocked','parent-loss-log-blocked','shutdown-log-blocked','release-failure-log-blocked','terminal-foreground-tail','terminal-release-blocked','terminal-log-blocked','terminal-parent-loss-in-handle','terminal-healthy-unarmed'];
+const knownCases=['healthy-idle','pipe-break','parent-loss-during-read','parent-loss-during-write','parent-loss-during-connect','pipe-break-log-blocked','handle-exception-log-blocked','parent-loss-log-blocked','shutdown-log-blocked','release-failure-log-blocked','terminal-foreground-tail','terminal-release-blocked','terminal-log-blocked','terminal-parent-loss-in-handle','terminal-healthy-unarmed','wrong-server-owner'];
 // Preserve the original registered default's cost and negative-case contract.
 // New process-exit boundaries use this same runner with explicit --case only.
 const defaultCases=knownCases.slice(0,10);
@@ -32,19 +32,24 @@ export function parseInputHostParentLifecycleArgs(args){
  if(!['product','windows','portable'].includes(values.get('--runtime-pool')??'product'))throw Error('Unknown parent runtime pool');
  return values;
 }
-function execute(rawArgs){
+async function execute(rawArgs){
 const values=parseInputHostParentLifecycleArgs(rawArgs),option=(key,fallback)=>values.has(key)?values.get(key):fallback;
-const out=path.resolve(option('--out','G:/YeManCC-Work/Build/Validation/VirtualController-Lifecycle-20261019/host/parent-current'));
+const requested=option('--out');
 const host=path.resolve(option('--source-root',path.join(repo,'InputHost')));
 const poolProject=path.join(repo,'InputHost/YeManInputHost.csproj');
 const runtimePool=readInputHostRuntimePool(poolProject,option('--runtime-pool','product'));
-if(fs.existsSync(out))throw Error('Fresh output required: '+out);fs.mkdirSync(path.dirname(out),{recursive:true});fs.mkdirSync(out);
-const inputs=[path.join(host,'Program.cs'),path.join(host,'ParentProcessLifetime.cs'),path.join(repo,'tools/inputhost_parent_lifecycle_selftest.cs'),SELF,path.join(repo,'tools/ymcc_sim/global/inputhost-protocol/extract-parser.mjs'),path.join(host,'HostTerminalCleanup.cs'),poolProject,path.join(repo,'tools/lib/inputhost_runtime_pool.mjs'),path.join(repo,'tools/ymcc_sim/global/inputhost-protocol/provenance.mjs')].map(file=>({file,bytes:fs.readFileSync(file)}));
+const workspace=path.resolve(repo,'../../..');
+const rel=path.relative(workspace,fs.realpathSync.native(host));
+if(!rel||path.isAbsolute(rel)||rel==='..'||rel.startsWith('..'+path.sep))throw Error('Host source outside workspace');
+const powerContracts=path.join(repo,'native/SharedSleepPower/RemotePowerContracts.cs');
+const inputs=[path.join(host,'Program.cs'),path.join(host,'ParentProcessLifetime.cs'),path.join(repo,'tools/inputhost_parent_lifecycle_selftest.cs'),SELF,path.join(repo,'tools/ymcc_sim/global/inputhost-protocol/extract-parser.mjs'),path.join(host,'HostTerminalCleanup.cs'),poolProject,path.join(repo,'tools/lib/inputhost_runtime_pool.mjs'),path.join(repo,'tools/ymcc_sim/global/inputhost-protocol/provenance.mjs'),powerContracts].map(file=>({file,bytes:fs.readFileSync(file)}));
 const sha=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
 const managedInputs=[path.join(repo,'tools/ymcc_sim/global/controller-signal-evidence/environment.mjs'),path.join(repo,'tools/ymcc_sim/global/inputhost-protocol/toolchain-inputs.json')].map(file=>({file,bytes:fs.readFileSync(file)}));
 const managedSpec=JSON.parse(managedInputs[1].bytes.toString('utf8').replace(/^﻿/,''));
 if(managedSpec.sdkVersion!=='10.0.400'||managedSpec.runtimeVersion!=='10.0.11'||!path.isAbsolute(managedSpec.dotnetRoot))throw Error('Fixed managed toolchain declaration changed');
 const managedDotnet=path.join(managedSpec.dotnetRoot,'dotnet.exe');
+const {withMotionOutput}=await import('./fixtures/hc_reviewed_calibration/toolchain.mjs');
+return withMotionOutput(workspace,requested,async(out,retained)=>{
 const managedEnv=managedFixtureEnvironment({ambient:process.env,dotnetRoot:managedSpec.dotnetRoot,out});
 const writtenFiles=[];
 const pin=file=>{const bytes=fs.readFileSync(file);return{path:file,bytes:bytes.length,sha256:sha(bytes)};};
@@ -70,7 +75,7 @@ for(const [name,before,after] of [['ignore-terminal-deadline','_deadline.Change(
  if(terminalSource.split(before).length!==2)throw Error('Nonunique terminal mutation anchor');
  terminalSource=terminalSource.replace(before,after);
 }
-write('HostTerminalCleanup.cs',terminalSource);write('ParentProcessLifetime.cs',inputs[1].bytes);write('Test.cs',inputs[2].bytes);
+write('HostTerminalCleanup.cs',terminalSource);write('ParentProcessLifetime.cs',inputs[1].bytes);write('RemotePowerContracts.cs',inputs.at(-1).bytes);write('Test.cs',inputs[2].bytes);
 write('NuGet.Config','<configuration><packageSources><clear /></packageSources></configuration>');
 write('Fixture.csproj','<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><UseAppHost>false</UseAppHost>'+runtimePool.projectProperty+'<RuntimeFrameworkVersion>'+managedSpec.runtimeVersion+'</RuntimeFrameworkVersion><RollForward>Disable</RollForward><ProvideCommandLineArgs>true</ProvideCommandLineArgs><NuGetAudit>false</NuGetAudit><EnableNETAnalyzers>false</EnableNETAnalyzers></PropertyGroup><Import Project="FixtureInputs.targets" /></Project>');
 write('RuntimePool.cs',runtimePoolProbeSource(runtimePool));
@@ -92,8 +97,8 @@ for(const config of configs){
  const logPath=path.join(out,config+'-'+name+'.log'),logText=(r.stdout??'')+(r.stderr??'');write(config+'-'+name+'.log',logText);
  const record={name,config,command:managedDotnet,argv,cwd:out,toolchain:{requestedExecutable:managedDotnet,requestedExecutableSha256,executableIdentityScope:'Requested absolute file before launch; loaded-module closure is not observed',declaredSdk:managedSpec.sdkVersion,environmentMode:'fixed-owned-managed-v1',environmentQualified:true,environmentQualificationScope:'Constructed child variables and owned profile paths only; full dynamic loader is not observed'},pid:r.pid??null,exit:r.status,signal:r.signal,error:r.error?.message??null,errorCode:r.error?.code??null,timedOut:r.error?.code==='ETIMEDOUT',timeoutMs:60000,elapsedMs,startedAtUtc,finishedAtUtc:new Date().toISOString(),log:{path:logPath,bytes:Buffer.byteLength(logText),sha256:sha(Buffer.from(logText))}};
  commands.push(record);write(config+'-'+name+'.process.json',JSON.stringify(record,null,2)+'\n');
- if(name==='build'&&r.status!==0)throw Error('Build failed: '+path.join(out,config+'-'+name+'.log'));
- if(name==='tests'){let result;try{result=JSON.parse(r.stdout.trim().split(/\r?\n/).at(-1));}catch{} profiles.push({config,exit:r.status,result});}
+ if(name==='build'&&r.status!==0)throw Error('Build failed: '+(retained?logPath:(r.error?.message??logText.slice(-1400))));
+ if(name==='tests'){let result;try{result=JSON.parse(r.stdout.trim().split(/\r?\n/).at(-1));}catch{} if(!result)console.error(logText.slice(-1600));profiles.push({config,exit:r.status,result});}
  }
 }
 const sourceStable=[...inputs,...managedInputs].every(i=>sha(fs.readFileSync(i.file))===sha(i.bytes));
@@ -106,8 +111,10 @@ const generatedFiles=generatedPaths(out).map(pin);
 const generatedStable=writtenFiles.every(row=>{const actual=pin(row.path);return actual.bytes===row.bytes&&actual.sha256===row.sha256;})&&JSON.stringify(generatedFiles)===JSON.stringify(generatedPaths(out).map(pin));
 const actualRuntimePool=readRuntimePoolReceipts(out,runtimePool);
 const result={selectedCase,selectedCases,configs,runtimePool,actualRuntimePool,fault,status:sourceStable&&generatedStable&&profiles.every(p=>p.exit===0&&p.result?.passed===true&&p.result?.selectedCase===selectedCase&&JSON.stringify(p.result?.selectedCases??null)===JSON.stringify(selectedCases)&&JSON.stringify(p.result?.cases?.map(c=>c.name))===JSON.stringify(selectedCases??defaultCases))?'PASS':'FAIL',sourceStable,generatedStable,generatedFiles,managedEnvironment,compilerInputs,managedSourceInputs:managedInputs.map(i=>({path:i.file,bytes:i.bytes.length,sha256:sha(i.bytes)})),profiles,commands,processes:commands,sources:inputs.map(i=>({path:i.file,sha256:sha(i.bytes)})),ranges:pieces.map(({text,...r})=>({...r,sha256:sha(text)})),productEntryExecuted:false,hardwareIo:false,sdkInputAssembliesLoaded:false,scope:'Exact production pipe loop/codec/parent lifetime and terminal cleanup. Existing default10 unchanged; explicit terminal cases execute ProcessExit on inert owned child processes, held-file release and original10s deadline. SDK and HostSession are ports; production Main/startup and real driver/device release are not executed.'};
-fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify({status:result.status,profiles:profiles.map(p=>({config:p.config,exit:p.exit,cases:p.result?.cases})),sourceStable}));if(result.status!=='PASS')process.exitCode=1;
+if(retained)fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
+console.log(JSON.stringify({status:result.status,profiles:profiles.map(p=>({config:p.config,exit:p.exit,cases:p.result?.cases})),sourceStable}));if(result.status!=='PASS')process.exitCode=1;
+});
 }
 if(process.argv[1]&&fs.existsSync(process.argv[1])&&fs.realpathSync.native(process.argv[1])===SELF){
- try{execute(process.argv.slice(2));}catch(error){console.error(error.stack??String(error));process.exitCode=1;}
+ try{await execute(process.argv.slice(2));}catch(error){console.error(error.stack??String(error));process.exitCode=1;}
 }

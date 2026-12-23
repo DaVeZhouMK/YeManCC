@@ -10,12 +10,15 @@ if(![2,4].includes(args.length)||args[0]!=='--out'||!path.isAbsolute(args[1])||
 const mutation=args[3]??null,negativeControl=negativeControls.get(mutation);
 const out=args[1];if(fs.existsSync(out))throw Error('Existing evidence');fs.mkdirSync(out,{recursive:true});
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex'),inputs=[],seen=new Set();
-function copy(file,copyAs){file=path.resolve(file);if(seen.has(file))return;seen.add(file);const bytes=fs.readFileSync(file),destination=path.join(out,'source',copyAs||path.relative(root,file));fs.mkdirSync(path.dirname(destination),{recursive:true});fs.writeFileSync(destination,bytes);inputs.push({path:file,frozen:destination,sha256:hash(bytes)});for(const [,include] of bytes.toString('utf8').matchAll(/^\s*#include\s+"([^"]+)"/gm)){if(['surface-consumers.inc','editor-width-consumers.inc','summon-consumer.inc','finalize-consumer.inc','public-power-consumers.inc','window-overlay-prelude.inc','overlay-input-consumer.inc','overlay-route-consumers.inc','window-feedback-consumer.inc','overlay-syscommand-dispatch.inc'].includes(include))continue;const found=[path.join(path.dirname(file),include),path.join(root,'native',include),path.join(root,'deps/json',include)].find(f=>fs.existsSync(f));if(!found)throw Error('Missing include '+include);copy(found);}}
+function copy(file,copyAs){file=path.resolve(file);if(seen.has(file))return;seen.add(file);const bytes=fs.readFileSync(file),destination=path.join(out,'source',copyAs||path.relative(root,file));fs.mkdirSync(path.dirname(destination),{recursive:true});fs.writeFileSync(destination,bytes);inputs.push({path:file,frozen:destination,sha256:hash(bytes)});for(const [,include] of bytes.toString('utf8').matchAll(/^\s*#include\s+"([^"]+)"/gm)){if(['surface-consumers.inc','ordinary-hide.inc','editor-width-consumers.inc','summon-consumer.inc','finalize-consumer.inc','public-power-consumers.inc','window-overlay-prelude.inc','overlay-input-consumer.inc','overlay-route-consumers.inc','window-feedback-consumer.inc','overlay-syscommand-dispatch.inc'].includes(include))continue;const found=[path.join(path.dirname(file),include),path.join(root,'native',include),path.join(root,'deps/json',include)].find(f=>fs.existsSync(f));if(!found)throw Error('Missing include '+include);copy(found);}}
 copy(path.join(root,'tools/fixtures/game_overlay_surface_storm_win32.cpp'));copy(path.join(root,'deps/json/json.hpp'));
 const file=path.join(root,'native/game_overlay_surface.h'),bytes=fs.readFileSync(file),source=bytes.toString('utf8');fs.writeFileSync(path.join(out,'surface.source.h'),bytes);
 const symbols=['gameOverlaySurfaceDismiss','gameOverlaySurfacePeerOccluded','gameOverlaySurfaceRestore','gameOverlaySurfacePrepareMainShow','gameOverlaySurfaceProc','gameOverlayMainPresented','gameOverlaySurfaceShow','gameOverlaySurfaceControllerClosed'];
 const consumers=symbols.map(name=>extract(source,name));fs.writeFileSync(path.join(out,'surface-consumers.inc'),consumers.map(c=>c.code).join('\n'));fs.writeFileSync(path.join(out,'inputs.json'),JSON.stringify({headers:inputs,surface:{path:file,sha256:hash(bytes)},consumers:consumers.map(({code,...v})=>v)},null,2));
 const mainFile=path.join(root,'native/main.cpp'),main=fs.readFileSync(mainFile),mainText=main.toString('utf8');
+const {code:ordinaryHideCode,...ordinaryHide}=extract(mainText,'hideWindowAnimated');
+fs.writeFileSync(path.join(out,'ordinary-hide.inc'),ordinaryHideCode);
+fs.writeFileSync(path.join(out,'ordinary-hide-input.json'),JSON.stringify({sourceSha256:hash(main),...ordinaryHide},null,2));
 const overlayInput=['gameOverlayBindingCurrent','gameOverlayInputEligible','gameOverlayOutputOwns','gamepadUiInputEligible','gamepadUiOutputIsolationEligible'].map(name=>extract(mainText,name));
 const virtualUiFile=path.join(root,'native/virtual_controller_ui_output_runtime.h');
 const virtualUiSource=fs.readFileSync(virtualUiFile,'utf8');
@@ -33,7 +36,7 @@ const overlayInputCode=overlayInput.map(c=>{
 if(negativeControl&&!overlayInputCode.includes(negativeControl.replacement))throw Error('Negative control was not applied');
 fs.writeFileSync(path.join(out,'overlay-input-consumer.inc'),overlayInputCode);
 fs.writeFileSync(path.join(out,'overlay-input.json'),JSON.stringify({sourceSha256:hash(main),virtualUiSourceSha256:hash(virtualUiSource),generatedSha256:hash(overlayInputCode),mutation,consumers:overlayInput.map(({code,...v})=>v)},null,2));
-const overlayRoute=['sgBaseName','focusSummonExcludesSteamLight','gameOverlayTryBegin'].map(name=>extract(mainText,name));
+const overlayRoute=['sgBaseName','focusBackgroundMonitorName','focusWindowClass','focusSummonExcludesSteamLight','gameOverlayTryBegin'].map(name=>extract(mainText,name));
 fs.writeFileSync(path.join(out,'overlay-route-consumers.inc'),overlayRoute.map(c=>c.code).join('\n'));
 fs.writeFileSync(path.join(out,'overlay-route-input.json'),JSON.stringify({sourceSha256:hash(main),consumers:overlayRoute.map(({code,...v})=>v)},null,2));
 const widthStart=mainText.indexOf('static HWND gameOverlayLayoutWindow(){');
@@ -85,7 +88,7 @@ const run=spawnSync(exe,[path.join(out,'REPORT.json')],{cwd:out,encoding:'utf8',
 report.exitCode=run.status;report.exeSha256=hash(fs.readFileSync(exe));report.mutation=mutation;
 const matrix=report.cases?.filter(c=>c.case.startsWith('production-overlay/'))??[];
 const legacy=report.cases?.filter(c=>!c.case.startsWith('production-overlay/'))??[];
-const matrixComplete=matrix.length===32&&new Set(matrix.map(c=>c.case)).size===32;
+const matrixComplete=matrix.length===48&&new Set(matrix.map(c=>c.case)).size===48;
 if(negativeControl)report.expectedFailureObserved=run.status===1&&report.pass===false&&report.privateDesktopClosed&&report.hooksAfterClose===0&&matrixComplete&&
  legacy.length>0&&legacy.every(c=>c.pass)&&matrix.every(c=>!c.pass&&c.failure===negativeControl.failure);
 fs.writeFileSync(path.join(out,'REPORT.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));

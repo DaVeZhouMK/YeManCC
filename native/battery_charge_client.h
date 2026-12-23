@@ -95,7 +95,15 @@ inline void trace(const std::wstring& stateRoot,const char* event,Json detail) n
         SYSTEMTIME now{};GetLocalTime(&now);char time[40]{};
         std::snprintf(time,sizeof(time),"%04u-%02u-%02uT%02u:%02u:%02u.%03u",now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,now.wMilliseconds);
         std::ofstream stream(path,std::ios::app|std::ios::binary);
-        stream<<Json{{"schema",1},{"time",time},{"pid",GetCurrentProcessId()},{"build",__DATE__ " " __TIME__},{"event",event},{"detail",std::move(detail)}}.dump()<<"\n";
+        // Correlate the existing stream with the exporting native process. PID
+        // alone can be reused; never infer this identity for historical rows.
+        static const std::string birth=[] {
+            FILETIME created{},exited{},kernel{},user{};
+            if(!GetProcessTimes(GetCurrentProcess(),&created,&exited,&kernel,&user))return std::string{};
+            return std::to_string((static_cast<unsigned long long>(created.dwHighDateTime)<<32)|created.dwLowDateTime);
+        }();
+        stream<<Json{{"schema",1},{"time",time},{"pid",GetCurrentProcessId()},{"writerProcessCreation100ns",birth},
+            {"build",__DATE__ " " __TIME__},{"event",event},{"detail",std::move(detail)}}.dump()<<"\n";
     } catch(...) { /* Diagnostics never change transport behavior. */ }
 }
 inline std::string utf8Path(const std::wstring& value){auto text=std::filesystem::path(value).u8string();return std::string(text.begin(),text.end());}

@@ -6,6 +6,47 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export function bindOfflineHostPower({program,source,mandatoryPower,fake,legacy,receipt,write}){
+ const sha=data=>crypto.createHash('sha256').update(data).digest('hex');
+// Reuse the product's explicit offline protocol lease, not the live parent
+// importer. Keep the actual tuple, parser, power and hardware checks.
+const offlineSession=text=>mandatoryPower?text.replaceAll('new HostSession("fake-nonce")','HostSession.CreateOfflineProtocolSelfTest("fake-nonce")'):text;
+if(mandatoryPower){
+ const section=(start,end)=>{
+  const lo=program.indexOf(start),hi=program.indexOf(end,lo);
+  if(lo<0||hi<0||program.indexOf(start,lo+1)>=0)throw Error('Offline power source drift: '+start);
+  return program.slice(lo,hi);
+ };
+ const power=section('private sealed class OfflineProtocolPower(', 'private static async Task<int> RunAllocProbeAsync()');
+ const factory=section('private bool _offlineProtocolSelfTest;', '// Scratch borrowed only by the synchronous Elite');
+ const epoch='Request = new() { Low = 1 }';
+ if(power.split(epoch).length!==2)throw Error('Offline offer epoch drift');
+ // Original protocol selftest uses epoch 1; this fixture's Message uses 17.
+ const adapted=power.replace(epoch,'Request = new() { Low = fixtureEpoch }')
+  .replace('WithOffer(string message, RemotePowerPurpose purpose)','WithOffer(string message, RemotePowerPurpose purpose, ulong fixtureEpoch=17)');
+ const direct='public bool PrepareDirect(CommandEnvelope e,out string d){_tuple=e;return TryPrepare(e,out d);}';
+ if(fake.split(direct).length!==2)throw Error('Offline PrepareDirect drift');
+ fake=fake.replace(direct,`public bool PrepareDirect(CommandEnvelope e,out string d){
+  var wire=OfflineProtocolPower.WithOffer(JsonSerializer.Serialize(new {epoch=e.Epoch}),RemotePowerPurpose.InputLifecycle,e.Epoch);
+  using var doc=JsonDocument.Parse(wire);
+  e=e with {SharedPowerBinding=doc.RootElement.GetProperty("sharedPowerBinding").GetString()};
+  _tuple=e;
+  try{if(!BeginCommandPower(e)){d=_commandPowerFailure;return false;}return TryPrepare(e,out d);}
+  finally{_commandPower?.Dispose();_commandPower=null;ReapCommandPower();}
+ }`);
+
+ const helper='using System.Runtime.InteropServices; using YeManCC.SharedSleepPower; using YeManInputHost.Diagnostics;\n'+
+  'internal static partial class Program {\n'+adapted+'\n private sealed partial class HostSession {\n'+factory+'\n}\n'+
+  'private static string OfflineWire(Dictionary<string,object?> m){var wire=System.Text.Json.JsonSerializer.Serialize(m);'+
+  'return m["command"] switch {"HELLO"=>OfflineProtocolPower.WithOffer(wire,RemotePowerPurpose.InputLifecycle),'+
+  '"SUBMIT_FRAME"=>OfflineProtocolPower.WithOffer(wire,RemotePowerPurpose.InputFrame),_=>wire};}\n}';
+ write('OfflinePower.cs',helper);
+ receipt.push({name:'OfflineProtocolPower',file:path.join(source,'Program.cs'),sha256:sha(power),substitution:'Offline offer uses fixture epoch (default 17); in-memory lease only',fixtureSha256:sha(helper)});
+ legacy=offlineSession(legacy).replace('session.Handle(JsonSerializer.Serialize(message), out shutdown)','session.Handle(OfflineWire(message), out shutdown)');
+}
+ return {fake,legacy,offlineSession};
+}
+
 export function createOfflineHostFixture(out, host = path.join(repo, 'InputHost'), fixtureOnly = true, options = {}) {
 const source = path.join(host, 'Program.cs');
 const text = fs.readFileSync(source, 'utf8');
@@ -15,7 +56,7 @@ const powerMode=options.powerBindingMode??null;
 if(powerMode!==null&&powerMode!=='authenticated-native')throw Error('Unknown offline Host powerBindingMode');
 if(mandatoryPower&&powerMode===null)throw Error('Mandatory Host power contract requires explicit authenticated-native fixture mode');
 if(!mandatoryPower&&powerMode!==null)throw Error('Selected power fixture mode requires paired current Host power contract');
-const powerRoot=path.resolve(host,'../native/SharedSleepPower');
+const powerRoot=path.resolve(options.sharedPowerRoot??path.join(host,'../native/SharedSleepPower'));
 const powerCompilationInputs=mandatoryPower?[
  path.join(host,'HostInputPowerBinding.cs'),path.join(powerRoot,'RemotePowerContracts.cs'),path.join(powerRoot,'RemoteNativePowerClient.cs')
 ].map(file=>{const bytes=fs.readFileSync(file);return {path:file,bytes:bytes.length,sha256:crypto.createHash('sha256').update(bytes).digest('hex')};}):[];
@@ -121,7 +162,7 @@ ${gameFeedbackCatalog}
 internal static partial class Program {
  private const int ProtocolVersion=1,MaxMessageBytes=16384,VirtualEndpointRemovalTimeoutMs=3500,VirtualEndpointArrivalTimeoutMs=3500,VirtualEndpointPollIntervalMs=50,SwitchReconcileFamilyWaitMs=2500;
  private const string LockedCoreSha256="fake-no-sdk",LockedCoreMvid="fake-no-sdk";
- [ThreadStatic] private static Dictionary<string,JsonElement>? t_fieldCache;
+ ${text.includes('private sealed class EnvelopeFields') ? extract('EnvelopeFields',source,'enum')+'\n [ThreadStatic] private static EnvelopeFields? t_fieldCache;' : '[ThreadStatic] private static Dictionary<string,JsonElement>? t_fieldCache;'}
  private readonly record struct ScreenPad(bool Active,bool Click,short X,short Y,ushort Pressure);
  private static bool _screenPadOwnsReport; private static uint _screenPadPacketCounter;
  ${fields.join('\n')}
@@ -174,9 +215,13 @@ if(options.includePsOwnershipSupport && text.includes('private readonly PsEndpoi
  // The real helper is compiled; only the newly required CM terminal is inert.
  // General lifecycle/protocol suites do not fabricate SDK metadata or owned IDs.
  const reader='private sealed class PsOwnershipCmReader : PsEndpointOwnership.ICmReader { internal static readonly PsOwnershipCmReader Instance=new(); public int Locate(string id,out uint node)=>throw new InvalidOperationException("offline-ps-cm-unavailable"); public int GetChild(uint node,out uint child)=>throw new InvalidOperationException("offline-ps-cm-unavailable"); public int GetSibling(uint node,out uint sibling)=>throw new InvalidOperationException("offline-ps-cm-unavailable"); public int GetDeviceId(uint node,out string id)=>throw new InvalidOperationException("offline-ps-cm-unavailable"); public int GetStatus(uint node,out uint status,out uint problem)=>throw new InvalidOperationException("offline-ps-cm-unavailable"); }';
- fake=fake.replace(program,program+'\n'+reader);
+ if(options.offlinePsGraph===true){
+  const original='private readonly PsEndpointOwnership _psEndpointOwnership = new();';
+  if(fake.split(original).length!==2)throw Error('PS fixture owner drift');
+  fake=fake.replace(original,'private readonly PsEndpointOwnership _psEndpointOwnership = new(new PsEndpointOwnership.SdkContract(typeof(HMController).FullName!,typeof(HMController).Module.ModuleVersionId));');
+ }else fake=fake.replace(program,program+'\n'+reader);
  fake+='\nnamespace YeManInputHost.Diagnostics {\n'+helper.replace(marker,'')+'\n}\n';
- receipt.push({name:'PsEndpointOwnership',file,sha256:sha(helper),substitution:'Actual helper body with equivalent namespace block. CM terminal deliberately unavailable; no SDK metadata/instance ownership forged. Detailed ownership/CM behavior is covered by its dedicated real-helper/Host and full-pipe consumers.'});
+ receipt.push({name:'PsEndpointOwnership',file,sha256:sha(helper),substitution:options.offlinePsGraph===true?'Real ownership helper with offline controller metadata and synthetic two-node CM graph; no physical proof.':'Actual helper body with equivalent namespace block. CM terminal deliberately unavailable; no SDK metadata/instance ownership forged. Detailed ownership/CM behavior is covered by its dedicated real-helper/Host and full-pipe consumers.'});
 }
 
 // Virtual-signal diagnostics are optional IO, like the other inert observers.

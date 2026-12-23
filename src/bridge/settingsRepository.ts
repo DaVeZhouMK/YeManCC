@@ -398,10 +398,12 @@ function runtimeSettings(candidate: UnifiedSettings = normalizeSettings(DEFAULTS
   next.startupDesired = { ...next.startupDesired, virtualGamepadPersona: 'disabled', gyroPreset: 'off', steamOverlayOnBoot: false, fanControl: false, rtss: false, energyStar: false, memoryCleanup: false, steamCommunity: false };
   next.performanceSchedule.enabled = false;
   next.performanceSchedule.suspended = true;
+  if (next.performanceSchedule.hyperThreadPolicy === 'off') next.performanceSchedule.hyperThreadPolicy = 'default';
   next.tdp.autoApply = { ...next.tdp.autoApply, boot: false, wake: false };
   next.cpu.autoEnable = { ...next.cpu.autoEnable, mode: 'off' };
   // Match native safe-stop on the detached fallback only. A retry rereads the original intent.
   delete next.cpu.ccdMode;
+  delete next.cpu.undervolt;
   next.cpu.autostart.ccd.enabled = false;
   next.cpu.autostart.uv.enabled = false;
   next.fan.featureEnabled = false;
@@ -429,6 +431,14 @@ function runtimeSettings(candidate: UnifiedSettings = normalizeSettings(DEFAULTS
 class UnsupportedSettingsError extends Error {}
 
 export function getSettingsGeneration(): number { return settingsGeneration; }
+
+// Compare only curve intent already observed by the latest settings read. Changes
+// to device identity, diagnostic logging and the sidebar do not replace a curve.
+export function fanStartupCurveKey(source?: JsonObject): string | undefined {
+  if (!source && (recoveryState.status !== 'ready' || !recoveryState.persisted)) return;
+  const fan = source ?? cache?.fan;
+  if (fan) return JSON.stringify([fan.preset, fan.nodes, fan.presetCurves]);
+}
 
 // Resident consumers compare the already observed section. Explicit reads and
 // successful commits replace cache; a steady controller never stats the file.
@@ -1304,6 +1314,12 @@ async function writeSettings(
         throw new FanPresetChanged();
       }
     }
+    // Only legacy boolean replies may omit the committed document on success.
+    // A truthy wire value (e.g. "false") must not publish the submitted snapshot.
+    if (typeof result !== 'boolean' && (!isObject(result) || typeof result.ok !== 'boolean' ||
+        (result.ok && typeof result.content !== 'string'))) {
+      throw new Error('统一配置写入回执无效');
+    }
     if (typeof result === 'object' && !result.ok && result.reason === 'input-runtime-power-superseded') {
       throw new InputRuntimePowerSuperseded('Game input runtime power retired');
     }
@@ -1324,6 +1340,11 @@ async function writeSettings(
     }
     verifiedVersion = null;
     assertCompatibleSchema(committed);
+    // A CCD selection can repeat the baseline while changing the live lease.
+    // In that case the generic delta check cannot see a concurrent disk edit.
+    if (expectedCcdGeneration !== undefined &&
+        (!isObject(committed.cpu) || committed.cpu.ccdMode !== next.cpu.ccdMode))
+      throw Error('CCD 全局档位保存回读不一致');
     const confirmedDelta = controllerLightingWrite
       ? committed.gamepad?.feedback?.lighting?.[controllerLightingWrite] === next.gamepad.feedback.lighting[controllerLightingWrite]
       : fanPresetWrite
@@ -1366,9 +1387,11 @@ async function writeSettings(
 }
 
 export function readSettingsSection<T extends JsonObject = JsonObject>(section: SettingsSection,
-  options?: { retryTransientRead?: boolean }): Promise<T> {
+  options?: { retryTransientRead?: boolean; requireReady?: boolean }): Promise<T> {
   // Keep the same file validation, but detach only the requested section.
   return readSettings(settings => {
+    if (options?.requireReady && (recoveryState.status !== 'ready' || !recoveryState.persisted))
+      throw new Error(recoveryState.message || '尚未读取有效的配置文档');
     if (options?.retryTransientRead && recoveryState.status === 'runtime-fallback' && recoveryState.reason === 'read-failed')
       throw new Error(recoveryState.message || 'Settings read did not complete');
     let value: JsonObject = settings[section] || {};
@@ -1409,8 +1432,12 @@ export async function readKeyFeedbackConfig(recovery?: { current: () => boolean;
 }
 
 /** Select the schedule and its owner from one validated settings read. */
-export function readPerformanceScheduleSettings(includeStartupSettings = false) {
+export function readPerformanceScheduleSettings(includeStartupSettings = false, options?: { requireReady?: boolean }) {
   return readSettings(document => {
+    // A cached bank is useful for display, but cannot authorize another hardware write
+    // or confirm a boot receipt after the current read or recovery commit failed.
+    if ((includeStartupSettings || options?.requireReady) && (recoveryState.status !== 'ready' || !recoveryState.persisted))
+      throw new Error(recoveryState.message || '尚未读取有效的性能调度配置');
     const startupSettings = includeStartupSettings ? snapshotSettingsData(document) : undefined;
     const source = startupSettings ?? document;
     const selected = {
@@ -2243,6 +2270,8 @@ export async function updateSettingsForInputReceipt(
 // crash reports, sleep/battery history, downloaded media or unrelated site data.
 function localSettingsForReset() {
   const names = new Set(['ymcc.appearance.v1', 'ymcc.wallpaper.modes.v1', 'ymcc.debug.preferences.v1',
+    // Removing only the new choice would reactivate the old YMCC-only preference.
+    'ymcc.lossless.fileChoice.v1', 'ymcc.lossless.autoUpgrade.v1',
     'yeman.ui.theme', 'yeman.ui.dynamic-background-enabled', 'yeman.ui.background-opacity',
     'yeman.ui.background-blur', 'yeman.ui.video-battery-pause', 'yeman.ui.schedule-monitor']);
   const prefixes = ['ymcc.menu.display.v1:', 'ymcc.y.lossless.v1:', 'YMCC.steamAppearanceDraft.v1:'];
@@ -2278,8 +2307,18 @@ export function resetAllUserSettings(permit: { current(): boolean; wire: Paramet
       throw error;
     }
     // A committed reset retires all queued pre-reset writes even if the page was hidden.
-    let localReady = true;
-    for (const [key, previous] of Object.entries(local)) {
+    // backupReady describes the recovery .bak, not the separate UI archive.
+    // Never delete local choices on a missing, foreign or partial archive receipt.
+    const root = SETTINGS_FILE.toLowerCase();
+    const paths = receipt.backups.map(path => typeof path === 'string' ? path.replace(/\//g, '\\').toLowerCase() : '');
+    const ui = paths.find(path => path.startsWith(root + '.ui.before-user-reset-'));
+    const suffix = ui?.slice(root.length + '.ui'.length);
+    // Native archives the primary, backup (when present) and UI under one suffix.
+    const archived = !!suffix && /^\.before-user-reset-\d+-\d+-\d+$/.test(suffix) &&
+      new Set(paths).size === paths.length && paths.every(path =>
+        path === ui || path === root + suffix || path === root + '.bak' + suffix);
+    let localReady = archived || !Object.keys(local).length;
+    for (const [key, previous] of archived ? Object.entries(local) : []) {
       try {
         if (localStorage.getItem(key) === previous) localStorage.removeItem(key);
       } catch { localReady = false; }

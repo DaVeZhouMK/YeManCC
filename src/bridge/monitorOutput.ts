@@ -1,6 +1,6 @@
 import { admitGamepadStatusPosition, admitHudDragPlacement, matchesHudDragPlacement, sameHudDragCoordinates, type HudDragPlacement } from './monitorHudDrag';
 import { deckySidebar } from './deckySidebar';
-import { effectiveMonitorOutput, legacySwitchedHudTiming, withMonitorVisibilityFallback, withSharedHudTiming } from './monitorHudVisibility';
+import { effectiveMonitorOutput, legacySwitchedHudTiming, restoredHudMirror, withMonitorVisibilityFallback, withSharedHudTiming } from './monitorHudVisibility';
 import { readSettingsSection, saveSettingsSection, updateSettings, updateSettingsWithReceipt, updateMonitorEditorWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, loadScopedSettings, SettingsPowerSuperseded, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite } from './bootModeGlobalPreferences';
 import { normalizeBootStartupResult } from './bootModeModel';
@@ -79,11 +79,15 @@ function mergeMonitorPreferences(previous:unknown,next:MonitorOutputPreferences)
 // so missing legacy fields do not turn into global edits.
 function monitorBootEdit(before: unknown, next: unknown, global: unknown, modes: unknown): readonly [object, object] {
   const recovered = legacySwitchedHudTiming(before, modes);
+  // Expand a legacy timing-only mirror before a sparse appearance edit
+  // adds a field to it. Never seed the global bank from the active scene.
+  const target = global as Partial<MonitorOutputPreferences> | undefined;
+  const restored = restoredHudMirror(target);
+  if (target && restored) Object.assign(target, { ymcc: structuredClone(restored) });
   const [prior, saved] = monitorBootDelta(before, next, global);
   // The projector receives the transaction's private global copy. A missing
   // B means the minimal preset, whereas a sparse B is a legacy appearance.
   // Seed from global, not the running scene, before a first edit or switch.
-  const target = global as Partial<MonitorOutputPreferences> | undefined;
   const banks = target?.ymccTemplates;
   if (target && typeof target === 'object' && !Array.isArray(target) &&
       (target.ymccTemplate === 'A' || !target.ymcc) &&
@@ -262,7 +266,7 @@ export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferenc
   }, submitted, power?{...power.wire,check,confirm:async()=>check()}:undefined);
   check();
   if (submitted.bootContext) {
-    const settings = await (power ? loadScopedSettings({ ...power.wire, check }) : loadSettings());
+    const settings = await (power ? loadScopedSettings({ ...power.wire, check }) : loadSettings({ requireReady: true }));
     check();
     assertBootPreferenceOwner(settings, submitted);
     if (!equalSettingsDocuments(normalizeMonitorOutput(effectiveMonitorOutput(settings)), normalized))
@@ -483,7 +487,7 @@ async function applyMonitorOutput(prefs:MonitorOutputPreferences,options:BootPre
   };
   const readBootSettings = () => startupPower
     ? loadScopedSettings({ ...startupPower.wire, check: checkPower })
-    : loadSettings();
+    : loadSettings({ requireReady: true });
   if(originalBoot&&requestCurrent&&bootHudRecovery){
     if(!await requestCurrent() || (startupPower && !startupPower.current()))throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
     const settings = await readBootSettings();

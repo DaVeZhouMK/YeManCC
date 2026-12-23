@@ -40,7 +40,52 @@ def changed(text, old, new):
     return text.replace(old, new, 1)
 
 
-def run_probe(out, name, kind, frozen, mutation=None, observer=None):
+# Sorted case-name fingerprints keep the complete reviewed matrix without
+# retaining duplicate reports. Review changed names and failure sets together.
+SUITES = {
+    'submission': (180, '47127de2dae8577ce6fad3c1f12f7b4ef52fe3ae838c6773de008bab92849c83'),
+    'cached': (169, '3c6bdaa21e027f4c27bdf5069aa21426679accff88b168ea46ac01ebc114eb72'),
+}
+EXPECTED_FAILURES = {
+    'no-button-word-edge': (65, '81360253b39c111302d60298bff10e1b98bd3a2977a0a698526ae0f95618424f'),
+    'no-stick-class-edge': (13, '3af54d3619234b089f6ddef53e2b75634770a717b0424a455a01fdbfd1b76f25'),
+    'no-IMU-component-edge': (20, 'a2d0b543200c3d8e9a0394b094a70a4d14dc56fe3dd8e4a9ff5fffccf2b5f4cf'),
+    'IMU-six-components-only': (10, '62b72d82c23a4cb34ac9fd7dc20bf0d7b71af7f545e25b91f81b4eaa876e7259'),
+    'no-pressure-zero-edge': (4, '0432a32d49575fbc2c0f17167a34cdf7f7af39fae57f9eb33a311caa81d0d288'),
+    'no-pressure-domain-edge': (3, 'c90602c6482853ac9666e32a25f80febbc1ec050fd267b4d6f16834e53533047'),
+    'no-inactive-residue-edge': (1, 'b87e0accab0d5a7f118156bff9b8b68b9cdb3f10e84d34bb54fc1fba230fd559'),
+    'stick-deadzone-upper-exclusive': (5, '735caada1e57d8ef007c553985ae954f85c1647dcde14e95c535482636b9da5a'),
+    'cached-stick-offset-swapped': (6, 'e2e7659880e50bb32d6b69a81a676c41b62ad3e28d34acf86c3c9323951112ea'),
+    'cached-truncated-button-word': (36, 'ebed04f1b8cbdbb853bcbc6adc0d7b8adad1b8ae6d1048cdd34adc8241c44402'),
+    'cached-six-IMU-components': (15, '9c4cc8de8c32c233c1946c61d91906183b0188d41883a9cb40ef8bf35dee7999'),
+    'cached-wrong-trigger-bit': (2, '853f5699e66714cf7894f69f92a8d2092546fd707cda8284f66b5d3a7e3fbb24'),
+}
+
+
+def validate_cases(name, kind, result, negative, exit_code):
+    def signature(names):
+        return len(names), sha('\n'.join(sorted(names)).encode())
+    rows = result['cases']
+    if not isinstance(rows, list) or any(type(c['ok']) is not bool or not isinstance(c['name'], str)
+                                         or not c['name'].isprintable() for c in rows):
+        raise ValueError(f'{name}: invalid case record')
+    names = [c['name'] for c in rows]
+    if (type(result['checks']) is not int or result['checks'] != len(set(names))
+            or signature(names) != SUITES[kind] or len(names) != result['checks']):
+        raise ValueError(f'{name}: incomplete or changed check inventory')
+    counters = ('actualSdkOrDeviceCalls',) if kind == 'submission' else ('actualControllersCreated', 'actualDeviceReads')
+    if (any(type(result.get(k)) is not int or result[k] != 0 for k in counters)
+            or (kind == 'cached' and result.get('actualSdkLoaded') is not False)
+            or result.get('fieldFlickerVerified') is not False):
+        raise ValueError(f'{name}: invalid offline evidence')
+    failures = [c['name'] for c in rows if not c['ok']]
+    expected = EXPECTED_FAILURES[name] if negative else signature([])
+    accepted = (result['ok'] is (not negative) and exit_code == (3 if negative else 0)
+                and signature(failures) == expected)
+    return failures, accepted
+
+
+def run_probe(out, name, kind, frozen, mutation=None, observer=None, *, retain=True):
     work = out / name
     work.mkdir()
     rels = [SUB, SUB_TEST] if kind == 'submission' else [CACHE, CACHE_TEST, OBSERVER]
@@ -63,29 +108,31 @@ def run_probe(out, name, kind, frozen, mutation=None, observer=None):
                DOTNET_GENERATE_ASPNET_CERTIFICATE='false')
     build = subprocess.run([DOTNET, 'build', 'Probe.csproj', '-c', 'Release', '--nologo'],
         cwd=work, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
-    (work / 'build.log').write_text(build.stdout + build.stderr, encoding='utf-8')
+    if retain:
+        (work / 'build.log').write_text(build.stdout + build.stderr, encoding='utf-8')
     if build.returncode:
         raise RuntimeError(f'{name}: compilation failed: {(build.stdout + build.stderr)[-1200:]}')
     result_path = work / 'result.json'
-    run = subprocess.run([DOTNET, str(work / 'bin/Release/net10.0-windows/Probe.dll'), str(result_path)],
+    run = subprocess.run([DOTNET, str(work / 'bin/Release/net10.0-windows/Probe.dll'), str(result_path) if retain else '--stdout'],
         cwd=work, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
-    (work / 'run.log').write_text(run.stdout + run.stderr, encoding='utf-8')
-    result = json.loads(result_path.read_text(encoding='utf-8-sig'))
-    failures = [c['name'] for c in result['cases'] if not c['ok']]
-    accepted = run.returncode == 3 and not result['ok'] and bool(failures) if mutation else run.returncode == 0 and result['ok'] and not failures
+    if retain:
+        (work / 'run.log').write_text(run.stdout + run.stderr, encoding='utf-8')
+    result = json.loads(result_path.read_text(encoding='utf-8-sig') if retain else run.stdout)
+    failures, accepted = validate_cases(name, kind, result, mutation is not None, run.returncode)
     receipt = {'name': name, 'kind': kind, 'accepted': accepted, 'mutation': mutation is not None,
                'exitCode': run.returncode, 'checks': result['checks'], 'failedCases': failures,
                'sources': identities, 'allocationWindows': result['allocationWindows'],
                'signalAllocationWindows': result.get('signalAllocationWindows'),
                'hostExecuted': False, 'actualSdkLoaded': False, 'actualDeviceReads': 0}
-    write_json(work / 'receipt.json', receipt)
+    if retain:
+        write_json(work / 'receipt.json', receipt)
     print(name, 'PASS' if accepted else 'FAIL', f'checks={result["checks"]}', f'failures={len(failures)}', flush=True)
     if not accepted:
         raise RuntimeError(f'{name}: unexpected result: {failures}')
     return receipt
 
 
-def gate_audit(out, frozen):
+def gate_audit(out, frozen, *, retain=True):
     patterns = {
         'InputHost/ScreenTouchpadReport.cs': [
             'bool observePadData = false', 'controller.SubmitRawReport(report);',
@@ -145,7 +192,8 @@ def gate_audit(out, frozen):
         'cachedObservation': 'Cost window/lifecycle only; also gated; not per-report history or Steam receipt.',
         'exportGap': 'Ordinary export copies existing input-host-cost.log; it does not enable Host recording or recover off-gate history.',
         'controlGatingChanged': False}
-    write_json(out / 'GATING-AUDIT.json', audit)
+    if retain:
+        write_json(out / 'GATING-AUDIT.json', audit)
     return audit
 
 
@@ -168,7 +216,7 @@ def verify(out, baseline, *, retain=True):
         if retain:
             return run_probe(out, name, kind, frozen, *args, **kwargs)
         with TemporaryDirectory(dir=out, prefix='case-') as temp:
-            receipt = run_probe(Path(temp), name, kind, frozen, *args, **kwargs)
+            receipt = run_probe(Path(temp), name, kind, frozen, *args, retain=False, **kwargs)
             size = sum(p.stat().st_size for p in Path(temp).rglob('*') if p.is_file())
         print(f'{name} reclaimedCaseBytes={size}', flush=True)
         return receipt
@@ -185,7 +233,7 @@ def verify(out, baseline, *, retain=True):
         'hostExecuted': False, 'actualSdkLoaded': False, 'devicePathExecuted': False,
         'steamConsumptionProven': False, 'profiles': [], 'negativeControls': []}
     try:
-        audit = gate_audit(out, frozen)
+        audit = gate_audit(out, frozen, retain=retain)
         result['defaultNormalUseCollectsHostSignalHistory'] = audit['defaultNormalUseCollectsHostSignalHistory']
         result['profiles'].append(probe('submission-release', 'submission'))
         result['profiles'].append(probe('cached-current-observer', 'cached'))
@@ -209,6 +257,8 @@ def verify(out, baseline, *, retain=True):
             ('cached-six-IMU-components', 'cached', lambda s: changed(s, 'axis < 10;', 'axis < 6;')),
             ('cached-wrong-trigger-bit', 'cached', lambda s: changed(s, 'LeftTriggerButton => ButtonBits is ulong b ? (b & (1UL << 1))', 'LeftTriggerButton => ButtonBits is ulong b ? (b & (1UL << 0))')),
         ]
+        if len(mutants) != len(EXPECTED_FAILURES) or {m[0] for m in mutants} != EXPECTED_FAILURES.keys():
+            raise RuntimeError('Incomplete negative controls')
         for name, kind, mutate in mutants:
             result['negativeControls'].append(probe(name, kind, mutate))
         # Changes made by a concurrent task are never silently accepted into a receipt.
@@ -220,7 +270,8 @@ def verify(out, baseline, *, retain=True):
         result['ok'] = True
     finally:
         result['finishedAtUtc'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        write_json(out / 'VERIFICATION.json', result)
+        if retain:
+            write_json(out / 'VERIFICATION.json', result)
     return 0
 
 

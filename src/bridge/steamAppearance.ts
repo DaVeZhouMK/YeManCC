@@ -670,7 +670,7 @@ export function createSteamAppearance(deps: Dependencies) {
 }
 export const steamAppearance = createSteamAppearance({
   captureObservationPower: () => captureSharedPowerPublicationPermit(),
-  loadBootPreferences: loadSettings,
+  loadBootPreferences: () => loadSettings({ requireReady: true }),
   rememberBootPreferences: async (states, power) => {
     const check = () => {
       if (power && !power.current()) throw new Error('电源状态已变化，请重新操作 Steam 外观');

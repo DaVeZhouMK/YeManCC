@@ -71,6 +71,21 @@ int main(int argc,char** argv){try{
   check("unbound-begin-keeps-current-trial",submitBegin(bad)["ok"]==false&&cpuUvTrialSnapshot()==freshTrial&&timerOn);
  }
  fakeNow=30000;cpuUvTrialTick();check("current-trial-saves-after-late-begin-rejected",writes==1&&disk["cpu"]["undervolt"]["value"]==-8);
+ reset();arm(pref());auto restore=beginArgs();restore["restoreTrialToken"]=g_cpuUvTrial.token;
+ arm(pref(-8));const auto successor=cpuUvTrialSnapshot();
+ check("late-restore-begin-preserves-successor",submitBegin(restore)["ok"]==false&&cpuUvTrialSnapshot()==successor&&timerOn);
+ for(const auto& invalid:{json(nullptr),json(true),json(-1),json("2"),json(double(g_cpuUvTrial.token))}){
+  auto bad=restore;bad["restoreTrialToken"]=invalid;
+  check("invalid-restore-token-cannot-retire-trial",submitBegin(bad)["ok"]==false&&cpuUvTrialSnapshot()==successor&&timerOn);
+ }
+ restore["restoreTrialToken"]=g_cpuUvTrial.token;
+ fakeNow=30000;cpuUvTrialTick();const auto completed=cpuUvTrialSnapshot();
+ check("restore-begin-after-save-does-not-rearm",submitBegin(restore)["ok"]==false&&cpuUvTrialSnapshot()==completed&&writes==1&&!timerOn);
+ reset();arm(pref());restore=beginArgs();restore["restoreTrialToken"]=g_cpuUvTrial.token;
+ const auto restored=submitBegin(restore);
+ check("current-restore-begin-consumes-only-pending-trial",restored["ok"]==true&&restored["stage"]=="applying"&&!timerOn&&writes==0);
+ restore["restoreTrialToken"]=g_cpuUvTrial.token;
+ check("applying-not-a-cancellable-countdown",submitBegin(restore)["ok"]==false&&cpuUvTrialSnapshot()==restored);
  reset();arm(pref());const auto oldCancel=json{{"token",g_cpuUvTrial.token}};
  ++publicPower.suspendSerial;
  check("cancel-cannot-consume-old-scope-before-projection",cpuUvTrialCancel(oldCancel)["ok"]==false&&timerOn);

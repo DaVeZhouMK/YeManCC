@@ -13,11 +13,9 @@ const ts=require('typescript');
 // The captured compiler and fixed ts/cjs options stay unchanged. Exact source
 // text keys cannot hit a different fault input. No module, VM, globals, require,
 // business instance or result is cached; every load below executes a fresh VM.
-const compiledTypeScript=new Map();
+import {compileFixtureText} from './hwinfo_fixture_output.mjs';
 function load(text,modules={},globals={}){
- let code;
- if(typeof text==='string'&&compiledTypeScript.has(text))code=compiledTypeScript.get(text);
- else{code=transformSync(text,{loader:'ts',format:'cjs'}).code;if(typeof text==='string')compiledTypeScript.set(text,code);}
+ const code=compileFixtureText(transformSync,text,'ts',false);
  const module={exports:{}};vm.runInNewContext(code,{module,exports:module.exports,structuredClone,console,queueMicrotask,setTimeout:()=>{throw new Error('No timers/hardware retries allowed in store fixture');},...globals,require:name=>{if(name==='./performanceModel'||name==='../../decky-plugin/src/performanceModel')return performanceModelModule;if(name==='./screenTouchpadDefaults')return screenDefaultsModule;if(name==='./controllerPersona')return personaModule;if(name==='./virtualTargetPolicy')return policyModule;if(name==='./virtualTargetPolicyState'&&!Object.hasOwn(modules,name))return {currentVirtualTargetPolicy:()=>null};assert.ok(Object.hasOwn(modules,name),'Unmocked import: '+name);return modules[name];}});return module.exports;}
 const screenDefaultsModule=load(fs.readFileSync(path.join(root,'src/bridge/screenTouchpadDefaults.ts'),'utf8'));
 const performanceModelModule=load(fs.readFileSync(path.join(root,'decky-plugin/src/performanceModel.ts'),'utf8'));

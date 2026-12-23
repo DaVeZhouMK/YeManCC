@@ -93,6 +93,40 @@ inline unsigned parseScheduledWorkerArguments(int count,wchar_t* const* args,Dem
     }
     return static_cast<unsigned>(slots.size());
 }
+// One transient, session-local observation per login slot. Never an input to
+// authorization, and never published for wake/Home/manual demand. Only write
+// a section we created ourselves; an existing name or denied read is unknown.
+inline const wchar_t* coldReceiptName(unsigned slot,const DemandKey& key) noexcept {
+    if(keyed(key)||slot>=slots.size())return nullptr;
+    return slot==0?LR"(Local\YeManCC.NetworkLogon.Boot.v1.V15)":LR"(Local\YeManCC.NetworkLogon.Boot.v1.Legacy)";
+}
+struct ColdLogonReceipt {
+    struct Record {
+        ULONGLONG startedMs;
+        ULONGLONG awake100ns;
+        DWORD error;
+        LONG state; // published last: 1 qualifying, 2 CLI submitted, 3 not submitted
+    };
+    static_assert(sizeof(Record)==24&&offsetof(Record,state)==20);
+    MemoryHandle section{nullptr};
+    Record* record=nullptr;
+    explicit ColdLogonReceipt(const wchar_t* name) noexcept {
+        if(!name)return;
+        section.value=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Record),name);
+        if(!section.value||GetLastError()==ERROR_ALREADY_EXISTS)return;
+        record=static_cast<Record*>(MapViewOfFile(section.value,FILE_MAP_WRITE,0,0,sizeof(Record)));
+        if(!record)return;
+        record->startedMs=GetTickCount64();
+        if(QueryUnbiasedInterruptTime(&record->awake100ns))InterlockedExchange(&record->state,1);
+    }
+    void finish(bool submitted,DWORD error) noexcept {
+        if(!record||!record->awake100ns)return;
+        record->error=submitted?ERROR_SUCCESS:error;
+        InterlockedExchange(&record->state,submitted?2:3);
+    }
+    ~ColdLogonReceipt(){if(record)UnmapViewOfFile(record);}
+};
+
 inline DWORD runScheduledWorker(const wchar_t* commandLine,rtsslogon::Clock submitted) noexcept {
     try {
         int count=0;
@@ -107,6 +141,7 @@ inline DWORD runScheduledWorker(const wchar_t* commandLine,rtsslogon::Clock subm
         if(!ProcessIdToSessionId(GetCurrentProcessId(),&session)||
            !systemlogon::detail::interactiveTokenSid(GetCurrentProcess(),own,session)||
            !protectedPeerImage(GetCurrentProcess(),workerImage))return ERROR_ACCESS_DENIED;
+        ColdLogonReceipt receipt(coldReceiptName(slot,demand));
         MemoryHandle stop(CreateEventW(nullptr,TRUE,FALSE,nullptr));
         if(!stop.value)return GetLastError();
         // The two task slots share one child lifetime, not the earlier
@@ -140,6 +175,7 @@ inline DWORD runScheduledWorker(const wchar_t* commandLine,rtsslogon::Clock subm
             },demand);
         // Submission is terminal for the grant. Preserve Task Scheduler's
         // IgnoreNew lifetime and child exit only after returning the pipe.
+        receipt.finish(child.value!=nullptr,result);
         if(!child.value)return result;
         if(WaitForSingleObject(child.value,INFINITE)!=WAIT_OBJECT_0)return GetLastError();
         return GetExitCodeProcess(child.value,&result)?result:GetLastError();

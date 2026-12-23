@@ -586,6 +586,148 @@ static unsigned desktopMouseLeaseChecks() {
     g_realStickTest.enabled=true;g_realStickTest.virtualTargetEnabled=false;g_realStickTest.virtualTargetPersona="disabled";
     g_hardwareWriteGate=true;g_inputReady=true;g_powerGeneration=3;g_powerLifecycle=PowerLifecycle::Ready;
     g_desktopMouseBackendSelected=true;g_mousePolicyMode=1;
+    // RC73XA: same HID game instance, two interface classes, no USB container path.
+    enum class Ally { Stable, Classic, ClassicX, Xbox, Foreign, Virtual, SecondRoot, WrongGame, ExternalClassic, Incomplete, NoFilter, PendingReturn, Rebind };
+    for(auto test:{Ally::Stable,Ally::Classic,Ally::ClassicX,Ally::Xbox,Ally::Foreign,Ally::Virtual,Ally::SecondRoot,
+                   Ally::WrongGame,Ally::ExternalClassic,Ally::Incomplete,Ally::NoFilter,Ally::PendingReturn,Ally::Rebind}){
+        const bool classic=test==Ally::Classic || test==Ally::ExternalClassic;
+        g_machineIdentity.family=YmccFamily::AsusRogAllyX;
+        g_machineIdentity.manufacturer="ASUSTeK COMPUTER INC.";g_machineIdentity.product="RC73XA";
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.XboxROGAllyX";
+        g_gpdPreHostFixtureTick+=1000000;
+        if(classic){
+            g_machineIdentity.family=YmccFamily::AsusRogAllyClassic;g_machineIdentity.product="RC71L";
+            g_machineIdentity.deviceClass="HandheldCompanion.Devices.ROGAlly";
+        }else if(test==Ally::ClassicX){
+            g_machineIdentity.family=YmccFamily::AsusRogAllyXClassic;g_machineIdentity.product="RC72LA";
+            g_machineIdentity.deviceClass="HandheldCompanion.Devices.ROGAllyX";
+        }else if(test==Ally::Xbox){
+            g_machineIdentity.family=YmccFamily::AsusRogAlly;g_machineIdentity.product="RC73YA";
+            g_machineIdentity.deviceClass="HandheldCompanion.Devices.XboxROGAlly";
+        }
+        const bool allyX=test==Ally::ClassicX;
+        const std::string base=classic?R"(USB\VID_045E&PID_028E\ALLY)":allyX?R"(USB\VID_0B05&PID_1ABE\ALLYX)":R"(USB\VID_0B05&PID_1B4C\6&A61A827&0&4)";
+        const std::string game=classic?R"(HID\VID_045E&PID_028E&IG_00\PAD)":allyX?R"(HID\VID_0B05&PID_1ABE&MI_05&IG_00\PAD)":R"(HID\VID_0B05&PID_1B4C&MI_05&IG_00\8&2BE06C40&0&0000)";
+        const std::wstring route=classic?LR"(\\?\usb#vid_045e&pid_028e#ally#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb})":
+            allyX?LR"(\\?\hid#vid_0b05&pid_1abe&mi_05&ig_00#pad#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb})":
+            LR"(\\?\hid#vid_0b05&pid_1b4c&mi_05&ig_00#8&2be06c40&0&0000#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb})";
+        HidHidePhysicalIdentity pad;pad.resolved=true;pad.vendorId=classic?0x045e:0x0b05;pad.productId=classic?0x028e:allyX?0x1abe:0x1b4c;
+        pad.usagePage=1;pad.usage=5;pad.baseContainerDeviceInstanceId=base;pad.deviceInstanceId=game;
+        pad.sourcePath=classic?R"(\\?\hid#vid_045e&pid_028e&ig_00#PAD#{4d1e55b2-f16f-11cf-88cb-001111000030})":
+            allyX?R"(\\?\hid#vid_0b05&pid_1abe&mi_05&ig_00#PAD#{4d1e55b2-f16f-11cf-88cb-001111000030})":
+            R"(\\?\hid#vid_0b05&pid_1b4c&mi_05&ig_00#8&2be06c40&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030})";
+        std::vector<std::wstring> hidden{inherited};
+        unsigned cycles=0,returns=0,inventories=0,writes=0;
+        bool changed=false;
+        auto& io=g_msiNativeForegroundTestIo;
+        g_msiForegroundTestIo.locations=[&](const auto& id){
+            return id==base?std::vector<std::wstring>{classic?L"PCIROOT(0)#PCI(0801)#PCI(0003)#USBROOT(0)#USB(2)":
+                L"PCIROOT(0)#PCI(0803)#PCI(0000)#USBROOT(0)#USB(4)"}:std::vector<std::wstring>{};};
+        io.classicConnector=[&](const auto&){return test==Ally::ExternalClassic?1:0;};
+        io.coldReturn=[](const char*){return true;};
+        io.sourceDiscovery=[&](auto& found){
+            found.push_back(pad);
+            if(test==Ally::SecondRoot){auto otherPad=pad;otherPad.baseContainerDeviceInstanceId+="X";found.push_back(otherPad);}
+            return test!=Ally::Incomplete;};
+        io.inventory=[&](const auto&){
+            ++inventories;
+            HidHideInterfaceRecord item;item.baseContainerDeviceInstanceId=base;item.vendorId=pad.vendorId;item.productId=pad.productId;
+            item.usagePage=1;item.usage=5;item.instanceId=game;
+            auto keyboard=item;keyboard.usage=6;keyboard.instanceId=R"(HID\VID_0B05&PID_1B4C&MI_00\KEYS)";
+            return std::vector{item,keyboard};};
+        io.xusbInventory=[&](const auto&){
+            ymcc::msi::NativeForegroundXusbInterface child;child.activeInterface=child.ancestorMatched=true;
+            child.ancestorRoot=base;child.virtualDevice=test==Ally::Virtual;
+            child.instanceId=classic?base:test==Ally::WrongGame?R"(HID\VID_0B05&PID_1B4C&MI_00\KEYS)":game;
+            child.interfacePath=(test==Ally::Foreign || changed)?L"external":route;
+            MsiNativeForegroundXusbInventory result;result.complete=true;result.interfaces={child};return result;};
+        io.snapshot=[&](HidHideVisibilitySnapshot& state){
+            state.valid=state.cloaking=true;state.inverseRaw="off";state.hidden=hidden;
+            state.applications={hidHideCurrentModulePath()};return true;};
+        io.visibility=[&](const std::wstring& path,bool hide){
+            ++writes;if(path!=U2W(game) && !(classic && path==U2W(base)))throw std::runtime_error("ROG non-game write");
+            if(hide)hidden.push_back(path);else std::erase(hidden,path);return true;};
+        io.gameRefresh=[](const auto&,const auto&)->int{throw std::runtime_error("ROG HID leaf mutation");};
+        io.cycle=[&](const auto& id,const auto&,bool restoring){
+            if(id!=base)throw std::runtime_error("ROG wrong port");
+            if(restoring){++returns;return 0;}
+            ++cycles;return 1;};
+        io.poll=[](){return 0;};
+        io.desktopFilterPresence=[&](const auto&){
+            using P=ymcc::controller::deviceStack::HidHidePresence;
+            return test==Ally::NoFilter?P::NotListed:P::Listed;};
+        if(test==Ally::Stable){
+            const auto savedBuild=g_inputHostBuildPersona;
+            g_realStickTest.virtualTargetEnabled=true;
+            auto& journal=g_hidHideVisibilityJournal;
+            journal.active=true;journal.physical=pad;journal.hiddenByUs={U2W(game)};
+            HidHideVisibilitySnapshot before;before.valid=before.cloaking=true;before.inverseRaw="off";before.hidden={U2W(game)};
+            const std::vector<std::string> plan{base,game};
+            for(const char* persona:{"steamdeck","elite","dualsense-edge"}){
+                g_realStickTest.virtualTargetPersona=g_inputHostBuildPersona=persona;
+                journal.rogFseMi05Only=false;
+                const auto out=hidHideVirtualPhysicalTargets(pad,before,1,"virtual-apply",true);
+                need("ROG virtual switch preserves only the carried game collection",
+                    journal.rogFseMi05Only && out==std::vector<std::string>{game} && !writes && !cycles);
+                need("ROG refresh does not expand to the USB root",
+                    hidHideVirtualPhysicalTargets(pad,before,1,"virtual-refresh")==out);
+                need("ROG two sources cannot narrow visibility",!hidHideRogMi05Admission(pad,before,2,plan));
+                g_inputHostBuildPersona="disabled";
+                need("ROG unmatched persona denied",!hidHideRogMi05Admission(pad,before,1,plan));
+            }
+            g_inputHostBuildPersona=g_realStickTest.virtualTargetPersona="elite";
+            journal.hiddenByUs={inherited};
+            need("ROG foreign path never transferred",!hidHideRogMi05Admission(pad,before,1,plan));
+            journal.hiddenByUs={U2W(game)};before.hidden.push_back(U2W(base));
+            need("ROG inherited root never discarded",!hidHideRogMi05Admission(pad,before,1,plan));
+            journal={};g_inputHostBuildPersona=savedBuild;g_realStickTest.virtualTargetPersona="disabled";
+            g_realStickTest.virtualTargetEnabled=false;
+        }
+        auto req=std::make_shared<NativeDesktopMouseRequest>();req->mode=1;req->route=route;
+        req->started=g_gpdPreHostFixtureTick;req->power=currentPowerGeneration();req->suspend=g_sharedPowerSuspendSerial.load();
+        req->focus=g_desktopMouseFocusEpoch.load();req->boundary=g_desktopMouseSafety.load();
+        auto focus=std::make_shared<DesktopMouseFocusIdentity>();
+        focus->epoch=req->focus;focus->boundary=g_desktopMouseBoundary.load();
+        desktopMouseFixtureWindow=reinterpret_cast<HWND>(std::uintptr_t{1});
+        focus->window=desktopMouseFixtureWindow;focus->pid=desktopMouseFixturePid;
+        focus->desktopOnly=true;focus->mode=ymcc::mousePolicy::Mode::Auto;focus->context.identityKnown=true;
+        g_desktopMouseFocusIdentity.store(focus);
+        nativeDesktopMouseSetRequest(req);runOne();
+        if(test>=Ally::Foreign && test<=Ally::Incomplete){
+            need("ROG foreign/virtual/ambiguous/unverified cannot hide or claim",
+                !cycles && !writes && !lease.active && !nativeDesktopMouseClaimOutput());
+        }else{
+            need("ROG only gaming paths hidden while helper pending",cycles==1 && writes==(classic?2u:1u) && hidden.size()==writes+1 &&
+                hidHideContainsPath(hidden,game) && !nativeDesktopMouseClaimOutput());
+            nativeDesktopMouseNoteTopologyChange();runOne();
+            if(test==Ally::PendingReturn){nativeDesktopMouseReturn();runOne();}
+            changed=test==Ally::Rebind;
+            msiNativeForegroundMaintenance();runOne();
+            if(test<=Ally::Xbox){
+                need("ROG proof still needs fresh input",g_nativeDesktopMouseRefreshed.load()==req && !nativeDesktopMouseClaimOutput());
+                auto& slot=g_xinputFeedbackIdentity[0];
+                const auto identity=g_xinputSlotIdentityEpoch.load();const auto topology=g_xinputTopologyEpoch.load();
+                const auto sample=[&](std::wstring_view path){
+                    std::lock_guard readLock(g_gamepadReadMx);
+                    (void)slot.observe({true,false,false,false,path,ymcc::input::identityRefresh::Kind::Physical,
+                        identity,identity,req->power,req->power});
+                    g_xinputSlotIdentityResolvedEpoch[0]=identity;
+                    const auto at=++g_gpdPreHostFixtureTick;
+                    nativeDesktopMouseObserveXinput({{at,at,at,req->power,topology,true},1,identity,0,true},1);};
+                sample(L"unrelated");need("ROG stale sample denied",!nativeDesktopMouseClaimOutput());
+                sample(route);need("ROG refreshed physical gamepad feeds YMCC mouse",nativeDesktopMouseClaimOutput());
+                const auto reads=inventories;
+                for(unsigned i=0;i<1000;++i)msiNativeForegroundMaintenance();
+                need("ROG idle no scan or refresh",reads==inventories && cycles==1);
+                std::lock_guard readLock(g_gamepadReadMx);
+                slot.disconnect();g_xinputSlotIdentityResolvedEpoch[0]=0;g_nativeDesktopMouseCandidate.store({});
+            }else need("ROG withdrawal, filter loss or changed route cannot claim",!nativeDesktopMouseClaimOutput());
+        }
+        if(g_nativeDesktopMouseRequest.load()){nativeDesktopMouseReturn();runOne();}
+        need("ROG release preserves foreign hidden entries",!lease.active && hidden==std::vector<std::wstring>{inherited} &&
+            returns==(cycles?1u:0u) && !(g_nativeDesktopMouseVisibilityEpoch.load()&1) && !g_nativeDesktopMouseRefreshed.load());
+        g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};g_desktopMouseFocusIdentity.store({});
+    }
     // Replay the Claw composite path with no container XUSB shortcut. The
     // sampler supplies the child route; only lifecycle I/O is substituted.
     enum class Claw { Stable, Rotate, SlowRotate, OtherRoute, WrongParent, OtherMi, Mixed, Unknown, SecondChange, MissingFilter, ReturnPending };
@@ -1527,6 +1669,107 @@ int wmain(int argc,wchar_t** argv) {
         journalProbeChecks();
         const auto probes=msiNativeForegroundRegression(true);cases+=probes.first;failures+=probes.second;
         return finish();
+    }
+    // Win5 18:37:59.364 ACK, .788/.796 settings writer. Only UI demand and
+    // the received Steam deadline are injected; use the production proof,
+    // virtual idle, native admission and expiry checks without running Steam.
+    {
+        using Mutation=InputHostVirtualIntentMutation;
+        const json off={{"persona","disabled"},{"buttonMappingEnabled",false},{"gyroEnabled",false}};
+        const auto savedMachine=g_machineIdentity;
+        const auto savedPower=g_powerGeneration.exchange(3);
+        const auto savedPhase=g_powerLifecycle.exchange(PowerLifecycle::Ready);
+        const auto savedGate=g_hardwareWriteGate.exchange(true);
+        const auto savedIsolation=g_controllerFrontendIsolationEnabled.exchange(true);
+        const auto savedUi=g_msiNativeForegroundTestIo.ui;
+        g_msiNativeForegroundTestIo.ui=[](){return true;};
+        const auto savedObservation=g_gameValveObservation.load();
+        const auto raw=g_inputHostVirtualIntentRevision.load(),light=Mutation::lightRevision.load();
+        const auto previousClock=g_gpdPreHostFixtureTick;
+        constexpr ULONGLONG now=53859;
+        auto observation=std::make_shared<NativeGameValveSnapshot>();
+        observation->discoveryState=NativeGameDiscoveryState::Complete;
+        observation->qualificationObservedAt=now;
+        observation->qualificationPower=currentPowerGeneration();
+        observation->qualificationRulesEpoch=g_gameRulesEpoch.load();
+        observation->qualificationInventory=ymcc::gameInventory::invalidation.load();
+        g_gameValveObservation.store(observation);
+        using Profile=ymcc::nativeForeground::Profile;
+        const struct {YmccFamily family;const char* vendor;const char* board;Profile expected;} machines[]={
+            {YmccFamily::Gpd,"GPD","G1618-05",Profile::Gpd},
+            {YmccFamily::AsusRogAllyX,"ASUSTEK COMPUTER INC.","RC73XA",Profile::Rog},
+            {YmccFamily::AsusRogAllyXClassic,"ASUSTEK COMPUTER INC.","RC72LA",Profile::Rog},
+            {YmccFamily::MsiClaw,"MICRO-STAR INTERNATIONAL CO., LTD.","MS-1T91",Profile::Msi},
+            {YmccFamily::OneXPlayer,"ONE-NETBOOK TECHNOLOGY CO., LTD.","ONEXPLAYER",Profile::Unsupported},
+            {YmccFamily::ValveSteamDeck,"Valve","Jupiter",Profile::Unsupported}
+        };
+        for(const auto& machine:machines){
+            g_gpdPreHostFixtureTick=now;
+            g_machineIdentity.family=machine.family;g_machineIdentity.resolved=true;
+            g_machineIdentity.manufacturer=machine.vendor;g_machineIdentity.product=machine.board;
+            check("light OFF refresh: existing machine authority unchanged",nativeForegroundProfile()==machine.expected);
+            g_inputHostVirtualIntentRevision=22;
+            const auto serial=focusLightIsolationBegin();
+            const auto proof=g_focusLightIsolationTicket.load();
+            check("light OFF refresh: complete game-free observation admits original proof",serial && proof);
+            if(!proof)continue;
+            auto lease=std::make_shared<SteamLightGamepadLeaseState>();
+            lease->proof=proof;lease->nativeOnly=true;lease->initialDeadline=now+3000;
+            g_gpdPreHostFixtureTick=now+170;
+            lease->acknowledgedDeadline=now+2984; // clipped at the original wire deadline
+            g_steamLightGamepadLeaseState.store(lease);
+            const auto retained=[&](){
+                return focusLightIsolationCurrent() && g_focusLightIsolationTicket.load()==proof &&
+                    !msiNativeForegroundUiEligible() && g_steamLightGamepadLeaseState.load()==lease &&
+                    lease->acknowledgedDeadline==now+2984 && !steamLightGamepadFallbackRequired();
+            };
+            g_gpdPreHostFixtureTick=now+594;
+            {
+                const Mutation same(!focusLightDisabledRepublish(off,false,false));
+                check("light OFF refresh: raw writer still fences Host, not the Steam proof",
+                    g_inputHostVirtualIntentWriters==1 && g_inputHostVirtualIntentRevision==23 &&
+                    !Mutation::lightWriters && retained());
+            }
+            g_gpdPreHostFixtureTick=now+602;
+            check("light OFF refresh: 22->24 keeps the exact ticket, ACK and physical veto",
+                !g_inputHostVirtualIntentWriters && g_inputHostVirtualIntentRevision==24 && retained());
+            {
+                const Mutation same(!focusLightDisabledRepublish(off,false,false));
+                const Mutation transition(!focusLightDisabledRepublish(off,true,false));
+                check("light OFF refresh: overlapping transition is not hidden",
+                    g_inputHostVirtualIntentWriters==2 && Mutation::lightWriters==1 && !focusLightVirtualIdle());
+            }
+            check("light OFF refresh: completed transition cannot revive the old proof",
+                !focusLightIsolationCurrent() && msiNativeForegroundUiEligible());
+            g_steamLightGamepadLeaseState.store({});
+            const auto renewed=focusLightIsolationBegin();
+            auto game=std::make_shared<NativeGameValveSnapshot>(*observation);
+            game->game.pid=77;g_gameValveObservation.store(game);
+            check("light OFF refresh: real game observation immediately revokes even while OFF",
+                renewed && !focusLightIsolationCurrent() && msiNativeForegroundUiEligible());
+            g_gameValveObservation.store(observation);
+        }
+        g_gpdPreHostFixtureTick=previousClock;
+        for(auto persona:{"steamdeck","dualsense-edge","elite","unknown"}){
+            auto other=off;other["persona"]=persona;
+            check("light OFF refresh: non-disabled persona revokes",!focusLightDisabledRepublish(other,false,false));
+        }
+        for(auto flag:{"buttonMappingEnabled","gyroEnabled"}){
+            auto other=off;other[flag]=true;
+            check("light OFF refresh: requested output revokes",!focusLightDisabledRepublish(other,false,false));
+            other[flag]=0;
+            check("light OFF refresh: malformed output revokes",!focusLightDisabledRepublish(other,false,false));
+            other.erase(flag);
+            check("light OFF refresh: incomplete output revokes",!focusLightDisabledRepublish(other,false,false));
+        }
+        check("light OFF refresh: demand revokes",!focusLightDisabledRepublish(off,false,true));
+        const auto prior=Mutation::lightRevision.load();
+        {const Mutation lifecycle;}
+        check("light OFF refresh: lifecycle reset revokes",Mutation::lightRevision==prior+2);
+        g_inputHostVirtualIntentRevision=raw;Mutation::lightRevision=light;
+        g_focusLightIsolationTicket.store({});g_gameValveObservation.store(savedObservation);
+        g_msiNativeForegroundTestIo.ui=savedUi;g_controllerFrontendIsolationEnabled=savedIsolation;
+        g_machineIdentity=savedMachine;g_powerGeneration=savedPower;g_powerLifecycle=savedPhase;g_hardwareWriteGate=savedGate;
     }
     reset();prepare();g_controllerFrontendIsolationEnabled=false;msiForegroundIsolationSetUiOwned(false);run();
     check("summon isolation off invalidates a queued managed MSI hide",

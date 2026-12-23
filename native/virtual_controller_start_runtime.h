@@ -1609,14 +1609,14 @@ static bool inputHostStart() {
     const bool coldFseStart=g_coldFseBootPending.exchange(false,std::memory_order_acq_rel) &&
         builtPersonaNow==g_coldFseBootPersona && livePersonaNow==builtPersonaNow &&
         g_coldFseReaderBoundary.load(std::memory_order_relaxed)==g_sleepPowerDispatch.observedSleepBoundarySequence();
-    const bool rogSdStart=g_machineIdentity.family==YmccFamily::AsusRogAllyX &&
+    const bool rogOutputStart=g_machineIdentity.resolved && g_machineIdentity.family==YmccFamily::AsusRogAllyX &&
         g_machineIdentity.deviceClass=="HandheldCompanion.Devices.XboxROGAllyX" &&
-        g_inputHostBoundPersona=="steamdeck" && livePersonaNow==builtPersonaNow;
-    if(coldFseStart || rogSdStart) {
+        ymcc::controllerPersona::currentOutput(g_inputHostBoundPersona) && livePersonaNow==builtPersonaNow;
+    if(coldFseStart || rogOutputStart) {
         // Revoke the previous publication before replacing its fields. The read
         // path separately proves current FSE, physical slot, MI05 and USB root.
         g_coldFseReaderHost.store(0,std::memory_order_release);
-        if(rogSdStart) {
+        if(rogOutputStart) {
             g_coldFseReaderBoundary.store(rogStartBoundary,std::memory_order_relaxed);
             g_rogFseReaderHost.store(g_inputHostEpoch,std::memory_order_relaxed);
         }
@@ -1636,6 +1636,7 @@ static bool inputHostStart() {
         {"vidPid", builtVidPid ? builtVidPid : "unknown"},
         {"builtBound", !g_inputHostBoundPersona.empty()},
         {"personaDrift", builtPersonaNow != livePersonaNow},
+        {"rogFseReaderEligible",rogOutputStart},{"rogFseMi05Only",g_hidHideVisibilityJournal.rogFseMi05Only},
         {"physicalSourcePending", physicalSourcePending},
         {"pXinput", xinputPlane},
         {"transportUsable", true}

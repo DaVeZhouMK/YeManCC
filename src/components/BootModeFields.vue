@@ -15,7 +15,7 @@ import { STEAM_APPEARANCE_THEMES } from '@/bridge/steamAppearance';
 import BootPerformanceSettings from './BootPerformanceSettings.vue';
 import BootMonitorSettings from './BootMonitorSettings.vue';
 import { screenTouchpadProfile } from '@/bridge/screenTouchpads';
-import { gyroMotionParamsForPreset, isGyroPresetKey, isSteamControlledGyro } from '@/bridge/gyroPresetModel';
+import { gyroMotionParamsForPreset, gyroPresetSwitchPatch, isGyroPresetKey, isSteamControlledGyro } from '@/bridge/gyroPresetModel';
 import BootInputSettings from './BootInputSettings.vue';
 const props = defineProps<{
     scene: boolean;
@@ -140,9 +140,7 @@ function set(path: string, value: unknown) {
     if (props.module === 'gyro') {
         const before = data.value.motion || {}, motion = next.motion;
         if (path === 'motion.preset' && isGyroPresetKey(value)) {
-            const presets = { ...before.presets };
-            if (isGyroPresetKey(before.preset)) presets[before.preset] = gyroParams(before);
-            next.motion = { ...motion, ...gyroMotionParamsForPreset(value, presets), preset: value, activePreset: value, presets };
+            next.motion = { ...motion, ...gyroPresetSwitchPatch(value, cloneBootValue(before)) };
         } else {
             if (path === 'motion.motionMode') {
                 motion.motionMode = value === 'suppress' ? 'on' : value;

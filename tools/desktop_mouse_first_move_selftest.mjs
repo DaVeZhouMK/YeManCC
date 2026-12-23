@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {spawnSync} from 'node:child_process';
+
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {desktopMouseFixtureEnv,pinMouseBuild} from './fixtures/desktop_mouse_fixture_output.mjs';
-import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {withTrackedMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
 const explicit=process.argv[2]?.startsWith('--')?undefined:process.argv[2];
-await withMotionOutput(path.resolve(root,'../../..'),explicit,out=>runFixture(out));
+await withTrackedMotionOutput(path.resolve(root,'../../..'),explicit,(out,_keep,spawnSync)=>runFixture(out,spawnSync));
 
-function runFixture(out){
+function runFixture(out,spawnSync){
 const switches=process.argv.slice(explicit===undefined?2:3);
 const sources=switches.filter(arg=>!arg.startsWith('--'));
 assert.ok(sources.length<=1,'Expected at most one alternate source file');

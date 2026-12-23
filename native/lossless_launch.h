@@ -37,19 +37,21 @@ public:
         return true;
     }
     // Read the selected executable's fixed file version without starting LS.
-    bool supportsLsfg4() {
-        if (!validate()) return false;
+    ULONGLONG fileVersion() {
+        if (!validate()) return 0;
         DWORD ignored=0;
         const DWORD size=GetFileVersionInfoSizeW(executable_.c_str(), &ignored);
-        if (!size || size>1024*1024) return false;
+        if (!size || size>1024*1024) return 0;
         std::vector<BYTE> data(size);
-        if (!GetFileVersionInfoW(executable_.c_str(),0,size,data.data())) return false;
+        if (!GetFileVersionInfoW(executable_.c_str(),0,size,data.data())) return 0;
         void* raw=nullptr;
         UINT bytes=0;
-        if (!VerQueryValueW(data.data(),L"\\",&raw,&bytes) || !raw || bytes<sizeof(VS_FIXEDFILEINFO)) return false;
+        if (!VerQueryValueW(data.data(),L"\\",&raw,&bytes) || !raw || bytes<sizeof(VS_FIXEDFILEINFO)) return 0;
         const auto* version=static_cast<const VS_FIXEDFILEINFO*>(raw);
-        return version->dwSignature==VS_FFI_SIGNATURE && version->dwFileVersionMS>=MAKELONG(3,3);
+        if(version->dwSignature!=VS_FFI_SIGNATURE || !version->dwFileVersionMS)return 0;
+        return (static_cast<ULONGLONG>(version->dwFileVersionMS)<<32)|version->dwFileVersionLS;
     }
+    bool supportsLsfg4() { return (fileVersion()>>32)>=MAKELONG(3,3); }
     bool lock() {
         const auto name = L"Local\\YMCC.LosslessLaunch." + std::to_wstring(session_);
         mutex_ = CreateMutexW(nullptr, FALSE, name.c_str());

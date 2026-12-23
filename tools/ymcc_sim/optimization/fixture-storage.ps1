@@ -91,6 +91,13 @@ function Measure-FixtureTree([string]$Path,[int]$MaxEntries,[switch]$Details) {
     if($Details){
      $relative=[IO.Path]::GetRelativePath($Path,$item.FullName)
      $parts=$relative -split '[\\/]',3
+     if(!$link -and $parts.Count -eq 3 -and $parts[0] -eq 'Temp' -and $parts[2] -eq 'failure.zip' -and
+        $parts[1] -match '^(hwinfo-boot|boot-file-ui)-[a-z0-9]{6}$'){
+      if($Matches[1] -eq 'hwinfo-boot'){$bucket=$bootRetention;$familyLabel='BOOT'}
+      else{$bucket=$browserRetention;$familyLabel='BROWSER'}
+      if(!$regular -or $item.Length -eq 0){$bucket.blockedBy=$familyLabel+'_FAILURE_INVALID_FILE'}
+      elseif($item.Length -gt 16MB){$bucket.blockedBy=$familyLabel+'_FAILURE_BYTE_LIMIT'}
+     }
      if($parts[0] -eq 'Temp' -and $parts.Count -ge 2 -and $parts[1] -match '^hwinfo-boot-[a-z0-9]{6}$'){
       if($link){$bootRetention.blockedBy='BOOT_FAILURE_LINK'}
       if($parts.Count -eq 2){$bootRetention.roots++}
@@ -109,7 +116,11 @@ function Measure-FixtureTree([string]$Path,[int]$MaxEntries,[switch]$Details) {
        $browserRetention.entries++
        if($regular){$browserRetention.bytes+=$item.Length}
        if($shared){
-        if($regular -and $parts[2] -cmatch '^[A-F0-9]{64}\.zip$'){$browserRetention.archives++}
+        if($regular -and $parts[2] -cmatch '^[A-F0-9]{64}\.zip$'){
+         $browserRetention.archives++
+         if($item.Length -eq 0){$browserRetention.blockedBy='BROWSER_FAILURE_INVALID_FILE'}
+         elseif($item.Length -gt 16MB){$browserRetention.blockedBy='BROWSER_FAILURE_BYTE_LIMIT'}
+        }
         elseif(!$link){$browserRetention.blockedBy='BROWSER_FAILURE_INVALID_FILE'}
        }
       }

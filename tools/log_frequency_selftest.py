@@ -40,7 +40,9 @@ def run_input_capture_writer_identity_case(args):
                   'static bool inputCaptureFlushLockedForExport() noexcept {',
                   'static bool inputCaptureExportSourceBoundary(const std::function<void()>& capture) {',
                   'static json inputCaptureQueueEvidenceForExport() {',
+                  'static void inputCaptureQueueLocked(json rec, const ymcc::logging::NeptuneCapture* deck) {',
                   'static void inputCaptureQueueSample(json rec) {',
+                  'static void inputCaptureQueueNeptune(const ymcc::logging::NeptuneCapture& offer) {',
                   'static void inputCaptureDrainQueuedSamples() {')
     start = main.index('static std::mutex g_inputCaptureSampleQueueMx;')
     end = main.index(';',main.index('static constexpr size_t kInputCaptureSampleQueueLimit',start))+1
@@ -51,8 +53,8 @@ def run_input_capture_writer_identity_case(args):
               'static bool domainLogExportSourceBoundary(',
               'static void decorateDomainLogWriter(', 'template<class Detail>\nstatic void appendDomainLogRecord(',
               'static void appendDomainLog(const char* domain, const char* event, const json& detail) {')
-    imu_start = main.index('                json imuEvidence=')
-    imu_end = main.index('inputCaptureQueueSample(std::move(imuEvidence));', imu_start)
+    imu_start = main.index('                if (deckMotionRoute) {', main.index('// This is a per-frame diagnostic, not a lifecycle event.'))
+    imu_end = main.index('\n                }', main.index('inputCaptureQueueSample(std::move(imuEvidence));', imu_start)) + len('\n                }')
     status_start = main.index('                {"sourceFamily", deckMotionRoute ?')
     status_end = main.index('                {"reportIntervalMs", sensorMeta.gyroIntervalMs}', status_start)
     # Compile the Deck branch and the shared export body, excluding only Legion activation.
@@ -63,7 +65,7 @@ def run_input_capture_writer_identity_case(args):
     (run/'neptune-snapshot.h').write_text('static json inputCaptureControllerSensorStatus(){\n'+deck+
         '\nreturn {};}\n'+exporter.replace(legion,'',1),encoding='utf-8')
     (run/'neptune-domain.h').write_text('\n'.join(extract(main, s) for s in domain), encoding='utf-8')
-    (run/'neptune-capture.inc').write_text(main[imu_start:main.index(';',imu_end)+1], encoding='utf-8')
+    (run/'neptune-capture.inc').write_text(main[imu_start:imu_end], encoding='utf-8')
     (run/'neptune-status.inc').write_text(main[status_start:status_end], encoding='utf-8')
     extracted.write_text(main[start:end]+'\n\n'+'\n\n'.join(extract(main, signature) for signature in signatures)
         + '\nstatic void resetFixture(){\n'+main[init_start:init_end]+'}\n'
@@ -84,6 +86,43 @@ def run_input_capture_writer_identity_case(args):
             raise RuntimeError(f'{name} failed with exit {result.returncode}: {run}')
     writer = json.loads(result.stdout)
     motion_checks = {}
+    concurrent = run/'repeat-concurrent'
+    concurrent.mkdir()
+    subprocess.run([str(exe), '--neptune', 'repeat-concurrent'], cwd=concurrent, timeout=15, check=True)
+    rows = [json.loads(line) for line in (concurrent/'input-capture.jsonl').read_bytes().splitlines()]
+    final = json.loads((concurrent/'after.json').read_bytes())
+    motion_checks['detachedRun'] = ([row.get('neptuneCopiesV1') for row in rows[:2]] == [7,7]
+        and all(row.get('rawGeneration')==2 and row.get('t')==100 for row in rows[:2]))
+    streams = {3:[],4:[]}
+    for row in rows[2:]:
+        copies = row.get('neptuneCopiesV1',1)
+        if type(copies) is not int or not 1 <= copies <= 16:
+            raise ValueError('invalid concurrent multiplicity')
+        streams[row['rawGeneration']].extend([(row['t'],row['neptuneRevSeqV1'])]*copies)
+    expected = [(101+round_id,[22,(i//12-1) % (1<<32)]) for round_id in range(32) for i in range(96)]
+    motion_checks['concurrentRuns'] = (all(stream==expected for stream in streams.values())
+        and not final['activeDrainBatches'] and not final['queuedRows'] and not final['pendingSignal']
+        and final['evictionsTakenByDrains']==0 and final['rowsTakenByDrains']==len(rows))
+    overflow = run/'repeat-overflow'
+    overflow.mkdir()
+    subprocess.run([str(exe), '--neptune', 'repeat-overflow'], cwd=overflow, timeout=15, check=True)
+    notices = [row for row in map(json.loads, (overflow/'input-capture.jsonl').read_bytes().splitlines())
+               if row['kind']=='sample-queue-drop']
+    snapshots = [json.loads((overflow/name).read_bytes()) for name in ('before.json','next.json')]
+    motion_checks['packedOverflow'] = (
+        [(row['dropped'], row.get('neptuneExtraCopiesDroppedV1')) for row in notices]==[(2,17),(1,0)]
+        and [(row['evictionsSinceLastDrainOrReset'],row.get('neptuneExtraCopiesDroppedV1'))
+             for row in snapshots]==[(2,17),(1,0)])
+    repeated = run/'repeat'
+    repeated.mkdir()
+    subprocess.run([str(exe), '--neptune', 'repeat'], cwd=repeated, timeout=15, check=True)
+    packed = [json.loads(line) for line in (repeated/'input-capture.jsonl').read_bytes().splitlines()]
+    deck_rows = [row for row in packed if row.get('family')=='neptune-hid']
+    motion_checks['repeatTiming'] = (sum(row.get('neptuneCopiesV1', 1) for row in deck_rows)==42
+        and all(0 <= row['sampleAgeMs'] <= row['t'] - row['capturedAt'] for row in deck_rows))
+    motion_checks['repeat'] = ([row.get('neptuneCopiesV1', 1) for row in packed] == [16, 16] + [1]*13
+        and packed[10]['kind']=='controller-motion-owner' and packed[11]==packed[12]
+        and packed[13]==packed[14] and packed[14]['family']=='legion-controller')
     for case, count in (('normal', 5), ('overflow', 257), ('mixed', 256), ('pending', 5)):
         folder = run / case
         folder.mkdir()
@@ -129,7 +168,8 @@ def run_input_capture_writer_identity_case(args):
             and links['statusKeys']==2 and links['matchedKeys']==(1 if case=='overflow' else 2)
             and links['statusKeysWithoutRetainedCapture']==(1 if case=='overflow' else 0)
             and links['captureQueueNoticesV1']['members']==({} if case=='normal' else
-                {'input-capture.jsonl':dict(validRows=1,invalidRows=0,reportedEvictions=1)})
+                {'input-capture.jsonl':dict(validRows=1,invalidRows=0,reportedEvictions=1,
+                                              extraCopyRows=1,extraCopiesDropped=0)})
             and notices==([] if case=='normal' else [1]))
         (folder/'links.json').write_text(json.dumps(links,indent=2),encoding='utf-8')
     # Keep both writer tuples intact, replacing only the snapshot with a different process's file.
@@ -201,6 +241,12 @@ def run_input_capture_writer_identity_case(args):
                   neptuneOverflowThroughZip=motion_checks['overflow'],
                   neptuneMixedQueueThroughZip=motion_checks['mixed'],
                   neptunePendingAtExport=motion_checks['pending'],
+                  neptuneRepeatBoundaries=motion_checks['repeat'],
+                  neptuneRepeatTiming=motion_checks['repeatTiming'],
+                  neptunePackedOverflow=motion_checks['packedOverflow'],
+                  neptuneDetachedRun=motion_checks['detachedRun'],
+                  neptuneConcurrentRuns=motion_checks['concurrentRuns'],
+                  neptuneClearPendingCopies=cleared['beforeFresh'].get('neptuneExtraCopiesDroppedV1')==0,
                   neptuneSelectionThroughZip=motion_checks['selection'],
                   windowSurvivedRotation=window['replaced'] and retained['state']=='receipt-only' and
                     retained['previousComparison']=='missing' and retained['reported']==window['moved']['restartWindowV1']
@@ -2550,7 +2596,9 @@ def main() -> int:
         "template<class Record>\nstatic auto inputCaptureAppendRecord(Record&& rec, const ymcc::logging::CaptureDrainEvidence::Batch* batch=nullptr) {",
         "static void inputCaptureAppend(const json& rec) {",
         "static auto inputCaptureAppendOwned(json&& rec, const ymcc::logging::CaptureDrainEvidence::Batch* batch=nullptr) {",
+        "static void inputCaptureQueueLocked(json rec, const ymcc::logging::NeptuneCapture* deck) {",
         "static void inputCaptureQueueSample(json rec) {",
+        "static void inputCaptureQueueNeptune(const ymcc::logging::NeptuneCapture& offer) {",
         "static void inputCaptureDrainQueuedSamples() {",
         "static void sgRecordFact(const char* event, const json& details) {",
         "static void record_gpu_dedicated_memory_capability(const json& result) {",
@@ -3729,7 +3777,7 @@ static void episodeLogProbe(ymcc::VirtualStartProtection& protection,unsigned lo
           readRows(L"native-lifecycle.log").empty() && readRows(L"sleep-facts.log")==typedFacts);
 ''' + marker)
     bound_writers = classifier_helpers + functions + ([device_change_writer] if device_change_writer else [])
-    code = prelude + steam_log_projection + "\n\n" + "\n\n".join(bound_writers) + "\nstatic json fanToggle(const json& a) " + fan_body + "\nstatic void familyImuLog(double gx, double gy, double gz, double ax, double ay, double az) {\n" + "struct Context { unsigned long long power=1, rawGeneration=1; }; struct Sample { Context context; unsigned long long capturedAt=0; } value; const auto* controllerMotion=&value; const auto now=GetTickCount64();\n" + family_log + "\n}\n" + inspection_log + "\n" + decky_log + "\n" + screen_log + "\n" + rog_fixture + "\n" + tests
+    code = prelude + steam_log_projection + "\n\n" + "\n\n".join(bound_writers) + "\nstatic json fanToggle(const json& a) " + fan_body + "\nstatic void familyImuLog(double gx, double gy, double gz, double ax, double ay, double az) {\n" + "struct Context { unsigned long long power=1, rawGeneration=1; }; struct Sample { Context context; unsigned long long capturedAt=0,neptuneRevision=1; unsigned sequence=0; } value; const bool deckMotionRoute=false; const auto* controllerMotion=&value; const auto now=GetTickCount64();\n" + family_log + "\n}\n" + inspection_log + "\n" + decky_log + "\n" + screen_log + "\n" + rog_fixture + "\n" + tests
     code = code.replace("static json fanToggle",episode_log_probe+"static json fanToggle",1)
 
     if args.case == "aya-keyboard-source":

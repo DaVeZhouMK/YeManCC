@@ -129,6 +129,9 @@ function fixture(input, { power = readyPower(), cached } = {}) {
   const imports = {
     vue: { ...vue, onMounted(fn) { mounted.push(fn); }, onActivated(fn) { activated.push(fn); }, onDeactivated() {}, onBeforeUnmount(fn) { unmounted.push(fn); } },
     '@/bridge/controllerPersona': personas,
+    '@/bridge/virtualStartProtectionView': evaluate(read('src/bridge/virtualStartProtectionView.ts')),
+    '@/bridge/virtualTargetPolicyState': { useVirtualTargetPolicy: () => vue.ref(null) },
+    '@/bridge/gameproc': { closeJoyxoffIfRunning() { throw Error('Unexpected mouse IO'); } },
     '@/bridge/gyroPresetModel': model,
     '@/bridge/inputContracts': contracts,
     '@/bridge/gyroPresentation': presentation,
@@ -149,7 +152,7 @@ function fixture(input, { power = readyPower(), cached } = {}) {
       savedInput = { ...savedInput, ...plain(patch), revision: savedInput.revision + 1, outputTarget: { ...savedInput.outputTarget, ...plain(patch.outputTarget) } };
       return { editor: editor(), result: { ok: true, value: structuredClone(savedInput), revision: savedInput.revision } };
     } },
-    '@/bridge/ipc': { on: ipc.on, setGyroTelemetryInterest() {}, async invoke(method) {
+    '@/bridge/ipc': { on: ipc.on, getLastGamepadState: ipc.getLastGamepadState, setGyroTelemetryInterest() {}, async invoke(method) {
       if (method === 'gyro.calibrate.status') return {};
       if (method === 'input.shortcutRuntime.get') return { active: false };
       if (method === 'input.shortcutRuntime.clear') return {};
@@ -365,6 +368,189 @@ for (const motionMode of ['on', 'off', 'toggle', 'suppress']) {
     } finally { page.dispose(); }
   });
 }
+for (const shape of ['default', 'circle', 'cross', 'square']) {
+  await check('Legacy FPS output shape survives unrelated edit and reopen: ' + shape, async () => {
+    const page = fixture(input({ enabled: false, preset: 'fps', activePreset: 'fps', motionMode: 'off',
+      motionTrigger: 'LT', aimingSightsTrigger: null, outputShape: shape }));
+    try {
+      await page.state.load();
+      assert.equal(page.writes.length, 0);
+      assert.equal(page.state.outputShape.value, shape);
+      page.state.invertHorizontal.value = true;
+      page.state.queueSave(true);
+      await page.state.saveNow();
+      assert.equal(page.writes.length, 1);
+      const saved = page.writes[0].gyroMotion;
+      assert.equal(saved.enabled, false);
+      assert.equal(saved.invertHorizontal, true);
+      assert.equal(saved.outputShape, shape);
+      assert.equal(saved.presets.fps.outputShape, shape);
+      await page.state.load();
+      assert.equal(page.state.outputShape.value, shape);
+      assert.equal(page.writes.length, 1);
+    } finally { page.dispose(); }
+  });
+}
+await check('Stored shape wins over legacy top level without touching another preset', async () => {
+  const page = fixture(input({ activePreset: 'fps', outputShape: 'square', presets: {
+    fps: { outputShape: 'default' }, racing: { outputShape: 'cross' },
+  } }));
+  try {
+    await page.state.load();
+    assert.equal(page.state.outputShape.value, 'default');
+    page.state.applyPreset('racing');
+    assert.equal(page.state.outputShape.value, 'cross');
+    page.state.applyPreset('fps');
+    assert.equal(page.state.outputShape.value, 'default');
+    page.state.queueSave(true);
+    await page.state.saveNow();
+    const saved = page.writes.at(-1).gyroMotion;
+    assert.equal(saved.outputShape, 'default');
+    assert.equal(saved.presets.fps.outputShape, 'default');
+    assert.equal(saved.presets.racing.outputShape, 'cross');
+  } finally { page.dispose(); }
+});
+const customNodes = [[0, 0.75], [0.2, 0.1], [0.8, 0.9], [1, 0.4]];
+await check('Legacy custom sensitivity survives unrelated writes and reopen until explicit reset', async () => {
+  const page = fixture(input({ preset: 'fps', motionMode: 'off', motionTrigger: 'LT', motionSensitivityArray: customNodes }));
+  try {
+    await page.state.load();
+    assert.equal(page.writes.length, 0);
+    page.state.invertVertical.value = true;
+    page.state.queueSave(true);
+    await page.state.saveNow();
+    const saved = page.writes.at(-1).gyroMotion;
+    assert.deepEqual(saved.motionSensitivityArray, customNodes);
+    assert.deepEqual(saved.presets.fps.motionSensitivityArray, customNodes);
+    await page.state.load();
+    assert.deepEqual(plain(page.state.capturePresetParams().motionSensitivityArray), customNodes);
+    page.state.resetGyroDefaults();
+    await page.state.saveNow();
+    assert.deepEqual(page.writes.at(-1).gyroMotion.motionSensitivityArray,
+      Array.from({length:49}, (_,i) => [i/48,i/48]));
+  } finally { page.dispose(); }
+});
+for (const partial of [false, true]) {
+  await check('Switching to ' + (partial ? 'partial' : 'new') + ' racing preset never imports FPS tuning', async () => {
+    const page = fixture(input({ activePreset: 'fps', outputShape: 'square', invertHorizontal: true,
+      motionMode: 'off', motionTrigger: 'RB', motionSensitivityArray: customNodes,
+      presets: partial ? { racing: { steeringMaxAngle: 40 } } : {} }));
+    try {
+      await page.state.load();
+      page.state.applyPreset('racing');
+      const racing = plain(page.state.capturePresetParams());
+      assert.equal(racing.outputShape, 'circle');
+      assert.equal(racing.outputStick, 'left');
+      assert.equal(racing.invertHorizontal, false);
+      assert.equal(racing.steeringMaxAngle, partial ? 40 : 30);
+      assert.deepEqual(racing.motionSensitivityArray, Array.from({length:49}, (_,i) => [i/48,i/48]));
+      await page.state.saveNow();
+      await page.state.load();
+      page.state.applyPreset('fps');
+      assert.deepEqual(plain(page.state.capturePresetParams().motionSensitivityArray), customNodes);
+      assert.equal(page.state.outputShape.value, 'square');
+      assert.equal(page.state.invertHorizontal.value, true);
+    } finally { page.dispose(); }
+  });
+}
+await check('Invalid remembered nodes cannot replace valid current tuning or follow a different preset', async () => {
+  const page = fixture(input({ activePreset: 'fps', motionSensitivityArray: customNodes, presets: {
+    fps: { motionSensitivityArray: [[0, 0.4], [0, 0.2]] },
+    racing: { motionSensitivityArray: [[0, 0.75], [1, 2]] },
+  } }));
+  try {
+    await page.state.load();
+    assert.deepEqual(plain(page.state.capturePresetParams().motionSensitivityArray), customNodes);
+    page.state.applyPreset('racing');
+    assert.deepEqual(plain(page.state.capturePresetParams().motionSensitivityArray),
+      Array.from({length:49}, (_,i) => [i/48,i/48]));
+    page.state.applyPreset('fps');
+    page.state.onCurvePreset('low');
+    await page.state.saveNow();
+    const saved = page.writes.at(-1).gyroMotion;
+    assert.deepEqual(saved.motionSensitivityArray, Array.from({length:49}, (_,i) => [i/48,i<=24?0.25:0.5]));
+    assert.deepEqual(saved.presets.fps.motionSensitivityArray, saved.motionSensitivityArray);
+  } finally { page.dispose(); }
+});
+await check('Each preset keeps its full curve even when all first nodes are identical', async () => {
+  const keys = ['fps', 'racing', 'steam', 'custom'];
+  const presets = Object.fromEntries(keys.map((name, i) => [name, {
+    motionSensitivityArray: [[0, 0.25], [0.45, (i+1)/5], [1, 0.5]],
+  }]));
+  const page = fixture(input({ activePreset: 'fps', presets }));
+  try {
+    await page.state.load();
+    for (const key of [...keys.slice(1), 'fps']) {
+      page.state.applyPreset(key);
+      await page.state.saveNow();
+      const motion = page.writes.at(-1).gyroMotion;
+      assert.equal(motion.activePreset, key);
+      assert.deepEqual(motion.motionSensitivityArray, presets[key].motionSensitivityArray);
+      for (const name of keys)
+        assert.deepEqual(motion.presets[name].motionSensitivityArray, presets[name].motionSensitivityArray);
+      await page.state.load();
+      assert.deepEqual(plain(page.state.capturePresetParams().motionSensitivityArray), presets[key].motionSensitivityArray);
+    }
+  } finally { page.dispose(); }
+});
+await check('Explicit preset selection matches page defaults and restores unbanked legacy FPS tuning', async () => {
+  const motion = { activePreset: 'fps', preset: 'fps', gyroMultiplier: 2.6, invertVertical: true,
+    outputShape: 'square', motionSensitivityArray: customNodes, motionMode: 'on', motionTrigger: 'RB',
+    provider: 'current', calibrationId: 'current-id', controllerSensorIndex: 1, virtualPadLink: false,
+    presets: { racing: { steeringMaxAngle: 42, provider: 'old', controllerSensorIndex: 0 }, custom: { gyroWeight: 1.4 } } };
+  const before = JSON.stringify(motion);
+  for (const kind of ['racing', 'custom', 'steam']) {
+    const page = fixture(input(motion));
+    try {
+      await page.state.load();
+      page.state.applyPreset(kind);
+      await page.state.saveNow();
+      const ui = page.writes.at(-1).gyroMotion;
+      const next = { ...motion, ...model.gyroPresetSwitchPatch(kind, motion) };
+      for (const key of Object.keys(page.state.capturePresetParams()))
+        assert.deepEqual(plain(next[key] ?? null), ui[key] ?? null, kind + ' ' + key);
+      assert.equal(next.provider, 'current');
+      assert.equal(next.controllerSensorIndex, 1);
+      assert.equal(next.virtualPadLink, false);
+      assert.equal(next.presets.fps.motionMode, 'suppress');
+      assert.equal('calibrationId' in next.presets.fps, false);
+      const restored = model.gyroPresetSwitchPatch('fps', next);
+      assert.equal(restored.outputShape, 'square');
+      assert.equal(restored.motionMode, 'on');
+      assert.equal(restored.motionTrigger, 'RB');
+      assert.deepEqual(plain(restored.motionSensitivityArray), customNodes);
+      assert.equal(JSON.stringify(motion), before);
+    } finally { page.dispose(); }
+  }
+});
+await check('Explicit switch retains saved tuning ahead of stale top-level values and isolates devices', () => {
+  const motion = { activePreset: 'fps', preset: 'fps', outputShape: 'circle', gyroMultiplier: 2.1,
+    motionMode: 'on', motionTrigger: 'RB', provider: 'current', enabled: true, presets: {
+      fps: { outputShape: 'square', motionMode: 'toggle', motionTrigger: 'LB', motionSensitivityArray: customNodes },
+      racing: { motionSensitivityArray: [[0, 0.2], [0, 0.9]], calibrationId: 'old' },
+    } };
+  const racing = model.gyroPresetSwitchPatch('racing', motion);
+  assert.equal('calibrationId' in racing, false);
+  assert.equal('calibrationId' in racing.presets.racing, false);
+  assert.equal(racing.motionSensitivityArray.length, 49);
+  const restored = model.gyroPresetSwitchPatch('fps', racing);
+  assert.equal(restored.outputShape, 'square');
+  assert.equal(restored.gyroMultiplier, 2.1);
+  assert.equal(restored.motionMode, 'toggle');
+  assert.equal(restored.motionTrigger, 'LB');
+  assert.deepEqual(plain(restored.motionSensitivityArray), customNodes);
+});
+await check('Re-enabling a partially remembered FPS bank retains its trigger after a shortcut switch', () => {
+  const switched = model.gyroPresetSwitchPatch('fps', {
+    activePreset: 'racing', motionMode: 'on', presets: { fps: { gyroWeight: 1.7 } },
+  });
+  assert.equal(switched.motionMode, 'off');
+  assert.equal(switched.motionTrigger, 'LT');
+  const enabled = model.gyroMotionForEnable({ ...switched, enabled: false });
+  assert.equal(enabled.motionMode, 'off');
+  assert.equal(enabled.motionTrigger, 'LT');
+  assert.equal(enabled.gyroWeight, 1.7);
+});
 await check('Actual page switches independent banks and resets Steam without LT fallback', async () => {
   const page = fixture(input({ preset: 'fps', activePreset: 'fps', motionMode: 'toggle', motionTrigger: 'RT', aimingSightsTrigger: 'LB', gyroMultiplier: 2.3 }));
   try {
@@ -393,7 +579,8 @@ await check('Actual page hides local controls and shares the same settings in si
     page.state.simulationOpen.value = true;
     page.state.simulationAdmitted.value = true;
     const html = await page.html();
-    assert(html.includes('请在 Steam 内设置触发方式'));
+    assert(html.includes('Steam 体感输出'));
+    assert(!html.includes('使用内置陀螺仪'));
     for (const label of ['触发方式', '触发键', '变速触发键', '输入方式', '陀螺仪权重【倍率】', '灵敏度', '输出形状', '水平反转']) assert(!html.includes('>' + label + '<') && !html.includes('data-label="' + label + '"'), label);
     assert(html.includes('静态校准'));
     assert(html.includes('检测体感来源'));
@@ -402,6 +589,20 @@ await check('Actual page hides local controls and shares the same settings in si
     assert(descriptor.template.content.includes(':to="simulationSettings || \'body\'"'));
     page.state.applyPreset('custom');
     assert((await page.html()).includes('变速触发键'));
+  } finally { page.dispose(); }
+});
+await check('Physical Deck with virtual output disabled delegates Steam triggers to the onboard sensor', async () => {
+  const config = input({ preset: 'steam', activePreset: 'steam', motionMode: 'off' });
+  config.outputTarget = { persona: 'disabled', buttonMappingEnabled: false, gyroEnabled: false };
+  const page = fixture(config);
+  try {
+    await page.state.load();
+    page.state.deckBuiltIn.value = true;
+    const html = await page.html();
+    assert(html.includes('触发方式在 Steam 中设置'));
+    assert(html.includes('由 Steam 管理体感映射'));
+    assert(!html.includes('>触发键<'));
+    assert.equal(page.writes.length, 0);
   } finally { page.dispose(); }
 });
 await check('Steam mapped=false keeps proven stationary IMU connected', async () => {

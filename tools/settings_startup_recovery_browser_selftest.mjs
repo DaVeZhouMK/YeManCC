@@ -8,7 +8,7 @@ import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {singleFixtureFile} from './fixtures/single_fixture_file.mjs';
-import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {fixtureBrowserExecutable,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
 
 await singleFixtureFile(async save=>{
@@ -37,9 +37,7 @@ const load=createRequire(path.join(modules,'_settings-startup-recovery.cjs'));
 const driver=fs.realpathSync.native(load.resolve('playwright'));
 displayOwnerDirectory(path.dirname(driver));
 const {chromium}=load(driver);
-const defaults=['monitor-historical-browser-20261213-intake/browsers','WakePasswordPw-20261207']
- .map(folder=>path.join(workspace,'Temp',folder,'chromium_headless_shell-1194/chrome-win/headless_shell.exe'));
-const executablePath=process.env.YMCC_UI_BROWSER_EXE||defaults.find(file=>fs.existsSync(file));
+const executablePath=fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE);
 assert(executablePath&&path.isAbsolute(executablePath),'Missing local headless browser');
 displayOwnerDirectory(path.dirname(executablePath));
 assert(fs.lstatSync(executablePath).isFile()&&!path.relative(executablePath,fs.realpathSync.native(executablePath)));
@@ -47,6 +45,8 @@ const entry=`
 import * as repo from './src/bridge/settingsRepository';
 import {showRouteFallback,clearRouteFallback} from './src/robust/routeFallback';
 import {StartupWorkBarrier} from './src/robust/startupReadiness';
+import * as appearance from './src/locale/render';
+window.__appearance=appearance;
 window.__repo=repo;window.__show=showRouteFallback;window.__clear=clearRouteFallback;
 window.__boot=(async()=>{const barrier=new StartupWorkBarrier();let error='';
 try{await barrier.track(()=>repo.readSettingsSection('performanceSchedule'))}catch(e){error=e.message}
@@ -71,7 +71,7 @@ function boundedDocument(value){const pending=[{value,depth:0}];while(pending.le
 async function fixture(seed={schemaVersion:99,ui:{theme:'kept'},input:{revision:48,marker:'protected'},fan:{marker:'protected'},future:{marker:'protected'}},options={}){
  const fx={dir:'G:\\fixture-override\\PowerControl',files:new Map(),calls:[],confirm:false,confirmHook:null,archiveFailure:false,writes:[],archives:[],resets:0,...options};fx.file=fx.dir+'\\yeman-settings.json';if(seed!==null)fx.files.set(key(fx.file),typeof seed==='string'?seed:JSON.stringify(seed));
  if(options.backup!==undefined)fx.files.set(key(fx.file+'.bak'),typeof options.backup==='string'?options.backup:JSON.stringify(options.backup));
- const page=await browser.newPage();page.setDefaultTimeout(5000);pages.push(page);page.on('pageerror',e=>pageErrors.push(e.message));
+ const page=await (options.context??browser).newPage();page.setDefaultTimeout(5000);pages.push(page);page.on('pageerror',e=>pageErrors.push(e.message));
  await page.exposeFunction('__nativeFixtureRequest',async m=>{fx.calls.push(m);const {cmd,args}=m;if(cmd==='settings.location'){if(fx.locationHook)return await fx.locationHook();return {directory:fx.dir,file:fx.file,backup:fx.file+'.bak'}};
  if(cmd==='power.lifecycle')return fx.power??power(1);
  if(cmd==='dialog.confirm')return fx.confirmHook?await fx.confirmHook():fx.confirm;
@@ -108,13 +108,23 @@ async function fixture(seed={schemaVersion:99,ui:{theme:'kept'},input:{revision:
   if(fx.invalidReceipt)return {ok:true,content:'[]'};
   fx.files.set(key(fx.file),args.content);fx.writes.push(args);fx.readFault=null;return fx.booleanReceipt?true:{ok:true,content:args.content};
  }
+ if(cmd==='settings.reset'&&fx.fullReset){
+  assert.equal(args.confirm,'reset-all-ymcc-settings');
+  assert.deepEqual(args.powerScope,[1,0,1]);assert.equal(args.powerPublicationRevision,3);
+  fx.resets++;fx.archivedLocal=structuredClone(args.localPreferences);
+  fx.files.set(key(fx.file),JSON.stringify(args.defaults));
+  const suffix='.before-user-reset-42-1000-1';
+  return {ok:true,allSettingsReset:true,backupReady:true,backups:[args.path+suffix,args.path+'.ui'+suffix]};
+ }
  fx.resets++;assert.equal(args.confirm,'reset-application-settings');assert.equal(args.defaults.schemaVersion,1);const currentPower=fx.power??power(1);assert.deepEqual(args.powerScope,[currentPower.generation,currentPower.suspendSerial,currentPower.observedNotificationSequence]);if(fx.archiveFailure)throw Error('Cannot back up settings; reset cancelled');
  // Storage mock only; native reset implementation is independently tested by
  // global_cache_config_native_selftest extracting the real C++ helper/IPC.
  let current={};for(const p of [fx.file,fx.file+'.bak']){try{const d=JSON.parse(fx.files.get(key(p)));if(d&&typeof d==='object'&&!Array.isArray(d)){current=d;break}}catch{}}
  const next=structuredClone(current);for(const name of owned)next[name]=structuredClone(args.defaults[name]);next.schemaVersion=1;next.configurationBaseline=structuredClone(args.defaults.configurationBaseline);next.tdp.autoApply={boot:false,wake:false};next.tdp.float={target:120,profile:'none',tdpStrategy:'none'};next.cpu.autoEnable={mode:'off'};next.cpu.autostart={ccd:{enabled:false},uv:{enabled:false}};next.performanceSchedule.enabled=false;
  const backups=[];for(const p of [fx.file,fx.file+'.bak'])if(fx.files.has(key(p))){const saved=p+'.before-user-reset-fixture-'+fx.resets;fx.files.set(key(saved),fx.files.get(key(p)));backups.push(saved);fx.archives.push(saved)}
- fx.files.set(key(fx.file),JSON.stringify(next));return {ok:true,backups,protectedDataRecovered:Object.keys(current).length>0};
+ fx.files.set(key(fx.file),JSON.stringify(next));
+ if(fx.primaryUnverified)throw Error('Cannot verify reset primary settings');
+ return {ok:true,backups,protectedDataRecovered:Object.keys(current).length>0};
  });
  await page.goto(url);await page.evaluate(()=>window.__boot);return {page,fx};
 }
@@ -161,6 +171,19 @@ try{
   assert.equal(f.fx.resets,0);
  });
  await check('pending confirmation prevents duplicate actions or fallback replacement',async()=>{await recover(f.page).click();await accept(f.page).waitFor();assert.equal(await recover(f.page).isEnabled(),false);await f.page.evaluate(()=>{window.__show('late route','other',true);document.querySelector('[data-gp="startup-reset-settings"]').click()});assert.match(await f.page.locator('#yemancc-route-fallback').textContent(),/配置版本 99/);assert.equal(await accept(f.page).count(),1);await cancel(f.page).click();await f.page.waitForFunction(()=>document.querySelector('#yemancc-route-fallback').dataset.recoveryBusy==='false');assert.equal(f.fx.resets,0)});
+ await check('unverified postcommit recovery requires reload before another reset',async()=>{
+  const g=await fixture(original,{primaryUnverified:true});
+  await g.page.evaluate(()=>window.__show('配置恢复','schedule',true));
+  await recover(g.page).click();await accept(g.page).click();
+  await g.page.getByRole('status').filter({hasText:'请先重新加载'}).waitFor();
+  assert.equal(g.fx.resets,1);
+  assert(g.fx.archives.some(file=>g.fx.files.get(key(file))===original));
+  assert(await recover(g.page).isDisabled());
+  assert(await g.page.getByRole('button',{name:'重新加载',exact:true}).isEnabled());
+  await g.page.evaluate(()=>document.querySelector('[data-gp="startup-reset-settings"]').dispatchEvent(new MouseEvent('click')));
+  assert.equal(await accept(g.page).count(),0);
+  assert.equal(g.fx.resets,1);
+ });
  await check('backup failure is visible, originals remain, recovery can be retried',async()=>{f.fx.archiveFailure=true;await recover(f.page).click();await accept(f.page).click();await f.page.getByRole('status').filter({hasText:'恢复失败'}).waitFor();assert.equal(f.fx.files.get(key(f.fx.file)),original);assert.equal(f.fx.archives.length,0);assert.equal(await recover(f.page).isEnabled(),true);assert.equal(await f.page.getByRole('button',{name:'重新加载',exact:true}).isEnabled(),true)});
  await check('confirmed successful retry reloads to ready schedule after exact-byte archives',async()=>{f.fx.archiveFailure=false;const reload=f.page.waitForEvent('load');await recover(f.page).click();await accept(f.page).click();await reload;assert.equal((await f.page.evaluate(()=>window.__boot)).ready,true);assert.equal(await f.page.locator('#yemancc-route-fallback').count(),0);assert.equal(f.fx.files.get(key(f.fx.archives[0])),original);const saved=JSON.parse(f.fx.files.get(key(f.fx.file)));assert.equal(saved.input.revision,48);assert.equal(saved.fan.marker,'protected');assert.equal(saved.future.marker,'protected');assert.deepEqual(saved.tdp.autoApply,{boot:false,wake:false});assert.equal(saved.performanceSchedule.enabled,false);assert.equal(f.fx.resets,2)});
  await check('corrupt main without backup initializes safe defaults after exact original archive',async()=>{const g=await fixture('{broken-main');assert.equal((await g.page.evaluate(()=>window.__boot)).ready,true);assert.equal(await g.page.locator('#yemancc-route-fallback').count(),0);const state=await g.page.evaluate(()=>window.__repo.getSettingsRecoveryState());assert.equal(state.status,'ready');assert.equal(state.persisted,true);assert.equal(g.fx.archives.length,1);assert.equal(g.fx.files.get(key(g.fx.archives[0])),'{broken-main');assert.equal(g.fx.writes.length,1);assert.equal(g.fx.writes[0].initialize,true);assert.equal(JSON.parse(g.fx.files.get(key(g.fx.file))).input.applyStatus,'safe-stop');await g.page.evaluate(()=>window.__show('配置恢复','schedule',true));assert.equal(await recover(g.page).isEnabled(),true)});
@@ -275,6 +298,26 @@ try{
   assert.equal(document.fan.featureEnabled,false);
  };
  const legal=await normalize({ui:{theme:'kept',backgroundOpacity:0.35},tdp:{tdpMax:37},input:{revision:48},future:{nested:[1,{keep:true}]}});
+ await check('full reset clears appearance across two views without a storage echo',async()=>{
+  const context=await browser.newContext();
+  try{
+   const owner=await fixture(legal,{context,fullReset:true});
+   await owner.page.evaluate(()=>{window.__appearance.applyAppearance();window.__appearance.prefs.lang='en'});
+   const editor=await fixture(legal,{context});
+   await editor.page.evaluate(()=>window.__appearance.applyAppearance());
+   assert.equal(await editor.page.evaluate(()=>document.documentElement.lang),'en');
+   const reset=await owner.page.evaluate(()=>window.__repo.resetAllUserSettings({
+    current:()=>true,wire:{powerScope:[1,0,1],powerPublicationRevision:3}},()=>true));
+   assert.deepEqual(reset,{backupReady:true,localReady:true});
+   assert.equal(owner.fx.resets,1);
+   assert.equal(JSON.parse(owner.fx.archivedLocal['ymcc.appearance.v1']).lang,'en');
+   await editor.page.waitForFunction(()=>document.documentElement.lang==='zh-CN');
+   assert.equal(await owner.page.evaluate(()=>localStorage.getItem('ymcc.appearance.v1')),null);
+   await editor.page.evaluate(()=>{window.__appearance.prefs.size=110});
+   await owner.page.waitForFunction(()=>window.__appearance.prefs.size===110);
+   assert.deepEqual(await owner.page.evaluate(()=>JSON.parse(localStorage.getItem('ymcc.appearance.v1'))),{size:110,font:0,lang:'zh-CN'});
+  }finally{await context.close()}
+ });
  await check('valid BOM JSON and unknown fields survive with exact original bytes and no writes',async()=>{
   const raw='\uFEFF'+JSON.stringify(legal);const g=await fixture(raw);const r=await runtime(g.page);
   assert.equal(r.state.status,'ready');assert.equal(r.document.tdp.tdpMax,37);assert.deepEqual(r.document.future,legal.future);

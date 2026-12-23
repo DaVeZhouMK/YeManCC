@@ -11,7 +11,7 @@ if($offset -lt 0){throw 'Expected the original PowerShell section'}
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseInput($text.Substring($offset+$marker.Length),[ref]$tokens,[ref]$errors)
 if($errors.Count){throw ($errors.Message -join '; ')}
-$names=@('Get-BootSettingsPath','Assert-BootSteamConfigKeys','Assert-BootSteamSettingsVersion','Get-BootSteamAdmission','Read-BootSteamSettingsText','Read-BootSteamAdmission','Get-BootSteamRequestKey')
+$names=@('Get-BootSettingsPath','Assert-BootSteamConfigKeys','Assert-BootSteamSettingsVersion','Get-BootSteamAdmission','Read-BootSteamSettingsText','Read-BootSteamAdmission','Get-BootSteamRequestKey','Get-BootNetworkMode')
 foreach($fn in $ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$false)){
     if($fn.Name -cin $names){. ([scriptblock]::Create($fn.Extent.Text))}
 }
@@ -88,6 +88,33 @@ try {
             [IO.File]::WriteAllText($file,$serialized,$utf8)
             $existing=(Read-BootSteamAdmission -CaptureRequest).Request
             if ($null -eq $existing) {throw 'Expected initial prepared request'}
+            # Re-read the same Steam selection after a network-only save. The
+            # launch identity must survive, but the old opt-in must not.
+            $optedIn=ConvertFrom-Json -InputObject $serialized
+            $optedIn | Add-Member NoteProperty startupDesired ([pscustomobject]@{networkAccelerationOnBoot=$true})
+            [IO.File]::WriteAllText($file,($optedIn | ConvertTo-Json -Depth 10 -Compress),$utf8)
+            $captured=Read-BootSteamAdmission -CaptureRequest
+            if(!$captured.Allowed -or $captured.Acceleration -cne 'on' -or !$captured.Request){throw 'Expected an explicit network opt-in'}
+            foreach($edit in @(
+                @{Name='on';Flag='{"networkAccelerationOnBoot":true}';Expected='on'},
+                @{Name='off';Flag='{"networkAccelerationOnBoot":false}';Expected='off'},
+                @{Name='legacy only';Flag='{"steamCommunity":true}';Expected='unknown'},
+                @{Name='wrong case';Flag='{"NetworkAccelerationOnBoot":true}';Expected='unknown'},
+                @{Name='string';Flag='{"networkAccelerationOnBoot":"true"}';Expected='unknown'},
+                @{Name='number';Flag='{"networkAccelerationOnBoot":1}';Expected='unknown'},
+                @{Name='null';Flag='{"networkAccelerationOnBoot":null}';Expected='unknown'}
+            )){
+                $updated=ConvertFrom-Json -InputObject $serialized
+                $updated.extensions.bootModes.revision++
+                $updated | Add-Member NoteProperty startupDesired (ConvertFrom-Json -InputObject $edit.Flag)
+                [IO.File]::WriteAllText($file,($updated | ConvertTo-Json -Depth 10 -Compress),$utf8)
+                $before=(Get-FileHash -LiteralPath $file).Hash
+                foreach($phase in 'capture','revalidate'){
+                    $value=if($phase -ceq 'capture'){Read-BootSteamAdmission -CaptureRequest}else{Read-BootSteamAdmission -ExpectedRequest $captured.Request -ObserveNetwork}
+                    $rows.Add([pscustomobject]@{mode=$mode;case='network '+$edit.Name;phase=$phase;expected=$true;allowed=($value.Allowed -eq $true);networkExpected=$edit.Expected;network=$value.Acceleration})
+                }
+                if((Get-FileHash -LiteralPath $file).Hash -cne $before){throw 'Network observation changed settings'}
+            }
             foreach ($transition in @(
                 @{Name='global';Mode='global';Enabled=$true;Capture=$false;Revalidate=$false},
                 @{Name='xbox';Mode='xbox';Enabled=$true;Capture=$false;Revalidate=$false},
@@ -115,6 +142,12 @@ try {
                     $rows.Add([pscustomobject]@{mode=$mode;case=$transition.Name;phase=$phase;expected=$expected;allowed=$allowed;reason=$value.Reason})
                     if ((Get-FileHash -LiteralPath $file).Hash -cne $before) {throw 'Admission rewrote settings after mode transition'}
                 }
+                $updated | Add-Member NoteProperty startupDesired ([pscustomobject]@{networkAccelerationOnBoot=$true})
+                [IO.File]::WriteAllText($file,($updated | ConvertTo-Json -Depth 10 -Compress),$utf8)
+                $before=(Get-FileHash -LiteralPath $file).Hash
+                $fresh=Read-BootSteamAdmission -ExpectedRequest $captured.Request -ObserveNetwork
+                $rows.Add([pscustomobject]@{mode=$mode;case=$transition.Name;phase='network-revalidate';expected=$transition.Revalidate;allowed=($fresh.Allowed -eq $true);networkExpected=$(if($transition.Revalidate){'on'});network=$fresh.Acceleration})
+                if ((Get-FileHash -LiteralPath $file).Hash -cne $before) {throw 'Network revalidation rewrote settings'}
             }
         }
         # Revalidate the same preparation key while only the document revision changes.
@@ -143,7 +176,7 @@ try {
         }
     }
 } finally {$env:YEMAN_STARTUP_SOURCE=$oldSource}
-$failed=@($rows|Where-Object {$_.allowed -ne $_.expected})
+$failed=@($rows|Where-Object {$_.allowed -ne $_.expected -or $_.network -cne $_.networkExpected})
 $result=[ordered]@{sourceSha256=(Get-FileHash -LiteralPath $Candidate).Hash;cases=$rows.Count;failures=$failed.Count;rows=$rows.ToArray();processDispatch='NOT_RUN'}
 $result|ConvertTo-Json -Depth 6|Set-Content -LiteralPath (Join-Path $root 'result.json') -Encoding UTF8
 Write-Output ("BAT configuration admission: {0} cases, {1} mismatches" -f $rows.Count,$failed.Count)

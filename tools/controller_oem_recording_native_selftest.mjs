@@ -2,10 +2,17 @@
 import{captureOemInputHeaders}from'./lib/hc_oem_input_fixture.mjs';
 import{fileURLToPath}from'node:url';
 import fs from'node:fs';import path from'node:path';import assert from'node:assert/strict';import{spawnSync}from'node:child_process';import{createHash}from'node:crypto';
-import{calibrationToolchainPreamble,withMotionOutput}from'./fixtures/hc_reviewed_calibration/toolchain.mjs';
+import{calibrationToolchainPreamble,withMotionOutput,withControllerSignalOutput}from'./fixtures/hc_reviewed_calibration/toolchain.mjs';
 const root=process.cwd();
 assert(process.env.YMCC_OEM_RECORDING_PREPARE_ONLY!=='1'||process.argv[2],'Preparation requires a retained output directory');
-await withMotionOutput(path.resolve(import.meta.dirname,'../../../../'),process.argv[2],async out=>{
+// The retained evidence contract stays unchanged; transient runs use the
+// tracked direct compiler so an unconfirmed child cannot lose its scratch.
+const standalone=process.argv[2]===undefined;
+const withOutput=standalone
+ ? run=>withControllerSignalOutput(root,undefined,run)
+ : run=>withMotionOutput(path.resolve(import.meta.dirname,'../../../../'),process.argv[2],run);
+await withOutput(async (out,retained,workspaceMsvc,trackedSpawn)=>{
+
 const sourceFile=path.resolve(process.env.YMCC_OEM_RECORDING_MAIN_SOURCE||path.join(root,'native/main.cpp')),source=fs.readFileSync(sourceFile,'utf8');
 const hasDesktopFunction=source.includes('ymcc::input::desktopFunction::');
 const hasRecordedChord=source.includes('static bool nativeDesktopChordCapture(');
@@ -982,5 +989,18 @@ int main(){registerIpc();nativeShortcutActionRegisterIpc();unsigned snapshots=0;
 
 code=code.replaceAll(/ipc\["shortcut\.recording\.set"\]\(\{\{"active",(true|false)\}\}\)/g,'setRecording($1)');
 const generated=path.join(out,'oem-recording.cpp');fs.writeFileSync(generated,code);if(process.env.YMCC_OEM_RECORDING_PREPARE_ONLY==='1'){fs.writeFileSync(path.join(out,'PREPARED.json'),JSON.stringify({status:'PREPARED_ONLY',selection:recordingCase,sourceInputs,headers:oemHeaders.inputs,generatedSha256:createHash('sha256').update(code).digest('hex')},null,2));return;}
-const exe=path.join(out,'oem-recording.exe'),batch=path.join(out,'build.cmd');fs.writeFileSync(batch,calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',{boundInheritedPath:true})+'cl /Bv /sourceDependencies "'+out+'/source-dependencies.json" /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /I"'+root+'/native" /I"'+root+'/deps/json" "'+generated+'" /Fo"'+out+'/oem-recording.obj" /Fe"'+exe+'"\r\nexit /b %errorlevel%\r\n');const build=spawnSync('cmd.exe',['/d','/c',batch],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,'BUILD.log'),(build.stdout||'')+(build.stderr||''));assert.equal(build.status,0,(build.stdout||'')+(build.stderr||''));const run=spawnSync(exe,[],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,'RUN.log'),(run.stdout||'')+(run.stderr||''));fs.writeFileSync(path.join(out,'SOURCE.json'),JSON.stringify({sourceFile,privateSource:sourceFile!==path.join(root,'native/main.cpp'),mainSha256:createHash('sha256').update(source).digest('hex'),generatedSha256:createHash('sha256').update(code).digest('hex'),inputs:[...sourceInputs,...oemHeaders.inputs]},null,2));assert(oemHeaders.unchanged(),'actual OEM header closure changed during recording test');assert(sourceInputs.every(r=>createHash('sha256').update(fs.readFileSync(r.sourcePath)).digest('hex')===r.sha256),'recording inputs changed during test');console.log(run.stdout+run.stderr);assert.equal(run.status,0,'Production OEM recorder regression');
+const exe=path.join(out,'oem-recording.exe'),batch=path.join(out,'build.cmd');if(retained)fs.writeFileSync(batch,calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',{boundInheritedPath:true})+'cl /Bv /sourceDependencies "'+out+'/source-dependencies.json" /nologo /std:c++20 /utf-8 /EHsc /MT /O2 /I"'+root+'/native" /I"'+root+'/deps/json" "'+generated+'" /Fo"'+out+'/oem-recording.obj" /Fe"'+exe+'"\r\nexit /b %errorlevel%\r\n');const tools=standalone?workspaceMsvc(out):null;
+const options={cwd:out,encoding:'utf8',windowsHide:true,timeout:60000};
+const build=standalone?trackedSpawn(tools.vc,['/Bv','/sourceDependencies',path.join(out,'source-dependencies.json'),
+ '/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2','/I'+root+'/native','/I'+root+'/deps/json',generated,
+ '/Fo'+path.join(out,'oem-recording.obj'),'/Fe'+exe],{...options,env:tools.env}):spawnSync('cmd.exe',['/d','/c',batch],{cwd:out,encoding:'utf8',windowsHide:true,timeout:60000});fs.writeFileSync(path.join(out,'BUILD.log'),(build.stdout||'')+(build.stderr||''));assert.equal(build.status,0,(build.stdout||'')+(build.stderr||''));assert(!build.signal&&!build.error);
+const artifacts=standalone?(await import('./fixtures/baseline_build_storage.mjs')).pinOemRecordingBuild(out):null;
+artifacts?.releaseObject();
+const run=standalone?trackedSpawn(exe,[],{...options,env:tools.env}):spawnSync(exe,[],options);
+assert(!run.signal&&!run.error);fs.writeFileSync(path.join(out,'RUN.log'),(run.stdout||'')+(run.stderr||''));fs.writeFileSync(path.join(out,'SOURCE.json'),JSON.stringify({sourceFile,privateSource:sourceFile!==path.join(root,'native/main.cpp'),mainSha256:createHash('sha256').update(source).digest('hex'),generatedSha256:createHash('sha256').update(code).digest('hex'),inputs:[...sourceInputs,...oemHeaders.inputs]},null,2));assert(oemHeaders.unchanged(),'actual OEM header closure changed during recording test');assert(sourceInputs.every(r=>createHash('sha256').update(fs.readFileSync(r.sourcePath)).digest('hex')===r.sha256),'recording inputs changed during test');console.log(run.stdout+run.stderr);assert.equal(run.status,0,'Production OEM recorder regression');
+if(artifacts){
+ const {removedObject,executable}=artifacts.retire(false);
+ assert(!fs.existsSync(removedObject.path)&&!fs.existsSync(executable.path));
+ console.log('OEM retired bytes: object='+removedObject.bytes+' executable='+executable.bytes);
+}
 });

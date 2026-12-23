@@ -229,7 +229,8 @@ function runtimeIdentity(file){
  return [entry.dev,entry.ino,entry.birthtimeNs,entry.size,entry.mtimeNs,entry.ctimeNs].join(':');
 }
 // Without a sourceURL, each stack frame embeds the complete base64 bundle.
-export function importBootMemoryModule(name,contents){
+let reusableLoader;
+export function importBootMemoryModule(name,contents,reusable=false){
  if(!/^[a-z0-9-]+$/.test(name))throw Error('Invalid boot memory module name');
  const sha=createHash('sha256').update(contents).digest('hex');
  const label=Buffer.from('\n//# sourceURL=ymcc-fixture://'+name+'/'+sha+'.mjs\n');
@@ -249,6 +250,27 @@ export function importBootMemoryModule(name,contents){
   });
   return import(url).finally(()=>hook.deregister());
  }
+ // Workspace Node 22.14 has asynchronous loader hooks but no registerHooks.
+ // Register one closed-over source for the repeated, fingerprinted runtime.
+ // Other bundles must not reuse the first source or add a chain of loaders.
+ if(reusable&&name==='boot-runtime'&&typeof nodeModule.register==='function'){
+  if(!reusableLoader){
+   const prefix='ymcc-fixture://boot-runtime/'+sha+'/'+randomUUID()+'?instance=';
+   const loader=`
+    let prefix,source;
+    export function initialize(data){({prefix,source}=data);}
+    export function resolve(id,ctx,next){
+     return id.startsWith(prefix)?{url:id,shortCircuit:true}:next(id,ctx);
+    }
+    export function load(url,ctx,next){
+     return url.startsWith(prefix)?{format:'module',source,shortCircuit:true}:next(url,ctx);
+    }`;
+   nodeModule.register('data:text/javascript;base64,'+Buffer.from(loader).toString('base64'),
+     {data:{prefix,source:Buffer.concat([contents,label]).toString('utf8')}});
+   reusableLoader={prefix,sha};
+  }
+  if(reusableLoader.sha===sha)return import(reusableLoader.prefix+(++runtimeInstance));
+ }
  const encoded=Buffer.concat([contents,label]).toString('base64');
  return import('data:text/javascript;base64,'+encoded+'#instance='+(++runtimeInstance));
 }
@@ -265,7 +287,7 @@ export async function runtimeBundle(out,options={}){
   // Only compilation is reused. Every scene gets a fresh ESM instance and
   // fresh memory owners; disk state and all assertions still execute.
   const instance=file?await import(pathToFileURL(file).href+'?instance='+(++runtimeInstance))
-   :await importBootMemoryModule('boot-runtime',cached.bytes);
+   :await importBootMemoryModule('boot-runtime',cached.bytes,true);
   return {...instance,inputs:[...cached.inputs],mockedModules:[...cached.mockedModules],
    sourceOverride:null,modelSourceOverride:null,settingsSourceOverrides:[]};
  }
@@ -281,7 +303,7 @@ export async function runtimeBundle(out,options={}){
  // Match the actual H5's production Vue runtime. Bundling Vue's Node entry
  // duplicates both builds and the unused template compiler in every fresh
  // scene; isolation needs fresh product state, not a fresh Babel parser.
- const result=await require('esbuild').build({stdin:{contents:`export * as inputReceipts from './src/bridge/inputApplicationReceipt.ts';export * as model from './src/bridge/bootModeModel.ts'; export * as boot from './src/bridge/bootModes.ts';export * as desktopStartup from './src/bridge/desktopModeStartup.ts';export * as gameBarStartup from './src/bridge/gameBarControllerStartup.ts';export * as ports from './tools/boot_modes_fixture/runtimePorts.ts';export * as shortcuts from './src/bridge/controllerShortcutRules.ts';${options.actualDisplayPlatform?"export * as platform from './src/bridge/bootModePlatform.ts';export {display as realDisplay} from './src/bridge/api.ts';":''}${options.diskSettingsPort?"export * as repository from './src/bridge/settingsRepository.ts';":''}`,resolveDir:repo,sourcefile:'boot-runtime-entry.ts',loader:'ts'},absWorkingDir:repo,bundle:true,platform:'node',format:'esm',write:false,metafile:true,alias:{'@':path.join(repo,'src'),'vue':require.resolve('vue/dist/vue.runtime.esm-bundler.js')},define:{'process.env.NODE_ENV':'"production"','__VUE_OPTIONS_API__':'true','__VUE_PROD_DEVTOOLS__':'false','__VUE_PROD_HYDRATION_MISMATCH_DETAILS__':'false'},plugins:[{name:'boot-memory-native-boundary',setup(build){if(sourceOverride)build.onLoad({filter:/bootModes\.ts$/},args=>({contents:fs.readFileSync(sourceOverride.path,'utf8'),loader:'ts',resolveDir:path.dirname(args.path)}));if(modelSourceOverride)build.onLoad({filter:/bootModeModel\.ts$/},args=>({contents:fs.readFileSync(modelSourceOverride.path,'utf8'),loader:'ts',resolveDir:path.dirname(args.path)}));for(const source of settingsSourceOverrides)build.onLoad({filter:new RegExp('[/\\\\]'+source.name+'\\.ts$')},args=>({contents:fs.readFileSync(source.path,'utf8'),loader:'ts',resolveDir:path.dirname(args.path)}));build.onResolve({filter:/.*/},args=>{const name=args.path.split('/').at(-1).replace(/\.ts$/,'');if(options.actualDisplayPlatform&&name==='powerLifecycleState'&&args.importer.replaceAll('\\','/').endsWith('/src/bridge/api.ts'))return {path:ports};if(options.actualDisplayPlatform&&args.path==='./src/bridge/api.ts')return {path:path.join(repo,'src/bridge/api.ts')};if(options.diskSettingsPort&&name==='api'&&args.importer.replaceAll('\\','/').endsWith('/src/bridge/settingsRepository.ts'))return {path:options.diskSettingsPort};if(native.has(name)&&(args.path.startsWith('./')||args.path.startsWith('@/bridge/')))return {path:ports};});}}]});
+ const result=await require('esbuild').build({stdin:{contents:`export { radioRequest } from './src/bridge/gameMenuTools.ts';export * as inputReceipts from './src/bridge/inputApplicationReceipt.ts';export * as model from './src/bridge/bootModeModel.ts'; export * as boot from './src/bridge/bootModes.ts';export * as desktopStartup from './src/bridge/desktopModeStartup.ts';export * as gameBarStartup from './src/bridge/gameBarControllerStartup.ts';export * as ports from './tools/boot_modes_fixture/runtimePorts.ts';export * as shortcuts from './src/bridge/controllerShortcutRules.ts';${options.actualDisplayPlatform?"export * as platform from './src/bridge/bootModePlatform.ts';export {display as realDisplay} from './src/bridge/api.ts';":''}${options.diskSettingsPort?"export * as repository from './src/bridge/settingsRepository.ts';":''}`,resolveDir:repo,sourcefile:'boot-runtime-entry.ts',loader:'ts'},absWorkingDir:repo,bundle:true,platform:'node',format:'esm',write:false,metafile:true,alias:{'@':path.join(repo,'src'),'vue':require.resolve('vue/dist/vue.runtime.esm-bundler.js')},define:{'process.env.NODE_ENV':'"production"','__VUE_OPTIONS_API__':'true','__VUE_PROD_DEVTOOLS__':'false','__VUE_PROD_HYDRATION_MISMATCH_DETAILS__':'false'},plugins:[{name:'boot-memory-native-boundary',setup(build){if(sourceOverride)build.onLoad({filter:/bootModes\.ts$/},args=>({contents:fs.readFileSync(sourceOverride.path,'utf8'),loader:'ts',resolveDir:path.dirname(args.path)}));if(modelSourceOverride)build.onLoad({filter:/bootModeModel\.ts$/},args=>({contents:fs.readFileSync(modelSourceOverride.path,'utf8'),loader:'ts',resolveDir:path.dirname(args.path)}));for(const source of settingsSourceOverrides)build.onLoad({filter:new RegExp('[/\\\\]'+source.name+'\\.ts$')},args=>({contents:fs.readFileSync(source.path,'utf8'),loader:'ts',resolveDir:path.dirname(args.path)}));build.onResolve({filter:/.*/},args=>{const name=args.path.split('/').at(-1).replace(/\.ts$/,'');if(options.actualDisplayPlatform&&name==='powerLifecycleState'&&args.importer.replaceAll('\\','/').endsWith('/src/bridge/api.ts'))return {path:ports};if(options.actualDisplayPlatform&&args.path==='./src/bridge/api.ts')return {path:path.join(repo,'src/bridge/api.ts')};if(options.diskSettingsPort&&name==='api'&&args.importer.replaceAll('\\','/').endsWith('/src/bridge/settingsRepository.ts'))return {path:options.diskSettingsPort};if(native.has(name)&&(args.path.startsWith('./')||args.path.startsWith('@/bridge/')))return {path:ports};});}}]});
  let releaseRuntime;
  if(options.disposable){
   const bytes=result.outputFiles[0].contents;

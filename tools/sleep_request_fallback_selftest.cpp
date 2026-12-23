@@ -7,6 +7,7 @@
 #include "sleep_request_fallback.h"
 #include "sleep_power_observation.h"
 #include "sleep_kernel_cycle.h"
+#include "sleep_deck_s3.h"
 static ULONGLONG currentPowerGeneration();
 #include "production_kernel_veto.inc"
 #include <algorithm>
@@ -234,6 +235,9 @@ static BOOLEAN fakeSetSuspendState(BOOLEAN hibernate,BOOLEAN critical,BOOLEAN di
 #define SetSuspendState fakeSetSuspendState
 #include "production_entry_fence.inc"
 #include "production_request.inc"
+// The sender test owns no battery journal or Bluetooth hardware.
+namespace sleepBatteryHistory { static void retry(ULONGLONG,const char*,bool,ULONGLONG,ULONGLONG) {} }
+static void sgBluetoothSuspend(ULONGLONG,ULONGLONG) {}
 static bool productionRetrySuspendConfirmation(){
     const auto steamSuspendOriginGeneration=currentPowerGeneration();
     const struct Receipt {
@@ -428,6 +432,42 @@ int main(int argc,char**argv){try{
      const char* name="generic default excludes Hibernate";
      ++scenarios;selectedCases.push_back(name);check(invoked==0 && result.target==Mode::None,"generic default excludes Hibernate even when hardware supports it");
      outcomes.push_back({{"name",name},{"calls",json::array()},{"target",ymcc::sleeprequest::name(result.target)}});}
+    // JUPITER 2026-12-22: the window duplicated suspend and 18 came
+    // after 7. The original 107 clock is near entry, not time of return.
+    {
+        const ymcc::deckS3::Cycle deck{26048,1,6,2,2207156,134420042514616079ULL,
+            347808421,134423498527209404ULL,134420042519080264ULL,2,1};
+        const auto due=deck.resumeTick+ymcc::deckS3::graceMs;
+        check(deck.candidate()&&deck.quiet(due,2205000,0),"Deck 96h shelf signal expected");
+        check(!deck.quiet(due,347807780,0)&&!deck.quiet(due,2205000,347807780)&&
+              !deck.quiet(due+5001,2205000,0),"Deck input and late timer must revoke");
+        auto bad=deck;bad.resumeTime-=100000000ULL;
+        check(!bad.candidate(),"Deck wall clock alone is insufficient");
+        for(const auto duration:{ymcc::deckS3::shelfMs-5001,ymcc::deckS3::shelfMs+5001}){
+            bad=deck;bad.resumeTick=bad.suspendTick+duration;bad.resumeTime=bad.suspendTime+duration*10000;
+            check(!bad.candidate(),"Ordinary S3 must not match the shelf profile");
+        }
+        bad=deck;bad.original107=0;check(!bad.candidate(),"Missing 107 must not count");
+    }
+    // S3 shelf repair reuses the real sender, but cannot borrow S0's stage
+    // permission, fall back to S4, or outrun a last-moment interaction.
+    for(unsigned variant=0;variant<5;++variant){
+        reset(false,true,true);
+        g_sgRetryInProgress=false;g_sgTask.retryKind=SgRetryKind::None;
+        g_powerLifecycle=PowerLifecycle::Ready;stagedPermission=false;
+        unsigned finalChecks=0;
+        const auto current=[&](bool dispatch){
+            if(dispatch)++finalChecks;
+            return variant!=1 && (variant!=2||finalChecks<2);
+        };
+        if(variant==4)sleepReply={false,ERROR_NOT_SUPPORTED};
+        const auto result=sgRequestSystemSleep(variant==3?Mode::ModernStandby:Mode::Sleep,Mode::Sleep,true,
+            nullptr,0,0,0,nullptr,nullptr,nullptr,current);
+        const auto name="Steam Deck S3 shelf sender / "+std::to_string(variant);
+        check(calls.size()==((variant==0||variant==4)?1u:0u)&&result.accepted==(variant==0),name.c_str());
+        check(calls.empty()||(calls.front()==Mode::Sleep&&finalChecks==2),"S3-only route without downgrade");
+        ++scenarios;selectedCases.push_back(name);outcomes.push_back({{"name",name},{"apiCalled",!calls.empty()}});
+    }
     for(unsigned mask=0;mask<16;++mask){
         const bool ms=(mask&1)!=0,ordinary=(mask&2)!=0,hib=(mask&4)!=0,isKnown=(mask&8)!=0;
         reset(ms,ordinary,hib);testCapsKnown=isKnown;

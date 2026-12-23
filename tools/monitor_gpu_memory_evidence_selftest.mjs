@@ -14,7 +14,7 @@ env=bootFixtureChildEnvironment(task,env);
 const root=process.cwd(),out=path.join(task,'evidence');
 fs.mkdirSync(out);
 const digest=data=>createHash('sha256').update(data).digest('hex');
-const inputs=['native/main.cpp','native/monitor_detail_log.h','native/monitor_gpu_memory_evidence.h','native/monitor_presented_target.h',
+const inputs=['native/main.cpp','native/monitor_detail_log.h','native/monitor_gpu_memory_evidence.h','native/monitor_presented_target.h','native/monitor_game_rates.h','native/monitor_gpu_selection.h',
  'tools/monitor_memory_publication_selftest.mjs','tools/monitor_gpu_memory_evidence_selftest.mjs',
  'tools/fixtures/hwinfo_fixture_output.mjs','tools/fixtures/monitor_workspace_msvc.mjs',
  'tools/ymcc_sim/global/monitor-input/compile-output.mjs','tools/boot_modes_fixture/harness.mjs'];
@@ -246,7 +246,12 @@ int main(int argc,char**argv){assert(argc==2);json checks=json::array(),examples
     saved.back().find("private_")==std::string::npos&&!row.at("snapshot").contains("hwinfoFpsEvidence"));
  check("actual recorder attaches zero eligible temperature candidates only to detail",row["cpuTemperatureCandidateEvidence"]["eligible"]==0&&row["cpuTemperatureCandidateEvidence"]["selectedTemperatureValid"]==false&&!json::parse(row["snapshot"]["top"].get<std::string>()).contains("cpuTemperatureCandidateEvidence"));
  check("detail reports selected GPU temperature separately from other admitted groups",row["gpuTemperatureEvidence"]["selectedGpuPresent"]==true&&row["gpuTemperatureEvidence"]["selectedGpuTemperatureValid"]==false&&row["gpuTemperatureEvidence"]["otherGpuGroupsWithTemperature"]==0);
- const auto splitGpu=capture({{"GPU Power","W",60,1},{"GPU Temperature","C",53,2,1}});
+ // The shared buffer labels group 1 iGPU and group 2 dGPU. Keep both
+ // orientations: discrete selection outranks integrated power.
+ const auto discreteTemp=capture({{"GPU Power","W",60,1},{"GPU Temperature","C",53,2,1}});
+ const auto discreteEvidence=ymcc::monitordetail::gpuTemperatureEvidence(discreteTemp.gpuReadings.best(),discreteTemp.gpuReadings);
+ check("selected dGPU temperature survives higher iGPU power",discreteEvidence["admittedGpuGroups"]==2&&discreteEvidence["selectedGpuTemperatureValid"]==true&&discreteEvidence["otherGpuGroupsWithTemperature"]==0&&rawTop(discreteTemp)["gpuTempC"]==53);
+ const auto splitGpu=capture({{"GPU Power","W",60,2},{"GPU Temperature","C",53,1,1}});
  const auto split=ymcc::monitordetail::gpuTemperatureEvidence(splitGpu.gpuReadings.best(),splitGpu.gpuReadings);
  check("temperature from a different GPU remains diagnostic, not a replacement reading",split["admittedGpuGroups"]==2&&split["selectedGpuTemperatureValid"]==false&&split["otherGpuGroupsWithTemperature"]==1&&rawTop(splitGpu)["gpuTempC"].is_null());
  check("record uses compact counter schema; availability can still read limits",row["schemaVersion"]==2&&row["diagnosticCounters"].contains("accepted")&&!row["diagnosticCounters"].contains("queueMaxBytes")&&monitorDetailState().stats()["queueMaxBytes"]==256*1024);

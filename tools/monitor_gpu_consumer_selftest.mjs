@@ -7,7 +7,9 @@ import {assertHudRows, loadHudModel, openHudReplay} from './fixtures/monitor_hud
 const replay = openHudReplay('YMCC_MONITOR_GPU_OUT', 'NATIVE-GPU-RESULT.json', 'GPU-CONSUMER-RESULT.json');
 const native = replay.data;
 assert.equal(native.ok, true, 'Native GPU replay failed');
-assert(Array.isArray(native.cases) && native.cases.length > 0, 'Missing native GPU cases');
+assert(Array.isArray(native.cases) && native.cases.length >= 19 &&
+  native.cases.every(name=>typeof name==='string' && name.trim()) &&
+  new Set(native.cases).size===native.cases.length, 'Missing or duplicate native GPU cases');
 assertHudRows(native.frames, [
   '5080-beats-AMD-coherent', 'idle-5080-does-not-demote',
   'higher-power-eGPU-promotes', 'unplugged-eGPU-unknown-not-AMD',
@@ -87,14 +89,28 @@ test('fresh selected GPU does not inherit FPS expiry or a legacy latched GPU rea
 test('already expired selected GPU stays unknown even if FPS packet is newer',()=>{const d=m.hudFromUniformSnapshot(view({...by('5080-beats-AMD-coherent'),ts:now-6000}),now);assert.equal(d.values.gpuUsage,null);assert.equal(d.values.fps,117);assert.equal(m.hudPercentValue(m.ageHudData(d,now),'gpuUsage'),null);});
 test('selected numeric admission rejects strings, NaN, negatives and percent overflow without false zero',()=>{for(const bad of ['50',NaN,Infinity,-1,null,undefined]){const t={...by('5080-beats-AMD-coherent'),gpuPowerW:bad,gpuClockMhz:bad,gpuUsagePct:bad};const v=view(t);assert.equal(v.top.gpuPowerW,null);assert.equal(v.top.gpuClockMhz,null);assert.equal(m.hudFromUniformSnapshot(v,now).values.gpuUsage,null);}assert.equal(view({...by('5080-beats-AMD-coherent'),gpuUsagePct:101}).top.gpuUsagePct,null);});
 test('identity/presence/load changes participate in existing display-feed key without new request',()=>{const a=view(by('5080-beats-AMD-coherent'));for(const patch of [{gpuName:'another GPU'},{gpuSelectionPresent:false},{gpuUsagePct:25},{gpuTempC:95},{gpuPowerW:30},{gpuClockMhz:600}])assert.notEqual(m.monitorSnapshotDisplayKey(a),m.monitorSnapshotDisplayKey(view({...by('5080-beats-AMD-coherent'),...patch})));});
+// The selected dGPU can legitimately be idle while the iGPU is busy.
+function checkSelectedPower({cards,top}) {
+  assert.match(top.gpuName,/RTX 5080/);
+  const selected=cards.filter(card=>card.name===top.gpuName);
+  assert.equal(selected.length,1,'Ambiguous or missing selected GPU');
+  const power=selected[0].powerW;
+  assert(Number.isFinite(power));
+  assert.equal(top.gpuPowerW,power>=0 && power<=1e9 ? power : null,'Cross-device GPU power');
+}
+test('idle discrete selection cannot borrow integrated power',()=>{
+  const top=by('idle-5080-does-not-demote');
+  const cards=[{name:'iGPU [#1]: AMD Radeon',powerW:80},{name:top.gpuName,powerW:5}];
+  checkSelectedPower({cards,top});
+  assert.throws(()=>checkSelectedPower({cards,top:{...top,gpuPowerW:80}}),/Cross-device/);
+  assert.throws(()=>checkSelectedPower({cards:[...cards,cards[1]],top}),/Ambiguous/);
+});
 const {live} = native;
 const liveChecked = live.attempted === true && live.available === true && live.fresh === true;
 if (liveChecked) test('fresh one-shot diagnostic recognizes both reported cards', () => {
   assert(live.cards.some(c => /AMD Radeon/.test(c.name)));
   assert(live.cards.some(c => /RTX 5080/.test(c.name)));
-  assert.match(live.top.gpuName, /RTX 5080/);
-  const higher = live.cards.reduce((a,b) => a.powerW > b.powerW ? a : b);
-  assert.equal(live.top.gpuPowerW, higher.powerW);
+  checkSelectedPower(live);
 });
 const result = {
   ok: true, cases, nativeCases: native.cases.length, liveChecked,

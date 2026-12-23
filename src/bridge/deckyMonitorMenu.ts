@@ -53,7 +53,7 @@ export async function projectMonitorMenu(scope:MenuScope):Promise<MenuView>{
     {id:'layout',label:'监控样式',value:p.ymcc.layout,options:customLayouts},
    {id:'visibility',label:'监控出现',value:p.ymccVisibility??'always',options:[{value:'off',label:'关闭'},...HUD_VISIBILITIES]},
    {id:'crosshair',label:'屏幕准星',value:p.ymcc.crosshair??'none',options:HUD_CROSSHAIRS},
-   {id:'drag',label:'锁定拖动',value:mode==='steamOs'||!!p.ymcc.dragLocked,disabled:mode==='steamOs'},
+   {id:'drag',label:'锁定拖动',value:!!p.ymcc.dragLocked},
    {id:'popup',label:'弹出提示',value:p.popupEnabled},
    {id:'mapping',label:'手柄映射',value:p.gamepadStatusEnabled})
   if(p.gamepadStatusEnabled)rows.push(
@@ -87,6 +87,7 @@ export async function projectMonitorMenu(scope:MenuScope):Promise<MenuView>{
   async function edit(update:(v:Prefs)=>void,matches:(v:Prefs)=>boolean){
    const {saved}=await saveMonitorEditorChanges(new Map([[key,{context,update,matches,
     admit:(v:Prefs)=>current()&&v.enabled===p.enabled&&
+      (key!=='visibility'||v.ymccVisibility===p.ymccVisibility)&&
       (!['appearance','mappingScale'].includes(key)||v.gamepadStatusEnabled)}]]),receipt)
    if(!current()||!matches(saved))throw Error()
    return saved
@@ -124,10 +125,10 @@ export async function projectMonitorMenu(scope:MenuScope):Promise<MenuView>{
     if(value==='A'||value==='B')await edit(v=>Object.assign(v,switchMonitorHudTemplate(v,value)),v=>v.ymccTemplate===value)
     break
    case 'style':if(value==='steamOs'||value==='retro'||value==='desktop')await edit(v=>selectMonitorStyle(v,value),v=>monitorStyle(v.ymcc.layout)===value);break
-   case 'visibility':await choice({key,value:HUD_VISIBILITIES.find(o=>o.value===value)!.value});break
+   case 'visibility':await choice({key,from:p.ymccVisibility??'always',value:HUD_VISIBILITIES.find(o=>o.value===value)!.value});break
    case 'crosshair':await choice({key,value:HUD_CROSSHAIRS.find(o=>o.value===value)!.value});break
    case 'layout':await choice({key,value:customLayouts.find(o=>o.value===value)!.value});break
-   case 'drag':if(mode==='steamOs')return;await edit(v=>{v.ymcc.dragLocked=value===true;v.ymcc.dragRevision=Math.max((v.ymcc.dragRevision??0)+1,Date.now())},v=>v.ymcc.dragLocked===value);break
+   case 'drag':await edit(v=>{v.ymcc.dragLocked=value===true;v.ymcc.dragRevision=Math.max((v.ymcc.dragRevision??0)+1,Date.now())},v=>v.ymcc.dragLocked===value);break
    case 'popup':await edit(v=>{v.popupEnabled=value===true},v=>v.popupEnabled===value);break
    case 'mapping':await edit(v=>{v.gamepadStatusEnabled=value===true},v=>v.gamepadStatusEnabled===value);break
    case 'mappingScale':await edit(v=>{v.gamepadStatusScale=Number(value)},v=>v.gamepadStatusScale===value);break

@@ -153,12 +153,22 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
        !g_gameOverlayPanel.attach(display,g_mainWebViewComposition)||!setupCurrent()){gameOverlaySurfaceRestore();return false;}
     g_gameOverlayReturn.invalidate();g_gameOverlayReturning.store({});
     const bool begun=g_gameOverlay.begin(display,binding,{
-        [target,display](const auto& current){return current.power==currentPowerGeneration()&&
+        [target,display](const auto& current){
+            // A hidden monitor is not a return target. Require positive identity
+            // on every carrier recheck; never use the protected-game fallback.
+            if(current.hiddenMonitorAnchor){
+                DWORD pid=0;
+                ULONGLONG birth=0;
+                if(IsWindowVisible(current.target)||!GetWindow(current.target,GW_OWNER)||
+                   !GetWindowThreadProcessId(current.target,&pid)||pid!=current.pid||
+                   !focusQueryProcessIdentity(pid,nullptr,&birth)||birth!=current.birth)return false;
+            }
+            return current.power==currentPowerGeneration()&&
             !g_exitRequested.load()&&g_webviewReady&&g_ctrl&&g_view&&g_gameOverlaySurfaceAttached&&g_gameOverlaySurface==display&&
             !radialHasInputOwner()&&!customSteamLibraryInputSuppressed()&&(current.originalUiInput||!g_shortcutRecordingActive.load())&&
             !gameOverlayMainPresented(g_hwnd)&&(current.visualProbe?
                 ymcc::presentationpower::current(&readSharedSystemPower,current.sharedPower):gameOverlayBindingCurrent(current))&&
-            (current.globalProbe||focusTargetIdentityMatches(target,target.pid));},
+            (current.globalProbe||current.hiddenMonitorAnchor||focusTargetIdentityMatches(target,target.pid));},
         [target,display,base,maximize]{
             const HMONITOR monitor=MonitorFromWindow(target.hwnd?target.hwnd:display,MONITOR_DEFAULTTONEAREST);
             if(g_fullHeight)return applyFullHeightLayout(monitor);

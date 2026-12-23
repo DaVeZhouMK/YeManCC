@@ -9,7 +9,7 @@ const source=path.join(root,'src/bridge/fanFeature.ts'),override=process.env.YMC
 const mocks={
  './topmon':"import {ref} from 'vue';export const topMonitorData=ref({tempC:55});",
  './settingsRepository':`let fan={preset:'balanced',nodes:[{tempC:0,dutyPercent:0},{tempC:40,dutyPercent:20},{tempC:70,dutyPercent:45},{tempC:100,dutyPercent:90}]};
- export async function readSettingsSection(){return structuredClone(fan);}
+ export const fanStartupCurveKey=(source=fan)=>JSON.stringify([source.preset,source.nodes,source.presetCurves]);export const getSettingsGeneration=()=>1;export async function readSettingsSection(){return structuredClone(fan);}
  export async function saveSettingsSection(){}
  export async function updateSettings(){throw Error('Unexpected settings transaction in preset read fixture');}
  export async function updateSettingsWithReceipt(mutate,select){const doc={fan:structuredClone(fan)};mutate(doc);fan=structuredClone(doc.fan);return select(doc);}

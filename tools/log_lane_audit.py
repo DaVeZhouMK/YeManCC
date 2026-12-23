@@ -1392,7 +1392,41 @@ def _quality_unknown_lines(quality):
     return tuple(sorted({item['line'] for item in quality.get('invalidRows',())}|set(quality.get('nonObjectLines',()))))
 
 
-def invalid_line_byte_evidence(lines, invalid, ends_with_lf):
+_ADJACENT_WRITER_BYTES = 65536
+
+
+def _adjacent_writer_relation(data, offset, length, allow_initial_bom):
+    # Only compare complete, directly adjacent LF records. Never inspect the
+    # malformed payload for identity or carry a writer across a missing row.
+    if not offset or offset + length >= len(data):
+        return None
+    end = offset - 1
+    lower = max(0, end - _ADJACENT_WRITER_BYTES - 1)
+    start = data.rfind(b'\n', lower, end) + 1
+    following = offset + length + 1
+    stop = data.find(b'\n', following, following + _ADJACENT_WRITER_BYTES + 1)
+    if end - start > _ADJACENT_WRITER_BYTES or stop < 0:
+        return None
+    identities = []
+    for left, right in ((start, end), (following, stop)):
+        try:
+            codec = 'utf-8-sig' if left == 0 and allow_initial_bom else 'utf-8'
+            obj = evidence_json_loads(data[left:right].decode(codec))
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        pid, birth = obj.get('writerPid'), obj.get('writerProcessCreation100ns')
+        if not _control_uint(pid, 32) or not pid or not _valid_utc_filetime(birth):
+            return None
+        identities.append((pid, birth))
+    (p1, b1), (p2, b2) = identities
+    if p1 == p2:
+        return 'same-pid-and-birth' if b1 == b2 else 'same-pid-different-birth'
+    return 'different-pid-same-birth' if b1 == b2 else 'different-pid-and-birth'
+
+
+def invalid_line_byte_evidence(lines, invalid, ends_with_lf, *, allow_initial_bom=True):
     """Bounded references to malformed physical LF lines; no repair/inference."""
     bounded=isinstance(invalid,_BoundedInvalidRows)
     head,tail=(invalid.head,list(invalid.tail)) if bounded else (invalid[:8],invalid[-8:])
@@ -1424,6 +1458,10 @@ def invalid_line_byte_evidence(lines, invalid, ends_with_lf):
                 'prefix': {'relativeByteOffset': 0, 'bytes': len(prefix), 'hex': prefix.hex()},
                 'suffix': {'relativeByteOffset': suffix_at, 'bytes': len(suffix), 'hex': suffix.hex()},
                 'retainedExcerptBytes': len(prefix) + len(suffix), 'excerptComplete': len(raw) <= 256})
+            if includes_lf:
+                relation = _adjacent_writer_relation(lines.data, offset, length, allow_initial_bom)
+                if relation is not None:
+                    observations[-1]['adjacentWriterRelationV1'] = relation
             if chosen[number]['kind'] in ('invalid-json-row','partial-or-invalid-tail') and len(raw)<=65536:
                 # Exclude just the physical delimiter. Never complete the JSON or emit its contents.
                 payload = bytes(raw)
@@ -1445,6 +1483,7 @@ def invalid_line_byte_evidence(lines, invalid, ends_with_lf):
         offset += length + 1
     return {'schemaVersion': 1, 'invalidRowsObserved': len(invalid), 'observations': observations,
         'syntaxShapeProbeBytes': 65536,
+        'adjacentWriterProbeBytes': _ADJACENT_WRITER_BYTES,
         'leadingNulProbeBytes': 4096,
         'maxListedRows': 16, 'rowsNotListed': len(invalid) - len(observations),
         'maxBytesPerExcerptPart': 128, 'maxExcerptBytesPerLine': 256,
@@ -1748,7 +1787,7 @@ def load_rows(data,*,compact_quality=False,allow_initial_bom=True,complete_line_
         'tailBoundary':{'state':tail_state,'invalidUnterminatedEofRows':invalid_tail,'invalidNonTailRows':len(invalid)-invalid_tail,'copyCutProven':False,'sourceDamageProven':False},
         'tailInterpretation':interpretation}
     if invalid:
-        byte_evidence=invalid_line_byte_evidence(lines,invalid,ends_lf);quality['invalidLineByteEvidence']=byte_evidence
+        byte_evidence=invalid_line_byte_evidence(lines,invalid,ends_lf,allow_initial_bom=allow_initial_bom);quality['invalidLineByteEvidence']=byte_evidence
         if compact_quality:quality['invalidRows']=invalid.selected([row['line'] for row in byte_evidence['observations']])
     if compact_quality:
         unknown.finish()
@@ -16490,6 +16529,8 @@ def input_capture_queue_evidence(availability, selection, current_pid, export_wr
                   ('rowsTakenByDrains', counter), ('evictionsTakenByDrains', counter),
                   ('drainCounterLimit',lambda v: uint(v) and v == limit),
                   ('drainCounterSaturated', lambda v: type(v) is bool))
+        if 'neptuneExtraCopiesDroppedV1' in value:
+            specs += (('neptuneExtraCopiesDroppedV1', counter),)
         result.update(drainObservationStatus='unknown',exportWriterRelation='unknown')
         if 'queueClearV1' in value:
             clear_keys = ('clears','queuedRowsRemoved','queuedEvictionsRemoved','takenRowsSkipped','takenDropNoticesSkipped')
@@ -16521,6 +16562,8 @@ def input_capture_queue_evidence(availability, selection, current_pid, export_wr
     if not modern and fields.get('schema') != 'ymcc.input-capture-queue-export/1':result['wrapperState'] = 'unsupported-schema';return result
     if result['fieldIssues']:result['wrapperState'] = 'invalid-fields';return result
     result['wrapperState'] = 'recognized'
+    if fields.get('neptuneExtraCopiesDroppedV1', 0) > 15 * fields['evictionsSinceLastDrainOrReset']:
+        result['consistencyProblems'].append('packed-copies-exceed-evicted-slot-bound')
     if fields['queuedRows'] > fields['capacityRows']:result['consistencyProblems'].append('queue-exceeds-reported-capacity')
     if fields['queuedRows'] > 0 and not fields['pendingSignal']:result['consistencyProblems'].append('queued-rows-without-original-pending-signal')
     if modern:
@@ -23645,10 +23688,13 @@ def neptune_motion_snapshot(data, operation_out=None):
 
 class NeptuneReportLinks:
     """Keep only numeric keys from unambiguous root members of the export writer."""
-    def __init__(self, names):
+    def __init__(self, names, started_tick=None):
+        self.started_tick = started_tick
+        self.timing = {key:collections.Counter() for key in ('captureRows','captureOffers','statusRows')}
         self.names = collections.Counter(name.casefold() for name in names)
         self.capture, self.status = collections.Counter(), collections.Counter()
         self.drop_notices = {}
+        self.capture_runs = {}
         self.excluded = set()
         self.limit = 65536
         self.overflow = False
@@ -23661,6 +23707,23 @@ class NeptuneReportLinks:
             return False
         return True
 
+    def timing_evidence(self):
+        if any(self.timing.values()):
+            return dict(**{key:dict(counts) for key,counts in self.timing.items()},
+                        scope='Retained export-writer capture t and status sampleTickMs versus manifest startedTickMs. '
+                              'Equal ticks do not establish ordering. After means after start, not after completion.')
+
+    def observe_time(self, name, tick, *, copies=None):
+        if (self.started_tick is None or '/' in name or '\\' in name or self.names[name.casefold()] != 1):
+            return
+        period = ('unknown' if tick is None else 'before' if tick < self.started_tick else
+                  'after' if tick > self.started_tick else 'atStart')
+        if copies is None:
+            self.timing['statusRows'][period] += 1
+        else:
+            self.timing['captureRows'][period] += 1
+            self.timing['captureOffers'][period] += copies
+
     def drop_notice(self, name, row):
         if not self.eligible(name):
             return
@@ -23670,6 +23733,15 @@ class NeptuneReportLinks:
                 and _control_uint(row.get('t'))):
             counts['validRows'] += 1
             counts['reportedEvictions'] += dropped
+            if 'neptuneExtraCopiesDroppedV1' in row:
+                extra = row['neptuneExtraCopiesDroppedV1']
+                if not _control_uint(extra) or extra > min(15 * dropped, (1 << 53) - 1):
+                    counts['invalidExtraCopyRows'] = counts.get('invalidExtraCopyRows', 0) + 1
+                else:
+                    counts['extraCopyRows'] = counts.get('extraCopyRows', 0) + 1
+                    counts['extraCopiesDropped'] = counts.get('extraCopiesDropped', 0) + extra
+                    if extra == (1 << 53) - 1:
+                        counts['extraCopyLimitReached'] = True
         else:
             counts['invalidRows'] += 1
 
@@ -23693,6 +23765,10 @@ class NeptuneReportLinks:
                        excludedDuplicateMembers=sorted(self.excluded), keyLimitPerStream=self.limit,
                        keyLimitExceeded=self.overflow)
         summary['captureQueueNoticesV1'] = self.queue_notices()
+        if self.capture_runs:
+            summary['adjacentCaptureBytesV1'] = dict(members=self.capture_runs,
+                scope='Export-writer report rows per member, exact bytes including delimiters after first in run; '
+                      'different tick is a subset of different bytes. Not hardware rate or compressed savings.')
         if not self.overflow:
             common = self.capture.keys() & self.status.keys()
             summary['retainedRowsV1'] = {
@@ -23735,9 +23811,12 @@ class NeptuneReportLinks:
         return summary
 
 
-def neptune_capture_evidence(rows, export_writer, links=None, name=None):
+def neptune_capture_evidence(rows, export_writer, links=None, name=None, *, data=None):
     buckets, seen, reports = {}, set(), set()
-    for _, row in rows:
+    stream = None
+    physical = run = 0
+    previous_line = previous_key = previous_tick = previous_bytes = None
+    for line, row in rows:
         if (links is not None and row.get('kind') == 'sample-queue-drop' and
                 _reported_writer_bucket(row.get('writerPid'), row.get('writerProcessCreation100ns'),
                                         export_writer) == 'export-writer'):
@@ -23756,21 +23835,56 @@ def neptune_capture_evidence(rows, export_writer, links=None, name=None):
                 or captured > tick or age > tick - captured):
             g['invalidRows'] += 1
             continue
+        copies = row.get('neptuneCopiesV1', 1)
+        if 'neptuneCopiesV1' in row and (type(copies) is not int or not 2 <= copies <= 16
+                                         or 'neptuneRevSeqV1' not in row):
+            g['invalidRows'] += 1
+            g['invalidCopyRows'] = g.get('invalidCopyRows', 0) + 1
+            continue
         key = pid, birth, power, raw, captured
         g['repeatedCaptureKeys' if key in seen else 'distinctCaptureKeys'] += 1
         seen.add(key)
         pair = row.get('neptuneRevSeqV1')
-        if 'neptuneRevSeqV1' not in row:
+        legacy = 'neptuneRevSeqV1' not in row
+        valid_pair = (isinstance(pair,list) and len(pair)==2 and _control_uint(pair[0]) and pair[0] > 0
+                      and _control_uint(pair[1],32))
+        if legacy:
             g['missingRevSeq'] += 1
-        elif (isinstance(pair,list) and len(pair)==2 and _control_uint(pair[0]) and pair[0]
-              and _control_uint(pair[1],32)):
+        elif valid_pair:
             report = (*key, *pair)
             g['repeatedReportKeys' if report in reports else 'distinctReportKeys'] += 1
             reports.add(report)
             if links is not None and bucket == 'export-writer':
                 links.add(name, report, capture=True)
+                if data is not None and (stream is not None or links.eligible(name)):
+                    if stream is None:
+                        stream = io.BytesIO(data)
+                        counts = links.capture_runs[name] = dict(rows=0, identicalAdjacentRows=0,
+                            identicalAdjacentBytes=0, longestRunRows=0, sameKeyDifferentBytes=0, sameKeyDifferentTick=0)
+                    # Advance through skipped physical lines too. Never bridge a corrupt row or rotation.
+                    while physical < line:
+                        raw_line = stream.readline()
+                        physical += 1
+                    counts['rows'] += 1
+                    if copies > 1:
+                        counts['packedRows'] = counts.get('packedRows', 0) + 1
+                        counts['additionalCopies'] = counts.get('additionalCopies', 0) + copies - 1
+                    adjacent = previous_line == line - 1 and previous_key == report
+                    if adjacent and previous_bytes == raw_line:
+                        run += 1
+                        counts['identicalAdjacentRows'] += 1
+                        counts['identicalAdjacentBytes'] += len(raw_line)
+                    else:
+                        run = 1
+                        if adjacent:
+                            counts['sameKeyDifferentBytes'] += 1
+                            counts['sameKeyDifferentTick'] += previous_tick != tick
+                    counts['longestRunRows'] = max(counts['longestRunRows'], run)
+                    previous_line, previous_key, previous_tick, previous_bytes = line, report, tick, raw_line
         else:
             g['invalidRevSeq'] += 1
+        if links is not None and bucket == 'export-writer' and (legacy or valid_pair):
+            links.observe_time(name, tick, copies=copies)
         g['minTick'] = tick if g['minTick'] is None else min(tick, g['minTick'])
         g['maxTick'] = tick if g['maxTick'] is None else max(tick, g['maxTick'])
         g['maxAgeMs'] = max(age, g['maxAgeMs'] or 0)
@@ -23832,6 +23946,9 @@ def gyro_neptune_evidence(samples, export_writer, links=None, name=None):
                     links.add(name, (row['writerPid'], row['writerProcessCreation100ns'],
                                     receipt['powerGeneration'], receipt['rawGeneration'], receipt['capturedTickMs'],
                                     receipt['revision'], receipt['sequence']), capture=False)
+        if (links is not None and bucket == 'export-writer' and state in
+                ('current-with-receipt','current-without-receipt','no-current-sample','clock-regressed')):
+            links.observe_time(name, tick)
         slot = group['states'].setdefault(state, dict(rows=0, firstLine=line))
         slot['rows'] += 1
         if state in ('current-with-receipt','current-without-receipt','no-current-sample','invalid-selection'):
@@ -29196,6 +29313,82 @@ def link_staged_tail_witnesses(candidates, names, receipt, members):
                 scope='unique-root-member-and-staged-row;tail-only;no-copy-cause-attribution')
 
 
+class MonitorStaging:
+    # The early flush, availability counters and final file capture are separate observations.
+    carriers = ('monitor-detail.log','monitor-detail.log.1')
+
+    def __init__(self, names, detail):
+        folded = collections.Counter(name.casefold() for name in names)
+        self.excluded = {name for name in self.carriers if folded[name] > 1}
+        self.members = {}
+        self.written = detail.get('written') if isinstance(detail,dict) and 'bufferEvidenceV1' in detail else None
+        self.key = monitor_sample_key(detail.get('preSummaryLastAppendSampleV1')) if isinstance(detail,dict) else None
+
+    def observe(self, name, rows, writer):
+        if name not in self.carriers or name in self.excluded or not writer or not _control_uint(self.written):
+            return
+        counts = dict(exportWriterRows=0,below=0,atOrAbove=0,unknown=0,earlyAppendKeyMatches=0)
+        for _, row in rows:
+            if (row.get('event') != 'monitor-data-snapshot' or row.get('lane') != 'high-frequency' or
+                    _reported_writer_bucket(row.get('writerPid'), row.get('writerProcessCreation100ns'),
+                                            writer) != 'export-writer'):
+                continue
+            counts['exportWriterRows'] += 1
+            counters = row.get('diagnosticCounters')
+            value = counters.get('written') if isinstance(counters,dict) else None
+            counts['unknown' if not _control_uint(value) else 'below' if value < self.written else 'atOrAbove'] += 1
+            if self.key is not None and monitor_sample_key(row.get('snapshot')) == self.key:
+                counts['earlyAppendKeyMatches'] += 1
+        if self.key is None:
+            counts['earlyAppendKeyMatches'] = None
+        self.members[name] = counts
+
+    def result(self, buffer):
+        if buffer.get('state') == 'reported' and _control_uint(self.written):
+            return dict(availabilityWritten=self.written, members=self.members,
+                        ambiguousMembersExcluded=len(self.excluded),
+                        scope='Retained export-writer rows by diagnosticCounters.written versus availability written. '
+                              'Early append key, counters and staged files are not simultaneous. No delivery or loss inferred.')
+
+
+def monitor_writer_summary(archive):
+    common = archive.get('commonEvidence', {})
+    view = {}
+    if 'monitorStagingV1' in common:
+        view['staging'] = deepcopy(common['monitorStagingV1'])
+    if 'monitorBufferEvidenceV1' in common:
+        view['buffer'] = deepcopy(common['monitorBufferEvidenceV1'])
+    if 'monitorTailSeparatorEvidence' in common:
+        separator = common['monitorTailSeparatorEvidence']
+        item = {key:separator[key] for key in ('state','accepted','offsetMatchState','fileIdentityProven')
+                if key in separator}
+        suffix = separator.get('precedingBytesComparison')
+        if suffix is not None:
+            item['suffixMatchState'] = suffix.get('matchState',suffix['state'])
+        view['separator'] = item
+    if view:
+        view['scope'] = 'Monitor writer at availability capture. Missing fields unknown; offset and suffix comparisons are candidates only.'
+        return view
+
+
+def monitor_buffer_evidence(value, operation, receipt):
+    view = dict(state='invalid-fields', durableDeliveryProven=False)
+    limit = (1 << 53) - 1
+    counters = ('hintAccepted','hintDeclined','boundaryFlushOk','boundaryFlushFailed')
+    if (not isinstance(value,dict) or type(value.get('requestedBytes')) is not int or
+            value['requestedBytes'] != 65536 or type(value.get('counterLimit')) is not int or
+            value['counterLimit'] != limit or
+            any(type(value.get(k)) is not int or not 0 <= value[k] <= limit for k in counters)):
+        return view
+    if operation is None or receipt.get('state') != 'reported-process-operation' or receipt.get('reported') != operation:
+        return dict(view,state='export-operation-unverified')
+    if not value['hintAccepted'] and (value['boundaryFlushOk'] or value['boundaryFlushFailed']):
+        return dict(view,state='capacity-flush-without-accepted-hint')
+    return dict(view,state='reported', counterLimitReached=any(value[k] == limit for k in counters),
+                reported={k:value[k] for k in (*counters,'counterLimit','requestedBytes')},
+                scope='Process totals at availability capture. Buffer hints are not effective capacity or row counts.')
+
+
 def monitor_tail_separator_evidence(availability, names, warnings, *, read_member=None):
     monitor = availability.get('monitorDetail')
     if not isinstance(monitor, dict) or 'tailSeparatorEvidence' not in monitor:
@@ -29668,7 +29861,8 @@ class MonitorSampleLink:
         self.target = self.summary_key(read(MONITOR_EXPORT_STATE, MONITOR_EXPORT_PARSE_BYTES))
         availability = read('log-export-availability.json', MAX_AUDIT_RECEIPT_BYTES)
         detail = availability.get('monitorDetail') if isinstance(availability, dict) else None
-        self.append_target = monitor_sample_key(detail.get('preSummaryLastAppendSampleV1')) if isinstance(detail, dict) else None
+        self.staging = MonitorStaging(archive.namelist(), detail)
+        self.append_target = self.staging.key
 
     def read_outer_member(self, archive, info):
         if info not in self.prefetched:
@@ -30386,7 +30580,7 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                                         operatorClockCompared=bool(admission_operator_clock),
                                         residentRowsByOperatorClockV1={}, maxSamplesPerGroup=2, residentSamples=[])
         gyro_lane_members = {}
-        neptune_links = NeptuneReportLinks(names)
+        neptune_links = NeptuneReportLinks(names, int(manifest_operation['startedTickMs']) if manifest_operation else None)
         manifest_count = sum(name.casefold() == AUDIT_MANIFEST_NAME.casefold() for name in names)
         # Never select a Neptune writer from case-colliding root manifests.
         motion_writer = export_writer if manifest_count == 1 else None
@@ -30599,6 +30793,7 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
             if (lane == 'monitor-detail' and MONITOR_DETAIL_ROOT_MEMBER.fullmatch(name) and
                     member_metadata.get('containerOnly') is False):
                 monitor_link.observe(name, member_metadata['archiveEntryOccurrence'], data, rows, quality)
+                monitor_link.staging.observe(name,rows,export_writer)
                 coverage = monitor_temperature_candidate_coverage(data, rows)
                 if coverage is not None:
                     entry['monitorCpuTemperatureCandidateCoverage'] = coverage
@@ -31108,7 +31303,7 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                             'event': event, **member_metadata, 'exampleLines': evidence['unknownMarkerExampleLines'],
                             'scope': 'missing or unrecognized snapshotReason;not a lane violation'})
             if base == 'input-capture.jsonl' and not member_metadata['containerOnly']:
-                neptune = neptune_capture_evidence(rows, motion_writer, neptune_links, name)
+                neptune = neptune_capture_evidence(rows, motion_writer, neptune_links, name, data=data)
                 if neptune:
                     entry['neptuneCaptureV1'] = neptune
             if base in ('gyro-motion.log', 'gyro-motion-samples.log'):
@@ -32476,6 +32671,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
             result['commonEvidence']['inputCaptureQueueNoticesV1'] = neptune_links.queue_notices()
         if sleep_writers.members:
             result['commonEvidence']['sleepFactWritersV1'] = sleep_writers.evidence()
+        if timing := neptune_links.timing_evidence():
+            result['commonEvidence']['neptuneExportTimingV1'] = timing
         neptune_summary = neptune_links.evidence()
         if neptune_summary is not None:
             result['commonEvidence']['neptuneReportLinksV1'] = neptune_summary
@@ -32598,6 +32795,13 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
         else:
             build = running_native_record(common_availability, manifest_operation)
         result['commonEvidence']['runningNativeBuildV1'] = build
+        if isinstance(monitor_detail,dict) and 'bufferEvidenceV1' in monitor_detail:
+            result['commonEvidence']['monitorBufferEvidenceV1'] = monitor_buffer_evidence(
+                monitor_detail['bufferEvidenceV1'],
+                manifest_operation if manifest_count == availability_count == 1 else None,
+                result['commonEvidence']['exportOperationEvidence']['record'])
+            if staging := monitor_link.staging.result(result['commonEvidence']['monitorBufferEvidenceV1']):
+                result['commonEvidence']['monitorStagingV1'] = staging
         if motion_snapshot is not None:
             if motion_operation:
                 receipt = result['commonEvidence']['exportOperationEvidence']['record']
@@ -32622,7 +32826,8 @@ def audit_zip(path, policy, *, cross_archive_exports=None, cross_archive_foregro
                 scope='per-file sizes only, no shared capture time or byte identity inferred')
             neptune_summary['captureQueueSnapshotV1'] = neptune_queue_snapshot(
                 result['commonEvidence']['inputCaptureQueueEvidence'],
-                result['commonEvidence']['exportOperationEvidence']['record'], manifest_operation)
+                result['commonEvidence']['exportOperationEvidence']['record'],
+                manifest_operation if manifest_count == availability_count == 1 else None)
         result['commonEvidence']['inputCaptureLogFailureEvidence']=input_capture_log_failure_evidence(
             common_availability,selections['log-export-availability.json'],current_pid,previous=capture_previous)
         result['commonEvidence']['touchHapticSummaryPreparationEvidence']=touch_haptic_preparation_evidence(
@@ -36653,6 +36858,7 @@ def neptune_decision_summary(archive, *, include_read_failures=True, include_wri
     common = archive.get('commonEvidence', {})
     snapshot = common.get('neptuneMotionSnapshotV1')
     links = common.get('neptuneReportLinksV1')
+    timing = common.get('neptuneExportTimingV1')
     states = collections.Counter()
     reasons = collections.Counter()
     conditions = collections.defaultdict(collections.Counter)
@@ -36702,11 +36908,13 @@ def neptune_decision_summary(archive, *, include_read_failures=True, include_wri
         snapshot = dict(snapshot,providerKnown=False)
         if not (states or (links and (links.get('captureKeys') or links.get('statusKeys')))):
             snapshot = None
-    if not (snapshot or links or states or excluded):
+    if not (snapshot or links or states or excluded or timing):
         return None
     view = dict(statusRows=dict(states),selectionRows=dict(reasons),
                 motionAndHostRows={key:dict(value) for key,value in conditions.items()},
                 scope='Unique root members for reported export writer. Snapshot attribution is separate. Missing evidence cannot establish loss.')
+    if timing:
+        view['exportTimingV1'] = {k:dict(v) if isinstance(v,dict) else v for k,v in timing.items()}
     if excluded:
         view['excludedStatusRowsByWriterV1'] = {key: dict(counts) for key, counts in excluded.items()}
     if incomplete:
@@ -36717,7 +36925,8 @@ def neptune_decision_summary(archive, *, include_read_failures=True, include_wri
             'lastNonzeroRelationV1','batchMotionV1') if k in snapshot}
     if links:
         view['reports'] = {k:links[k] for k in ('keyLimitExceeded','captureKeys','statusKeys','matchedKeys',
-            'statusKeysWithoutRetainedCapture','retainedRowsV1','captureTickRangeV1','captureContextRangeV1') if k in links}
+            'statusKeysWithoutRetainedCapture','retainedRowsV1','captureTickRangeV1','captureContextRangeV1',
+            'adjacentCaptureBytesV1') if k in links}
         view['reports']['duplicateMembersExcluded'] = len(links['excludedDuplicateMembers'])
     return view
 
@@ -36824,6 +37033,8 @@ def lane_audit_decision_summary(archives, input_counts, cross_archive_exports=No
                 inputs[-1]['runningNativeBuildV1'] = dict(build)
             if sleep := archive.get('commonEvidence', {}).get('sleepFactWritersV1'):
                 inputs[-1]['sleepFactWritersV1'] = deepcopy(sleep)
+            if monitor_writer := monitor_writer_summary(archive):
+                inputs[-1]['monitorWriterV1'] = monitor_writer
             if motion := neptune_decision_summary(archive):
                 inputs[-1]['neptuneMotionV1'] = motion
             if pending_mouse := mouse_pending_request_summary(archive):
@@ -37540,8 +37751,9 @@ def main():
     report = {'schemaVersion': 7, 'keyFeedbackAssetEvidenceVersion': 1, 'keyFeedbackOutputEvidenceVersion': 2,
               'controllerVetoProjectionVersion': 5,
               'streamBirthProjectionVersion': 3,
-              'runningNativeBuildProjectionVersion': 1,
+              'runningNativeBuildProjectionVersion': 1, 'monitorWriterProjectionVersion': 1,
               'periodicSampleProjectionVersion': 4, 'neptuneMotionProjectionVersion': 3,
+              'neptuneStreamReplayVersion': 2, 'monitorWriterReplayVersion': 2,
               'virtualSwitchRequestProjectionVersion': 49,
               'keyFeedbackReceiptScanVersion': 1, 'keyFeedbackReceiptTimingVersion': 1,
               'tdpMalformedOverlapProjectionVersion': 1,

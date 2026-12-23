@@ -1,3 +1,4 @@
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
 // Browser timer callbacks deliberately NEVER fired. The production display
 // gate, cache admission and both carrier producers must progress from native ticks.
 // No CPU sampling, hardware, external process, game or installed runtime touched.
@@ -11,7 +12,7 @@ else await run();
 
 async function run(out){
 const root=process.cwd(),req=createRequire(path.join(root,'package.json')),{build}=req('esbuild');
-const b=await build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorAppliedTdp.ts';export * from './src/bridge/steamHudRelay.ts';export * from './src/bridge/desktopHudOwner.ts';export * from './src/bridge/monitorHudModel.ts';export {createMonitorDataHub} from './src/bridge/monitorData.ts'`},bundle:true,platform:'node',format:'cjs',write:false,plugins:[{name:'inert-native-for-cache-admission',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>a.importer.endsWith('monitorData.ts')?{path:a.path,namespace:'fake'}:null);b.onLoad({filter:/.*/,namespace:'fake'},a=>({loader:'ts',contents:a.path==='./ipc'?'export function on(){return ()=>{}} export async function invoke(){throw Error("Native I/O forbidden")}':'export const fs={async readTextFile(){throw Error("File I/O forbidden")}}'}));}}]});
+const b=await withMonitorModelOutput(null,'hud-background-clock',()=>build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorAppliedTdp.ts';export * from './src/bridge/steamHudRelay.ts';export * from './src/bridge/desktopHudOwner.ts';export * from './src/bridge/monitorHudModel.ts';export {createMonitorDataHub} from './src/bridge/monitorData.ts'`},bundle:true,platform:'node',format:'cjs',write:false,plugins:[{name:'inert-native-for-cache-admission',setup(b){b.onResolve({filter:/^\.\/(ipc|api)$/},a=>a.importer.endsWith('monitorData.ts')?{path:a.path,namespace:'fake'}:null);b.onLoad({filter:/.*/,namespace:'fake'},a=>({loader:'ts',contents:a.path==='./ipc'?'export function on(){return ()=>{}} export async function invoke(){throw Error("Native I/O forbidden")}':'export const fs={async readTextFile(){throw Error("File I/O forbidden")}}'}));}}]}));
 const mod={exports:{}};
 new Function('module','exports','require',b.outputFiles[0].text)(mod,mod.exports,req);
 const m=mod.exports;

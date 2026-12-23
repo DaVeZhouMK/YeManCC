@@ -51,6 +51,8 @@ struct PageState {
     bool matchingCardHelper=false;
     json negativeBrowserRows;
     PageNegative negativeProof=PageNegative::NoProof;
+    std::string loggedPath;
+    bool pathStale=false,pathConflict=false,pathRemoved=false,pathDuplicate=false,pathWrongCard=false;
     bool existingHostWire=false,touchFollowupWire=false;
     bool runningBeforeBrowser=false;
     ULONGLONG helperCreated=0;
@@ -468,11 +470,41 @@ static json menuNativePageExercise(PageState& s,NativeSteamQamOrigin::Source sou
     auto parsed=std::make_shared<TrackerParsedSource>();
     parsed->sourceRevision=1;
     parsed->processLifetime.inventory.complete=parsed->runningList.inventory.complete=true;
-    if(s.negativeProof==PageNegative::SelectedPid)parsed->runningList.inventory.members.push_back({730u,game.pid});
+    if(s.loggedPath.empty()&&s.negativeProof==PageNegative::SelectedPid)parsed->runningList.inventory.members.push_back({730u,game.pid});
     const auto status=s.negativeProof==PageNegative::Removed?TrackerStatus::ParserRemoved:
         s.negativeProof==PageNegative::Ambiguous?TrackerStatus::ParserAmbiguous:TrackerStatus::ParserUnknown;
     TrackerKey observationKey{};
-    if(s.negativeProof>=PageNegative::Relative){
+    if(!s.loggedPath.empty()){
+        // Use the real two-scope parser, with an outer Steam quote and arguments.
+        // Only a missed binding may exercise the existing-receiver route.
+        const auto app=s.pathWrongCard?pageOtherNativeApp:s.native?pageNativeApp:pageShortcutApp;
+        const std::uint64_t full=s.pathWrongCard||s.native?app:pageType2(app);
+        observationKey.observation.selectedGame={game.pid,game.created,std::wstring(s.image)};
+        const auto count=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.image.data(),static_cast<int>(s.image.size()),nullptr,0,nullptr,nullptr);
+        std::string exe(count,'\0');
+        if(!count||!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.image.data(),static_cast<int>(s.image.size()),exe.data(),count,nullptr,nullptr))
+            return refused("fixture-invalid-target");
+        const auto add=[&](std::uint64_t id,const std::string& image){
+            return std::string(s.pathStale?"[2026-12-14 14:11:02] ":"[2026-12-14 14:11:05] ")+
+                "AppID "+std::to_string(id)+" adding PID 500 as a tracked process \"\""+image+"\" -steam -lang zh\"\r\n";
+        };
+        auto bytes=add(full,s.loggedPath);
+        if(s.pathDuplicate)bytes+=add(pageOtherNativeApp,s.loggedPath);
+        if(s.pathConflict)bytes+=add(full,"D:\\Else\\game.exe");
+        if(s.pathRemoved)bytes+="[2026-12-14 14:11:06] Remove "+std::to_string(full)+" from running list\r\n";
+        const auto scopes=ymcc::sleepsteam::trackedSourceScopesImpl(ymcc::sleepsteam::TrackerTextLines(bytes),
+            game.pid,exe,"2026-12-14 14:11:03","2026-12-14 14:11:08");
+        for(unsigned i=0;i<2;++i){
+            auto& scope=i?parsed->processLifetime:parsed->runningList;
+            scope.inventory.sourceRevision=scope.binding.sourceRevision=parsed->sourceRevision;
+            scope.inventory.complete=scopes.inventories[i].complete;
+            scope.binding.status=scopes.bindings[i].status;
+            if(scope.binding.status!="unknown")return refused("fixture-promoted-mismatched-path");
+            for(const auto& row:scopes.inventories[i].rows)
+                scope.inventory.members.push_back({row.appid,row.pid,row.gameIdRaw,row.fullGameId,row.fullGameIdKnown,
+                    row.path,row.at,row.sourceLine,row.identityConflict});
+        }
+    }else if(s.negativeProof>=PageNegative::Relative){
         observationKey.observation.selectedGame={game.pid,game.created,L"D:\\Game\\bin\\bg3_dx11.exe"};
         const auto app=s.negativeProof==PageNegative::RelativeOtherApp?pageOtherNativeApp:pageNativeApp;
         for(auto scope:{&parsed->processLifetime,&parsed->runningList}){
@@ -789,7 +821,7 @@ static int menuNativePageFixture(int argc,char**argv){
         const bool pageQam=false,negative=false,existingOnly=false,probePublication=false,
             publicationPaused=false,freshAssociation=false;
         const auto pageGestureFresh=[](){return false;};
-        const unsigned relativeApp=0;
+        const facts::TrackerIdentity receiverConstraint{};
         constexpr DWORD active=42,account=42;
         constexpr ULONGLONG homeEdge=0;
         const struct {DWORD pid=500;ULONGLONG created=9;} game;
@@ -1082,6 +1114,69 @@ static int menuNativePageFixture(int argc,char**argv){
     };
     existing("cold-missing-pid-resolves-unique-exact-shortcut-host",{.native=false,.shortcut=false,.negativeProof=PageNegative::Missing},Source::Foreground,1,1,1,"");
     existing("cold-missing-pid-resolves-unique-exact-native-host",{.negativeProof=PageNegative::Missing},Source::Foreground,1,1,1,"");
+    // The same foreground game, once as retail and once as a full 64-bit shortcut.
+    // Neither a garbled string nor a guessed basename is a tracker binding.
+    for(const bool retail:{true,false}){
+        const auto pathCase=[&](const char* label,std::wstring_view image,const std::string& logged){
+            PageState state;state.native=retail;state.shortcut=false;
+            state.image=image;state.negativeProof=PageNegative::SelectedPid;state.loggedPath=logged;
+            existing((std::string("win5-path-")+(retail?"retail-":"shortcut-")+label).c_str(),
+                state,Source::Foreground,1,1,1,"");
+        };
+        pathCase("ordinal",L"C:\\Users\\小王\\Été + [游戏] 🎮\\game.exe","c:/Users/小王/été + [游戏] 🎮/GAME.EXE");
+        pathCase("legacy-gbk",L"F:\\游戏\\王明\\game.exe","F:\\\xD3\xCE\xCF\xB7\\\xCD\xF5\xC3\xF7\\game.exe");
+        pathCase("gbk-trail-slash",L"F:\\乗车\\game.exe","F:\\\x81\x5c\xB3\xB5\\game.exe");
+        pathCase("gbk-mojibake",L"C:\\Users\\张三\\game.exe","C:\\Users\\寮犱笁\\game.exe");
+        pathCase("sd-specials",L"J:\\我的游戏 (SD) [DLC] % + # & !\\玩家\\游戏 客户端.exe",
+            "j:/我的游戏 (SD) [DLC] % + # & !/??/游戏 客户端.EXE");
+        pathCase("legacy-western",L"E:\\Pokémon\\game.exe","E:\\Pok\xE9mon\\game.exe");
+        pathCase("double-encoded",L"E:\\Pokémon\\game.exe","E:\\PokÃ©mon\\game.exe");
+        pathCase("user-loss",L"C:\\Users\\张三\\掌机 2\\game.exe","C:\\Users\\??\\掌机 2\\game.exe");
+        pathCase("replacement",L"G:\\张三\\测试\\game.exe","G:\\��\\测试\\game.exe");
+        pathCase("emoji",L"E:\\玩家🎮\\bin\\game.exe","E:\\玩家?\\bin\\game.exe");
+        const auto deep=std::wstring(160,L'甲')+L"\\"+std::wstring(160,L'乙');
+        const std::string narrowDeep=std::string(160,'?')+"\\"+std::string(160,'?');
+        pathCase("long",L"\\\\?\\F:\\"+deep+L"\\bin\\game.exe","f:\\"+narrowDeep+"\\bin\\game.exe");
+        pathCase("unc",L"\\\\?\\UNC\\nas\\共享\\张三\\game.exe","\\\\NAS\\共享\\??\\game.exe");
+    }
+    PageState badPath;
+    badPath.shortcut=false;badPath.image=L"C:\\Users\\张三\\Steam 游戏\\game.exe";
+    badPath.negativeProof=PageNegative::SelectedPid;
+    badPath.loggedPath="C:\\Users\\??\\Steam 游戏\\game.exe";
+    const auto refusePath=[&](const char* label,PageState state){
+        existing(label,state,Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
+    };
+    for(const auto& [reason,path]:std::vector<std::pair<const char*,std::string>>{
+        {"drive","D:\\Users\\??\\Steam 游戏\\game.exe"},{"leaf","C:\\Users\\??\\Steam 游戏\\g?me.exe"},
+        {"other-user","C:\\Users\\张四\\Steam 游戏\\game.exe"},{"other-folder","C:\\Users\\??\\Else 游戏\\game.exe"},
+        {"ascii-wildcard","C:\\Us?rs\\张三\\Steam 游戏\\game.exe"},{"only-leaf","game.exe"},
+        {"relative","..\\游戏\\game.exe"},{"corrupt","C:\\Users\\\xff\\Steam 游戏\\game.exe"},
+        {"nul",std::string("C:\\Users\\??\\Steam 游戏\\game.exe")+char(0)+".dll"}}){
+        auto variant=badPath;variant.loggedPath=path;
+        refusePath((std::string("win5-path-reject-")+reason).c_str(),variant);
+    }
+    auto changed=badPath;changed.pathStale=true;refusePath("win5-path-reused-pid",changed);
+    changed=badPath;changed.pathRemoved=true;refusePath("win5-path-lost-running-row",changed);
+    changed=badPath;changed.pathDuplicate=true;refusePath("win5-path-two-apps-one-pid",changed);
+    changed=badPath;changed.pathConflict=true;refusePath("win5-path-conflict",changed);
+    changed=badPath;changed.pathWrongCard=true;refusePath("win5-path-wrong-card",changed);
+    changed=badPath;changed.hostCommand=PageHostCommand::Invalid;
+    existing("win5-path-invalid-host",changed,Source::Foreground,1,0,0,"steam-menu-game-not-tracked");
+    changed=badPath;changed.focus=PageChange::AtDispatch;
+    existing("win5-path-focus-loss",changed,Source::Foreground,1,1,0,"transport-gate-revoked");
+    changed=badPath;changed.initial=PageInitial::HeldDuplicate;
+    existing("win5-path-no-duplicate-host",changed,Source::Foreground,2,0,0,"steam-menu-game-overlay-not-unique");
+    changed=badPath;changed.native=false;changed.heldRegistration=PageShortcutRegistration::ShortLogical;
+    refusePath("win5-path-no-short-id",changed);
+    changed.heldRegistration=PageShortcutRegistration::Full;changed.hostCommand=PageHostCommand::Pending;
+    existing("win5-path-slow-host-only-one-key",changed,Source::Foreground,2,1,1,"",1,1);
+    changed.hostCommand=PageHostCommand::NewBirth;
+    existing("win5-path-reused-host-pid",changed,Source::Foreground,2,0,0,"steam-menu-game-overlay-not-unique",1,1);
+    changed.hostCommand=PageHostCommand::Pending;changed.browser=PageBrowser::AccountChanged;
+    existing("win5-path-account-switch",changed,Source::Foreground,1,0,0,"steam-menu-game-browser-recheck-unavailable",1,1,"account-unconfirmed");
+    changed.browser=PageBrowser::Ready;changed.focus=PageChange::DuringPublication;
+    existing("win5-path-switch-game-during-wait",changed,Source::Foreground,1,0,0,"steam-menu-game-context-changed",1);
+    existing("win5-path-no-page-fallback",badPath,Source::YmccGame,0,0,0,"steam-menu-game-not-tracked");
     existing("relative-launcher-exact-native-host",{.negativeProof=PageNegative::Relative},Source::Foreground,1,1,1,"");
     existing("relative-launcher-refuse-other-app",{.negativeProof=PageNegative::RelativeOtherApp},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");
     existing("relative-launcher-refuse-other-root",{.negativeProof=PageNegative::RelativeWrongRoot},Source::Foreground,0,0,0,"steam-menu-game-not-tracked");

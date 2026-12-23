@@ -12,6 +12,7 @@ function number(id:HudMetricId){
   const v=props.data.values[id];
   return !props.data.stale&&typeof v==='number'&&Number.isFinite(v)?v:null;
 }
+const plugged=computed(()=>props.data.batteryPlugged===true && number('batteryPercent')!==null);
 const battery=computed(()=>number('batteryPercent')!==null||number('batteryPower')!==null||number('batteryTime')!==null);
 function reading(id:HudMetricId){
   const v=number(id);
@@ -27,7 +28,7 @@ function reading(id:HudMetricId){
 // then center the row instead of stretching sparse samples across a wide display.
 const geometry=computed(()=>{
   const gpu=discrete.value?245:158;
-  const base=148+238+gpu+177+190+(battery.value?345:0);
+  const base=148+238+gpu+177+190+(battery.value?(plugged.value?216:345):0);
   const total=Math.max(base+170,40*width.value/height.value);
   const gaps=battery.value?6:5;
   const pad=Math.min(56,(total-base-170)/gaps);
@@ -48,7 +49,8 @@ const columns=computed(()=>{
     {label:'VRAM',color:'#c586b4',x:a.vram,slots:[['vramUsed',145,'GiB']]},
   ];
   if(discrete.value)columns[1].slots.push(['gpuPower',212,'W']);
-  if(battery.value)columns.push({label:'BATT',color:'#ff996a',x:a.batt,slots:[['batteryPercent',136,'%'],['batteryPower',230,'W'],['batteryTime',333,'']]});
+  if(battery.value)columns.push({label:'BATT',color:'#ff996a',x:a.batt,
+    slots:plugged.value?[['batteryPercent',136,'%']]:[['batteryPercent',136,'%'],['batteryPower',230,'W'],['batteryTime',333,'']]});
   return columns.map(col=>({...col,slots:col.slots.map(([id,x,unit])=>({id,x,unit,text:reading(id)}))}));
 });
 </script>
@@ -69,6 +71,10 @@ const columns=computed(()=>{
       <g v-for="col in columns" :key="col.label" :transform="`translate(${col.x},0)`">
         <path :d="`M${-6-geometry.pad/2} 8V32`" :stroke="col.color"/>
         <text x="7" y="29" :fill="col.color">{{col.label}}</text>
+        <g v-if="plugged && col.label==='BATT'" data-battery-plug="" transform="translate(188 20) rotate(45)" fill="#e2e6e8">
+          <path d="M-9-5Q-10-5-10-4V-3Q-10-2-8-2V0Q-8 7-2 8V13A2 2 0 0 0 2 13V8Q8 7 8 0V-2Q10-2 10-3V-4Q10-5 9-5Z"/>
+          <path d="M-4-5V-13M4-5V-13" stroke="#e2e6e8" stroke-width="3.6" stroke-linecap="round"/>
+        </g>
         <g v-for="{id,x,unit,text} in col.slots" :key="id" :data-hud-metric="id">
           <text :x="x" y="29" text-anchor="end" :font-size="text.length>5?18:text.length===5&&id!=='batteryTime'?22:24">{{text}}</text>
           <text v-if="unit&&text!=='—'" :x="x+1" :y="unit==='%'?29:19" :font-size="unit==='%'?22:15">{{unit}}</text>

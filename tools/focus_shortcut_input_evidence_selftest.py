@@ -74,7 +74,7 @@ MUTATIONS=[
  ('native-ui-eligibility','lease && lease->nativeOnly == nativeOnly && lease->proof->power == checkedProof->power ?\n                (std::max)(lease->initialDeadline, lease->acknowledgedDeadline.load(std::memory_order_acquire)) : now + kSteamLightGamepadLeaseMs','now + kSteamLightGamepadLeaseMs','virtual/source epoch churn extended the original three-second attempt'),
  ('native-ui-eligibility','request.requestId && request.persona != "disabled" &&','request.requestId == 0 && request.persona != "disabled" &&','pending'),
  ('native-ui-eligibility','!snapshot.available || !snapshot.stopped','!snapshot.stopped','pipe-unknown'),
- ('native-ui-eligibility','ticket->intent == g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) &&','true &&','virtual intent ABA revived an old light ticket'),
+ ('native-ui-eligibility','ticket->intent == InputHostVirtualIntentMutation::lightRevision.load(std::memory_order_acquire) &&','true &&','virtual intent ABA revived an old light ticket'),
  ('native-ui-eligibility','focusLightNoGameQualified(GetTickCount64(), &ticket->sharedPower) &&','focusLightNoGameQualified(GetTickCount64()) &&','shared power revocation retained light authority'),
  ('old-return-timer-new-session','if (!g_focusSession.active || !g_focusSession.returning) return 0;','','old return timer cancelled new non-returning light session'),
  ('old-return-timer-new-session','if (g_focusSession.lightNoGame && (!g_focusSession.active || g_focusSession.returning ||\n                g_focusSession.lightForegroundAcquired)) {\n                KillTimer(g_hwnd, SUMMON_FOCUS_TIMER_ID);\n                return 0;\n            }','','old summon timer cancelled current return'),
@@ -115,9 +115,9 @@ MUTATIONS=[
  ('light-ui-fallback-reentry','        if (ordinaryTakesOver) g_focusLightFallbackObservation = observation;\n','','unchanged no-game observation reopened light after ordinary fallback'),
  ('light-ui-fallback-reentry','if (observation && observation->qualificationObservedAt == fallback->qualificationObservedAt &&\n        observation->qualificationPower == fallback->qualificationPower &&\n        observation->qualificationRulesEpoch == fallback->qualificationRulesEpoch &&\n        observation->qualificationInventory == fallback->qualificationInventory) return false;',
   'if (observation && observation == fallback) return false;','republished no-game proof reopened light without a fresh scan'),
- ('light-stale-intent-fast-release','g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) == ticket->intent &&\n        ','','already-stale ticket repeated light qualification'),
- ('light-stale-intent-fast-release','        g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) == lease->proof->intent &&\n','','already-stale Steam attempt repeated light qualification'),
- ('light-stale-intent-fast-release','        lease->proof->intent == g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) &&\n','','stale Steam attempt delayed ordinary isolation'),
+ ('light-stale-intent-fast-release','InputHostVirtualIntentMutation::lightRevision.load(std::memory_order_acquire) == ticket->intent &&\n        ','','already-stale ticket repeated light qualification'),
+ ('light-stale-intent-fast-release','        InputHostVirtualIntentMutation::lightRevision.load(std::memory_order_acquire) == lease->proof->intent &&\n','','already-stale Steam attempt repeated light qualification'),
+ ('light-stale-intent-fast-release','        lease->proof->intent == InputHostVirtualIntentMutation::lightRevision.load(std::memory_order_acquire) &&\n','','stale Steam attempt delayed ordinary isolation'),
  ('isolation-coalesced-ready',': std::pair<std::uint64_t,std::uint64_t>{generation, suspendSerial};',': std::pair<std::uint64_t,std::uint64_t>{generation & 0ULL, suspendSerial};','coalesced Ready failed to retire isolation after unknown preflight or a new period'),
  ('light-wrapper','constexpr UINT firstRetryMs = 64;','constexpr UINT firstRetryMs = 80;','first light retry was not scheduled at 64ms'),
  ('light-wrapper','} else if (g_focusSession.lightNoGame && g_summonFocusRetries == 1) {\n                    SetTimer(g_hwnd, SUMMON_FOCUS_TIMER_ID, 80, nullptr);','} else if (g_focusSession.lightNoGame && g_summonFocusRetries == 1) {','failed MoveFocus lost bounded light timer'),
@@ -372,6 +372,9 @@ def main():
    result['portScope']='Actual focus/ordinary eligibility and source-exact original 24 diagnostic controls; all OS/UI/metadata queue terminals inert. No active lease implementation.'
   else:
    wndproc=ctx['source_function'](source,'static LRESULT CALLBACK WndProc(')
+   intent_publisher=braced(source,'struct InputHostVirtualIntentMutation {')+';\n'
+   write(run/'actual_light_intent.inc',intent_publisher)
+   result['lightIntentPublisherSha256']=sha(intent_publisher.encode())
    show_window=ctx['source_function'](source,'static void showWindowAnimated(')
    pre_show=show_window[show_window.index('{')+1:show_window.index('// 非常驻时')]
    hide_window=ctx['source_function'](source,'static void hideWindowAnimated(')

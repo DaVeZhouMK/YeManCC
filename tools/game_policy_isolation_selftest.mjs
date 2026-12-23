@@ -70,7 +70,7 @@ const personas = load('src/bridge/controllerPersona.ts');
 const baseline = load('src/bridge/settingsBaseline.ts', { '../../PowerControl/settings-baseline.json': JSON.parse(fs.readFileSync(path.join(root,'PowerControl/settings-baseline.json'),'utf8')) });
 const shortcuts = load('src/bridge/bootModeSharedShortcuts.ts', { './settingsSnapshot': load('src/bridge/settingsSnapshot.ts') });
 const repositoryPower = load('src/bridge/powerLifecycleState.ts', {'./ipc':{invoke:()=>{throw Error('Unexpected offline repository power read');},on:()=>()=>{}}});
-const repo = load('src/bridge/settingsRepository.ts', { './controllerPersona': personas, './bootModeGlobalPreferences': load('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':hash,'./settingsBaseline':baseline}), './bootModeSharedShortcuts': shortcuts, './settingsBaseline': baseline, './settingsSnapshot': load('src/bridge/settingsSnapshot.ts'), './api': {}, './powerLifecycleState':repositoryPower, './inputStartupPolicy': load('src/bridge/inputStartupPolicy.ts', { './controllerPersona': personas }), './inputConfigHash': hash, './hcInputUtils': hc, './quickAppDefaults': load('src/bridge/quickAppDefaults.ts') });
+const repo = load('src/bridge/settingsRepository.ts', { './monitorHudVisibility':load('src/bridge/monitorHudVisibility.ts'), './controllerPersona': personas, './bootModeGlobalPreferences': load('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':hash,'./settingsBaseline':baseline}), './bootModeSharedShortcuts': shortcuts, './settingsBaseline': baseline, './settingsSnapshot': load('src/bridge/settingsSnapshot.ts'), './api': {}, './powerLifecycleState':repositoryPower, './inputStartupPolicy': load('src/bridge/inputStartupPolicy.ts', { './controllerPersona': personas }), './inputConfigHash': hash, './hcInputUtils': hc, './quickAppDefaults': load('src/bridge/quickAppDefaults.ts') });
 const A = { pid: 101, processCreated: '1001', name: 'a.exe', path: 'C:\\Games\\a.exe', ts: 0 };
 const B = { pid: 202, processCreated: '2002', name: 'b.exe', path: 'C:\\Games\\b.exe', ts: 0 };
 const C = { pid: 303, processCreated: '3003', name: 'c.exe', path: 'C:\\Games\\c.exe', ts: 0 };
@@ -173,7 +173,8 @@ async function fixture(options = {}) {
   const powerModule=load('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:()=>{throw Error('Use original fixture power read');},on:()=>()=>{}}},clock);
   const sharedPower=powerModule.createSharedPowerLifecycleSource({read:async()=>({...nativePower}),listen:(name,listener)=>{if(!powerListeners.has(name))powerListeners.set(name,new Set());powerListeners.get(name).add(listener);return()=>powerListeners.get(name).delete(listener);},clock});
   const stopPowerProbe=sharedPower.onSharedPowerLifecycle(()=>{});
-  const powerPort={...powerModule,...sharedPower};
+  const powerPort={...powerModule,...sharedPower,
+    captureSharedPowerPublicationPermit:(read=sharedPower.getSharedPowerLifecycle)=>powerModule.captureSharedPowerPublicationPermit(read)};
   let actualConfigService=null,configPort=null;
   const configMonitors=new Set();
   if(options.actualConfig){
@@ -222,7 +223,7 @@ async function fixture(options = {}) {
       onForegroundSmtApplied: () => () => {},
       detectGameCorePolicy: async () => { if (coreProbeFailures > 0) { coreProbeFailures--; throw Error('probe unavailable'); } return { heterogeneous: true, smtAvailable: true }; },
       applyGameCorePolicy: async (game, mode, hyper) => { calls.core.push([game.pid, mode, hyper]); return { ok: true, applied: true }; },
-      clearGameCorePolicy: async () => { calls.clearCore++; return true; },
+      clearGameCorePolicy: async () => { calls.clearCore++; return options.clearCoreResult?.() ?? true; },
     },
   }, options.wakeTdpReplay||options.logicalRuntimeClock?{...clock,Date:class extends Date{static now(){return now;}}}:clock);
   async function emit(game) { raw = game; rawCurrent=game ? { ...game } : null; rawInitialized=true; for (const cb of rawListeners) cb(detector.getCurrentGame()); await flush(); }
@@ -512,6 +513,30 @@ if(inputOwnerOnly)await check('公共睡眠配置：真实配置读取失败不�
    inputOwnerEvidence.push({kind,actualConfigService:true,pass:true,inputRemainedUnchanged:true,originalRetryMs:resident?2000:null,finalResident:f.residentState()});
   }finally{f.stop();await flush();f.assertClosed();}
  }
+});
+
+if(inputOwnerOnly)await check('resident retries an incomplete game CPU handoff',async()=>{
+  let complete=true;
+  const f=await fixture({actualConfig:true,actualConfigResident:true,clearCoreResult:()=>complete,
+    config:{entries:{'a.exe':{...profile('steamdeck','fps'),hyperThreadPolicyEnabled:true,hyperThreadPolicy:'off'}}}});
+  try{
+    await f.retry();await f.pokeRetry();
+    assert.equal(f.calls.core.at(-1)?.[2],'off',JSON.stringify({state:f.residentState(),calls:f.calls,reads:f.reads,power:f.power}));
+    const before=f.calls.clearCore;
+    complete=false;
+    await f.emit(B);
+    assert.equal(f.calls.clearCore,before+1);
+    assert.equal(f.residentState().appliedCore,'');
+    assert(f.scheduled.has('game-policy-runtime-retry'));
+    complete=true;
+    await f.pokeRetry();
+    assert.equal(f.calls.clearCore,before+2);
+    assert(f.residentState().appliedCore);
+    await f.pokeRetry();
+    assert.equal(f.calls.clearCore,before+2,'confirmed release must not repeat');
+    assert.equal(f.actualConfig.writes.length,0);
+    inputOwnerEvidence.push({kind:'resident-core-release',pass:true,clearAttempts:2});
+  }finally{f.stop();await flush();f.assertClosed();}
 });
 
 if(inputOwnerOnly)await check('resident policy retires preflight across nested same-scope Ready',async()=>{

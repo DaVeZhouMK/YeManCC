@@ -6,11 +6,16 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 const root=path.resolve(import.meta.dirname,'../../..');
-const require=createRequire(path.join(root,'package.json'));
-const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+import {withBrowserFixtureOutput} from '../browser_fixture_output.mjs';
+import {fixtureBrowserExecutable} from '../hwinfo_fixture_output.mjs';
+import {launchBootBrowser,displayOwnerDirectory,writeBootFixtureFile,captureBootFixturePng} from '../../boot_modes_fixture/harness.mjs';
+const current=process.argv[2]==='--current-profile';
+const requested=current?null:process.argv[2]??null;
+assert(process.argv.length<=3 && (requested===null || (requested && !requested.startsWith('--'))));
+const runtime=displayOwnerDirectory(process.env.YMCC_UI_BROWSER_MODULE_DIR||path.resolve(root,'../../../Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
 const {chromium}=createRequire(path.join(runtime,'_game-profile-summary.cjs'))('playwright');
-const out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Testing/YMCC/Evidence/game-profile-summary-'+new Date().toISOString().replace(/[:.]/g,'-'));
-fs.mkdirSync(out,{recursive:true});
+const executablePath=fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE);
+await withBrowserFixtureOutput(requested,async out=>{
 const factoryFile=path.join(root,'tools/lib/continuousPerformancePreview.mjs');
 const original=fs.readFileSync(factoryFile,'utf8');
 // Adapt memory ports at the existing factory's build boundary without writing
@@ -26,7 +31,7 @@ const skipClass=scheduleSource.match(/export class SkipApplyError extends Error 
 assert(skipClass,'Use the actual SkipApplyError class declaration');
 function memoryAdapter(mocks,entry){
  if(mocks.profileQuickShell){const before='h(Profile,{game:this.game,open:this.open})';assert(mocks.profileQuickShell.includes(before));mocks.profileQuickShell=mocks.profileQuickShell.replace(before,'h(Profile,{game:this.game,open:this.open,onStatus:value=>{window.__fixture.profileStatus=value}})');}
- if(mocks.gamedetect)mocks.gamedetect+='export const getCurrentGame=()=>window.__fixture.game;';
+ if(mocks.gamedetect&&!mocks.gamedetect.includes("getCurrentGame"))mocks.gamedetect+='export const getCurrentGame=()=>window.__fixture.game;';
  let port=mocks.performanceSchedule;
  const load=/export const loadGameCustomConfig=async\(\)=>\(\{version:1,entries:[^;]+;/;
  if(load.test(port)){
@@ -44,6 +49,14 @@ function memoryAdapter(mocks,entry){
     x.uiConfig.entries[target.exe]={...copy(seed||x.uiConfig.entries[target.exe]),...patch};
     x.profileSaveSuccesses=(x.profileSaveSuccesses||0)+1;
    };`);
+  if(current){
+   assert(port.includes('createGameCustomProfile=refuseWrite'));
+   port=port.replace('createGameCustomProfile=refuseWrite',`createGameCustomProfile=async(target,name,{admit})=>{
+    if(!admit())throw new SkipApplyError();
+    await patchGameCustomProfile(target,{enabled:true,displayName:name},{controls:copy(f().dedicatedControls)});
+    return true;
+   }`);
+  }
   assert(port.includes('export const restorePerformanceScheduleIfConfigured=async()=>f().effectiveScope;'));
   port=port.replace('export const restorePerformanceScheduleIfConfigured=async()=>f().effectiveScope;',`export const restorePerformanceScheduleIfConfigured=async()=>{
    const x=f();x.restoreCalls=(x.restoreCalls||0)+1;
@@ -55,9 +68,7 @@ function memoryAdapter(mocks,entry){
  }
  // Identity values come from the observed game in this memory port. The target
  // producer itself is compiled from src/bridge/gameCustomProfileTarget.ts.
- const identityAnchor="processCreated:x.game?.processCreated||'',generation:1";
- assert(port.includes(identityAnchor));
- port=port.replace(identityAnchor,"processCreated:x.game?.processCreated||'',path:x.game?.path,identityGeneration:x.game?.identityGeneration,generation:1");
+ assert(port.includes("processCreated:x.game?.processCreated||'',path:x.game?.path||'',identityGeneration:x.game?.identityGeneration,generation:1"));
  mocks.performanceSchedule=port;
  const mountAnchor="app.mount('#app');";
  assert(entry.includes(mountAnchor));
@@ -68,15 +79,19 @@ function memoryAdapter(mocks,entry){
  return entry;
 }
 const report={pass:false,scope:'Existing topProfile / dedicated draft entry, actual Vue components and production engine, memory storage and hardware ports only',cases:[],pageErrors:[],sourcePins:{},screenshots:[]};
-let browser,top,editor;
+let session,top,editor;
 function record(name,height,detail={}){report.cases.push({name,height,pass:true,...detail});}
 try{
- top=await createPerformancePreviewServer(0,{realNavigation:true,topProfile:true,summaryMemoryAdapter:memoryAdapter});
+ top=await createPerformancePreviewServer(0,{realNavigation:true,topProfile:true,simulationPower:current,profileNavigation:current,summaryMemoryAdapter:memoryAdapter});
  const helper=path.join(root,'src/bridge/gameCustomProfileTarget.ts');
  assert(top.previewEvidence.sourcePins[helper],'Actual target helper must be compiled');
  Object.assign(report.sourcePins,top.previewEvidence.sourcePins);
- browser=await chromium.launch({channel:'msedge',headless:true});
- const page=await browser.newPage({viewport:{width:1280,height:720}});
+ session=await launchBootBrowser(()=>chromium,{executablePath});
+ const page=await session.browser.newPage({serviceWorkers:"block",viewport:{width:1280,height:720}});
+ await page.route('**/*',route=>{
+  const origin=new URL(route.request().url()).origin;
+  return [top,editor].some(server=>server && origin==='http://127.0.0.1:'+server.address().port)?route.continue():route.abort();
+ });
  page.setDefaultTimeout(6000);page.on('pageerror',e=>report.pageErrors.push(e.stack));
  const body=page.locator('[data-gp-custom-body]');
  const summary=page.locator('[data-gp-custom-body] .parameter-summary');
@@ -102,7 +117,26 @@ try{
    return first&&document.activeElement===first;
   });
  }
- for(const height of [720,800]){
+ if(current){
+  report.scope='Current profile creation and restore via memory ports; no legacy expanded summary';
+  for(const height of [720,800])for(const scenario of ['fresh','save-fail','save-outdated','apply-fail','apply-outdated','apply-none']){
+   await open(height,scenario);
+   const button=page.locator('[data-gp-custom-entry]');
+   await button.click();
+   await page.waitForFunction(()=>window.__fixture.profileSaveCalls?.length && !document.querySelector('[data-gp-custom-entry]')?.disabled);
+   const state=await page.evaluate(()=>{const x=window.__fixture;return {game:x.game,calls:x.profileSaveCalls,saves:x.profileSaveSuccesses||0,restores:x.restoreCalls||0,status:x.profileStatus,writes:x.writes,unexpected:window.__profileWriteAttempted}});
+   const saved=!scenario.startsWith('save-');
+   assert.equal(state.calls.length,1);
+   assert.equal(state.saves,Number(saved));
+   assert.equal(state.restores,Number(saved));
+   assert.equal(await button.getAttribute('aria-pressed'),String(saved));
+   assert.equal(state.writes.length,0);
+   assert(!state.unexpected);
+   assert.deepEqual(state.calls[0].target,{exe:'a.exe',pid:state.game.pid,processCreated:state.game.processCreated,path:state.game.path,identityGeneration:9,generation:1});
+   assert.equal(Boolean(state.status.error),scenario.includes('fail')||scenario.includes('outdated'));
+   record('Current profile: '+scenario,height);
+  }
+ }else for(const height of [720,800]){
   await open(height,'fresh');
   assert.equal(await body.count(),0);
   await page.locator('[data-gp-custom-remove]').click();
@@ -111,7 +145,7 @@ try{
   assert.equal(saved.saves,1);assert.equal(saved.calls.length,1);assert.deepEqual(saved.calls[0].target,{exe:'a.exe',pid:saved.game.pid,processCreated:saved.game.processCreated,path:saved.game.path,identityGeneration:saved.game.identityGeneration,generation:1});
   assert.deepEqual(saved.writes,[]);
   record('Successful save expands the shared three-column summary and focuses the first reachable input control',height);
-  const autoImage=path.join(out,'dedicated-summary-auto-1280x'+height+'.png');await page.screenshot({path:autoImage});report.screenshots.push(autoImage);
+  if(requested){const name='dedicated-summary-auto-1280x'+height+'.png';await captureBootFixturePng(page,out,name);report.screenshots.push(path.join(out,name));}
   // Production directional engine follows the visible input row, then footer.
   const first=await page.evaluate(()=>document.activeElement.getAttribute('aria-label'));
   await page.evaluate(()=>__move(-1,0));assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('aria-label')),first);
@@ -147,7 +181,7 @@ try{
   await page.waitForFunction(()=>document.querySelector('.parameter-summary')?.textContent.includes('1.8 GHz'));
   assert.match(await summary.innerText(),/19[\s\S]*开睿频[\s\S]*1\.8 GHz[\s\S]*40%/);
   assert.deepEqual(await page.evaluate(()=>__fixture.writes),[]);
-  const image=path.join(out,'dedicated-summary-1280x'+height+'.png');await page.screenshot({path:image});report.screenshots.push(image);
+  if(requested){const name='dedicated-summary-1280x'+height+'.png';await captureBootFixturePng(page,out,name);report.screenshots.push(path.join(out,name));}
   record('Shared manual summary follows AC/DC, frequency, turbo and aggressiveness without performance writes',height);
   for(const scenario of ['save-fail','save-outdated','apply-fail','apply-outdated','apply-none']){
    await open(height,scenario);await page.locator('[data-gp-custom-remove]').click();
@@ -162,7 +196,7 @@ try{
   }
  }
  // The same existing draft harness checks only the requested identity-change UI boundary.
- editor=await createPerformancePreviewServer(0,{realNavigation:true,draftHarness:true,summaryMemoryAdapter:memoryAdapter});
+ editor=await createPerformancePreviewServer(0,{realNavigation:true,draftHarness:true,simulationPower:current,summaryMemoryAdapter:memoryAdapter});
  Object.assign(report.sourcePins,editor.previewEvidence.sourcePins);
  for(const height of [720,800])for(const field of ['path','identityGeneration'])for(const event of ['policy','config']){
   await page.setViewportSize({width:1280,height});
@@ -180,12 +214,14 @@ try{
  assert.deepEqual(report.pageErrors,[]);
  for(const file of [factoryFile,path.join(root,'src/gamepad/engine.ts'),path.join(root,'src/bridge/performanceSchedule.ts')])report.sourcePins[file]=createHash('sha256').update(fs.readFileSync(file)).digest('hex');
  for(const [file,hash] of Object.entries(report.sourcePins))assert.equal(createHash('sha256').update(fs.readFileSync(file)).digest('hex'),hash,'Source changed during UI replay: '+file);
+ if(current)assert.equal(report.cases.length,20);
  report.inputsUnchanged=true;report.pass=true;
 } catch(error){report.failure=error.stack;throw error;}
 finally{
- await browser?.close();for(const server of [top,editor])if(server)await new Promise(resolve=>server.close(resolve));
+ try{await session?.close();}finally{await Promise.all([top,editor].filter(Boolean).map(server=>new Promise(resolve=>server.close(resolve))));}
  report.adapterSha256=createHash('sha256').update(fs.readFileSync(import.meta.filename)).digest('hex');
  report.factorySha256=createHash('sha256').update(original).digest('hex');
- fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2)+'\n');
- console.log(JSON.stringify({pass:report.pass,cases:report.cases.length,evidence:out,failure:report.failure},null,2));
+ if(requested)writeBootFixtureFile(out,'results.json',JSON.stringify(report,null,2)+'\n');
+ console.log(JSON.stringify({pass:report.pass,cases:report.cases.length,evidence:requested?out:null,failure:report.failure},null,2));
 }
+});

@@ -1,6 +1,41 @@
 // Sole native payload -> unified facade -> two wire contracts. No hardware collectors.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {pathToFileURL} from 'node:url';
-const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_MEMORY_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/memory-network-fs-20261012');const {build}=createRequire(path.join(root,'package.json'))('esbuild');const b=await build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/monitorHudFreshness.ts';export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorData.ts';export * from './src/bridge/desktopHudProtocol.ts';export * from './src/bridge/monitorHudProtocol.ts';`},bundle:true,platform:'node',format:'esm',write:false,alias:{'@':path.join(root,'src')},plugins:[{name:'no-IO',setup(b){const mocks={'./ipc':'export const isNativeRuntime=false;export const invoke=async()=>{throw Error("no IO")};export const on=()=>()=>{}','./api':'export const fs={};export const windowApi={};','./monitorAppliedTdp':'export const advanceMonitorTdpDisplay=()=>{};export const subscribeMonitorTdpState=()=>()=>{};'};b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:null);b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));}}]});const file=path.join(out,'memory-under-test.mjs');fs.writeFileSync(file,b.outputFiles[0].text);const m=await import(pathToFileURL(file));const input=JSON.parse(fs.readFileSync(path.join(out,'NATIVE-MEMORY-PAYLOADS.json'),'utf8')),now=1700000000000,prefs=m.normalizeMonitorOutput({ymcc:{fields:m.hudDataPresetFields('detailed')}}),cases=[];const test=(name,fn)=>{fn();cases.push(name);};const by=name=>input.find(i=>i.name===name).top;
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {resolveHwinfoInput,withMonitorModelOutput,importMonitorBundle} from './fixtures/hwinfo_fixture_output.mjs';
+const root=process.cwd(),out=path.resolve(process.env.YMCC_MONITOR_MEMORY_OUT||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/memory-network-fs-20261012');const {build}=createRequire(path.join(root,'package.json'))('esbuild');const file=resolveHwinfoInput(path.join(out,'NATIVE-MEMORY-PAYLOADS.json'));
+assert(fs.statSync(file).size<=8*1024**2,'oversize native memory evidence');
+const input=JSON.parse(fs.readFileSync(file,'utf8'));
+// A partial or repeated native receipt must not shrink the test suite.
+const required=new Set(`ram-triplet
+ram-derived-load-with-unit-conversion
+prefer-actual-load-over-derived-rounding
+virtual-never-physical
+invalid-pair-not-clamped
+invalid-no-maximum-average-fallback
+conflicting-physical-load-derived-from-coherent-capacity
+conflicting-capacity-tuple-stays-unknown
+conflicting-selected-GPU-load-derived-from-coherent-capacity
+gpu-MB-vs-percent-no-iGPU-dGPU-fusion
+dGPU-0-preferred-coherent-group
+D3D-allocation-not-invented-physical-VRAM
+network-current-KB-to-MB
+single-coherent-active-adapter-not-summed
+bit-rates-converted-not-treated-as-bytes
+invalid-unit-rate-unavailable
+virtual-committed-GB-conversion
+actual-zero-is-valid
+HW-down-keeps-independent-filesystem
+filesystem-cumulative-deltas-to-MBps`.split('\n'));
+const seen=new Set();
+assert(Array.isArray(input));
+for(const row of input){
+ assert(row && typeof row.name==='string' && row.top && typeof row.top==='object' && !Array.isArray(row.top));
+ assert(!seen.has(row.name),'duplicate native sample: '+row.name);
+ seen.add(row.name);
+ required.delete(row.name);
+}
+assert.equal(required.size,0,'missing native samples: '+[...required].join(', '));
+const b=await withMonitorModelOutput(null,'memory-data',()=>build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/monitorHudFreshness.ts';export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorData.ts';export * from './src/bridge/desktopHudProtocol.ts';export * from './src/bridge/monitorHudProtocol.ts';`},bundle:true,platform:'node',format:'esm',write:false,alias:{'@':path.join(root,'src')},plugins:[{name:'no-IO',setup(b){const mocks={'./ipc':'export const isNativeRuntime=false;export const invoke=async()=>{throw Error("no IO")};export const on=()=>()=>{}','./api':'export const fs={};export const windowApi={};','./monitorAppliedTdp':'export const advanceMonitorTdpDisplay=()=>{};export const subscribeMonitorTdpState=()=>()=>{};'};b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:null);b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));}}]}));
+const m=await importMonitorBundle(b,'memory-data');
+const now=1700000000000,prefs=m.normalizeMonitorOutput({ymcc:{fields:m.hudDataPresetFields('detailed')}}),cases=[];const test=(name,fn)=>{fn();cases.push(name);};const by=name=>input.find(i=>i.name===name).top;
 const view=top=>m.createMonitorDataHub({now:()=>now,invoke:async()=>{throw Error('no IO')},readTextFile:async()=>{throw Error('no secondary reader')},setTimer:()=>1,clearTimer(){}}).admitDisplayPublication({schema:1,available:true,session:1,generation:1,seq:1,collectedAt:now,topActive:true,fpsActive:false,hwDown:top.hwDown,top:JSON.stringify(top),fps:null});
 const wires=d=>[m.admitDesktopHudFrame({type:'desktop-hud',protocol:1,hudId:1,nonce:'memory-fixture-token',seq:1,expiresAt:now+6000,show:true,preferences:prefs,data:d},1,'memory-fixture-token',now,0)?.data,m.admitHudFrame({type:'hud',protocol:1,runId:'a'.repeat(32),session:'memory-fixture-token',seq:1,operation:1,expiresAt:now+6000,show:false,game:null,preferences:prefs,data:d},'a'.repeat(32),now,0)?.data];
 for(const sample of input)test('native '+sample.name+' through both exact display protocols',()=>{const d=m.hudFromUniformSnapshot(view(sample.top),now);for(const packet of wires(d)){assert(packet);for(const id of ['ramUsed','ramTotal','ramAvailable','ramUsage','vramUsed','vramTotal','vramAvailable','vramUsage','netDown','netUp','diskRead','diskWrite'])assert.equal(packet.values[id]??null,d.values[id]??null);}});
@@ -22,4 +57,4 @@ test('seq-zero display dedup includes all memory/network/fileSystem values and s
  const old=hub.admitDisplayPublication(pub({...initial,ts:n},2));assert(old.top);assert.equal(old.top.fileSystemTs,0);assert.equal(old.top.fileReadMBps,null);
  const current=hub.admitDisplayPublication(pub({...initial,ts:now-1000,fileSystemTs:n},3));assert(current.top);assert.equal(current.top.ts,0);assert.equal(current.top.hwDown,true);const d=m.hudFromUniformSnapshot(current,n);assert.equal(d.values.diskRead,4);assert.equal(d.values.ramUsed,undefined);cases.push('stop floor rejects old fileSystem sample; preserves only new independent IO without reviving old memory');
 }
-fs.writeFileSync(path.join(out,'MEMORY-DATA-SELFTEST.json'),JSON.stringify({ok:true,passed:cases.length,cases,noIO:true},null,2));console.log(JSON.stringify({ok:true,passed:cases.length}));
+console.log(JSON.stringify({ok:true,passed:cases.length,cases,noIO:true}));

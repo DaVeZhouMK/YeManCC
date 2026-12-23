@@ -78,6 +78,11 @@ static json cpuUvTrialBegin(const json& a) {
        power.generation!=(*scope)[0].get<std::uint64_t>()||
        power.suspendSerial!=(*scope)[1].get<std::uint64_t>()||
        power.observedNotificationSequence!=(*scope)[2].get<std::uint64_t>())return rejected();
+    // Cancelling restores the saved preference via a new trial. Unlike an
+    // explicit edit it must not supersede a newer or already completed trial.
+    const auto restore=a.find("restoreTrialToken");
+    if(restore!=a.end()&&(!nonnegative(*restore)||!g_cpuUvTrial.pending||
+        *restore!=g_cpuUvTrial.token||!sharedPowerLifecycleCurrent(g_cpuUvTrial.power)))return rejected();
     auto baseline=cpuUvDiskPreference(ymSettingsRead());
     if(!ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,power))return rejected();
     cpuUvTrialStop("applying");auto& s=g_cpuUvTrial;

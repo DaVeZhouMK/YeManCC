@@ -37,6 +37,7 @@ struct PowerPolicyWriteScope {
 static bool failSave=false,failMirror=false;
 static std::function<void()> mirrorDuringWrite;
 static bool mirrorMutationDeferred=false;static unsigned mirrorWrites=0;static std::string mirrorContent;
+static std::atomic<ULONGLONG> g_sgDeckS3Preference{0};
 static bool g_guardEnabled=true,g_sgPauseResume=true,g_sgRetryEntryFailure=true,g_sgRetrySleepTimeout=true,g_sgResleepEnabled=true;
 static std::string g_sgMode="custom";
 // Config ownership tests never enumerate a physical radio.
@@ -165,6 +166,24 @@ int main(int argc,char** argv){
   }
   if(!before&&!mutexOnly&&!mirrorOnly&&!mirrorNegative){
    reset(defaults,wire["modes"][0],true);
+   {
+    auto shelf=wire["interactive"];shelf["mode"]="custom";shelf["deckS3Shelf"]=true;
+    const auto start=g_sgDeckS3Preference.load();
+    need(!(start&1),"S3 shelf must be off initially");
+    bool refused=false;try{invoke({{"deckS3Shelf",true}});}catch(...){refused=true;}
+    need(refused&&g_sgDeckS3Preference.load()==start,"Unscoped S3 activation");
+    failSave=true;refused=false;try{invoke(shelf);}catch(...){refused=true;}
+    need(refused&&g_sgDeckS3Preference.load()==start,"Failed S3 activation changed preference");
+    failSave=false;
+    need(invoke(shelf)==true&&document["sleep"]["deckS3Shelf"]==true&&
+         g_sgDeckS3Preference.load()==start+1,"S3 activation not durable");
+    need(invoke({{"pauseGameOnSleep",false}})==true&&document["sleep"]["deckS3Shelf"]==true&&
+         g_sgDeckS3Preference.load()==start+1,"Unrelated edit lost S3 setting");
+    shelf["deckS3Shelf"]=false;
+    need(invoke(shelf)==true&&document["sleep"]["deckS3Shelf"]==false&&
+         g_sgDeckS3Preference.load()==start+2,"S3 deactivation did not revoke the original watch");
+    reset(defaults,wire["modes"][0],true);
+   }
    failSave=true;bool refusedEnable=false;
    try{invoke(patch(true));}catch(...){refusedEnable=true;}
    need(refusedEnable&&!g_sgResleepEnabled&&!g_sgResleepEnabledAfter.load()&&effects.empty(),"Failed enable advanced the resleep cutoff");

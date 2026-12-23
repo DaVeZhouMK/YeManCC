@@ -49,7 +49,7 @@ struct FocusSessionPort{
 };static FocusSessionPort g_focusSession;
 static unsigned returnFailures=0,attachFailures=0,submitFailures=0,retargetCalls=0;
 struct ControllerPort {bool visible=false;RECT bounds{};HRESULT put_IsVisible(BOOL v){visible=v!=FALSE;return S_OK;}HRESULT put_Bounds(RECT r){if(submitFailures){--submitFailures;return E_FAIL;}bounds=r;return S_OK;}HRESULT NotifyParentWindowPositionChanged(){return S_OK;}};
-struct ViewPort{HRESULT ExecuteScript(const wchar_t*,void*){return S_OK;}};
+struct ViewPort{HRESULT get_BrowserProcessId(UINT32*){return E_NOTIMPL;}HRESULT ExecuteScript(const wchar_t*,void*){return S_OK;}};
 static ControllerPort controller;static ViewPort view;static ControllerPort* g_ctrl=&controller;static ViewPort* g_view=&view;
 struct CompositionPort {
  bool enabled=true,background=false;HWND parent=nullptr;
@@ -99,8 +99,12 @@ static void appendNativeLifecycleLog(const char* event,const json& data){
 }
 static bool radialHasInputOwner(){return false;}static bool customSteamLibraryInputSuppressed(){return false;}
 static ULONGLONG fixtureBirth=10;
-static bool focusQueryProcessIdentity(DWORD pid,std::wstring*,ULONGLONG* birth){
- if(pid!=GetCurrentProcessId()||!birth)return false;*birth=fixtureBirth;return true;
+static std::wstring fixtureImage;
+static bool fixtureIdentityUnavailable=false,fixtureMonitorExternal=false;
+static bool focusQueryProcessIdentity(DWORD pid,std::wstring* path,ULONGLONG* birth){
+ if(fixtureIdentityUnavailable||pid!=GetCurrentProcessId()||!birth)return false;
+ if(path)*path=fixtureImage;
+ *birth=fixtureBirth;return true;
 }
 static bool focusTargetIdentityMatches(const FocusTargetSnapshot& target,DWORD pid){
  if(!useProductionOverlayRoute)return true;
@@ -195,9 +199,8 @@ static bool focusGameControlBlocked(){return false;}
 static bool focusPidIsManuallyPaused(DWORD){return false;}
 static bool refocusPreviousWindow(){++focusExternalCalls;return true;}
 static void hideWindowAnimated(HWND h){ShowWindow(h,SW_HIDE);}
-static void hideWindowAnimated(HWND h,bool,const char* entrypoint){
-    if(h==g_hwnd&&g_gameOverlay.active())gameOverlaySurfaceDismiss(entrypoint,"original-hide-action");
-}
+static std::function<void()> onBackgroundHide;
+static void hideWindowAnimated(HWND,bool,const char*);
 static unsigned taskViewInvalidations=0;
 static void taskViewInvalidateHandover() noexcept {++taskViewInvalidations;}
 static LRESULT dispatchOverlaySysCommand(HWND h,WPARAM w){
@@ -209,7 +212,10 @@ static LRESULT dispatchOverlaySysCommand(HWND h,WPARAM w){
 }
 static bool focusLightNoGameQualified(ULONGLONG){return false;}static bool focusLightIsolationCurrent(){return true;}
 static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot&,std::uint64_t generation,const ymcc::sleeppower::SharedPowerV1&){return{{"generation",generation}};}
-static void queueSummonGameRegistration(const FocusTargetSnapshot&,std::uint64_t,const ymcc::sleeppower::SharedPowerV1&){++registrationCalls;}
+static bool fixtureRegisteredTarget=false,fixturePendingTarget=false;
+static void queueSummonGameRegistration(const FocusTargetSnapshot& target,std::uint64_t,const ymcc::sleeppower::SharedPowerV1&){
+ fixtureRegisteredTarget=target.valid||target.pid||target.hwnd;++registrationCalls;
+}
 static void bringToFront(HWND h,bool maximize,bool outsideSteamFse,const std::function<bool()>* current=nullptr,bool* committed=nullptr){if(current&&!(*current)())return;if(outsideSteamFse)throw std::logic_error("unselected ROG FSE show");if(committed)*committed=true;++ordinaryShows;ShowWindow(h,maximize?SW_MAXIMIZE:SW_SHOWNOACTIVATE);g_ctrl->put_IsVisible(TRUE);}
 static bool gameOverlayEnabled(){return true;}
 static std::string fixtureManufacturer,fixtureBoard;
@@ -222,7 +228,8 @@ static HRESULT fixtureQueryUserNotificationState(QUERY_USER_NOTIFICATION_STATE* 
 static bool fixtureSteamLightExcluded=false;
 static bool focusPrepareSummonSession(std::uint64_t* ticket,bool excludeSteamLight){
  if(!ymcc::presentationpower::ready(sharedPower))return false;
- fixtureSteamLightExcluded=excludeSteamLight;*ticket=1;g_focusSession.active=true;return true;
+ fixturePendingTarget=g_pendingSummonTarget.valid||g_pendingSummonTarget.hwnd||g_pendingSummonTarget.pid;
+ focusPrepareIsolationBeforeShow();fixtureSteamLightExcluded=excludeSteamLight;*ticket=1;g_focusSession.active=true;return true;
 }
 static unsigned fixtureNativeEdges=0;
 static bool fixtureLastIsolationRequest=false;
@@ -232,9 +239,14 @@ static void desktopMouseSummonHidden(std::uint64_t,HWND){}
 static void steamLightGamepadUiChanged(){}
 #define SHQueryUserNotificationState fixtureQueryUserNotificationState
 #define GetForegroundWindow() summonForeground
+static ymcc::ShortcutWindowVisibility readShortcutWindowVisibility(HWND);
+// All fixture HWNDs belong to this private process. Model a distinct caller
+// identity only at the production admission check, not in the carrier.
+#define GetCurrentProcessId() (fixtureMonitorExternal?0u:(::GetCurrentProcessId)())
 #define gameOverlayTryBegin productionGameOverlayTryBegin
 #include "overlay-route-consumers.inc"
 #undef gameOverlayTryBegin
+#undef GetCurrentProcessId
 #undef GetForegroundWindow
 #undef SHQueryUserNotificationState
 static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot& target,bool maximize,bool& rogFse,const std::function<bool()>* current=nullptr){
@@ -244,8 +256,19 @@ static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot& target,
  return !refuseRoute&&gameOverlaySurfaceShow(target,binding(),false,{},maximize,current)?GameOverlayAttempt::Begun:GameOverlayAttempt::Refused;
 }
 #define GetForegroundWindow() summonForeground
+// Keep the real WS_VISIBLE/IsIconic tests. Only supply the DWM observation
+// for the main HWND: a private desktop cannot put itself in Xbox FSE.
+static std::optional<DWORD> fixtureMainCloak;
+static HRESULT fixtureDwmGetWindowAttribute(HWND h,DWORD attr,void* value,DWORD size){
+ if(fixtureMainCloak&&h==g_hwnd&&attr==DWMWA_CLOAKED&&size==sizeof(DWORD)){
+  *static_cast<DWORD*>(value)=*fixtureMainCloak;return S_OK;
+ }
+ return ::DwmGetWindowAttribute(h,attr,value,size);
+}
+#define DwmGetWindowAttribute fixtureDwmGetWindowAttribute
 #define GetTickCount64() summonTick
 #include "summon-consumer.inc"
+#undef DwmGetWindowAttribute
 #undef GetTickCount64
 #undef GetForegroundWindow
 // All other public power consumers are inert ports. The actual projector and
@@ -324,7 +347,10 @@ static bool fanStartupWakeCurrent(const ymcc::sleeppower::SharedPowerV1&,unsigne
 static bool fanManualActivityRevision(std::uint64_t&){return false;}
 static bool fanActivityIntentPresent(){return false;}
 static void fanHostQueueSuspend(const char*,unsigned long long){throw std::logic_error("unselected Fan Host suspend");}
-static void fanHostScheduleFanResume(unsigned long long,bool){throw std::logic_error("unselected Fan Host resume");}
+static struct {std::uint64_t revocationRevision()const{return 0;}} g_sharedPowerRevocations;
+static void sgJoinLateRetryWake(const ymcc::sleeppower::SharedPowerV1&){}
+struct FanResumePort{bool registered,awaitingPower;};
+static FanResumePort fanHostScheduleFanResume(unsigned long long,bool){throw std::logic_error("unselected Fan Host resume");}
 static void publishSharedFanWake(unsigned long long){throw std::logic_error("unselected Fan wake publication");}
 static bool steamAppearancePublicReady(unsigned long long,const ymcc::sleeppower::SharedPowerV1*)noexcept{++otherPowerConsumers;return true;}
 static bool nativeAyaLightingPublicReady(const ymcc::sleeppower::SharedPowerV1&){return true;}
@@ -347,6 +373,16 @@ static void publishPowerToActualProjector(){sharedPower.publicationRevision=++g_
 static void need(bool value,const char* why){if(!value)throw std::runtime_error(why);}
 static void cleanup(){sharedPower={};sharedPower.generation=1;sharedPower.flags=ymcc::sleeppower::kKnown;removeFailures=destroyFailures=0;g_gameOverlay.end("fixture-cleanup");returnFailures=attachFailures=submitFailures=0;gameOverlaySurfaceRestore();if(g_controllerEditorWidth.active())endControllerEditorWidth(g_controllerEditorWidth.owner);if(failedDestroy&&IsWindow(failedDestroy))DestroyWindow(failedDestroy);failedDestroy=nullptr;g_mainWebViewComposition.enabled=true;g_ctrl=&controller;g_view=&view;}
 #include "game_overlay_surface_render_ready_cases.inc"
+// Use the real ordinary withdrawal, including its post-hide isolation audit.
+// The private HWND has DefWindowProc only; no OEM handler or WebView IPC.
+static bool g_rogHideEnsureDone=false;
+static constexpr UINT WM_ROG_HIDE_ENSURE=WM_USER+21;
+static void stopTaskbarLayoutObserver(){}
+static bool windowAnimationsEnabled(){return false;}
+static void ipc_emit(const char* name){
+ if(std::string_view(name)=="window.hidden"&&onBackgroundHide)onBackgroundHide();
+}
+#include "ordinary-hide.inc"
 int wmain(int argc,wchar_t** argv){
  if(argc!=2)return 2;json result={{"scope","actual surface, original overlay route, shared input/output and virtual neutral decisions; real private-desktop HWNDs; controlled OS/power/settings/Host and COM/panel ports; observes native edge requests, not isolation worker execution, renderer or device input"}};json cases=json::array();bool ok=true;
  const auto original=GetThreadDesktop(GetCurrentThreadId());auto name=L"YMCC_SurfaceStorm_"+std::to_wstring(GetCurrentProcessId());auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,DESKTOP_CREATEWINDOW|DESKTOP_READOBJECTS|DESKTOP_WRITEOBJECTS,nullptr);if(!desktop||!SetThreadDesktop(desktop))return 3;
@@ -656,6 +692,8 @@ int wmain(int argc,wchar_t** argv){
  struct Model{const char* name;const char* manufacturer;const char* board;Profile profile;};
  const Model models[]={
   {"Win5","GPD","G1618-05",Profile::Gpd},
+  {"Claw","MICRO-STAR INTERNATIONAL","MS-1T52",Profile::Msi},
+  {"SteamDeck","Valve","Jupiter",Profile::Unsupported},
   {"ROG-Ally-X","ASUSTEK COMPUTER INC.","RC72LA",Profile::Rog},
   {"Xbox-ROG-Ally-X","ASUSTEK COMPUTER INC.","RC73XA",Profile::Rog},
   {"OneXPlayer","ONE-NETBOOK TECHNOLOGY CO., LTD.","ONEXPLAYER X2",Profile::Unsupported},
@@ -665,6 +703,9 @@ int wmain(int argc,wchar_t** argv){
   test(name.c_str(),[&]{
    struct Reset {
     ~Reset(){g_gameOverlay.end("matrix-cleanup");fakeCarrierForeground=false;summonForeground=nullptr;
+     fixtureImage.clear();fixtureMonitorExternal=fixtureIdentityUnavailable=false;
+     fixtureMainCloak.reset();g_fullHeight=false;
+     onBackgroundHide={};ShowWindow(g_hwnd,SW_HIDE);g_shortcutRecordingActive=false;
      useProductionOverlayRoute=false;g_realStickTest.virtualTargetEnabled=false;g_controllerFrontendIsolationEnabled=true;}
    } reset;
    useProductionOverlayRoute=true;fakeCarrierForeground=true;
@@ -710,6 +751,159 @@ int wmain(int argc,wchar_t** argv){
    auto stale=target;--stale.processCreated;
    need(!nativeYmccShortcutSummon(stale)&&!g_gameOverlay.active()&&fixtureNativeEdges==edges+2,
     "stale captured process identity cannot present or send an isolation request");
+   // Win5 12:59:25: no usable foreground yet. Steam takes over after the
+   // ordinary summon; WS_VISIBLE survives, but navigation no longer belongs to it.
+   auto steam=target;steam.path=L"C:\\Fixture\\steamwebhelper.exe";steam.fullscreen=true;
+   const auto ordinaryBefore=ordinaryShows;
+   need(nativeYmccShortcutSummon({})&&ordinaryShows==ordinaryBefore+1&&gameOverlayMainPresented(g_hwnd),
+    "unbound startup must retain its ordinary route");
+   summonForeground=targetWindow;
+   need(!gamepadUiInputEligible()&&!gamepadUiOutputIsolationEligible(),"background main does not own the controller");
+   stale=steam;--stale.processCreated;
+   need(!nativeYmccShortcutSummon(stale)&&gameOverlayMainPresented(g_hwnd)&&fixtureNativeEdges==edges+2,
+    "stale fullscreen identity cannot withdraw the background main");
+   g_shortcutRecordingActive=true;
+   const bool duringRecording=nativeYmccShortcutSummon(steam);
+   g_shortcutRecordingActive=false;
+   need(!duringRecording&&gameOverlayMainPresented(g_hwnd),"another input owner must prevent the transfer");
+   g_mainWebViewComposition.enabled=false;
+   const bool unavailable=nativeYmccShortcutSummon(steam);
+   g_mainWebViewComposition.enabled=true;
+   need(!unavailable&&gameOverlayMainPresented(g_hwnd)&&fixtureNativeEdges==edges+2,
+    "missing composition must not discard the existing window");
+   g_focusSession.active=true;
+   need(nativeYmccShortcutSummon(steam)&&g_gameOverlay.active()&&!gameOverlayMainPresented(g_hwnd),
+    "one fullscreen recall must transfer the background main to the overlay");
+   need(!fixtureSteamLightExcluded&&g_gameOverlay.snapshot()->target==targetWindow&&
+    gamepadUiInputEligible()&&gamepadUiOutputIsolationEligible()&&selectedVirtualUiNeutral(plan)==virtualOn&&
+    ordinaryShows==ordinaryBefore+1&&fixtureNativeEdges==edges+4&&fixtureLastIsolationRequest&&g_focusIsolationPrepared&&controller.visible,
+    "recall must restore navigation without stealing focus or duplicating output claims");
+   need(nativeYmccShortcutSummon(steam)&&!g_gameOverlay.active()&&!gameOverlayMainPresented(g_hwnd)&&
+    !gamepadUiInputEligible()&&!gamepadUiOutputIsolationEligible()&&GetParent(child)==g_hwnd&&fixtureNativeEdges==edges+5,
+    "one close returns the browser and leaves neither surface owning input");
+   need(nativeYmccShortcutSummon({}),"open ordinary main again");
+   onBackgroundHide=[&]{summonForeground=child;};
+   need(!nativeYmccShortcutSummon(steam)&&!g_gameOverlay.active()&&fixtureNativeEdges==edges+6&&!fixtureLastIsolationRequest,
+    "a foreground swap during withdrawal cannot authorize an overlay");
+   onBackgroundHide={};summonForeground=targetWindow;
+   need(nativeYmccShortcutSummon({}),"ordinary recovery after target change");
+   onBackgroundHide=[&]{++sharedPower.suspendSerial;};
+   need(!nativeYmccShortcutSummon(steam)&&!g_gameOverlay.active()&&fixtureNativeEdges==edges+7&&!fixtureLastIsolationRequest,
+    "a suspend during withdrawal cannot rebase the old press onto new power");
+   onBackgroundHide={};
+   need(nativeYmccShortcutSummon({}),"reopen before disabled-isolation transfer");
+   g_controllerFrontendIsolationEnabled=false;
+   need(nativeYmccShortcutSummon(steam)&&g_gameOverlay.active()&&gamepadUiInputEligible()&&
+    !gamepadUiOutputIsolationEligible()&&!selectedVirtualUiNeutral(plan)&&!fixtureLastIsolationRequest,
+    "background transfer must also navigate with isolation disabled");
+   need(nativeYmccShortcutSummon(steam)&&!g_gameOverlay.active(),"close without isolation");
+   g_controllerFrontendIsolationEnabled=true;
+   if(!fse){
+    const auto shows=ordinaryShows;
+    need(nativeYmccShortcutSummon({})&&nativeYmccShortcutSummon(target)&&!g_gameOverlay.active()&&
+     gameOverlayMainPresented(g_hwnd)&&ordinaryShows==shows+2,"non-fullscreen background recall stays ordinary");
+    ShowWindow(g_hwnd,SW_HIDE);
+   }
+   // Win5 15:32:06: second-instance show left WS_VISIBLE on the ordinary
+   // full-height main, but the shell cloaked it behind the fullscreen game.
+   auto game=target;game.fullscreen=true;
+   g_fullHeight=true;
+   ShowWindow(g_hwnd,SW_SHOWNOACTIVATE);controller.visible=true;
+   const auto beforeCloak=fixtureNativeEdges;
+   const auto noTransfer=[&](const FocusTargetSnapshot& captured){
+    return !nativeYmccShortcutSummon(captured)&&gameOverlayMainPresented(g_hwnd)&&
+     !g_gameOverlay.active()&&GetParent(child)==g_hwnd&&fixtureNativeEdges==beforeCloak;
+   };
+   for(DWORD cloak:{DWM_CLOAKED_APP,DWM_CLOAKED_INHERITED,DWM_CLOAKED_APP|DWM_CLOAKED_SHELL}){
+    fixtureMainCloak=cloak;
+    need(noTransfer(game),"app, inherited and mixed cloaks cannot authorize a shell transfer");
+   }
+   fixtureMainCloak=DWM_CLOAKED_SHELL;
+   need(!readShortcutWindowVisibility(g_hwnd).presentable()&&!gamepadUiInputEligible(),
+    "WS_VISIBLE alone cannot own navigation behind the shell");
+   if(fse){
+    auto wrongBirth=game;--wrongBirth.processCreated;
+    need(noTransfer(wrongBirth)&&noTransfer(target),"require the same live fullscreen process and target");
+    need(nativeYmccShortcutSummon(game)&&g_gameOverlay.active()&&!gameOverlayMainPresented(g_hwnd),
+     "first Xbox FSE press must transfer the shell-cloaked full-height main");
+    const auto live=g_gameOverlay.snapshot();
+    need(live&&live->target==targetWindow&&GetParent(child)==live->carrier&&controller.visible&&
+     gamepadUiInputEligible()&&gamepadUiOutputIsolationEligible()&&selectedVirtualUiNeutral(plan)==virtualOn&&
+     fixtureNativeEdges==beforeCloak+2&&fixtureLastIsolationRequest,
+     "transfer must restore navigation and the selected isolation on the same press");
+    need(nativeYmccShortcutSummon(game)&&!g_gameOverlay.active()&&!gameOverlayMainPresented(g_hwnd)&&
+     GetParent(child)==g_hwnd&&!gamepadUiInputEligible()&&!gamepadUiOutputIsolationEligible()&&
+     fixtureNativeEdges==beforeCloak+3&&!fixtureLastIsolationRequest,"one toggle releases the FSE transfer");
+    ShowWindow(g_hwnd,SW_SHOWNOACTIVATE);
+    g_controllerFrontendIsolationEnabled=false;
+    need(nativeYmccShortcutSummon(game)&&gamepadUiInputEligible()&&!gamepadUiOutputIsolationEligible()&&
+     !selectedVirtualUiNeutral(plan)&&!fixtureLastIsolationRequest,"shell transfer respects disabled isolation");
+    need(nativeYmccShortcutSummon(game)&&!g_gameOverlay.active(),"close unisolated FSE transfer");
+    g_controllerFrontendIsolationEnabled=true;
+   }else{
+    need(noTransfer(game),"shell cloak outside Xbox FSE cannot withdraw an ordinary window");
+    ShowWindow(g_hwnd,SW_HIDE);
+   }
+   fixtureMainCloak.reset();g_fullHeight=false;
+   // 17:03:38: the real return-target filter produced an empty snapshot.
+   // The foreground was an invisible owned HWiNFO64 #32770, not Steam.
+   Window dialog{CreateWindowExW(WS_EX_NOACTIVATE,L"#32770",L"",WS_POPUP,
+    20,20,240,120,targetWindow,nullptr,cls.hInstance,nullptr)};
+   need(dialog.window&&!IsWindowVisible(dialog.window)&&GetWindow(dialog.window,GW_OWNER)==targetWindow,
+    "create a hidden owned dialog");
+   summonForeground=dialog.window;g_fullHeight=true;
+   fixtureImage=L"C:\\Fixture\\HWiNFO64.exe";
+   const auto expectOrdinary=[&]{
+    const auto shows=ordinaryShows;
+    need(nativeYmccShortcutSummon({})&&!g_gameOverlay.active()&&ordinaryShows==shows+1,
+     "do not generalize the monitor exception to other empty captures");
+    ShowWindow(g_hwnd,SW_HIDE);controller.visible=false;
+   };
+   expectOrdinary(); // own PID
+   fixtureMonitorExternal=true;
+   fixtureIdentityUnavailable=true;expectOrdinary();fixtureIdentityUnavailable=false;
+   fixtureImage=L"C:\\Fixture\\NotHWiNFO64.exe";expectOrdinary();
+   fixtureImage=L"C:\\Fixture\\HWiNFO64.exe";
+   ShowWindow(dialog.window,SW_SHOWNOACTIVATE);expectOrdinary();ShowWindow(dialog.window,SW_HIDE);
+   if(!fse)expectOrdinary();
+   else {
+    const auto before=fixtureNativeEdges,shows=ordinaryShows;
+    need(nativeYmccShortcutSummon({})&&g_gameOverlay.active()&&!gameOverlayMainPresented(g_hwnd)&&ordinaryShows==shows,
+     "first FSE press with invisible monitor foreground must not activate ordinary main");
+    const auto anchor=g_gameOverlay.snapshot();
+    need(anchor&&!anchor->globalProbe&&anchor->target==dialog.window&&!fixtureRegisteredTarget&&!fixturePendingTarget&&
+     !fixtureSteamLightExcluded&&!IsWindowVisible(dialog.window)&&GetParent(child)==anchor->carrier&&
+     gamepadUiInputEligible()&&gamepadUiOutputIsolationEligible()&&selectedVirtualUiNeutral(plan)==virtualOn&&
+     fixtureNativeEdges==before+1,"monitor only anchors the display, never game registration or return focus");
+    summonForeground=targetWindow;
+    need(!gamepadUiInputEligible()&&!gamepadUiOutputIsolationEligible(),"new foreground cannot inherit monitor presentation");
+    SendMessageW(anchor->carrier,ymcc::gameoverlay::Carrier::message,static_cast<WPARAM>(anchor->session),0);
+    need(!g_gameOverlay.active()&&!IsWindowVisible(dialog.window)&&GetParent(child)==g_hwnd&&fixtureNativeEdges==before+2,
+     "foreground switch returns the exact presentation");
+    summonForeground=dialog.window;
+    need(nativeYmccShortcutSummon({})&&g_gameOverlay.active(),"reopen monitor case on explicit action");
+    const auto reopened=g_gameOverlay.snapshot();
+    ShowWindow(dialog.window,SW_SHOWNOACTIVATE);
+    SendMessageW(reopened->carrier,ymcc::gameoverlay::Carrier::message,static_cast<WPARAM>(reopened->session),0);
+    need(!g_gameOverlay.active()&&IsWindowVisible(dialog.window),"visible dialog retires the special route without hiding it");
+    ShowWindow(dialog.window,SW_HIDE);
+    for(bool birthChange:{true,false}){
+     need(nativeYmccShortcutSummon({})&&g_gameOverlay.active(),"fresh monitor proof allows an explicit summon");
+     const auto prior=g_gameOverlay.snapshot();
+     if(birthChange)++fixtureBirth;else fixtureIdentityUnavailable=true;
+     SendMessageW(prior->carrier,ymcc::gameoverlay::Carrier::message,static_cast<WPARAM>(prior->session),0);
+     fixtureIdentityUnavailable=false;if(birthChange)--fixtureBirth;
+     need(!g_gameOverlay.active()&&!gamepadUiOutputIsolationEligible()&&!IsWindowVisible(dialog.window),
+      "lost or replaced monitor identity cannot keep a presentation alive");
+    }
+    g_controllerFrontendIsolationEnabled=false;
+    need(nativeYmccShortcutSummon({})&&gamepadUiInputEligible()&&!gamepadUiOutputIsolationEligible()&&
+     !selectedVirtualUiNeutral(plan)&&!fixtureLastIsolationRequest,"monitor route respects isolation off");
+    need(nativeYmccShortcutSummon({})&&!g_gameOverlay.active()&&!IsWindowVisible(dialog.window),
+     "toggle returns the overlay without exposing monitor");
+    g_controllerFrontendIsolationEnabled=true;
+   }
+   fixtureMonitorExternal=false;fixtureImage.clear();summonForeground=targetWindow;g_fullHeight=false;
    need(nativeYmccShortcutSummon(target)&&g_gameOverlay.active(),"current target can reopen after stale refusal");
    ++sharedPower.suspendSerial;
    need(!gamepadUiInputEligible()&&!gamepadUiOutputIsolationEligible()&&!selectedVirtualUiNeutral(plan),

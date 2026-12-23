@@ -21,7 +21,11 @@ state.switchSource=side=>{
  sources.forEach(fn=>fn())
 }
 state.select=name=>{state.game=name?{name,pid:1,processCreated:'1',path:name}:null;listeners.forEach(fn=>fn())}
-export const captureSharedPowerPublicationPermit=()=>({operationKey:'one',current:()=>true,wire:{}})
+state.publication=1
+export const captureSharedPowerPublicationPermit=()=>{
+ const revision=state.publication
+ return {operationKey:'one',current:()=>revision===state.publication,wire:{powerPublicationRevision:revision}}
+}
 let generation=1
 const cleared=new Set()
 export const getSettingsGeneration=()=>generation
@@ -48,9 +52,26 @@ export const invoke=async(cmd,a)=>{
   if(state.failPanelOnce){state.failPanelOnce=false;state.panelFailedAt=performance.now();return null}
   return {current:state.mode,key:'panel',angle:0,options:[{size:'1920 × 1080',hz:60,id:'base'},{size:'1280 × 720',hz:60,id:'small'},{size:'1280 × 720',hz:120,id:'fast'}]}
  }
- if(a.action==='system.volume')return {ok:true,source:'speakers',value:22}
+ if(a.action==='system.volume'){
+  if('value' in a){
+   if(a.source!=='speakers'||a.expected!==22)throw Error('stale volume')
+   state.volumeWrites=(state.volumeWrites||0)+1
+   return {ok:true,source:'speakers',value:a.value,...state.volumeReply}
+  }
+  return {ok:true,source:'speakers',value:22}
+ }
+ if(!('value' in a)&&state.holdLevelRead){
+  state.holdLevelRead=false
+  const sampled={ok:true,value:state.value,source:state.side}
+  await new Promise(resolve=>state.releaseLevelRead=resolve)
+  return sampled
+ }
  if('value' in a&&state.failOnce){state.failOnce=false;state.failedAt=performance.now();return {ok:false}}
  if('value' in a){state.writes.push(a.value);state.value=a.value}
+ if('value' in a&&state.holdExit){
+  state.holdExit=false
+  await new Promise(resolve=>state.releaseExit=resolve)
+ }
  if('value' in a&&state.failActivate){state.failActivate=false;state.failedAt=performance.now();return {ok:false,saved:true,source:state.side,value:a.value}}
  if(a.rememberGlobalBrightness===true&&state.failPreference){state.failPreference=false;return {ok:true,source:state.side,value:a.value,preferenceSaved:false}}
  if(a.rememberGlobalBrightness===true)state.globalBrightness.push(a.value)
@@ -101,7 +122,8 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,env,measure)=>{
  await withBootBrowserScratch(profile,()=>measure(profile),async()=>{
   const session=await launchBootBrowser(workspaceChromium)
   try{
-   const page=await session.browser.newPage()
+   const context=await session.browser.newContext()
+   const page=await context.newPage()
    page.setDefaultTimeout(3000)
    const errors=[]
    page.on('pageerror',e=>errors.push(e.message))
@@ -121,6 +143,22 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,env,measure)=>{
     el.value=String(v);el.dispatchEvent(new Event('input',{bubbles:true}))
    },value)
    await wait(50)
+   const audio=page.locator('[data-gp-game-row="volume"] input')
+   for(const reply of [{ok:'false'},{source:'headphones'},{value:50},{}]){
+    await page.evaluate(reply=>{window.test.volumeReply=reply},reply)
+    await audio.evaluate(el=>{
+     el.dispatchEvent(new CustomEvent('gp:slider-edit-start',{bubbles:true}))
+     el.value='0';el.dispatchEvent(new Event('input',{bubbles:true}))
+     el.dispatchEvent(new Event('change',{bubbles:true}))
+    })
+    if(Object.keys(reply).length){
+     await page.getByText('音量 · 重试',{exact:true}).click()
+     await page.waitForFunction(()=>document.querySelector('[data-gp-game-row="volume"] input')?.value==='22')
+    }else await page.waitForFunction(()=>document.querySelector('[data-gp-game-row="volume"] input')?.value==='0')
+   }
+   assert.equal(await page.evaluate(()=>window.test.volumeWrites),4)
+   assert.equal(await input.inputValue(),'50')
+   console.log('PASS Y volume rejects invalid replies, source changes and wrong levels; explicit zero commits')
    // The panel stayed connected but another app changed its mode while
    // the global dropdown was open. The old click must not be persisted.
    await page.locator('[aria-label="分辨率"]').click()
@@ -275,13 +313,94 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,env,measure)=>{
       return before
      },entering)
      const expectedMode=entering?'fast':'base'
+     await page.waitForFunction(value=>!!window.test.panelFailedAt&&window.test.value===value,entering?75:prior)
+     await page.evaluate(()=>{window.test.publication++})
      await page.waitForFunction(mode=>window.test.mode===mode,expectedMode)
      assert.ok(await page.evaluate(()=>performance.now()-window.test.panelFailedAt>=900))
      assert.deepEqual(await page.evaluate(n=>window.test.modes.slice(n),before),[expectedMode])
      assert.equal(await page.evaluate(()=>window.test.value),entering?75:prior)
     }
     assert.deepEqual(await journal(),[null,null])
-    console.log('PASS hidden Y transient panel read on entry and exit',side)
+    console.log('PASS hidden Y transient panel read across metadata update on entry and exit',side)
+    await select('a.exe')
+    await page.waitForFunction(()=>window.test.value===75&&window.test.mode==='fast')
+    const beforeExit=await page.evaluate(()=>{
+     const s=window.test
+     s.failOnce=true;s.failedAt=undefined
+     const count=s.writes.length
+     s.select(null)
+     return count
+    })
+    await page.waitForFunction(()=>!!window.test.failedAt&&window.test.mode==='base')
+    await page.evaluate(()=>{window.test.publication++})
+    await page.waitForFunction(value=>window.test.value===value,prior)
+    assert.deepEqual(await page.evaluate(n=>window.test.writes.slice(n),beforeExit),[prior])
+    assert.deepEqual(await journal(),[null,null])
+    console.log('PASS hidden Y exit restore across metadata update',side)
+    await select('a.exe')
+    await page.waitForFunction(()=>window.test.value===75&&window.test.mode==='fast')
+    const beforeFault=await page.evaluate(side=>{
+     const s=window.test,original=Storage.prototype.getItem
+     let reads=0
+     Storage.prototype.getItem=function(key){
+      if(this===localStorage&&key==='ymcc.menu.brightness.restore.v1:'+side&&++reads===(side==='ac'?1:2)){
+       Storage.prototype.getItem=original
+       s.storageFailedAt=performance.now()
+       throw new Error('fixture: transient journal access')
+      }
+      return original.call(this,key)
+     }
+     const count=s.writes.length
+     s.select(null)
+     return count
+    },side)
+    await page.waitForFunction(v=>window.test.storageFailedAt&&window.test.value===v&&window.test.mode==='base',prior)
+    assert.ok(await page.evaluate(()=>performance.now()-window.test.storageFailedAt>=900))
+    assert.deepEqual(await page.evaluate(n=>window.test.writes.slice(n),beforeFault),[prior])
+    assert.deepEqual(await journal(),[null,null])
+    console.log('PASS hidden Y exit recovers after transient journal read failure',side)
+    const peer=await page.context().newPage()
+    try{
+     await peer.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<div></div>'}))
+     await peer.goto('http://localhost/')
+     await select('a.exe')
+     await page.waitForFunction(()=>window.test.value===75)
+     const from=await page.evaluate(()=>{
+      const s=window.test;s.holdExit=true;s.select(null);return s.writes.length
+     })
+     await page.waitForFunction(()=>!!window.test.releaseExit)
+     await peer.evaluate(side=>localStorage.setItem('ymcc.menu.brightness.restore.v1:'+side,'67'),side)
+     await page.evaluate(()=>window.test.releaseExit())
+     await page.waitForFunction(()=>window.test.value===67)
+     assert.deepEqual(await page.evaluate(n=>window.test.writes.slice(n),from),[prior,67])
+     assert.deepEqual(await journal(),[null,null])
+     console.log('PASS peer global brightness change during exit survives the stale reply',side)
+    }finally{await peer.close()}
+    await select('a.exe')
+    await page.waitForFunction(()=>window.test.value===75)
+    await page.evaluate(side=>{
+     const original=Storage.prototype.removeItem
+     Storage.prototype.removeItem=function(key){
+      if(key==='ymcc.menu.brightness.restore.v1:'+side)throw Error('fixture removal unavailable')
+      return original.call(this,key)
+     }
+     window.test.select(null)
+    },side)
+    await page.waitForFunction(side=>window.test.value===67&&
+     localStorage.getItem('ymcc.menu.brightness.restore.v1:'+side)!=='67',side)
+    await page.reload()
+    await page.addScriptTag({content:result.outputFiles[0].text})
+    await wait(50)
+    if(side==='dc'){
+     await page.evaluate(()=>window.test.switchSource('dc'))
+     await wait(27)
+    }
+    assert.deepEqual(await page.evaluate(()=>window.test.writes),[])
+    await select('a.exe');await wait(75)
+    await select(null);await wait(prior)
+    assert.deepEqual(await page.evaluate(()=>window.test.writes),[75,prior])
+    assert.deepEqual(await journal(),[null,null])
+    console.log('PASS completed restore survives a browser reload after storage removal failure',side)
    }
    console.log('PASS page reload with existing game brightness and independent AC/DC journals')
    await page.reload()
@@ -312,6 +431,56 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,env,measure)=>{
    await wait(51)
    assert.deepEqual(await page.evaluate(()=>window.test.globalBrightness),[49,50,51])
    console.log('PASS stale global brightness draft retired and fresh edit accepted after reset')
+   const otherWindow=await context.newPage()
+   try{
+    await otherWindow.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<div></div>'}))
+    await otherWindow.goto('http://localhost/')
+    for(const side of ['ac','dc']){
+     const base=await page.evaluate(side=>{const s=window.test;s.switchSource(side);return s.value},side)
+     await wait(base)
+     await select('a.exe');await wait(75)
+     const damaged=side==='ac'?'1e-400':'100.000000000000001'
+     const key='ymcc.menu.brightness.restore.v1:'+side
+     const activeWrites=await page.evaluate(()=>[...window.test.writes])
+     await otherWindow.evaluate(([key,value])=>localStorage.setItem(key,value),[key,damaged])
+     await select(null)
+     await page.getByRole('button',{name:'亮度 · 重试'}).waitFor()
+     assert.deepEqual(await page.evaluate(()=>window.test.writes),activeWrites)
+     assert.equal(await otherWindow.evaluate(key=>localStorage.getItem(key),key),damaged)
+     await otherWindow.evaluate(([key,value])=>localStorage.setItem(key,value),[key,String(base)])
+     await page.getByRole('button',{name:'亮度 · 重试'}).click()
+     await wait(base)
+     assert.deepEqual(await journal(),[null,null])
+     assert.deepEqual(await page.evaluate(()=>window.test.writes),[...activeWrites,base])
+     console.log('PASS game exit ignores rounded journal and restores only a repaired value',side)
+     const before=await page.evaluate(()=>[...window.test.writes])
+     await draft(19)
+     await otherWindow.evaluate(side=>localStorage.setItem('ymcc.menu.brightness.restore.v1:'+side,'0'),side)
+     await input.evaluate(el=>el.dispatchEvent(new Event('change',{bubbles:true})))
+     await page.getByRole('button',{name:'亮度 · 重试'}).waitFor()
+     assert.deepEqual(await journal(),side==='ac'?['0',null]:[null,'0'])
+     assert.deepEqual(await page.evaluate(()=>window.test.writes),before)
+     await page.getByRole('button',{name:'亮度 · 重试'}).click()
+     await wait(0)
+     assert.deepEqual(await journal(),[null,null])
+     assert.deepEqual(await page.evaluate(()=>window.test.writes),[...before,0])
+     console.log('PASS peer zero restore wins against an open global slider',side)
+     await otherWindow.evaluate(side=>localStorage.setItem('ymcc.menu.brightness.restore.v1:'+side,'0'),side)
+     await page.evaluate(()=>{
+      const s=window.test
+      s.releaseLevelRead=undefined;s.value=75;s.holdLevelRead=true;s.select('a.exe')
+     })
+     await page.waitForFunction(()=>!!window.test.releaseLevelRead)
+     await otherWindow.evaluate(side=>localStorage.removeItem('ymcc.menu.brightness.restore.v1:'+side),side)
+     await page.evaluate(()=>{window.test.value=0;window.test.releaseLevelRead()})
+     await wait(75)
+     assert.deepEqual(await journal(),side==='ac'?['0',null]:[null,'0'])
+     await select(null);await wait(0)
+     assert.deepEqual(await journal(),[null,null])
+     assert.deepEqual(await page.evaluate(()=>window.test.writes),[...before,0,75,0])
+     console.log('PASS peer restoration during a stale game-entry read',side)
+    }
+   }finally{await otherWindow.close()}
    assert.deepEqual(errors,[])
    console.log('PASS Vue brightness edit, cancel, game switch, pointer, unmount and exit',writes)
   }finally{await session.close()}

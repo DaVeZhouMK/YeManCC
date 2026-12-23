@@ -51,6 +51,18 @@ export function saveYSettings(path:string, value:YLosslessOptions | null) {
   else localStorage.removeItem(key(path));
 }
 
+// Only the matched EXE block, never the first/default profile or the new-game draft.
+export function gameFrameSetting(block?:string):string {
+  if(!block)return '';
+  const frame=block.match(/<FrameGeneration>\s*(LSFG3|LSFG4|NONE)\s*<\/FrameGeneration>/)?.[1];
+  if(!frame)return '';
+  if(frame==='NONE')return '帧生成已关闭';
+  const mode=block.match(/<LSFG3Mode1>\s*(FIXED|ADAPTIVE)\s*<\/LSFG3Mode1>/)?.[1];
+  const multiplier=block.match(/<LSFG3Multiplier>\s*([1-9]\d?)\s*<\/LSFG3Multiplier>/)?.[1];
+  const detail=mode==='ADAPTIVE'?'自适应':mode==='FIXED'&&multiplier?multiplier+'×':'';
+  return (frame==='LSFG4'?'LSFG 4.0':'LSFG 3.1')+(detail?' · '+detail:'');
+}
+
 export const yLosslessRows = [
   {key:'frame', name:'帧生成', choices:[['NONE','关'],['LSFG3','LSFG 3.1'],['LSFG4','LSFG 4.0']]},
   {key:'multiplier', name:'插帧倍数', choices:[[2,'2×'],[3,'3×'],[4,'4×']]},

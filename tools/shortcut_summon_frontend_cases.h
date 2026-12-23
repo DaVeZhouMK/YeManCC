@@ -480,6 +480,11 @@ static void shieldLoad(const json& rules) {
     resetRoute(rules);fixtureWindowVisible=false;fixtureWindowForeground=false;
     shieldTick(0,10000); // Actual revision/parser arm requires a neutral sample.
 }
+#if defined(YMCC_SHORTCUT_ONEX_BINDING_SOURCE)
+static LRESULT recordedMouse(WORD,bool,DWORD);
+static LRESULT recordedMouseKeyboard(WORD,bool,DWORD);
+static void recordedMouseDrain();
+#endif
 static void shortcutSummonActionShieldCases(int mode=0) {
     // Mutation subset 1: candidate dispatcher/summon disconnect must fail here.
     if(mode!=2) {
@@ -522,14 +527,30 @@ static void shortcutSummonActionShieldCases(int mode=0) {
             r["origin"]="custom";r["params"]=json::object();
             if(desktop)r["inputs"].push_back({{"source","mouse"},{"code","MouseRight"}});
             shieldLoad(json::array({r}));fixtureCapturedTarget={true,desktop?700ull:701ull};
-            if(desktop){fixtureDesktopDown={VK_LCONTROL,VK_RBUTTON};shieldTick(0,10100);}
+            if(desktop){
+                fixtureDesktopDown={VK_LCONTROL,VK_RBUTTON};
+#if defined(YMCC_SHORTCUT_ONEX_BINDING_SOURCE)
+                // As in the recorded shortcut suite, held state is not a fresh
+                // chord. Feed both edges through the existing in-memory hooks.
+                fixtureTick=10090;
+                recordedMouseKeyboard(VK_LCONTROL,false,0);recordedMouse(VK_RBUTTON,false,0);
+                nativeDesktopFunctionDrain();
+#endif
+                shieldTick(0,10100);
+            }
             else {
                 const auto generation=activateProducer(OemProducerId::RogClick);BYTE lib[]={0x5A,147};
                 fixtureTick=10100;rogOemKeyParse(lib,2,generation);nativeOemProducerDrain();flushJobs();
             }
             check(fixtureOwnActions==std::vector<std::string>{"window.summon"},"desktop/OEM custom action reaches the shared summon");
             shieldState(true,"desktop/OEM summon shield without shoulder sample");
-            fixtureDesktopDown.clear();fixtureOemMask=0;shieldTick(0,10200);
+            fixtureDesktopDown.clear();
+#if defined(YMCC_SHORTCUT_ONEX_BINDING_SOURCE)
+            if(desktop){
+                recordedMouse(VK_RBUTTON,true,0);recordedMouseKeyboard(VK_LCONTROL,true,0);recordedMouseDrain();
+            }
+#endif
+            fixtureOemMask=0;shieldTick(0,10200);
             shieldState(true,"desktop/OEM trigger release keeps UI ownership");
             fixtureWindowZoomed=true;nativeYmccShortcutEmit("window.summon",0);flushJobs();
             shieldState(false,"desktop/OEM toggle returns game output");

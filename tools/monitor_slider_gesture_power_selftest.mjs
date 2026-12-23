@@ -1,14 +1,15 @@
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { parse, compileScript } from 'vue/compiler-sfc';
-import { transformSync } from 'esbuild';
+import { transform } from 'esbuild';
 
 const filename = 'src/components/Slider.vue';
 const { descriptor, errors } = parse(readFileSync(filename, 'utf8'), { filename });
 assert.deepEqual(errors, []);
 const script = compileScript(descriptor, { id: 'scoped-slider' });
-const code = transformSync(script.content, { loader: 'ts', format: 'cjs' }).code;
+const code = (await withMonitorModelOutput(null,'slider-gesture-power',()=>transform(script.content, { loader: 'ts', format: 'cjs' }))).code;
 const monitor = parse(readFileSync('src/components/MonitorOutputSettings.vue', 'utf8')).descriptor.template.content;
 const tags = monitor.match(/<Slider\b[^]*?\/>/g);
 assert(tags.length > 0 && tags.every(tag => tag.includes(':edit-scope="monitorSliderScope"')));

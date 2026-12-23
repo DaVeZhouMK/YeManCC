@@ -132,6 +132,7 @@ export function acceptVirtualOutputRuntime(
 export function virtualOutputPresentation(
   runtime: VirtualOutputRuntimeState | null, enabled: boolean, persona: string, busy = false,
   externalPriority: ExternalPriorityRuntimeState | null = null,
+  steamSidebar?: {direct:boolean},
 ): VirtualOutputPresentation {
   const pending = (text: string, detail: string): VirtualOutputPresentation => ({ text: '虚拟手柄-' + text, detail, tone: 'pending' });
   const failure = (reason: string): VirtualOutputPresentation => ({ text: '虚拟手柄-失败',
@@ -143,6 +144,8 @@ export function virtualOutputPresentation(
     if (runtime?.physicalReturnFailed === true) {
       return { text: '本机手柄-恢复未确认', detail: REASONS['physical-return-unconfirmed'], tone: 'warning' };
     }
+    if (steamSidebar?.direct && !(externalPriority?.enabled && externalPriority.externalPresent && externalPriority.builtinHidden))
+      return { text: '内置直连', detail: 'Steam Deck 真机手柄', tone: 'off' };
     const detail = externalPriority?.enabled === true && externalPriority.externalPresent === true && externalPriority.builtinHidden === true
       ? '外接手柄直通，本机物理手柄已隐藏；虚拟手柄保持未开启。'
       : '当前未请求虚拟手柄。';
@@ -174,6 +177,7 @@ export function virtualOutputPresentation(
     return pending('检查中', '设备和输入已有回执，等待本次后端切换完成。');
   }
   if ((persona === 'steamdeck' || persona === 'dualsense-edge') && runtime?.steamRunning === false) {
+    if (steamSidebar) return pending('Steam 状态待确认', '正在 Steam 侧栏中，尚未收到输入服务的 Steam 运行确认。');
     const name = persona === 'steamdeck' ? 'SteamDeck' : 'PS5';
     return { text: '虚拟手柄-Steam未开启实际无效', tone: 'warning',
       detail: name + ' 虚拟手柄需要 Steam 运行后才能实际生效。请先启动 Steam，再确认手柄已被识别。' };

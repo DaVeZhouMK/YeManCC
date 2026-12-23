@@ -65,6 +65,12 @@ int wmain(int argc,wchar_t** argv){
     {
         const rtsslogon::Clock submitted{20000,200000000};
         const networklogon::DemandKey empty{}, keyed{1};
+        using networklogon::coldReceiptName;
+        check(!coldReceiptName(0,keyed)&&!coldReceiptName(1,keyed)&&!coldReceiptName(2,empty),
+              "wake and invalid slots cannot publish a login observation");
+        check(std::wstring_view(coldReceiptName(0,empty))==LR"(Local\YeManCC.NetworkLogon.Boot.v1.V15)"&&
+              std::wstring_view(coldReceiptName(1,empty))==LR"(Local\YeManCC.NetworkLogon.Boot.v1.Legacy)",
+              "two session-local cold slots match the BAT reader");
         unsigned attempts=0,waits=0;
         DWORD error=ERROR_FILE_NOT_FOUND;
         bool becameAvailable=false,previouslySignalled=false,poorClock=false,noClockAdvance=false;
@@ -104,6 +110,29 @@ int wmain(int argc,wchar_t** argv){
         check(absent==INVALID_HANDLE_VALUE&&attempts>=2&&attempts<=12&&waits+1==attempts,"permanently absent owner terminates even if the observed clock stalls");
         reset();check(connect(Action::NetworkV15,keyed)==INVALID_HANDLE_VALUE&&attempts==1&&waits==0,"keyed demand never waits for a new endpoint");
         reset();check(connect(Action::DesktopMode,empty)==INVALID_HANDLE_VALUE&&attempts==1&&waits==0,"SYSTEM worker keeps its original single open");
+    }
+    {
+        using Receipt=networklogon::ColdLogonReceipt;
+        const auto name=L"Local\\YMCC.Test.ColdBoot."+std::to_wstring(GetCurrentProcessId());
+        for(bool success:{false,true}){
+            MemoryHandle reader(nullptr);
+            {
+                Receipt writer(name.c_str());
+                reader.value=OpenFileMappingW(FILE_MAP_READ,FALSE,name.c_str());
+                if(!reader.value||!writer.record)return 8;
+                Receipt collision(name.c_str());
+                collision.finish(true,0);
+                check(!collision.record&&writer.record->state==1&&writer.record->startedMs&&writer.record->awake100ns,
+                      "pending login is not overwritten by another publisher");
+                writer.finish(success,ERROR_ACCESS_DENIED);
+            }
+            const auto view=static_cast<const Receipt::Record*>(MapViewOfFile(reader.value,FILE_MAP_READ,0,0,sizeof(Receipt::Record)));
+            check(view&&view->state==(success?2:3)&&view->error==(success?ERROR_SUCCESS:ERROR_ACCESS_DENIED),
+                  "read-only observer retains actual submission outcome across fast worker exit");
+            if(view)UnmapViewOfFile(view);
+        }
+        MemoryHandle retired(OpenFileMappingW(FILE_MAP_READ,FALSE,name.c_str()));
+        check(!retired.value,"no durable launch authority or stale receipt after both sides retire");
     }
     {
         // Unique test pipe only; no product endpoint, Scheduler, or CLI.

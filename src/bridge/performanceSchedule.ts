@@ -480,10 +480,11 @@ export function onPerformanceScheduleChanged(
 type GameProfilePreparation = { signal: AbortSignal; check: () => void; current: () => boolean };
 
 export async function loadPerformanceSchedule(captureStartup?: (context: ContinuousPerformanceApplicationContext | undefined, settings: UnifiedSettings) => void,
-  preparation?: GameProfilePreparation): Promise<PerformanceScheduleConfig> {
+  preparation?: GameProfilePreparation, options?: { requireReady?: boolean }): Promise<PerformanceScheduleConfig> {
   preparation?.check();
   const generation = getSettingsGeneration();
-  const settings = await waitForGameCustomRead(readPerformanceScheduleSettings(!!captureStartup), preparation?.signal);
+  const requireReady = !!captureStartup || options?.requireReady === true;
+  const settings = await waitForGameCustomRead(readPerformanceScheduleSettings(!!captureStartup, { requireReady }), preparation?.signal);
   preparation?.check();
   assertSettingsGeneration(generation);
   const raw = settings.performanceSchedule as any;
@@ -498,7 +499,8 @@ export async function loadPerformanceSchedule(captureStartup?: (context: Continu
   if (needsTemplate) {
     // Template detection crosses an asynchronous native boundary. Recheck the
     // original source before publishing its result into the shared display cache.
-    const latest = await waitForGameCustomRead(readPerformanceScheduleSettings(), preparation?.signal);
+    const latest = await waitForGameCustomRead(
+      readPerformanceScheduleSettings(false, { requireReady }), preparation?.signal);
     preparation?.check();
     assertSettingsGeneration(generation);
     const latestOwner = JSON.stringify([generation, latest.bootMode, latest.activeBoot]);
@@ -557,6 +559,9 @@ interface PreparedTdpEdit {
   release(): void;
 }
 let activeCoreRule: { key: string; update(bank: ContinuousSideControls, admit: () => boolean): Promise<void>;
+  refreshing?: boolean;
+  confirmRefresh(probe: NonNullable<Awaited<ReturnType<typeof detectCoreArchitecture>>>, mode: ContinuousCoreState['mode'], watts: number): void;
+  refreshState(bank: ContinuousSideControls, dedicated: boolean): { watts: number; mode?: ContinuousCoreState['mode'] } | null;
   prepareTdp?(prior: ContinuousSideControls, next: ContinuousSideControls): Promise<PreparedTdpEdit | null>;
 } | null = null;
 const coreOwnerKey = (side: PowerSide, pid: number, birth: string, generation: number, path = '', identityGeneration?: number) => JSON.stringify([side,pid,birth,generation,path.toLowerCase(),identityGeneration]);
@@ -863,7 +868,7 @@ function loadScopedPerformanceSchedule(wake?: Pick<WakePerformanceAttempt, 'read
   if (!wake) return loadPerformanceSchedule(captureStartup);
   return wake.read(signal => loadPerformanceSchedule(captureStartup, signal && {
     signal, check: () => wake.check(), current: () => !signal.aborted,
-  }));
+  }, { requireReady: true }));
 }
 
 function ensureScopedGameCustomConfig(wake?: Pick<WakePerformanceAttempt, 'signal' | 'check' | 'requireReadyGameProfile'>,
@@ -1306,17 +1311,42 @@ export async function refreshPerformanceScheduleCoreMode(origin: SharedPowerWrit
     assertScheduleOpCurrent();
     if (!current() || !currentPerformanceTarget(snapshot.identity) || continuousIdentityKey(snapshot.identity) !== continuousIdentityKey(latest.identity)) return false;
     const float = getFloatInfo();
-    const watts = float.enabled && float.tdpApplied > 0 ? float.tdpApplied : snapshot.bank.tdp;
-    const mode = toPowerCoreMode(continuousCoreAt(snapshot.bank, watts));
-    await setCoreModeForPowerScope(snapshot.side, mode, origin, publication);
-    // The delayed boot check refreshes core policy only. Reapplying the whole
-    // bank here resets the live float experiment and replays TDP/CPU writes.
-    if (!current()) return false;
-    const activeScheme = await getActiveScheme(reader);
-    assertScheduleOpCurrent();
-    if (!current() || activeScheme.toLowerCase() !== PW.YEMAN.toLowerCase()) return false;
-    await setActiveSchemeForPowerScope(PW.YEMAN, origin, publication, true);
-    return current();
+    // The saved target can differ from the OEM-accepted limit. Do not
+    // reverse the initial core choice or turn a rejected write into a grant.
+    const id = latest.identity;
+    if (!latest.bank || latest.bank.tdpValid === false || architecture.detected === false) return false;
+    if (activeCoreRule && activeCoreRule.key !== coreOwnerKey(snapshot.side, id.pid, id.processCreated,
+        id.generation, id.path, id.identityGeneration)) return false;
+    const confirmed = activeCoreRule ? activeCoreRule.refreshState(latest.bank, id.scope === 'dedicated') : { watts: latest.bank.tdp };
+    if (!confirmed || float.enabled && float.tdpOwnerCurrent === false) return false;
+    const watts = float.enabled ? float.tdpApplied : confirmed.watts;
+    if (!Number.isFinite(watts) || watts < latest.hardwareMinimum ||
+        watts > Math.min(latest.hardwareMaximum, latest.bank.tdp)) return false;
+    // Reassert the last confirmed interval. A float sample near the split
+    // must not bypass stepContinuousCore's hysteresis, confirmation or dwell.
+    const mode = confirmed.mode ?? continuousCoreAt(latest.bank, watts);
+    const rule = activeCoreRule;
+    const stillCurrent = () => current() && rule === activeCoreRule &&
+      (powerSourceMode.value === null || powerSourceMode.value === snapshot.side) &&
+      id.generation === getSettingsGeneration() && currentPerformanceTarget(id);
+    if (!stillCurrent()) return false;
+    // Reserve only the core write. Never restart the float experiment or
+    // reapply TDP/CPU settings while reasserting the boot interval.
+    if (rule) rule.refreshing = true;
+    try {
+      await setCoreModeForPowerScope(snapshot.side, toPowerCoreMode(mode), origin, publication);
+      if (!stillCurrent()) return false;
+      const activeScheme = await getActiveScheme(reader);
+      assertScheduleOpCurrent();
+      if (!stillCurrent() || activeScheme.toLowerCase() !== PW.YEMAN.toLowerCase()) return false;
+      await setActiveSchemeForPowerScope(PW.YEMAN, origin, publication, true);
+      assertScheduleOpCurrent();
+      if (!stillCurrent()) return false;
+      rule?.confirmRefresh(architecture, mode, watts);
+      return true;
+    } finally {
+      if (rule) rule.refreshing = false;
+    }
   }, false).catch(() => false).finally(reader.close);
 }
 
@@ -1896,7 +1926,9 @@ async function loadGameCustomConfigUnlocked(operation:GameCustomOperation = {
         if(forMutation)throw new Error('游戏专属配置损坏，无法局部修改，请先恢复完整配置');
         reason='corrupt';next=defaultGameCustomConfig();
       }else{
-        const legacy=await readSettingsSection('gameCustom');checkGameCustom(operation);
+        // A display cache or runtime fallback must not arm a game profile or
+        // become the first standalone document during a failed unified read.
+        const legacy=await readSettingsSection('gameCustom',{requireReady:true});checkGameCustom(operation);
         // Normalization stamps version 1, so validate the original before migration.
         if(customObject(legacy))assertGameCustomVersion(legacy);
         next=normalizeGameCustom(legacy);
@@ -2781,7 +2813,8 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
         if (scopedSettings) await scopedSettings.confirm();
         // Another window may have replaced the global choice since the save notification.
         if (globalSmt) {
-          const saved = await read(() => readSettingsSection('performanceSchedule', { retryTransientRead: true }));
+          // The safe fallback also reports 'default'; it cannot authorize clearing a live game policy.
+          const saved = await read(() => readSettingsSection('performanceSchedule', { requireReady: true }));
           if (normalizeHyperThreadMode(saved.hyperThreadPolicy) !== mode) throw new SkipApplyError();
         }
         assertScheduleOpCurrent();
@@ -2838,7 +2871,7 @@ export async function updateContinuousPerformanceControls(expected: ContinuousPe
         // No runtime owner/receipt: save the rule without inventing hardware state or restarting a bank.
       } else {
         const frames = !tdpEdit && expected.scope === 'dedicated' ? dedicatedFrameRatePair(latestCustom.rtss[expected.exe],
-          await read(() => edit ? loadGlobalFrameRates() : ensureGlobalFrameRates())) : undefined;
+          await read(() => edit ? loadGlobalFrameRates(undefined, undefined, undefined, { requireReady: true }) : ensureGlobalFrameRates())) : undefined;
         const applied = tdpEdit
           ? await tdpEdit.apply(receipt => { tdpWriteReceipt = receipt; }, admitsEdit)
           : await applyContinuousBankUnsafe(side, bank, expected.scope === 'dedicated' ? { ...expected, policyTarget: true } : undefined, frames, receipt => { tdpWriteReceipt = receipt; }, admitsEdit);
@@ -2974,7 +3007,7 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
         const owns = () => pendingPerformanceApplication === pending && power.key === bankOwnerPower.key && power.current() && current() && revision !== null &&
           revision === getSettingsSectionRevision('performanceSchedule') && generation === getSettingsGeneration();
         if (!receipt.ok || !owns() || !await checkpoint() || !owns()) return;
-        const globalFrames = await loadGlobalFrameRates();
+        const globalFrames = await loadGlobalFrameRates(undefined, undefined, undefined, { requireReady: true });
         const latestFrames = expectedTarget ? dedicatedFrameRatePair(gameCustomCache?.rtss[gameKey], globalFrames) : globalFrames;
         if (!owns() || latestFrames[side].fps !== receiptFrames?.[side].fps || appliedSignature() !== signature) return;
         tdpApplication = { ...receipt };
@@ -3107,8 +3140,16 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
       turboIndex: freq > 0 && freq <= 2000 ? 0 : turbo ? 2 : 0, cpuReceipt, activationReceipt,
       verificationScope: 'policy-commands-not-runtime-frequency' });
   }
-  const architecture = await readWakePerformance(wake, detectCoreArchitecture);
+  let architecture = await readWakePerformance(wake, detectCoreArchitecture);
+  const topologyMissing = () => !architecture || architecture.detected === false;
+  // A retired or incomplete CPU scan is not evidence of uniform cores.
+  // Give the existing bank one fresh read, never retry from the float tick.
+  if (topologyMissing()) {
+    if (!await bankCheckpoint()) return false;
+    architecture = await readWakePerformance(wake, detectCoreArchitecture);
+  }
   let coreState: ContinuousCoreState | null = null;
+  let coreWrites = 0;
   let currentWatts: number | null = acceptedWatts;
   let liveCheckpoint: (() => Promise<boolean>) | null = null;
   const corePower = () => {
@@ -3120,7 +3161,8 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     // already be closed; all durable bank, power and game checks still apply.
     const current = ownsRead ? () => checkpoint(ownsRead) : immediate || !liveCheckpoint ? checkpoint : liveCheckpoint;
     const powerCurrent = () => origin !== null && origin.key === bankOwnerPower.key && origin.current() && ownsRead?.() !== false;
-    if (!architecture?.heterogeneous || !origin || !powerCurrent() || !await current() || !powerCurrent()) return;
+    if (topologyMissing() || !architecture?.heterogeneous || !origin || !powerCurrent() || !await current() || !powerCurrent()) return;
+    if (bankOwner.refreshing) return;
     currentWatts = watts;
     const now = Date.now();
     const next = bank.mode === 'manual' ? { mode: bank.manual.coreMode, changedAt: now } : watts === null ? null :
@@ -3130,6 +3172,7 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     const mode = toPowerCoreMode(next.mode);
     const previous = coreState;
     let confirmed = false;
+    ++coreWrites;
     try {
       await setCoreModeForPowerScope(side, mode, origin.scope, origin.publication);
       if (!powerCurrent() || !await current() || !powerCurrent()) return;
@@ -3142,11 +3185,28 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
       if (powerCurrent() && !isPowerTransitionWriteBlocked(error) &&
           (error instanceof Error ? error.message : String(error)) !== 'power policy write scope expired') throw error;
     } finally {
+      --coreWrites;
       // The batch may have written before the activation was revoked.
       if (!confirmed && coreState === previous) coreState = null;
     }
   };
   activeCoreRule = { key: coreOwnerKey(side, game?.pid || 0, String(game?.processCreated || ''), generation, game?.path, game?.identityGeneration),
+    confirmRefresh(probe, mode, watts) {
+      // The delayed probe may be the first valid topology for this bank.
+      // Seed the resident rule only after activation, without resetting a
+      // previously established interval or its pending transition.
+      if (!topologyMissing() || !residentContextCurrent()) return;
+      architecture = probe;
+      currentWatts = watts;
+      coreState = { mode, changedAt: Date.now() };
+    },
+    refreshState(latest, dedicated) {
+      if (coreWrites || !bankApplied || !residentContextCurrent() || dedicated !== !!expectedTarget ||
+          bank.mode !== 'auto' || latest.tdp !== bank.tdp || !tdpDataReady() || currentWatts === null ||
+          latest.auto.coreSplit !== bank.auto.coreSplit || latest.auto.coreLow !== bank.auto.coreLow ||
+          latest.auto.coreHigh !== bank.auto.coreHigh) return null;
+      return { watts: currentWatts, mode: coreState?.mode };
+    },
     async update(next, editAdmitted) {
       const origin = runningSchedulePower, operation = runningScheduleOpGen;
       if (!origin || origin.key !== bankOwnerPower.key || bank.mode !== next.mode) return;
@@ -3168,6 +3228,13 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
         const observed = sharedPowerWriteScope(lifecycle);
         acceptReadback(lifecycle);
         if (!current() || lifecycle.publicationRevision !== origin.publication || !observed?.every((value, index) => value === origin.scope[index])) return;
+        // An earlier failed scan must not disable later explicit edits for
+        // the entire lifetime of this bank. Discard a retired edit's read.
+        if (topologyMissing()) {
+          const refreshed = await read(detectCoreArchitecture);
+          if (!current()) return;
+          architecture = refreshed;
+        }
         if ((await getActiveScheme(reader)).toLowerCase() !== PW.YEMAN.toLowerCase()) return;
         // Manual selection is explicit; only an automatic split needs confirmed watts.
         if (bank.mode === 'manual' || currentWatts !== null && (!getFloatInfo().enabled || getFloatInfo().tdpApplied > 0))

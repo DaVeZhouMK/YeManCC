@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createOfflineHostFixture } from './msi_steamdeck_release_fence_1726_selftest.mjs';
+import { createOfflineHostFixture,bindOfflineHostPower } from './msi_steamdeck_release_fence_1726_selftest.mjs';
 import {readInputHostRuntimePool,runtimePoolProbeSource,readRuntimePoolReceipts} from './lib/inputhost_runtime_pool.mjs';
 import {buildTargets,recordEvaluatedInputs} from './ymcc_sim/global/inputhost-protocol/provenance.mjs';
 import {managedFixtureEnvironment} from './ymcc_sim/global/controller-signal-evidence/environment.mjs';
@@ -50,11 +50,12 @@ if(cost&&(costPersonas.length!==3||new Set(costPersonas).size!==3||!declaredComp
 const costCases=costPersonas.flatMap(persona=>['off','on'].flatMap(imu=>['static','changing'].map(canonical=>`${persona}/imu-${imu}/${canonical}`)));
 const selectedCases=cost?costCases:compact?(selectedCase===null?declaredCompactCases:[selectedCase]):null;
 const preflightSelectedCases=cost?[boundaryCase]:null;
-const out=path.resolve(options.get('--out')??'G:/YeManCC-Work/Build/Validation/VirtualController-Lifecycle-20261019/host/lifecycle-current');
+const requested=options.get('--out');
 const host=path.resolve(options.get('--source-root')??path.join(repo,'InputHost'));
 const poolProject=path.join(repo,'InputHost/YeManInputHost.csproj');
 const runtimePool=readInputHostRuntimePool(poolProject,options.get('--runtime-pool')??'product');
-if(fs.existsSync(out))throw Error('Fresh output required');fs.mkdirSync(out,{recursive:true});
+const {withMotionOutput}=await import('./fixtures/hc_reviewed_calibration/toolchain.mjs');
+await withMotionOutput(path.resolve(repo,'../../..'),requested,async(out,retained)=>{
 const inputs=[],copies=[],processes=[],profiles=[],generatedFiles=[];
 for(const file of [poolProject,path.join(repo,'tools/lib/inputhost_runtime_pool.mjs')])inputs.push({file,bytes:fs.readFileSync(file)});
 let receipt=[],generation=null,faultMutation=null,warmProbeReference=null,compilerInputs=null,managedEnvironment=null;
@@ -68,7 +69,7 @@ const managedSpecPath=path.join(repo,'tools/ymcc_sim/global/inputhost-protocol/t
 const managedSpecBytes=recordCompilerInputs?fs.readFileSync(managedSpecPath):null;
 const managedSpec=managedSpecBytes?JSON.parse(managedSpecBytes.toString('utf8')):null;
 const closeDotnet=managedSpec?path.join(managedSpec.dotnetRoot,'dotnet.exe'):path.resolve(repo,'../../../Environment/Toolchains/dotnet-sdk/10.0.400/dotnet.exe');
-const closeEnv=recordCompilerInputs?managedFixtureEnvironment({ambient:process.env,dotnetRoot:managedSpec.dotnetRoot,out}):closeRefresh?{...process.env,DOTNET_ROOT:path.dirname(closeDotnet),PATH:path.dirname(closeDotnet)+';C:\\Windows\\System32;C:\\Windows',NUGET_PACKAGES:path.resolve(repo,'../../../Environment/Dependency-Caches/nuget-hc-candidate-global-packages'),DOTNET_SKIP_FIRST_TIME_EXPERIENCE:'1',DOTNET_NOLOGO:'1',MSBUILDDISABLENODEREUSE:'1',DOTNET_CLI_USE_MSBUILD_SERVER:'0'}:process.env;
+const closeEnv=managedFixtureEnvironment({ambient:process.env,dotnetRoot:path.dirname(closeDotnet),out});
 function run(config,name,argv){
  const startedAt=new Date().toISOString(),start=performance.now();
  const maxBufferBytes=cost?16*1024*1024:undefined;
@@ -77,7 +78,7 @@ function run(config,name,argv){
  const stdout=r.stdout??Buffer.alloc(0),stderr=r.stderr??Buffer.alloc(0);
  const stdoutPath=path.join(out,config+'-'+name+'.stdout.log'),stderrPath=path.join(out,config+'-'+name+'.stderr.log');
  fs.writeFileSync(stdoutPath,stdout,{flag:'wx'});fs.writeFileSync(stderrPath,stderr,{flag:'wx'});fs.writeFileSync(path.join(out,config+'-'+name+'.log'),Buffer.concat([stdout,stderr]),{flag:'wx'});
- const record={config,name,command:closeDotnet,argv,cwd:out,toolchain:closeRefresh?{dotnetSha256:requestedDotnetSha256,sdk:'10.0.400',env:{DOTNET_ROOT:closeEnv.DOTNET_ROOT,PATH:closeEnv.PATH,NUGET_PACKAGES:closeEnv.NUGET_PACKAGES,MSBUILDDISABLENODEREUSE:closeEnv.MSBUILDDISABLENODEREUSE}}:{requestedExecutable:closeDotnet,requestedExecutableSha256:requestedDotnetSha256,executableIdentityScope:'Requested absolute file before launch; loaded-module closure is not observed',declaredSdk:managedSpec?.sdkVersion??'10.0.400',environmentMode:recordCompilerInputs?'fixed-owned-managed-v1':'inherited',environmentQualified:recordCompilerInputs,environmentQualificationScope:recordCompilerInputs?'Constructed child variables and owned profile paths only; full dynamic loader is not observed':null},maxBufferBytes:maxBufferBytes??null,pid:r.pid??null,startedAt,endedAt:new Date().toISOString(),elapsedMs:performance.now()-start,status:r.status,signal:r.signal,error:r.error?{name:r.error.name,code:r.error.code??null,message:r.error.message}:null,
+ const record={config,name,command:closeDotnet,argv,cwd:out,toolchain:closeRefresh?{dotnetSha256:requestedDotnetSha256,sdk:'10.0.400',env:{DOTNET_ROOT:closeEnv.DOTNET_ROOT,PATH:closeEnv.PATH,NUGET_PACKAGES:closeEnv.NUGET_PACKAGES,MSBUILDDISABLENODEREUSE:closeEnv.MSBUILDDISABLENODEREUSE}}:{requestedExecutable:closeDotnet,requestedExecutableSha256:requestedDotnetSha256,executableIdentityScope:'Requested absolute file before launch; loaded-module closure is not observed',declaredSdk:managedSpec?.sdkVersion??'10.0.400',environmentMode:'fixed-owned-managed-v1',environmentQualified:recordCompilerInputs,environmentQualificationScope:recordCompilerInputs?'Constructed child variables and owned profile paths only; full dynamic loader is not observed':null},maxBufferBytes:maxBufferBytes??null,pid:r.pid??null,startedAt,endedAt:new Date().toISOString(),elapsedMs:performance.now()-start,status:r.status,signal:r.signal,error:r.error?{name:r.error.name,code:r.error.code??null,message:r.error.message}:null,
   stdout:{path:stdoutPath,bytes:stdout.length,sha256:sha(stdout)},stderr:{path:stderrPath,bytes:stderr.length,sha256:sha(stderr)}};
  processes.push(record);return{record,stdout:stdout.toString('utf8')};
 }
@@ -93,7 +94,7 @@ function finish(status,extra={}){
   budgetScope:warmProbeOnly?'Observer-only control with explicit original result reference; cumulative owner plan includes preparation and cleanup. Prior 900s trend account remains closed.':warmResources?'First explicit P2 warm OS-resource boundary; original 900s plan includes preparation; old P0/cost budgets remain closed.':closeRefresh?'Explicit managed P0 task, cumulative 600s including audit/preparation/build/run; no full suite':cost?'Consumes only the remaining time supplied by the original cumulative 20000ms OwnedJob account, including every prior semantic/boundary run. One Release build, one boundary preflight, fixed cost once; no retry, extension or new budget.':'No independent retry/budget allocation. Main owner must execute selected normal and one selected fault inside the same fixed 20s OwnedJob scope.',
   costDesign:cost?{personas:costPersonas,workloads:12,warmupPerArm:32,pairedRounds:11,framesPerRoundPerArm:128,expectedMeasuredHandleCalls:33792,expectedWarmupHandleCalls:768,fullArm:requestCost?'Current full request plus compact replies; same reply format in both arms':'Current-source newly prepared HostSession in legacy-compatible full reply mode; not a historical product baseline',requestCompaction:requestCost,speedThreshold:null,sdkWorkerCost:'NOT_MEASURED',motorCallbacks:'NOT_RUN'}:null,
   substitutions:['Existing offline generator and production parser/Handle/HandleLocked/prepare/release/serializer are reused.','SDK/PnP/neutral/frame/stop terminals and optional diagnostic writers are explicit inert injections; no real SDK frame encoder or product entry executes.','Default branch retains original legacy raw run and all lifecycle assertions. Compact branch never invokes either.','Actual HostResponseFields and CompactFrameReplyBinding/CompactFrameReplyFields converters are separate source copies.','AppendGameOutputObservation remains the extracted production method; no motor callback execution claimed.'],...extra};
- fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
+ if(retained)fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
  console.log(JSON.stringify(result));if(result.status!=='PASS')process.exitCode=1;
 }
 try{
@@ -102,11 +103,11 @@ try{
  for(const n of ['msi_steamdeck_release_fence_1726_selftest.mjs','msi_steamdeck_release_fence_1726_selftest.cs','inputhost_lifecycle_selftest.cs','inputhost_lifecycle_selftest.mjs'])capture(path.join(repo,'tools',n));
  for(const n of ['provenance.mjs','adapter.mjs','toolchain-inputs.json'])capture(path.join(repo,'tools/ymcc_sim/global/inputhost-protocol',n));
  capture(path.join(repo,'tools/ymcc_sim/global/controller-signal-evidence/environment.mjs'));
- if(recordCompilerInputs){
-  if(sha(inputs.find(i=>i.file===managedSpecPath).bytes)!==sha(managedSpecBytes))throw Error('Managed declaration changed before environment setup');
   for(const name of ['USERPROFILE','DOTNET_CLI_HOME','APPDATA','LOCALAPPDATA','TEMP','NUGET_PACKAGES','MSBuildUserExtensionsPath']){
    const folder=closeEnv[name],relative=path.relative(out,folder);if(path.isAbsolute(relative)||relative==='..'||relative.startsWith('..'+path.sep))throw Error('Managed private directory escaped output');fs.mkdirSync(folder,{recursive:true});
   }
+ if(recordCompilerInputs){
+  if(sha(inputs.find(i=>i.file===managedSpecPath).bytes)!==sha(managedSpecBytes))throw Error('Managed declaration changed before environment setup');
   write('global.json',JSON.stringify({sdk:{version:managedSpec.sdkVersion,rollForward:'disable',allowPrerelease:false}}));
   write('Directory.Build.props','<Project><PropertyGroup><UseSharedCompilation>false</UseSharedCompilation><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>');
   write('Directory.Build.targets','<Project />');
@@ -147,7 +148,11 @@ try{
   if(compact||cost||hasCompact)capture(path.join(host,'CompactFrameReplyBinding.cs'));
   const observation=inputs.find(i=>i.file===path.join(host,'HostGameOutputObservation.cs')).bytes.toString('utf8');
   if(observation.includes('HcControllerGameFeedbackCapabilityCatalog.ResolveToken'))capture(path.join(repo,'capabilities/HcControllerGameFeedbackCapabilityCatalog.generated.cs'));
-  const generated=createOfflineHostFixture(out,host,true,{includePsOwnershipSupport:true,compactFrameReply:compact,compactFrameReplyCost:cost,closeRefresh});
+  const mandatoryPower=program.includes('private HostInputPowerBinding? _powerBindings;');
+  const offlinePsGraph=mandatoryPower;
+  const generated=createOfflineHostFixture(out,host,true,{includePsOwnershipSupport:true,offlinePsGraph,
+    ...(mandatoryPower?{powerBindingMode:'authenticated-native',externalProcessExitOwner:true,sharedPowerRoot:path.join(repo,'native/SharedSleepPower')}:{}),
+    compactFrameReply:compact,compactFrameReplyCost:cost,closeRefresh});
   let fake=generated.fake;receipt=generated.receipt;
   // The extracted SHUTDOWN dispatcher uses this process-entry-owned field.
   // Keep its actual declaration and helper; product Main is not run here, so
@@ -184,11 +189,25 @@ try{
   }
   if(warmResources)copy('ParentProcessLifetime.cs');
   if(warmProbeOnly)write('WarmResourceProbeSchedule.cs','internal static class WarmResourceProbeSchedule { internal static readonly int[] DelaysMs = new int[] {'+warmProbeReference.requestedDelayMs.join(',')+'}; }\n');
-  write('Extracted.cs',fake);
+  for(const input of generated.compilationInputs??[]){
+   capture(input.path);
+   const bytes=inputs.find(i=>i.file===input.path).bytes;
+   if(sha(bytes)!==input.sha256)throw Error('Power source drift');
+   write(path.basename(input.path),bytes);
+  }
+  if(program.includes('new CompactWireReader('))copy('CompactWireReader.cs');
+  if(offlinePsGraph){
+   const anchor='internal sealed class HMController : IDisposable {';
+   if(fake.split(anchor).length!==2)throw Error('Offline controller anchor changed');
+   fake=fake.replace(anchor,anchor+' internal string? InstanceId {get;}=Program.OfflinePsInstance;');
+  }
   const legacy=inputs.find(i=>i.file===path.join(repo,'tools/msi_steamdeck_release_fence_1726_selftest.cs')).bytes.toString('utf8')
    .replace('internal static class Fixture','internal static partial class Fixture').replace('private static int Main()','private static int RunLegacyFenceTests()')
    .replace('Fixture.Reset(); body(); ++_tests;','Fixture.Reset(); if (ContinueLegacy) LegacyRecord(name, body); else body(); ++_tests;');
-  write('Legacy.cs',legacy);write('Test.cs',inputs.find(i=>i.file===testSource).bytes);
+  const bound=bindOfflineHostPower({program,source:host,mandatoryPower,fake,legacy,receipt,write});
+  write('Extracted.cs',bound.fake);
+  write('Legacy.cs',bound.legacy);
+  write('Test.cs',(offlinePsGraph?'#define YMCC_OBSERVATION_PS_GRAPH\n':'')+bound.offlineSession(testText));
   for(const name of ['MsiSteamDeckReleaseFence1726.cs','MsiVirtualReportChain1410.cs','CanonicalFrameFingerprintMemo.cs','HostResponseFields.cs',...(compact||cost||hasCompact?['CompactFrameReplyBinding.cs']:[])])copy(name);
   write('Entry.cs',`internal static partial class Program {
  private static int Main(string[] args){
@@ -259,3 +278,5 @@ try{
   finish(passed?'PASS':'FAIL');
  }
 }catch(error){finish('FAIL',{error:error.stack??String(error)});}
+
+});

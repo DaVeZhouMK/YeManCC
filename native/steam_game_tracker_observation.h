@@ -133,9 +133,15 @@ struct TrackerSourceObservation {
     enum class ReadReason { None, MissingOrNotRegular, ReadDenied, SizeUnavailable, ReadFailed, Unknown, ContextChanged, IdentityUnavailable, InvalidRequest, SequenceExhausted, ReadException };
     ReadReason readReason = ReadReason::Unknown;
     std::uint64_t startedAtTick = 0, finishedAtTick = 0;
+    // Completeness of the parser input. Physical read lengths and truncation
+    // always describe the unchanged file tail, including any previous clients.
     bool metadataComplete = false;
+    std::size_t clientSessionOffset = 0; // nonzero only for a proven gameprocess reset
     // Bounded by the source kind; may contain other paths/rows. Never dump to normal logs.
     std::shared_ptr<const std::string> bytes;
+    std::string_view trackerText() const {
+        return bytes?std::string_view(*bytes).substr(clientSessionOffset):std::string_view{};
+    }
 };
 struct TrackerCacheProvenance {
     bool cacheHit = false, currentSource = false, sourceReadThisFlight = false;
@@ -273,6 +279,7 @@ inline ymcc::sleepsteam::Json trackerSourceMetadata(const TrackerSourceObservati
     if(observation.availableKnown)result["available"]=observation.available;
     if(observation.truncatedKnown)result["truncated"]=observation.truncated;
     if(observation.originalBytesKnown)result["originalBytes"]=observation.originalBytes;
+    if(observation.clientSessionOffset)result["clientSessionOffsetInTail"]=observation.clientSessionOffset;
     if(observation.copiedBytesKnown)result["copiedBytes"]=observation.copiedBytes;
     if(observation.limitBytesKnown)result["limitBytes"]=observation.limitBytes;
     if(observation.win32ErrorKnown)result["win32Error"]=observation.win32Error;
@@ -317,6 +324,10 @@ struct SteamLogSourceView {
     }
     ymcc::sleepsteam::TrackedProcessInventory runningInventory{false,"steam-tracker-not-parsed",{}},lifetimeInventory{false,"steam-tracker-not-parsed",{}};
     ymcc::sleepsteam::Json meta()const{return trackerSourceMetadata(observation);}
+    bool completeGameProcess() const noexcept {
+        return kind==SteamLogKind::GameProcess&&complete&&!diagnosticOnly&&observation.available&&
+            (!observation.truncated||observation.clientSessionOffset!=0);
+    }
     ymcc::sleepsteam::Binding binding(std::uint32_t pid,const std::string& path,const std::string& earliest,const std::string& latest,
         ymcc::sleepsteam::TrackingScope scope=ymcc::sleepsteam::TrackingScope::RunningListAndProcess)const{
         if(policy==SteamLogReadPolicy::Raw||(!complete&&!diagnosticOnly))return {};

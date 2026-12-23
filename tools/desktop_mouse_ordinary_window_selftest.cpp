@@ -16,7 +16,7 @@ static std::atomic<int> g_mousePolicyMode=1,g_nativeDesktopMouseRequest=0;
 static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{1};
 static std::atomic<ULONGLONG> g_desktopMouseSummonUntil=0;
 static std::uint64_t g_desktopMouseSummonTicket=0;
-static bool nativeDesktopMouseSupported() noexcept{return true;}
+static void desktopMouseDesktopReturn() noexcept;
 static bool desktopMouseYmccPresentation() noexcept{return false;}
 static void desktopMouseBoundary(bool) noexcept{}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return true;}
@@ -24,6 +24,7 @@ static unsigned shownEdges=0,hiddenEdges=0,placementMessages=0,checks=0;
 static void keyFeedbackOrdinaryWindowChanged(bool visible,ymcc::sleeppower::SharedPowerV1,bool){(visible?shownEdges:hiddenEdges)++;}
 static void scheduleWebViewPostShowNudge(int){}
 static ymcc::mousePolicy::Runtime g_mousePolicy;
+static void desktopMouseDesktopReturn() noexcept{g_mousePolicy.desktopResumed();}
 #include "runtime-notify.inc"
 #include "summon-boundary.inc"
 #include "helper.inc"
@@ -172,12 +173,14 @@ int main(){
 
     for(const auto mode:{Mode::Auto,Mode::On})for(bool minimize:{false,true}){
         g_mousePolicyMode=mode==Mode::Auto?1:2;
-        std::mutex mx; std::condition_variable cv; std::atomic<bool> ordinaryActive=true;
+        std::mutex mx; std::condition_variable cv; std::atomic<bool> ordinaryActive=true,lateObserved=false;
         bool paused=false; unsigned attempts=0,guardedHidden=0; ULONGLONG started=0;
         auto observe=[&]{Context c;c.desktopOnly=true;c.desktop=true;c.window=100;c.pid=50;c.powerReady=true;
             c.identityKnown=true;c.classificationKnown=true;const bool enabled=true;
 #include "summon-observer.inc"
             const auto present=ordinaryActive.load();c.ymcc=summon||present;
+            // First wake can still see YMCC before the shell commits. No hook follows.
+            if(!present&&minimize&&mode==Mode::Auto&&!lateObserved.exchange(true))c.ymcc=true;
             if(summon&&!present){std::lock_guard lock(mx);++guardedHidden;}
             return c;};
         auto publish=[&](const Json& v){std::lock_guard lock(mx);
@@ -206,6 +209,7 @@ int main(){
                   "no foreground event needed for early simulated provider");
          std::cout<<"mode="<<name(mode)<<" close="<<(minimize?"minimize":"hide")<<" visible="<<vis<<" iconic="<<icon
                   <<" providerMs="<<(started-close)<<" ordinaryHideEdges=1\n";}
+        if(minimize&&mode==Mode::Auto)need(lateObserved&&started>=close+100,"late foreground settles without the 1 s poll");
         g_mousePolicy.stop();
         const auto alreadyHidden=hiddenEdges;
         const auto beforeDuplicates=placementMessages;

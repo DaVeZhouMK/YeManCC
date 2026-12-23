@@ -148,8 +148,12 @@ inline std::string W2U(const std::wstring& value){
     if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),static_cast<int>(value.size()),result.data(),size,nullptr,nullptr)!=size)throw std::runtime_error("fixture utf8 conversion");return result;
 }
 inline RuntimeMonitor& fixtureMonitor(){return *endpoint;}
-inline void ipc_emit(const char* name,const json& value){
-    if(std::string(name)=="power.lifecycleChanged"){++commonEmits;return;}
+inline void ipc_emit(const char* name,const json&){
+    if(std::string(name)=="power.lifecycleChanged")++commonEmits;
+    if(std::string(name)=="lossless.runtime")throw std::runtime_error("worker-direct-ui-delivery");
+}
+// Capture at the worker-to-UI queue boundary, not a WebView delivery receipt.
+inline void gamepadSerialPostOwnedEvent(const char* name,const json& value){
     endpointReceiptKnown=std::string(name)=="lossless.runtime"&&value.at("known").get<bool>();
     endpointGeneration=value.value("powerGeneration",std::uint64_t{0});
     endpointSequence=value.value("powerNotificationSequence",std::uint64_t{0});

@@ -15,7 +15,7 @@ function select(text, ...names) {
 const power = select(source('src/views/PowerView.vue').split('<script setup lang="ts">')[1].split('</script>')[0], 'onBootToggle', 'retryBootToggle');
 const bridge = select(source('src/bridge/yeman.ts'), 'bootMirrorWriteTail', 'bootMirrorPreferenceUnconfirmed', 'queueBootMirrorWrite', 'bindScheduledTaskPower', 'guardBootMirrorPower', 'commitBootMirrorPreference', 'setBootMirrorPreference', 'healBootMirror') + '\n' +
   select(source('src/bridge/startupTaskPower.ts'), 'withStartupTaskPower');
-function fixture({ desired = false, task = false, known = true, taskFailure = false, lateTaskFailure = false, saveFailure = false, rotateAfterSave = false } = {}) {
+function fixture({ desired = false, turnOffDuringProbe = false, task = false, known = true, taskFailure = false, lateTaskFailure = false, saveFailure = false, rotateAfterSave = false } = {}) {
   const calls = [];
   let refresh = Promise.resolve(), publication = 7, displayed = 7;
   const context = vm.createContext({
@@ -44,7 +44,7 @@ function fixture({ desired = false, task = false, known = true, taskFailure = fa
       if (lateTaskFailure) { lateTaskFailure = false; throw Error('confirmation lost after scheduler write'); }
       return on;
     },
-    async readBootMirrorState() { calls.push(['readback']); return task; },
+    async readBootMirrorState() { calls.push(['readback']); if (turnOffDuringProbe) desired = false; return task; },
     refresh() {
       assert.equal(context.bootMirrorKnown.value, false);
       refresh = Promise.resolve().then(async () => {
@@ -99,10 +99,14 @@ const queued = fixture({ desired: true, task: true });
 await Promise.all([queued.press(false), queued.context.heal()]);
 assert.deepEqual(queued.state(), [false, false]);
 assert.deepEqual(queued.calls.filter(([call]) => call !== 'accept'), [['task', false], ['save', false], ['read']]);
+const changed = fixture({ desired: true, turnOffDuringProbe: true });
+await changed.context.heal();
+assert.deepEqual(changed.state(), [false, false], 'repair recreated the task after a newer OFF');
+assert(!changed.calls.some(([op])=>op==='task'));
 const repair = fixture({ desired: true });
 await Promise.all([repair.context.heal(), repair.press(false)]);
 assert.deepEqual(repair.state(), [false, false]);
-assert.deepEqual(repair.calls, [['read'], ['readback'], ['task', true], ['task', false], ['save', false], ['accept']]);
+assert.deepEqual(repair.calls, [['read'], ['readback'], ['read'], ['task', true], ['task', false], ['save', false], ['accept']]);
 const failedDisable = fixture({ desired: true, task: true, saveFailure: true });
 await Promise.all([failedDisable.press(false), failedDisable.context.heal()]);
 assert.deepEqual(failedDisable.state(), [true, false]);
@@ -138,14 +142,15 @@ console.log('PASS: control-center task persistence, serialization and same-direc
 // Use the production refresh and permit, with all scheduler I/O held in memory.
 const refreshSource = select(source('src/views/PowerView.vue').split('<script setup lang="ts">')[1].split('</script>')[0], 'scheduledTaskPresentationPower', 'readRefresh');
 const permitSource = select(source('src/bridge/powerLifecycleState.ts'), 'isSharedPowerLifecycleAdmitted', 'sharedPowerWriteScope', 'formatPowerOperationKey', 'sharedPowerOperationKey', 'captureSharedPowerPublicationPermit');
-for (const mode of ['pending-at-start', 'late-failure', 'republished', 'current-failure', 'settings-failure']) {
+for (const mode of ['pending-at-start', 'late-failure', 'republished', 'current-failure', 'settings-failure', 'settings-fallback']) {
+  const settingsFailure = mode === 'settings-failure' || mode === 'settings-fallback';
   const ready = { phase: 'ready', known: true, hardwareWritesAllowed: true, generation: 3,
     suspendSerial: 1, observedNotificationSequence: 7, publicationRevision: 9 };
   let live = mode === 'pending-at-start' ? { ...ready, notificationPending: true } : ready;
-  let taskCalls = 0;
+  const taskCalls = [], settingsReads = [];
   let rejectDesktop;
   const desktop = mode === 'late-failure' || mode === 'republished' ? new Promise((_, reject) => { rejectDesktop = reject; }) : null;
-  const taskRead = async () => { taskCalls++; return false; };
+  const taskRead = name => async () => { taskCalls.push(name); return false; };
   const ctx = vm.createContext({
     getSharedPowerLifecycle: () => live,
     refreshRevision: 0, fanBootSettingRevision: 0, desktopBootSettingRevision: 0, networkBootSettingRevision: 0,
@@ -153,15 +158,16 @@ for (const mode of ['pending-at-start', 'late-failure', 'republished', 'current-
     canRefresh: () => true, taskSwitchState() {}, tasks: {}, searchPresentationCurrent: undefined,
     gameBarPresentationCurrent: undefined, DESKTOP_MODE_BOOT_TASK: 'desktop',
     taskExists: async name => {
-      taskCalls++;
+      taskCalls.push(name);
       if (name === 'desktop' && desktop) return desktop;
       if (name === 'desktop' && mode === 'current-failure') throw Error('scheduler failure');
       return false;
     },
-    readNetworkAccelerationStartup: taskRead, searchState: taskRead, readBootMirrorState: taskRead,
-    readBootRtssState: taskRead, readHardwareGpuSchedule: taskRead, readGameBarControllerEnabled: taskRead,
-    readSettingsSection: async () => {
-      if (mode === 'settings-failure') throw Error('settings read failed');
+    readNetworkAccelerationStartup: taskRead('network'), readBootMirrorState: taskRead('control-center'),
+    readBootRtssState: taskRead('rtss'), readHardwareGpuSchedule: taskRead('gpu'), readGameBarControllerEnabled: taskRead('game-bar'),
+    readSettingsSection: async (section, options) => {
+      settingsReads.push(section);
+      if (mode === 'settings-failure' || (mode === 'settings-fallback' && options?.requireReady)) throw Error('settings read failed');
       return { fanControl: true, steamOverlayOnBoot: true };
     },
     ...Object.fromEntries(['busy', 'refreshReadFailed', 'steamCommunityBoot', 'searchSt', 'bootOn', 'rtssBootOn',
@@ -176,9 +182,36 @@ for (const mode of ['pending-at-start', 'late-failure', 'republished', 'current-
     rejectDesktop(Error('retired scheduler failure'));
   }
   await pending;
-  assert.equal(taskCalls, mode === 'pending-at-start' ? 0 : 9, mode);
-  assert.equal(ctx.refreshReadFailed.value, mode === 'current-failure' || mode === 'settings-failure', mode);
-  assert.equal(ctx.fanControlOnBoot.value, mode !== 'settings-failure', mode);
-  assert.equal(ctx.gameBarControllerKnown.value, mode === 'current-failure' || mode === 'settings-failure', mode);
+  assert.deepEqual(taskCalls, mode === 'pending-at-start' ? [] : [
+    '节能-能源之星','内存-开机自动内存清理并关闭','network','control-center','rtss','gpu','desktop','game-bar',
+  ], mode);
+  assert.deepEqual(settingsReads,['startupDesired'],mode);
+  assert.equal(ctx.refreshReadFailed.value, mode === 'current-failure' || settingsFailure, mode);
+  assert.equal(ctx.fanControlOnBoot.value, !settingsFailure, mode);
+  assert.equal(ctx.gameBarControllerKnown.value, mode === 'current-failure' || settingsFailure, mode);
+  if (settingsFailure) assert.equal(ctx.steamOverlayOnBoot.value,false,mode);
 }
 console.log('PASS: startup read status follows current power admission and preserves independent settings failures');
+
+// The same startupDesired field must not flip on the fan page just because
+// a failed read returned a temporary view of the document.
+const fanScript = source('src/views/FanView.vue').split('<script setup lang="ts">')[1].split('</script>')[0];
+const fanRefresh = select(fanScript,'refreshFanBootAutoStart');
+for (const initial of [false,true]) {
+  let fail = true;
+  const fan = vm.createContext({
+    fanBootSettingRevision:0, fanBootSettingBusy:false, fanBootAutoStart:{value:initial},
+    readSettingsSection: async (key, options) => {
+      assert.equal(key,'startupDesired');
+      if (fail && options?.requireReady) throw Error('fixture backup not committed');
+      return {fanControl:!initial};
+    },
+  });
+  vm.runInContext(ts.transpile(fanRefresh),fan);
+  await fan.refreshFanBootAutoStart();
+  assert.equal(fan.fanBootAutoStart.value,initial,'fan page adopted a fallback switch');
+  fail=false;
+  await fan.refreshFanBootAutoStart();
+  assert.equal(fan.fanBootAutoStart.value,!initial);
+}
+console.log('PASS: fan page keeps the last confirmed boot/wake switch until a healthy read');

@@ -186,11 +186,11 @@ let fanBootFeedbackEpoch = 0;
 async function refreshFanBootAutoStart(): Promise<void> {
   const revision = ++fanBootSettingRevision;
   try {
-    const startup = await readSettingsSection<{ fanControl?: boolean }>('startupDesired');
+    const startup = await readSettingsSection<{ fanControl?: boolean }>('startupDesired', { requireReady: true });
     if (revision !== fanBootSettingRevision || fanBootSettingBusy) return;
     fanBootAutoStart.value = startup.fanControl === true;
   } catch {
-    // 读取失败按关闭处理；只影响镜像显示，不改动任何控制状态。
+    // Match PowerView: retain the last confirmed switch, not a recovery snapshot.
   }
 }
 

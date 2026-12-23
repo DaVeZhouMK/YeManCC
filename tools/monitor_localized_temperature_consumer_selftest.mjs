@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+import {resolveHwinfoInput,withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import { build } from 'esbuild';
 
-assert.equal(process.argv.length,3,'Use --replay or supply a native evidence directory');
+assert.equal(process.argv.length,3,'Use --consumer-only, --replay or supply a native evidence directory');
 const root=process.cwd(),selection=process.argv[2];
-const {ok,examples}=selection==='--replay'
+const synthetic=selection==='--consumer-only';
+const sample={ts:200000,hwDown:false,gpuSelectionPresent:true,gpuClockMhz:1200,hasBattery:false};
+const {ok,examples}=synthetic?{ok:true,examples:{
+ 'localized-temperature-top':{...sample,cpuTempValid:true,tempC:56,gpuTempC:51},
+ 'missing-temperature-top':{...sample,cpuTempValid:false,tempC:0,gpuTempC:null}
+}}:selection==='--replay'
  ? (await import('./monitor_gpu_memory_evidence_selftest.mjs')).runGpuMemoryEvidence()
  : JSON.parse(fs.readFileSync(resolveHwinfoInput(path.join(selection,'EVIDENCE-RESULT.json')),'utf8'));
 assert.equal(ok,true);
@@ -17,11 +22,11 @@ const stubs={
  './api':'export const fs={};export const windowApi={};',
  './monitorAppliedTdp':'export const advanceMonitorTdpDisplay=()=>{};export const subscribeMonitorTdpState=()=>()=>{};',
 };
-const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:['monitorData','monitorHudModel','monitorTopProjection','monitorSnapshotSignals'].map(n=>`export * from './src/bridge/${n}.ts';`).join('\n')},
+const bundle=await withMonitorModelOutput(null,'localized-temperature',()=>build({stdin:{resolveDir:root,loader:'ts',contents:['monitorData','monitorHudModel','monitorTopProjection','monitorSnapshotSignals'].map(n=>`export * from './src/bridge/${n}.ts';`).join('\n')},
  bundle:true,platform:'node',format:'esm',write:false,alias:{'@':path.join(root,'src')},plugins:[{name:'offline-monitor',setup(b){
   b.onResolve({filter:/^\./},a=>Object.hasOwn(stubs,a.path)?{path:a.path,namespace:'inert'}:undefined);
   b.onLoad({filter:/.*/,namespace:'inert'},a=>({contents:stubs[a.path],loader:'ts'}));
- }}]});
+ }}]}));
 const m=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'));
 let now=localized.ts, seq=0;
 const noIO=()=>{throw Error('unexpected IO or timer');};
@@ -52,4 +57,5 @@ now+=1000;
 expect(missing,null,null);
 now+=1000;
 expect(localized,56,51);
-console.log('Localized native snapshots: HUD and top-bar presence, absence, and recovery passed');
+if(synthetic)console.log('Synthetic temperature consumer only: presence, absence and recovery passed; native evidence not tested');
+else console.log('Localized native snapshots: HUD and top-bar presence, absence, and recovery passed');

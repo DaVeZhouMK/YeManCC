@@ -81,17 +81,18 @@ export function showRouteFallback(message: string, route = '', startupFailure = 
   error.textContent = detail.slice(0, 1800);
   Object.assign(error.style, { textAlign: 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: '13px' });
   const root = node;
+  let reloadRequired = false;
   let recovery: { scope: string; submitted: boolean; retire: () => void } | undefined;
   const refresh = () => {
     root.dataset.recoveryBusy = String(!!recovery);
     retry.disabled = !!recovery;
-    recover.disabled = !!recovery || !sharedPowerOperationKey(getSharedPowerLifecycle());
+    recover.disabled = reloadRequired || !!recovery || !sharedPowerOperationKey(getSharedPowerLifecycle());
   };
   recover.onclick = async () => {
     const initialPower = getSharedPowerLifecycle();
     const scope = sharedPowerOperationKey(initialPower);
     const nativeScope = sharedPowerWriteScope(initialPower);
-    if (!ownsRouteFallback(owner) || recovery || !scope || !nativeScope) return;
+    if (!ownsRouteFallback(owner) || reloadRequired || recovery || !scope || !nativeScope) return;
     const request = { scope, submitted: false, retire: () => {} };
     recovery = request;
     refresh();
@@ -127,9 +128,13 @@ export function showRouteFallback(message: string, route = '', startupFailure = 
       window.location.reload();
     } catch (err) {
       if (!ownsRequest()) return;
-      status.textContent = `恢复失败：${err instanceof Error ? err.message : String(err)}。请重试；不要手动删除原配置。`;
+      const detail = err instanceof Error ? err.message : String(err);
+      reloadRequired = detail.includes('Cannot verify reset primary settings');
+      status.textContent = reloadRequired
+        ? '主配置已替换，但未能核对写入结果。请先重新加载并检查设置，不要删除备份。'
+        : `恢复失败：${detail}。请重试；不要手动删除原配置。`;
     } finally {
-      if (ownsRequest()) { recovery = undefined; refresh(); if (!recover.disabled) recover.focus(); }
+      if (ownsRequest()) { recovery = undefined; refresh(); if (reloadRequired) retry.focus(); else if (!recover.disabled) recover.focus(); }
     }
   };
   content.append(text, retry, recover, status, error);

@@ -31,6 +31,9 @@ static std::atomic<ULONGLONG> g_steamLightGamepadReleaseUntil{0};
 static unsigned long long g_steamLightGamepadSerial = 0;
 static ULONGLONG g_steamLightGamepadNextRenewal = 0;
 static constexpr ULONGLONG kSteamLightGamepadLeaseMs = 3000;
+// Native wall time and Steam Date.now() can straddle a clock tick. Leave
+// room on the wire rather than relaxing the receiver's hard 3 s limit.
+static constexpr ULONGLONG kSteamLightGamepadWireMs = kSteamLightGamepadLeaseMs - 16;
 static constexpr ULONGLONG kSteamLightGamepadRenewalMs = 750;
 static constexpr ULONGLONG kSteamLightGamepadRenewalReserveMs = 2 * kSteamLightGamepadRenewalMs;
 
@@ -61,12 +64,12 @@ static bool steamLightGamepadFallbackRequired() {
 static bool steamLightGamepadAttemptActive() {
     const auto lease = g_steamLightGamepadLeaseState.load(std::memory_order_acquire);
     return lease && lease->proof->power == currentPowerGeneration() &&
-        g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) == lease->proof->intent &&
+        InputHostVirtualIntentMutation::lightRevision.load(std::memory_order_acquire) == lease->proof->intent &&
         !g_focusIsolationGameOpen.load(std::memory_order_acquire) && inputHostConfiguredPersona() == "disabled" &&
         g_powerLifecycle.load(std::memory_order_acquire) == PowerLifecycle::Ready &&
         !g_exitRequested.load(std::memory_order_acquire) && gamepadUiOutputIsolationEligible() &&
         focusLightNoGameQualified(GetTickCount64(), &lease->proof->sharedPower) &&
-        lease->proof->intent == g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) &&
+        lease->proof->intent == InputHostVirtualIntentMutation::lightRevision.load(std::memory_order_acquire) &&
         g_steamLightGamepadLeaseState.load(std::memory_order_acquire) == lease;
 }
 
@@ -82,7 +85,7 @@ static void steamLightGamepadRetireInactiveLease() {
         !g_exitRequested.load(std::memory_order_acquire) &&
         g_powerLifecycle.load(std::memory_order_acquire) == PowerLifecycle::Ready &&
         inputHostConfiguredPersona() == "disabled" && lease->proof->power == currentPowerGeneration() &&
-        lease->proof->intent == g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)) {
+        lease->proof->intent == InputHostVirtualIntentMutation::lightRevision.load(std::memory_order_acquire)) {
         if (lease->fallback.load(std::memory_order_acquire)) return;
         if (!g_focusIsolationGameOpen.load(std::memory_order_acquire) &&
             !lease->acknowledgedDeadline.load(std::memory_order_acquire)) {
@@ -188,19 +191,26 @@ static void steamLightGamepadQueue() {
                 }
                 const bool current = steamLightGamepadIntentCurrent(intent) &&
                     (!intent->enabled || g_steamSettingsObserver.sessionSnapshot() == session);
+                // Steam reports min(wall time, performance.now() budget), so
+                // legitimate receipts can contain fractional milliseconds.
+                // Check the original value BEFORE rounding down; never grant
+                // a whole millisecond for a sub-ms, oversized or invalid ACK.
+                const auto remaining = result.find("remainingMs");
+                const double reportedMs = remaining != result.end() && remaining->is_number()
+                    ? remaining->get<double>() : -1.0;
+                const auto acceptedMs = reportedMs >= 1.0 && reportedMs <= kSteamLightGamepadLeaseMs
+                    ? static_cast<ULONGLONG>(reportedMs) : 0ULL;
                 bool enabled = false;
                 if (intent->enabled && current) {
-                    const auto remaining = result.find("remainingMs");
                     const auto serial = result.find("serial");
                     if (result.value("ok", false) && result.value("enabled", false) && !releasing &&
                         serial != result.end() && serial->is_number_integer() && *serial == intent->serial &&
-                        remaining != result.end() && remaining->is_number_integer() &&
-                        *remaining > 0 && *remaining <= kSteamLightGamepadLeaseMs &&
+                        acceptedMs != 0 &&
                         result.value("scope", std::string()) == "steam-gamepad-navigation" &&
                         !steamLightGamepadFallbackRequired() && steamLightGamepadIntentCurrent(intent) &&
                         g_steamSettingsObserver.sessionSnapshot() == session) {
                         const auto acknowledgedDeadline = (std::min)(intent->deadline,
-                            GetTickCount64() + remaining->get<ULONGLONG>());
+                            GetTickCount64() + acceptedMs);
                         intent->lease->acknowledgedDeadline.store(acknowledgedDeadline, std::memory_order_release);
                         enabled = !intent->lease->fallback.load(std::memory_order_acquire);
                         // Preserve time for a renewal and retry inside the original lease.
@@ -238,7 +248,9 @@ static void steamLightGamepadQueue() {
                         {"acknowledged", acknowledged}, {"current", current},
                         {"releasing", releasing}, {"pendingReleaseCount", result.value("pendingReleaseCount", 0)},
                         {"result", acknowledged ? "acknowledged" : "unconfirmed"},
-                        {"remainingMs", result.value("remainingMs", 0)}, {"deviceVisibilityChanged", false},
+                        {"remainingMs", static_cast<int>(acceptedMs)}, {"deviceVisibilityChanged", false},
+                        {"replyFractionalMs", acceptedMs != 0 && reportedMs != static_cast<double>(acceptedMs)},
+                        {"requestWindowMs", intent->enabled ? kSteamLightGamepadWireMs : 0ULL},
                         {"leaseMs", kSteamLightGamepadLeaseMs}, {"renewalMs", kSteamLightGamepadRenewalMs}
                     });
                     lastEnabled = enabled; lastReleasing = releasing; lastReason = reason;
@@ -353,7 +365,7 @@ static void steamLightGamepadUiChanged() {
     intent->enabled = enabled;
     intent->proof = enabled ? checkedProof : proof;
     intent->lease = lease;
-    intent->deadline = enabled ? now + kSteamLightGamepadLeaseMs : g_steamLightGamepadReleaseUntil.load(std::memory_order_acquire);
+    intent->deadline = enabled ? now + kSteamLightGamepadWireMs : g_steamLightGamepadReleaseUntil.load(std::memory_order_acquire);
     if (enabled) g_steamLightGamepadReleaseUntil.store(intent->deadline, std::memory_order_release);
     intent->expiresAt = static_cast<long long>(sgNowEpoch() * 1000.0) +
         static_cast<long long>(intent->deadline > now ? intent->deadline - now : 0);

@@ -208,6 +208,22 @@ int main(int argc,char**argv){
         maps[2]={};focus={};scans=notices=0;
         maps[1]={};tick(0,fresh-10);tick(10000,fresh);
         pass("single HW map locked on DWM must stay blank",text.empty()&&scans==1&&status=="no-matching-row");
+        {
+            focus={};foreground=false;scans=verifications=notices=0;
+            tick(0,fresh-10);tick(10000,fresh);tick(11000,fresh+1);
+            foreground=true;tick(11500,fresh+1);
+            pass("unconfirmed foreground skips scans, repeated producer cannot retry",!scans&&verifications==2&&notices==1);
+            tick(12000,fresh+2);
+            pass("foreground return spends the pending scan on the next poll",scans==1&&text.empty()&&status=="no-matching-row");
+            maps[0].bytes=frames("PresentMon [pkp.exe]",fresh+12,59);
+            tick(21999,fresh+11);
+            pass("actual unsuccessful scan keeps the full 10 second cooldown",scans==1&&text.empty());
+            tick(22000,fresh+12);
+            pass("new matching map resumes after cooldown",scans==2&&!text.empty()&&status=="recovered");
+            focus={};scans=notices=0;
+            maps[0].bytes=frames("PresentMon [dwm.exe]",fresh,144);
+            tick(0,fresh-10);tick(10000,fresh);
+        }
         maps[0].bytes=frames("PresentMon [pkp.exe]",fresh,59);
         tick(20000,fresh+10);
         pass("a ten-second old matching reading stays expired",text.empty());

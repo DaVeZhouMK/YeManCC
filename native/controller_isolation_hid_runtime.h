@@ -155,7 +155,7 @@ struct Port {
                 const bool bound=port.bound();
                 const BindFailure failure{preferredStage,stage,port.lastError,configResult};
                 const bool limitReached=!bound && attempt==ymcc::isolationhid::maxBindAttempts;
-                const char* boundary=bound?(port.haveBindFailure?"bound-after-failure":key.rogFse?"bound-rog-fse-sd":key.wakeSuspend?"bound-win5-wake":key.coldIntent?"bound-cold-fse":nullptr):
+                const char* boundary=bound?(port.haveBindFailure?"bound-after-failure":key.rogFse?"bound-rog-fse-virtual":key.wakeSuspend?"bound-win5-wake":key.coldIntent?"bound-cold-fse":nullptr):
                     limitReached?"bind-attempt-limit":!port.haveBindFailure?"first-failure":
                     port.previousBindFailure!=failure?"failure-changed":nullptr;
                 port.haveBindFailure=!bound;

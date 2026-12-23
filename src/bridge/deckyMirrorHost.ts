@@ -89,7 +89,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
     inputReceiptPowerPublicationRevision?: unknown;
   };
   let controllerFeedback: ((view: ReturnType<VirtualStartProtectionView['read']>, rendered?: ReturnType<typeof virtualOutputPresentation>) => void) | null = null;
-  let controllerTarget={persona:'disabled',enabled:false};
+  let controllerTarget={persona:'disabled',enabled:false,direct:false};
   let controllerOperation: string | undefined;
   let controllerPublication: number | undefined;
   let controllerObserved = false;
@@ -204,9 +204,9 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
     ready:(name,path)=>getReadyGameTrainer(name,path,getPolicyGame()??undefined),power:readMutationPower,busy:isQuickActionBusy,invalidate:()=>relay.invalidate(),
     launch:(game,isTargetCurrent,powerPermit)=>launchReadyGameTrainer(gameLabel(game),game.path,{isTargetCurrent,processTarget:game,interactiveShell:true,powerPermit})});
   const readGlobal=async(cachedSchedule?:PerformanceScheduleConfig,inputRead=()=>readSettingsSection('input'))=>{
-    return globalMirrorRead(cachedSchedule??await loadPerformanceSchedule(),await inputRead() as any);
+    return globalMirrorRead(cachedSchedule??await loadPerformanceSchedule(),await inputRead() as any,currentVirtualTargetPolicy(),true);
   };
-  const globalActions=createGlobalMirrorActions({allowed:gameTargetReady,game:getPolicyGame,locked:controllerLocked,
+  const globalActions=createGlobalMirrorActions({targetPolicy:currentVirtualTargetPolicy,allowed:gameTargetReady,game:getPolicyGame,locked:controllerLocked,
     contextCurrent:context=>gameMirrorIdentity(getPolicyGame())===(context.gameIdentity??''),
     side:()=>powerSourceMode.value,read:readGlobal,power:readMutationPower,acquire:tryAcquireQuickAction,cas:compareAndSwapInputSettings,closeJoyxoff:closeJoyxoffIfRunning,finishInput,clearShortcut:permit=>invoke('input.shortcutRuntime.clear',{observeProtection:true,...permit?.wire})});
   let performanceSource='',performanceRevision=0,profileSource='',profileRevision=0;
@@ -572,9 +572,9 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
 
       const persona=inputValue?effectiveInputPersona(inputValue as any):'disabled';
       const enabled=!!inputValue && persona!=='disabled' && inputValue.outputTarget?.buttonMappingEnabled===true;
-      controllerTarget={persona,enabled};
+      controllerTarget={persona,enabled,direct:global?.sidebar?.direct===true};
       const targetError=virtualTargetSelectionError(persona,currentVirtualTargetPolicy());
-      const controllerPresentation=targetError?{text:'虚拟手柄-本机不可用',detail:targetError,tone:'warning' as const}:virtualOutputPresentation(controllerRuntime,enabled,persona,false,externalPriority);
+      const controllerPresentation=targetError?{text:'虚拟手柄-本机不可用',detail:targetError,tone:'warning' as const}:virtualOutputPresentation(controllerRuntime,enabled,persona,false,externalPriority,controllerTarget);
       const virtualController=inputValue?{...controllerPresentation,locked:controllerView.locked}:undefined;
       // The initial observer can precede the configured target. Baseline the
       // view already in this snapshot so the next unchanged frame stays idle.
@@ -726,7 +726,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
         let observedControllerPolicy: boolean|undefined,observedControllerReason:string|undefined;
         let observedControllerView:ReturnType<typeof virtualOutputPresentation>|undefined,observedControllerLocked:boolean|undefined;
         const syncControllerView=(notify:boolean,observedLock?:boolean,rendered?:ReturnType<typeof virtualOutputPresentation>)=>{
-          const policy=currentVirtualTargetPolicy(),view=rendered??virtualOutputPresentation(controllerRuntime,controllerTarget.enabled,controllerTarget.persona,false,externalPriority);
+          const policy=currentVirtualTargetPolicy(),view=rendered??virtualOutputPresentation(controllerRuntime,controllerTarget.enabled,controllerTarget.persona,false,externalPriority,controllerTarget);
           const locked=observedLock??controllerView().locked;
           if(policy?.steamDeckSelfOutputBlocked===observedControllerPolicy&&policy?.reason===observedControllerReason&&
             view.text===observedControllerView?.text&&view.detail===observedControllerView?.detail&&view.tone===observedControllerView?.tone&&locked===observedControllerLocked)return;

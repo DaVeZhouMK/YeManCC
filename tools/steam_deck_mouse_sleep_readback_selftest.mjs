@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {transformSync} from 'esbuild';
+import {transform} from 'esbuild';
 import {parse} from 'vue/compiler-sfc';
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
+await withMonitorModelOutput(null,'steam-deck-mouse-sleep-readback',async()=>{
 
 // Run the production setup and mouse bridge with simulated Vue and IPC.
 const file=new URL('../src/components/SteamDeckMouseSensitivity.vue',import.meta.url);
 const {descriptor,errors}=parse(fs.readFileSync(file,'utf8'));
 assert.deepEqual(errors,[]);
 const body=descriptor.scriptSetup.content+'\nexport {value,loading,commit};';
-const {code}=transformSync(body,{loader:'ts',format:'cjs'});
+const {code}=await transform(body,{loader:'ts',format:'cjs'});
 const bridgeFile=new URL('../src/bridge/steamDeckMouse.ts',import.meta.url);
-const {code:bridgeCode}=transformSync(fs.readFileSync(bridgeFile,'utf8'),{loader:'ts',format:'cjs'});
+const {code:bridgeCode}=await transform(fs.readFileSync(bridgeFile,'utf8'),{loader:'ts',format:'cjs'});
 const flush=async()=>{for(let i=0;i<15;i++)await Promise.resolve();};
 let checks=0;
 for(const scenario of ['hint','retired-hint','silent-read','silent-write','unmount-confirmation']){
@@ -110,3 +112,4 @@ for(const scenario of ['hint','retired-hint','silent-read','silent-write','unmou
  assert.equal(requests.length,2);assert.equal(writes.length,0);unmount();++checks;
 }
 console.log(JSON.stringify({ok:true,cases:checks,scope:'production SteamDeck sensitivity setup and bridge; simulated IPC and Vue lifecycle'}));
+});

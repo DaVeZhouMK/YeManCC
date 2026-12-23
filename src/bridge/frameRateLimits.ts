@@ -16,14 +16,16 @@ const frameTargetCurrent=(target:DetectedGame|null)=>isGameStatusCurrent() && (t
 export function onFrameRatesChanged(listener:(pair:FrameRatePair)=>void):()=>void {listeners.add(listener);return ()=>listeners.delete(listener);}
 // A display transaction may supply its own current RTSS read. Ordinary callers
 // keep the original fresh reader; no resolved section is retained here.
-export async function loadGlobalFrameRates(readRtss:()=>Promise<UnifiedSettings['rtss']>=()=>readSettingsSection('rtss'),isCurrent:()=>boolean=()=>true,readTemplate=detectPerformanceTemplate):Promise<FrameRatePair> {
+export async function loadGlobalFrameRates(readRtss?:()=>Promise<UnifiedSettings['rtss']>,isCurrent:()=>boolean=()=>true,readTemplate=detectPerformanceTemplate,
+  options?: { requireReady?: boolean }):Promise<FrameRatePair> {
   const generation=getSettingsGeneration();
   const checkRead=()=>{
     if(!isCurrent())return false;
     assertSettingsGeneration(generation);
     return true;
   };
-  const current=await readRtss();
+  // A display cache cannot authorize an RTSS reload or a float target update.
+  const current=await (readRtss ? readRtss() : readSettingsSection('rtss',options));
   // A retired settings read cannot start another probe or legacy lookup.
   if(!checkRead())return frameRatePair(current.frameRates);
   if(current.frameRates && current.frameRates.ac && current.frameRates.dc){
@@ -34,7 +36,7 @@ export async function loadGlobalFrameRates(readRtss:()=>Promise<UnifiedSettings[
     }
     return frameRatePair(current.frameRates);
   }
-  const [tdp,schedule]=await Promise.all([readSettingsSection('tdp'),readSettingsSection('performanceSchedule')]);
+  const [tdp,schedule]=await Promise.all([readSettingsSection('tdp',options),readSettingsSection('performanceSchedule',options)]);
   if(!checkRead())return frameRatePair(current.frameRates);
   return legacyFrameRatePair(current.frameRates,tdp,schedule); // migration is read-only until a real save/apply boundary
 }
@@ -50,9 +52,9 @@ export async function ensureGlobalFrameRates(restore?: FrameRateRestoreScope):Pr
   const currentRead=()=>getSettingsGeneration()===generation && (restore?.admitted() ?? true);
   const run=writeQueue.then(async()=>{
     check();
-    const current=await read(()=>readSettingsSection<any>('rtss'));
+    const current=await read(()=>readSettingsSection<any>('rtss',{requireReady:true}));
     check();
-    const pair=await read(()=>loadGlobalFrameRates(async()=>current,currentRead));
+    const pair=await read(()=>loadGlobalFrameRates(async()=>current,currentRead,undefined,{requireReady:true}));
     check();
     if((!current.frameRates?.ac || !current.frameRates?.dc) && frameTargetCurrent(target)){
       const framePreimage=JSON.stringify(current.frameRates);
@@ -86,7 +88,7 @@ export async function saveGlobalFrameRate(side:FrameRateSide,value:unknown,power
       const template=await detectPerformanceTemplate();
       resolvedTemplate=true;
       return template;
-    });let pair!:FrameRatePair;
+    },{requireReady:true});let pair!:FrameRatePair;
     verifyBeforeSave();
     await updateSettings(settings=>{
       verifyBeforeSave();
@@ -110,7 +112,7 @@ export async function saveGlobalFrameRate(side:FrameRateSide,value:unknown,power
 export async function effectiveFrameRates(isCurrent:()=>boolean=()=>true,access:'ensure'|'read-only'|'runtime'='ensure'):Promise<{pair:FrameRatePair;identity:string;dedicated:boolean;target:DetectedGame|null}> {
   const generation=getSettingsGeneration(),game=getPolicyGame();
   const targetCurrent=()=>isCurrent() && frameTargetCurrent(game);
-  const pair=await loadGlobalFrameRates(undefined,targetCurrent);
+  const pair=await loadGlobalFrameRates(undefined,targetCurrent,undefined,{requireReady:access==='runtime'});
   if(!isCurrent())return {pair,identity:'',dedicated:false,target:null};
   assertSettingsGeneration(generation);
   if(!frameTargetCurrent(game))throw new Error('frame-rate target changed');

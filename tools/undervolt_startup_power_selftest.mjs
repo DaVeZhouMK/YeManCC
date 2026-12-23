@@ -19,7 +19,7 @@ const ready={phase:'ready',known:true,generation:4,suspendSerial:7,observedNotif
 const newer={...ready,suspendSerial:8,observedNotificationSequence:13,publicationRevision:21};
 const identity={vendor:'amd',family:'fixture'};
 const capability={supported:true,available:true,offset:{min:-60,max:0,step:1},vendor:'amd',unit:'co_step',scope:{kind:'amd_all_core',planes:[]},identity};
-const preference={enabled:true,value:-4,vendor:'amd',unit:'co_step',identity};
+const preference={schema:1,enabled:true,value:-4,vendor:'amd',unit:'co_step',identity};
 function fixture(options={}){
  const listeners=new Map(),projectionEntered=deferred(),probeEntered=deferred(),writeEntered=deferred();
  const h={fact:ready,writes:[],trialReads:0,projectionEntered,probeEntered,writeEntered,
@@ -29,6 +29,8 @@ function fixture(options={}){
   async invoke(cmd,_payload,request){
    if(cmd==='power.lifecycle'){projectionEntered.resolve();await options.power?.promise;return structuredClone(this.fact);}
    if(cmd==='cpu.undervolt.begin'&&this.begin)return this.begin(_payload,request);
+   if(cmd==='cpu.undervolt.arm'&&this.arm)return this.arm(_payload);
+   if(cmd==='cpu.undervolt.cancel'&&this.cancel)return this.cancel(_payload);
    assert.equal(cmd,'cpu.undervolt.state');
    this.trialReads++;
    if(this.holdTrialRead){
@@ -38,6 +40,7 @@ function fixture(options={}){
     return await held.promise;
    }
    if(this.trialOverride)return structuredClone(this.trialOverride);
+   if(options.initial)return structuredClone(options.initial);
    return {ok:true,pending:!!options.pending,remaining:options.pending?22:0,stage:options.pending?'pending':'idle',token:1,excluded:false,saved:preference,candidate:preference};
   },
   async probe(){probeEntered.resolve();await options.probe?.promise;return capability;},
@@ -89,6 +92,64 @@ await run('existing pending trial rejoins without replay',{pending:true},async h
  await h.start;assert.equal(h.uv.undervoltState.pending,true);assert.deepEqual(h.writes,[]);
 });
 
+for(const patch of [{stage:'unrecognized'},{stage:'exit'},{stage:'saved',remaining:4}]){
+ const initial={ok:true,pending:false,remaining:0,token:1,excluded:false,saved:preference,...patch};
+ await run('no restoration from invalid or retired stage '+patch.stage,{initial},async h=>{
+  await h.start;await flush();
+  assert.deepEqual(h.writes,[]);
+ });
+}
+for(const bad of [{enabled:'false'},{enabled:1},{schema:2},{value:1},{value:-1.5},{identity:{vendor:'amd',family:'other'}}]){
+ const initial={ok:true,pending:false,remaining:0,stage:'idle',token:1,excluded:false,saved:{...preference,...bad}};
+ await run('invalid saved trial rejected '+JSON.stringify(bad),{initial},async h=>{
+  await h.start;
+  assert.deepEqual(h.writes,[],'malformed saved preference reached the device port');
+  if(!bad.identity)assert.equal(h.uv.undervoltState.saved,null,'invalid preference displayed as saved');
+  assert.equal(h.uv.undervoltState.enabled,false);
+ });
+}
+for(const enabled of [true,false]){
+ const probe=deferred();
+ const candidate={...preference,enabled,value:-7};
+ const initial={ok:true,pending:true,remaining:1,stage:'pending',token:3,excluded:false,saved:preference,candidate};
+ await run('native trial saves during startup capability read '+enabled,{probe,initial},async h=>{
+  await h.probeEntered.promise;
+  h.trialEvent({...initial,stage:'saved',remaining:0,pending:false,candidate:null,saved:candidate,powerScope:[4,7,11]});
+  probe.resolve();await h.start;
+  const state=h.uv.undervoltState;
+  assert.equal(state.stage,'saved');
+  assert.equal(state.pending,false);
+  assert.deepEqual(h.writes,[],'a completed trial does not need replay');
+  assert.equal(state.value,-7,'saved trial disappeared during probe');
+  assert.equal(state.enabled,enabled);
+  assert.equal(h.trialReads,1);
+ });
+}
+for(const edge of ['failed','new-token','different-value','different-switch','foreign-device','bad-time','missing-candidate']){
+ const probe=deferred();
+ const candidate={...preference,value:-7};
+ const initial={ok:true,pending:true,remaining:1,stage:'pending',token:3,excluded:false,saved:preference,
+  candidate:edge==='missing-candidate'?null:candidate};
+ await run('startup trial completion rejects '+edge,{probe,initial},async h=>{
+  await h.probeEntered.promise;
+  const saved={...candidate};
+  if(edge==='different-value')saved.value=-8;
+  if(edge==='different-switch')saved.enabled=false;
+  if(edge==='foreign-device')saved.identity={...identity,family:'other'};
+  h.trialEvent({...initial,token:edge==='new-token'?4:3,stage:edge==='failed'?'failed':'saved',
+   remaining:edge==='bad-time'?4:0,pending:false,candidate:null,saved,powerScope:[4,7,11]});
+  if(edge==='bad-time'){
+   assert.equal(h.uv.undervoltState.stage,'pending','invalid terminal must not replace the trial');
+   assert.equal(h.uv.undervoltState.remaining,1);
+   h.trialEvent({...initial,stage:'failed',remaining:0,pending:false,candidate:null,powerScope:[4,7,11]});
+   assert.equal(h.uv.undervoltState.stage,'failed','a later valid terminal can still settle');
+  }
+  probe.resolve();await h.start;
+  assert.equal(h.uv.undervoltState.value,0);
+  assert.equal(h.uv.undervoltState.enabled,false);
+  assert.deepEqual(h.writes,[]);
+ });
+}
 await run('trial event retains its originating power scope',{},async h=>{
  await h.start;h.publish(newer);await flush();
  const pending={ok:true,pending:true,remaining:22,stage:'pending',token:2,excluded:false,saved:preference,candidate:preference};
@@ -171,6 +232,27 @@ await run('same-scope Ready replaces the settings page status read',{},async h=>
  assert.equal(h.writes.length,writes);
 });
 
+for(const outcome of ['successor','already-saved','wrong-reply','current']){
+ await run('cancel restore binds pending trial '+outcome,{pending:true},async h=>{
+  await h.start;
+  const snapshot={ok:true,token:2,stage:'applying',pending:false,remaining:0,excluded:false,error:'',saved:preference};
+  let sent,armed=0,cancelled=0;
+  h.begin=payload=>{
+   sent=payload;
+   if(outcome==='successor'||outcome==='already-saved')return {ok:false,error:'trial_superseded'};
+   return {...snapshot,token:outcome==='wrong-reply'?3:2};
+  };
+  h.arm=payload=>{armed++;return {...snapshot,token:payload.token,stage:'pending',pending:true,remaining:30,candidate:payload.preference}};
+  h.cancel=payload=>{cancelled++;return {...snapshot,token:payload.token+1,stage:'cancelled'}};
+  const ok=await h.uv.cancelUndervoltTrial();
+  assert.equal(sent.restoreTrialToken,1,'the first cancellation step must carry the observed token');
+  assert.equal(sent.powerPublicationRevision,19);
+  assert.equal(ok,outcome==='current');
+  assert.equal(armed,Number(ok));
+  assert.equal(cancelled,Number(ok));
+  assert.deepEqual(h.writes,ok?[{value:-4,scope:[4,7,11]}]:[]);
+ });
+}
 await run('manual trial retires a held begin on same-scope Ready',{},async h=>{
  await h.start;
  const held=deferred(),entered=deferred();

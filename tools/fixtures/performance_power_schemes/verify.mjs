@@ -18,7 +18,7 @@ const tracked=[
  'src/bridge/powerLifecycleState.ts','src/bridge/inputConfigHash.ts','src/bridge/inputApplicationReceipt.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json',
 ];
 const hash=file=>({path:path.resolve(file),bytes:fs.statSync(file).size,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')});
-const identity=()=>tracked.map(hash);
+const identity=inputs=>Array.from(inputs,hash);
 const mirror=evaluate(read('decky-plugin/src/performanceModel.ts'));
 const adapter=evaluate(read('src/bridge/deckyPerformanceActions.ts'),{'../../decky-plugin/src/performanceModel':mirror,'./performanceControls':models});
 function gateway(f,onUpdate){
@@ -52,14 +52,11 @@ function assertBootTdpSettling(steps,watts){
  assert.deepEqual(steps.map(s=>s.writes),[[write],[write],[]]);
  assert.deepEqual(steps.map(s=>s.tasks),[['game-policy-runtime-retry'],[],[]]);
 }
-function bootModel(){
- const snapshot=evaluate(read('src/bridge/settingsSnapshot.ts'),{'vue':require('vue')});
- const shortcuts=evaluate(read('src/bridge/bootModeSharedShortcuts.ts'),{'./settingsSnapshot':snapshot});
- const touch=evaluate(read('src/bridge/screenTouchpadDefaults.ts'));
- const receipt=evaluate(read('src/bridge/inputApplicationReceipt.ts'),{
-  './controllerPersona':evaluate(read('src/bridge/controllerPersona.ts')),'./inputConfigHash':evaluate(read('src/bridge/inputConfigHash.ts'))});
- const baseline=evaluate(read('src/bridge/settingsBaseline.ts'),{'../../PowerControl/settings-baseline.json':JSON.parse(read('PowerControl/settings-baseline.json'))});
- return evaluate(read('src/bridge/bootModeModel.ts'),{'./bootModeSharedShortcuts':shortcuts,'./screenTouchpadDefaults':touch,'./inputApplicationReceipt':receipt,'./settingsBaseline':baseline});
+// Include the current model's transitive pure helpers. Keep the scheduler
+// behind the same memory ports as the other consumers of this fixture.
+let modelBundle;
+function bootModel(schedule=fixture().schedule){
+ return evaluate(modelBundle.outputFiles[0].text,{'./performanceSchedule':schedule},{},'js');
 }
 function bootConsumer(f,extractions){
  const file='src/bridge/bootModes.ts',source=read(file),ast=ts.createSourceFile(file,source,ts.ScriptTarget.Latest,true);
@@ -67,9 +64,10 @@ function bootConsumer(f,extractions){
   const node=ast.statements.find(n=>ts.isFunctionDeclaration(n)?n.name?.text===name:ts.isVariableStatement(n)&&n.declarationList.declarations.some(d=>d.name.getText(ast)===name));
   assert(node,'actual Boot runtime entry '+name);return extractedNode(file,ast,node,extractions,name);
  });
- const boot=bootModel();
+ const boot=bootModel(f.schedule);
+ const {bootPerformanceBanks}=evaluate(read('src/bridge/bootModePerformance.ts'),{'./performanceSchedule':f.schedule,'./performanceControls':models});
  return evaluate(nodes.join('\n')+'\nexport {applyRuntimeModule};',{}, {
-  cloneBootValue:boot.cloneBootValue,normalizeBootConfig:boot.normalizeBootConfig,
+  bootPerformanceBanks,cloneBootValue:boot.cloneBootValue,normalizeBootConfig:boot.normalizeBootConfig,
   normalizeControlPowerSchemes:models.normalizeControlPowerSchemes,normalizeContinuousControls:models.normalizeContinuousControls,frameRatePair:frames.frameRatePair,
   applyPerformanceConfiguration:f.schedule.applyPerformanceConfiguration,LABELS:{performance:'performance'},
  }).applyRuntimeModule;
@@ -83,7 +81,7 @@ function extractedNode(file,ast,node,extractions,label,offset=0){
 function actualPowerReconcile(f,ports,extractions){
  const file='src/bridge/yeman.ts',ast=ts.createSourceFile(file,read(file),ts.ScriptTarget.Latest,true);
  const variables=['PW','SCHEMES','powerSchemeEnsureQueue','schemeProtectionSuspendUntil','schemeProtectionSuspendMode'];
- const names=['isGuid','readRememberedPowerScheme','readRememberedPowerSchemeForPublication','rememberYemanScheme','rememberManualScheme','assertPowerSchemeSelectionCurrent','ensureRememberedYemanSchemeActive','reconcileRememberedPowerScheme','reconcilePowerSchemeAfterWake','runScopedRememberedPowerScheme','queueRememberedPowerScheme','captureStaticWakeAdmission','captureSchemeSelectionPower','selectedPowerSchemeBase','ensureSelectedPowerScheme','switchSchemeUnsafe','readSchemeStep','wakeSchemePublicationBinding','activatePublishedScheme'];
+ const names=['isGuid','readRememberedPowerScheme','readRememberedPowerSchemeForPublication','saveRememberedScheme','rememberYemanScheme','rememberManualScheme','assertPowerSchemeSelectionCurrent','ensureRememberedYemanSchemeActive','reconcileRememberedPowerScheme','reconcilePowerSchemeAfterWake','runScopedRememberedPowerScheme','queueRememberedPowerScheme','captureStaticWakeAdmission','captureSchemeSelectionPower','selectedPowerSchemeBase','ensureSelectedPowerScheme','switchSchemeUnsafe','readSchemeStep','wakeSchemePublicationBinding','activatePublishedScheme'];
  const selected=[...variables,...names].map(name=>{const node=ast.statements.find(node=>ts.isFunctionDeclaration(node)?node.name?.text===name:ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>d.name.getText(ast)===name));assert(node,'actual power declaration '+name);return extractedNode(file,ast,node,extractions,name)});
  const pcieFile='src/bridge/pcieLinkSavings.ts',pcieAst=ts.createSourceFile(pcieFile,read(pcieFile),ts.ScriptTarget.Latest,true);
  const pcie=pcieAst.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='pcieWriteAdmission');
@@ -99,6 +97,7 @@ function actualPowerReconcile(f,ports,extractions){
   loadScopedSettings:async scope=>{
    scope.check();
    const document=clone(f.settings);
+   document.power??={scheme:{}}; // Same empty bank as PowerControl/settings-defaults-v1.json.
    await ports.beforeRememberedSchemeRead?.(scope);
    scope.check();
    return document;
@@ -120,7 +119,7 @@ function actualPowerReconcile(f,ports,extractions){
   },
   captureSleepPowerWrite:options=>options,
   getSharedPowerLifecycle:f.readRuntimePower,isSharedPowerLifecycleAdmitted:f.isPowerAdmitted,
-  sharedPowerWriteScope:f.powerWriteScope,sharedPowerOperationKey:f.sharedPowerOperationKey,onSharedPowerLifecycle:f.observePower,AbortController,
+  sharedPowerWriteScope:f.powerWriteScope,sharedPowerOperationKey:f.sharedPowerOperationKey,onSharedPowerLifecycle:f.observePower,AbortController,AbortSignal,
   setOverlay:async key=>{f.effects.push('overlay-'+key)},
  });
  terminal.ensureRememberedYemanSchemeActive=actual.ensureRememberedYemanSchemeActive;
@@ -134,7 +133,9 @@ function appStartupConsumer(f,{restoreBoot,onStage,reconcileScheme=(current,scop
  const mount=ast.statements.find(node=>ts.isExpressionStatement(node)&&ts.isCallExpression(node.expression)&&node.expression.expression.getText(ast)==='onMounted'&&node.expression.arguments.some(arg=>ts.isArrowFunction(arg)&&hasCall(arg,'startGamePolicyRuntime')));
  assert(mount,'actual asynchronous App mounted owner');const body=mount.expression.arguments.find(ts.isArrowFunction).body;assert(ts.isBlock(body));
  const start=body.statements.find(node=>ts.isExpressionStatement(node)&&node.expression.getText(ast)==='startGamePolicyRuntime()');
- const boot=body.statements.find(node=>ts.isIfStatement(node)&&hasCall(node,'restoreSelectedBootMode'));
+ const boot=body.statements.find(node=>ts.isWhileStatement(node)&&hasCall(node,'restoreSelectedBootMode'));
+ const bootSetup=body.statements.filter(node=>ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>['bootModeSignal','rejectedPublication'].includes(d.name.getText(ast))));
+ assert.equal(bootSetup.length,2);
  const subscribe=body.statements.find(node=>ts.isExpressionStatement(node)&&node.getText(ast).startsWith('stopSchemeWatch = on('));
  const fallback=body.statements.find(node=>(ts.isIfStatement(node)||ts.isTryStatement(node))&&node.getText(ast).includes('const schemeOwnerAtBoot ='));
  assert(start&&boot&&subscribe&&fallback,'complete actual App startup performance boundaries');
@@ -145,16 +146,26 @@ function appStartupConsumer(f,{restoreBoot,onStage,reconcileScheme=(current,scop
  assert(unmount,'actual App unmount fallback');const cleanup=unmount.expression.arguments.find(ts.isArrowFunction).body.statements.filter(node=>node.getText(ast).startsWith('stopStartupPerformanceWatch'));
  assert.equal(cleanup.length,2,'actual unmount unsubscribe and clear');
  const extract=(node,label)=>extractedNode(file,ast,node,extractions,label,offset);
- const helpers=['matchesOrdinaryPowerScope','powerLifecycleReadyForWrites','runOrdinaryPowerRestore'].map(name=>{
+ const helpers=['matchesOrdinaryPowerScope','powerLifecycleReadyForWrites','waitForBootModePower','runOrdinaryPowerRestore'].map(name=>{
   const node=ast.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text===name);assert(node,'actual App scope helper '+name);return extract(node,name);
  }).join('\n');
  const roots=rootNodes.map(node=>extract(node,'App.root-lifecycle-variable')).join('\n'),receipts=receiptNodes.map(node=>extract(node,'App.startup-receipt-listener')).join('\n'),dispose=cleanup.map(node=>extract(node,'App.unmount-receipt-cleanup')).join('\n');
  const nodes=[start,boot,subscribe,fallback].map((node,index)=>extract(node,['App.runtime-start','App.boot-call','App.scheme-subscribe','App.startup-fallback'][index]));
+ nodes[1]=bootSetup.map(n=>extract(n,'App.boot-gate-setup')).join('\n')+'\n'+nodes[1];
+ const powerFile='src/bridge/powerLifecycleState.ts',powerTree=ts.createSourceFile(powerFile,read(powerFile),ts.ScriptTarget.Latest,true);
+ const confirm=powerTree.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='confirmSharedPowerPublication');
+ const {confirmSharedPowerPublication}=evaluate(extractedNode(powerFile,powerTree,confirm,extractions,'confirmSharedPowerPublication'),{},{
+  beginSharedPowerLifecycleReadback:beginReadback,isSharedPowerLifecycleAdmitted:f.isPowerAdmitted,
+  invoke:async(cmd,args,options)=>{assert.equal(cmd,'power.lifecycle');return readNativePower(undefined,options.signal)}
+ });
+ const startupTaskLifetime=new AbortController(),ccdRequests=[];
  const events=new Map(),timers=[],warnings=[],restores=[],fallbacks=[],reconciles=[],watch={subscribed:0,disposed:0,active:0,notifications:0,invalidations:0};
  const module=evaluate(`${roots}\n${helpers}\nexport async function run(){${receipts}\n${nodes[0]}\nawait onStage('runtime-started');\n${nodes[1]}\nawait onStage('boot-returned');\n${nodes[2]}\nawait onStage('before-app-fallback');\n${nodes[3]}\nawait onStage('app-fallback-returned');}\nexport function advanceResumeGeneration(){latestResumeGeneration++;}\nexport function unmountWatch(){${dispose}}\nexport function stop(){stopSchemeWatch?.();${dispose}}`,{}, {
   startGamePolicyRuntime:f.runtime.startGamePolicyRuntime,restoreSelectedBootMode:restoreBoot,onStage,
   onContinuousPerformanceApplied:(callback,onInvalidated)=>{watch.subscribed++;watch.active++;const stop=f.schedule.onContinuousPerformanceApplied(key=>{watch.notifications++;callback(key)},()=>{watch.invalidations++;onInvalidated?.()});let active=true;return()=>{if(active){active=false;watch.active--;watch.disposed++;stop()}}},
   aiFanMockActive:false,aiCpuIsolated:false,AbortController,powerLifecycle:{get:readNativePower},
+  startupTaskLifetime,confirmSharedPowerPublication,captureSharedPowerPublicationPermit:f.capturePowerPermit,
+  restoreRememberedCcdMode:async current=>{ccdRequests.push(current());},
   beginSharedPowerLifecycleReadback:beginReadback,onSharedPowerLifecycle:f.observePower,
   on:(name,callback)=>{events.set(name,callback);return()=>events.delete(name)},scheduleSleepPowerPlanOptimization(){},globalRefreshKey:{value:0},
   reconcileRememberedPowerScheme:async (current,scope)=>{const owner=await reconcileScheme(current,scope);reconciles.push(owner);return owner},
@@ -164,7 +175,7 @@ function appStartupConsumer(f,{restoreBoot,onStage,reconcileScheme=(current,scop
   sharedPowerOperationKey:f.sharedPowerOperationKey,
   applyProgramControls:async()=>{fallbacks.push('legacy-no-owner-fallback')},console:{warn:(...args)=>warnings.push(args.map(String)),log:console.log},
  });
- return {...module,events,timers,warnings,restores,fallbacks,reconciles,watch};
+ return {...module,events,timers,warnings,restores,fallbacks,reconciles,watch,ccdRequests,startupTaskLifetime};
 }
 
 async function applyBoot(f,apply,value,expected='applied'){
@@ -177,7 +188,13 @@ async function applyBoot(f,apply,value,expected='applied'){
 }
 export async function verifyPowerSchemes({output,wakeOnly=false}={}){
  const writeEvidence=preparePerformanceEvidence(output,'performance-power-schemes.json');
- const started=performance.now(),sourceBefore=identity(),cases=[],extractions=[],observations=[];
+ const started=performance.now(),inputs=new Set(tracked);
+ if(!wakeOnly){
+  modelBundle=require('esbuild').buildSync({entryPoints:['src/bridge/bootModeModel.ts'],bundle:true,platform:'node',
+   format:'cjs',write:false,metafile:true,external:['./performanceSchedule','vue']});
+  for(const file of Object.keys(modelBundle.metafile.inputs))inputs.add(file);
+ }
+ const sourceBefore=identity(inputs),cases=[],extractions=[],observations=[];
  const check=async(id,run)=>{assert(!cases.some(c=>c.id===id),'duplicate selected case ID: '+id);const start=performance.now();try{await run();cases.push({id,pass:true,executedThisRun:true,elapsedMs:performance.now()-start})}catch(error){cases.push({id,pass:false,executedThisRun:true,elapsedMs:performance.now()-start,error:String(error.stack||error)})}};
  for(const boundary of ['read-revoked','receipt-pending','auto-read-revoked','selected-wake-read-revoked','selected-resident-read-revoked','selected-receipt-pending'])await check('wake-remembered-scheme/'+boundary,async()=>{
   const ports={},f=fixture({ports}),off=f.observePower();
@@ -616,22 +633,57 @@ export async function verifyPowerSchemes({output,wakeOnly=false}={}){
  });
 
 
- for(const boundary of ['same-scope-readmission','metadata-only'])await check('app-startup/boot-readback/'+boundary,async()=>{
+ for(const fault of ['none','both-first-reads','fallback-unavailable'])await check('app-startup/joint-power/'+fault,async()=>{
+  const f=fixture({mode:'manual'}),reads=[0,0],grants=[];
+  let stage=0;
+  const app=appStartupConsumer(f,{
+   restoreBoot:async permit=>{grants.push(permit.current());},
+   onStage:async name=>{if(name==='boot-returned')stage=1;await settle(f,true);},
+   readNativePower:async()=>{
+    reads[stage]++;
+    if((fault==='both-first-reads'&&reads[stage]===1)||(fault==='fallback-unavailable'&&stage===1))throw Error('lost power reply');
+    return f.readRuntimePower();
+   },
+   reconcileScheme:async()=> 'manual',restoreSchedule:async()=> 'manual'
+  },extractions);
+  try{
+   await app.run();
+   assert.deepEqual(reads,fault==='none'?[1,1]:fault==='both-first-reads'?[2,2]:[1,2]);
+   assert.deepEqual(grants,[true]);
+   const admitted=fault!=='fallback-unavailable';
+   assert.deepEqual(app.ccdRequests,admitted?[true]:[]);
+   assert.equal(app.restores.length,Number(admitted));
+   assert.equal(app.warnings.length,0);
+  }finally{app.stop();f.runtime.stopGamePolicyRuntime()}
+ });
+
+ for(const boundary of ['same-scope-readmission','metadata-only','cancel-successor'])await check('app-startup/boot-readback/'+boundary,async()=>{
   const initial={known:true,phase:'ready',hardwareWritesAllowed:true,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
   const ports={lifecycle:initial},f=fixture({mode:'auto',ports});
   f.actualReconcile=actualPowerReconcile(f,ports,extractions);
-  let calls=0,read=false;
+  const claims=[],bootReads=[];
+  let inGate=true;
   const off=f.observePower(state=>{
    if(state.notificationPending)f.publishRuntimePower({notificationPending:false,publicationRevision:4});
   });
-  const app=appStartupConsumer(f,{restoreBoot:async()=>{++calls},onStage:async()=>settle(f,true),readNativePower:async()=>{
+  const app=appStartupConsumer(f,{restoreBoot:async(permit,signal)=>{
+   claims.push([permit.wire.powerPublicationRevision,permit.current(),signal.aborted]);
+  },onStage:async name=>{if(name==='boot-returned')inGate=false;await settle(f,true)},readNativePower:async()=>{
    const state=f.readRuntimePower();
-   if(!read){read=true;f.publishRuntimePower({publicationRevision:3,...(boundary==='same-scope-readmission'?{notificationPending:true}:{})});}
+   if(inGate){
+    bootReads.push(state.publicationRevision);
+    if(bootReads.length===1)f.publishRuntimePower({publicationRevision:3,...(boundary!=='metadata-only'?{notificationPending:true}:{})});
+    else if(boundary==='cancel-successor')app.startupTaskLifetime.abort();
+   }
    return state;
   }},extractions);
   try{
-   await app.run();assert(read,'boot must use the Native readback');
-   assert.equal(calls,boundary==='metadata-only'?1:0,'retired boot read must not start the scene');
+   await app.run();
+   const successor=boundary==='metadata-only'?3:4;
+   assert.deepEqual(bootReads,[2,successor],'successor must have an independent Native confirmation');
+   assert.equal(claims.filter(([revision])=>revision===2).length,0,'retired boot read must not start the scene');
+   assert.deepEqual(claims,boundary==='cancel-successor'?[]:[[successor,true,false]]);
+   assert.equal(app.warnings.length,0);
   }finally{off();app.stop();f.runtime.stopGamePolicyRuntime()}
  });
 
@@ -775,7 +827,7 @@ export async function verifyPowerSchemes({output,wakeOnly=false}={}){
  });
 
  }
- const sourceAfter=identity(),drift=sourceBefore.filter((v,i)=>v.sha256!==sourceAfter[i].sha256).map(v=>v.path);
+ const sourceAfter=identity(inputs),drift=sourceBefore.filter((v,i)=>v.sha256!==sourceAfter[i].sha256).map(v=>v.path);
  if(drift.length)cases.push({id:'identity/source-stable',pass:false,executedThisRun:true,error:'Source changed during selected regression: '+drift.join(',')});
  const esbuildRequire=createRequire(require.resolve('esbuild'));
  const dependencies=[...new Set([process.execPath,esbuildRequire.resolve('@esbuild/win32-x64/esbuild.exe'),...Object.keys(require.cache)])].filter(file=>fs.existsSync(file)).map(hash);
@@ -783,7 +835,8 @@ export async function verifyPowerSchemes({output,wakeOnly=false}={}){
   canonicalEntry:'tools/performance_entry_parity_selftest.mjs --power-schemes-only'+(wakeOnly?' --wake-only':''),module:'performance',parentGate:'NOT_RUN; explicit selected extension only; no registration/minimum expansion',
   reuseSearch:['Existing performance_entry_parity_selftest covers actual Decky/backend parity; extended by an explicit branch.','Existing performance_memory_fixture keeps actual schedule/runtime; only terminal ports added.','No existing performance_power_schemes verifier or registered four-choice regression found.'],
   scope:'Actual performanceSchedule, gamePolicyRuntime observers, Decky adapter/model, Boot normalize/resolve and AST-extracted complete applyRuntimeModule performance branch; actual App startup performance AST nodes and real yeman reconcile/remember helper AST with memory terminals. Terminal filesystem/settings/IPC/power/TDP/CPU/RTSS are memory only.',
-  notRun:['Real hardware and installed app','Actual yeman helper implementation/hardware semantics (peer owned)','Decky TSX renderer and Vue UI','Other Boot module branches and native launch pipeline; Boot once-per-Windows-boot claim uses a controlled test adapter','Whole App mount, live power.schemeChanged delivery and real-time timer duration are NOT_RUN','Default suite, parent/release gates, whole-system lifecycle'],realHardwareCalls:0,
+  bootModelBundleSha256:wakeOnly?null:createHash('sha256').update(modelBundle.outputFiles[0].contents).digest('hex'),
+  notRun:['CCD dispatch and settings: startup handoff counted only','Real hardware and installed app','Actual yeman helper implementation/hardware semantics (peer owned)','Decky TSX renderer and Vue UI','Other Boot module branches and native launch pipeline; Boot once-per-Windows-boot claim uses a controlled test adapter','Whole App mount, live power.schemeChanged delivery and real-time timer duration are NOT_RUN','Default suite, parent/release gates, whole-system lifecycle'],realHardwareCalls:0,
   cases,observations,sourceBefore,sourceAfter,drift,dependencies,extractions:[...new Map(extractions.map(e=>[e.sha256,e])).values()],command:{executable:process.execPath,argv:process.argv,cwd:process.cwd()}};
  writeEvidence?.(report);
  return report;

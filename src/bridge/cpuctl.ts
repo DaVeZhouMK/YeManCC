@@ -117,8 +117,9 @@ export interface CcdSetReceipt {
     verifyFailed: number;
     captureFailed?: number;
     staleAborted?: number;
+    ownerChanged?: number;
   };
-  backgroundRefresh: boolean;
+  backgroundRefresh?: boolean;
   lease: CcdLease | null;
   reason?: string;
 }
@@ -131,6 +132,11 @@ function validCcdLease(value: unknown): CcdLease | null {
   // Only the initial empty lease may have generation zero.
   if (value.active ? value.generation === 0 : value.mode !== 0 || value.generation !== 0) return null;
   return { owner: value.owner, generation: value.generation, mode: value.mode, active: value.active };
+}
+
+function ccdMaskValue(mask: unknown): bigint {
+  if (typeof mask !== 'string' || !/^(?:0x)?[0-9a-f]{1,16}$/i.test(mask)) return 0n;
+  return BigInt(/^0x/i.test(mask) ? mask : '0x' + mask);
 }
 
 export async function probeCcd(signal?: AbortSignal): Promise<CcdProbe> {
@@ -151,8 +157,7 @@ export async function probeCcd(signal?: AbortSignal): Promise<CcdProbe> {
     const masks: string[] = Array.isArray(r?.ccdMasks) ? r.ccdMasks : [];
     let union = 0n;
     const validMasks = masks.length === l3 && masks.every(mask => {
-      if (typeof mask !== 'string' || !/^(?:0x)?[0-9a-f]{1,16}$/i.test(mask)) return false;
-      const value = BigInt(/^0x/i.test(mask) ? mask : '0x' + mask);
+      const value = ccdMaskValue(mask);
       if (value === 0n || (union & value) !== 0n) return false;
       union |= value;
       return true;
@@ -166,27 +171,23 @@ export async function probeCcd(signal?: AbortSignal): Promise<CcdProbe> {
     const effectScope = text(r?.effectScope) ? r.effectScope : '';
     const mechanism = text(r?.mechanism) ? r.mechanism : '';
     const topologySource = text(r?.topologySource) ? r.topologySource : '';
-    const domains: CcdDomain[] = Array.isArray(r?.domains)
-      ? r.domains
-          .filter((d: unknown) => isRecord(d) && finiteInt(d.index) && text(d.mask) &&
-            finiteInt(d.logical) && d.logical > 0)
-          .map((d: any) => ({ index: d.index, mask: d.mask, logical: d.logical }))
-      : [];
-    const domainsValid = domains.length === l3 &&
-      domains.every((d, index) => d.index === index + 1 && d.mask === masks[index] &&
-        BigInt(/^0x/i.test(d.mask) ? d.mask : '0x' + d.mask).toString(2).replace(/0/g, '').length === d.logical);
-    const lease = validCcdLease(r?.lease);
-    const supported = l3 >= 2 && operation === 'process_affinity' &&
-      !!effectScope && !!mechanism && !!topologySource &&
-      domainsValid && lease !== null && lease.mode <= l3;
-    if (!supported) {
-      const reason = l3 < 2
-        ? 'fewer_than_two_domains'
-        : (!operation || !effectScope || !mechanism || !topologySource || !domainsValid)
-          ? 'invalid_operation_contract'
-          : 'invalid_lease';
-      return ccdUnavailable(reason, r);
+    if (l3 < 2) return ccdUnavailable('fewer_than_two_domains', r);
+    if (!operation || !effectScope || !mechanism || !topologySource)
+      return ccdUnavailable('invalid_operation_contract', r);
+    // A saved mode indexes this exact snapshot. Never filter bad rows into
+    // an apparently valid table; a later complete topology can be retried.
+    if (!Array.isArray(r.domains) || r.domains.length !== l3)
+      return ccdUnavailable('invalid_topology', r);
+    const domains: CcdDomain[] = [];
+    for (let i = 0; i < l3; i++) {
+      const d = r.domains[i], mask = masks[i];
+      if (!isRecord(d) || d.index !== i + 1 || !text(mask) || d.mask !== mask ||
+          BigInt(/^0x/i.test(mask) ? mask : '0x' + mask).toString(2).replace(/0/g, '').length !== d.logical)
+        return ccdUnavailable('invalid_topology', r);
+      domains.push({ index: d.index, mask, logical: d.logical });
     }
+    const lease = validCcdLease(r?.lease);
+    if (!lease || lease.mode > l3) return ccdUnavailable('invalid_lease', r);
     return {
       performanceReason: text(r?.performanceReason) ? r.performanceReason : undefined,
       readerRevision: text(r?.readerRevision) ? r.readerRevision : undefined,
@@ -206,16 +207,54 @@ export async function probeCcd(signal?: AbortSignal): Promise<CcdProbe> {
 // 0=全核；1..N=仅第 N-1 个 L3 域。N 由 native 拓扑动态决定。
 // 返回回执而不只返回布尔：accepted 与 applied 分列，worker 启动不当作全部生效。
 export type CcdMode = number;
-export async function setCcdMode(mode: CcdMode, permit = captureSharedPowerPublicationPermit(), origin?: 'startup-restore'):
-  Promise<{ ok: boolean; msg: string; receipt?: CcdSetReceipt }> {
+
+// Only native.ccd's known sweep reasons constrain the state. Older replies
+// omit the reason; keep their existing counter and lease checks.
+function sweepReasonMatches(state: CcdApplicationState, reason: unknown): boolean {
+  switch (reason) {
+    case 'generation_changed_during_sweep': return state === 'unknown';
+    case 'no_verified_process_target': return state === 'failed';
+    case 'no_current_process_targets':
+    case 'process_inventory_unavailable':
+    case 'partial_verified_process_targets': return state === 'pending';
+    default: return reason === undefined || typeof reason === 'string';
+  }
+}
+
+// Pending also permits saving. Native counts each PID once, and a retired
+// generation cannot attest to a current selection. Legacy replies omit fields.
+function pendingSweepMatches(a: Record<string, any>, reason: unknown): boolean {
+  if (a.staleAborted !== undefined && a.staleAborted !== 0) return false;
+  for (const n of [a.captureFailed, a.ownerChanged])
+    if (n !== undefined && (!finiteInt(n) || n < 0)) return false;
+  const accounted = a.verified + a.openFailed + a.setFailed + a.verifyFailed +
+    (a.captureFailed ?? 0) + (a.ownerChanged ?? 0);
+  if (accounted > a.attempted) return false;
+  if (reason === 'process_inventory_unavailable' || reason === 'no_current_process_targets') return a.attempted === 0;
+  if (a.captureFailed !== undefined && a.ownerChanged !== undefined && accounted !== a.attempted) return false;
+  return reason !== 'partial_verified_process_targets' || (a.verified > 0 && a.verified < a.attempted);
+}
+
+export async function setCcdMode(mode: CcdMode, permit = captureSharedPowerPublicationPermit(), origin?: 'startup-restore',
+  topology?: CcdProbe | null):
+  Promise<{ ok: boolean; msg: string; receipt?: CcdSetReceipt; startupConflict?: true; topologyChanged?: true }> {
   if (!CCD_MANUAL_CONTROL_ACTIVE) return { ok: false, msg: 'CCD 功能未激活' };
   if (!finiteInt(mode) || mode < 0) return { ok: false, msg: 'CCD 模式参数无效' };
   try {
     if (!permit?.current()) return { ok: false, msg: '睡眠状态已变化，未提交 CCD 调度请求' };
-    const result = await invoke<any>('cpu.setCcdMode', { mode, ...permit.wire, ...(origin ? { origin } : {}) });
+    // Bind the reply to the topology used to select the mode. Native uses
+    // one-based indices and the union of all masks for "all cores".
+    const expectedMask = topology === undefined ? undefined : !topology?.available ? 0n :
+      mode === 0 ? topology.ccdMasks.reduce((mask, part) => mask | ccdMaskValue(part), 0n) :
+        ccdMaskValue(topology.ccdMasks[mode - 1]);
+    if (expectedMask === 0n) return { ok: false, msg: 'CCD 核心范围未确认，未提交调度请求' };
+    const result = await invoke<any>('cpu.setCcdMode', {
+      mode, ...permit.wire, ...(origin ? { origin } : {}),
+      ...(expectedMask === undefined ? {} : { expectedTargetMask: '0x' + expectedMask.toString(16).toUpperCase() }),
+    });
     if (!permit.current()) return { ok: false, msg: '睡眠状态已变化，CCD 调度结果需重新确认' };
     const state = result?.applicationState;
-    const validState = ccdApplicationStates.includes(state);
+    const validState = ccdApplicationStates.includes(state) && sweepReasonMatches(state, result.reason);
     const affected = result?.affected;
     const affectedValid = isRecord(affected) &&
       ['attempted', 'verified', 'openFailed', 'setFailed', 'verifyFailed']
@@ -225,13 +264,26 @@ export async function setCcdMode(mode: CcdMode, permit = captureSharedPowerPubli
     const lease = validCcdLease(result?.lease);
     const leaseMatches = result?.lease === undefined ||
       (lease?.active === true && lease.mode === mode && lease.generation === result.generation);
-    const accepted = leaseMatches && result?.ok !== false && result?.accepted === true && result?.mode === mode &&
+    // Native reports an empty sweep as pending, never applied. A positive
+    // receipt must account for every attempted target without a failed readback.
+    const sweepMatches = affectedValid && affected.verified <= affected.attempted &&
+      (state !== 'pending' || pendingSweepMatches(affected, result.reason)) &&
+      (state !== 'applied' || (affected.attempted > 0 && affected.verified === affected.attempted &&
+        affected.openFailed === 0 && affected.setFailed === 0 && affected.verifyFailed === 0 &&
+        ['captureFailed', 'staleAborted', 'ownerChanged'].every(key => affected[key] === undefined || affected[key] === 0)));
+    const mask = ccdMaskValue(result?.targetMask);
+    const accepted = leaseMatches && result?.ok === true && result?.accepted === true && result?.mode === mode &&
       text(result?.requestId) && finiteInt(result?.generation) && result.generation >= 1 &&
       result?.operation === 'process_affinity' && text(result?.effectScope) &&
       text(result?.mechanism) && result?.physicalCcdPowerOff === false &&
-      text(result?.targetMask) && validState && affectedValid &&
+      mask !== 0n && (expectedMask === undefined || expectedMask === mask) && validState && sweepMatches &&
       result?.applied === (state === 'applied');
     if (!accepted) {
+      if (result?.ok === false && result.accepted === false && result.reason === 'ccd_topology_changed')
+        return { ok: false, topologyChanged: true, msg: 'CCD 核心范围已变化，未应用，请重新选择' };
+      if (origin === 'startup-restore' && result?.ok === false && result.accepted === false &&
+          (result.reason === 'ccd_saved_mode_changed' || result.reason === 'ccd_lease_already_active'))
+        return { ok: false, msg: result.reason, startupConflict: true };
       return { ok: false, msg: result?.error || result?.reason || 'CCD 设置未取得匹配的接受回执' };
     }
     const receipt: CcdSetReceipt = {
@@ -256,9 +308,11 @@ export async function setCcdMode(mode: CcdMode, permit = captureSharedPowerPubli
         setFailed: affected.setFailed,
         verifyFailed: affected.verifyFailed,
         ...(finiteInt(affected.captureFailed) ? { captureFailed: affected.captureFailed } : {}),
+        ...(finiteInt(affected.ownerChanged) ? { ownerChanged: affected.ownerChanged } : {}),
         ...(finiteInt(affected.staleAborted) ? { staleAborted: affected.staleAborted } : {}),
       },
-      backgroundRefresh: result.backgroundRefresh === true,
+      // Legacy receipts omit tracking status; absence is not a worker failure.
+      ...(result.backgroundRefresh === undefined ? {} : { backgroundRefresh: result.backgroundRefresh === true }),
       lease,
       ...(text(result?.reason) ? { reason: result.reason } : {}),
     };

@@ -199,6 +199,7 @@ export interface LosslessActivation { ok:boolean;enabled:boolean|null;invoked:bo
 type LosslessControlPower = NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>['wire'];
 // LS launch and UIA share exact process identity. No generic focus/input fallback.
 export const losslessRuntime = {
+  fileVersion: (exe: string) => invoke<number[]|null>('lossless.supportsLsfg4', {exe,fileVersion:true}, {timeoutMs:1500}),
   supportsLsfg4: (exe: string) => invoke<boolean>('lossless.supportsLsfg4', {exe}, {timeoutMs:1500}),
   initialHdr: (target?: {pid:number;processCreated:string;path:string}) =>
     invoke<boolean>('lossless.initialHdr', target ? {pid:target.pid,processCreated:target.processCreated,path:target.path} : {}, {timeoutMs:1500}),
@@ -508,6 +509,7 @@ export interface LedFeedbackCapabilities {
   };
 }
 export interface LedApplyResult {
+  note?: string;
   ownershipRequestCompleted?: boolean;
   ownershipReadbackAvailable?: boolean;
   ok: boolean;

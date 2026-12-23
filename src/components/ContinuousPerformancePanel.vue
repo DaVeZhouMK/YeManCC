@@ -14,7 +14,7 @@ import { computed, nextTick, onActivated, onMounted, onBeforeUnmount, onDeactiva
 import Slider from './Slider.vue';
 import {isNavigationFailure,useRouter} from 'vue-router';
 import {undervoltState as uv,undervoltLabel,undervoltAvailable,useUndervoltPresentation,toggleUndervolt} from '@/bridge/undervoltRuntime';
-import {ccdState as ccd,ccdAvailable,ccdOptions,retryCurrentCcd as retryCcd,refreshCcdRuntime,selectCcdMode,recordCcdVisibility} from '@/bridge/ccdRuntime';
+import {ccdState as ccd,ccdAvailable,ccdOptions,retryCurrentCcd as retryCcd,watchCcdSettingsTopology,selectCcdMode,recordCcdVisibility} from '@/bridge/ccdRuntime';
 const uvRouter=useRouter();
 const quickAction=ref<'uv'|'ccd'>('uv');
 async function changeCcd(value: number | string, accepted: () => void) {
@@ -87,21 +87,13 @@ const showUv=computed(()=>!props.summaryOnly&&!props.panelSource&&props.scope!==
 const showCcd=computed(()=>showUv.value && snapshot.value?.hybrid===false && ccdAvailable.value);
 const quickNotice=computed(()=>quickAction.value==='ccd'?(showCcd.value?ccd.notice:''):(showUv.value?uv.notice:''));
 useUndervoltPresentation(()=>showUv.value);
-let stopCcdReady: (() => void) | undefined;
-function startCcdPresentation() {
-  if (!showUv.value || stopCcdReady) return;
-  if (captureSharedPowerPublicationPermit()) void refreshCcdRuntime();
-  stopCcdReady = onSharedPowerLifecycle(() => {
-    const permit = captureSharedPowerPublicationPermit();
-    if (showUv.value && permit && (!ccd.capability || ccd.capability.reason === 'power-transition'))
-      void refreshCcdRuntime();
-  }, { observePublicationRevision: true });
-}
-function stopCcdPresentation() { stopCcdReady?.(); stopCcdReady = undefined; }
-onMounted(startCcdPresentation);
-onActivated(startCcdPresentation);
-onDeactivated(stopCcdPresentation);
-onBeforeUnmount(stopCcdPresentation);
+const ccdPanelActive = ref(false);
+watch(() => ccdPanelActive.value && showUv.value, (visible, _, cleanup) => {
+  if (visible) cleanup(watchCcdSettingsTopology('performance'));
+}, { flush: 'sync' });
+onMounted(() => { ccdPanelActive.value = true; });
+onActivated(() => { ccdPanelActive.value = true; });
+onDeactivated(() => { ccdPanelActive.value = false; });
 const nativeLayout = computed(() => !props.panelSource || props.panelSource.nativeLayout === true);
 const snapshot = ref<ContinuousPerformanceSnapshot | null>(null), draft = ref<ContinuousSideControls | null>(null);
 watch([showCcd, () => snapshot.value?.hybrid, () => ccd.capability], () => {

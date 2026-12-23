@@ -6,12 +6,13 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 const root = path.resolve(import.meta.dirname, '..');
 const require = createRequire(path.join(root, 'package.json'));
-const { transformSync } = require('esbuild'), ts = require('typescript');
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
+const { transform } = require('esbuild'), ts = require('typescript');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 assert.equal(process.argv.length, 2, 'This fixture emits only stdout; historical staging flags are not supported');
-function load(text, globals = {}, imports = {}) {
+async function load(text, globals = {}, imports = {}) {
   const module = { exports: {} };
-  vm.runInNewContext(transformSync(text, {loader:'ts', format:'cjs'}).code, {
+  vm.runInNewContext((await withMonitorModelOutput(null,'decky-game-model',()=>transform(text, {loader:'ts', format:'cjs'}))).code, {
     module, exports: module.exports, structuredClone, ...globals, require: name => {
       if (Object.hasOwn(imports,name)) return imports[name];
       throw Error(`Unexpected dependency: ${name}`);
@@ -27,17 +28,17 @@ function extract(file, names) {
     return hits[0].getText(tree);
   }).join('\n');
 }
-const policy = load(read('src/bridge/gamePolicyHysteresis.ts'));
+const policy = await load(read('src/bridge/gamePolicyHysteresis.ts'));
 const { gamePolicyKey } = policy;
-const { createGameMirrorActions } = load(read('src/bridge/deckyGameActions.ts'), {}, {'./gamePolicyHysteresis':policy});
-const snapshot = load(read('src/bridge/settingsSnapshot.ts'), {}, {vue:require('vue')});
-const merge = load(extract('src/bridge/settingsRepository.ts', ['isObject','mergeSettings','mergeSettingsSnapshots']), snapshot);
-const controls = load(read('src/bridge/performanceControls.ts'));
-const persona = load(read('src/bridge/controllerPersona.ts'));
-const frames = load(read('src/bridge/frameRateModel.ts'));
+const { createGameMirrorActions } = await load(read('src/bridge/deckyGameActions.ts'), {}, {'./gamePolicyHysteresis':policy});
+const snapshot = await load(read('src/bridge/settingsSnapshot.ts'), {}, {vue:require('vue')});
+const merge = await load(extract('src/bridge/settingsRepository.ts', ['isObject','mergeSettings','mergeSettingsSnapshots']), snapshot);
+const controls = await load(read('src/bridge/performanceControls.ts'));
+const persona = await load(read('src/bridge/controllerPersona.ts'));
+const frames = await load(read('src/bridge/frameRateModel.ts'));
 const base = { cpuPreset:'balanced', coreMode:'big', tdpMax:20, fpsTarget:60, cpuTarget:'none', tdpStrategy:'none' };
 const schedule = { active:{ac:'balanced',dc:'eco'}, profiles:{ac:{performance:{...base},balanced:{...base,tdpMax:28}},dc:{eco:{...base,tdpMax:8}}} };
-const { normalizeGameCustom, normalizeCustomProfile, resolveGameCustomProfiles } = load(extract('src/bridge/performanceSchedule.ts', [
+const { normalizeGameCustom, normalizeCustomProfile, resolveGameCustomProfiles } = await load(extract('src/bridge/performanceSchedule.ts', [
   'normalizeProfile','customObject','repairCustomTypes','malformedCustomTypes','savedCustomInputOverrides',
   'normalizeCustomControls','normalizeCustomSide','normalizeCustomProfile','normalizeGameCustom','resolveGameCustomProfiles',
 ]) + '\nmodule.exports={normalizeGameCustom,normalizeCustomProfile,resolveGameCustomProfiles};', {
@@ -105,6 +106,22 @@ await check('host statically routes profile creation to the shared owner and con
   assert.match(host,/profileConfig\.entries\[gamePolicyKey\(game\)\]/);
   assert.match(host,/createProfileMirrorActions\(\{[^\n]*import:\s*importGameCustomProfile/);
   assert.match(host,/args\.field === 'profile'\)return profileActions\.execute\(args,context\)/);
-  assert.match(host,/\['padPersona','gyroEnabled','gyroPreset'\]\.includes\(String\(args\.field\)\)\)return globalActions\.execute\(args,context\)/);
+  const predicate=host.match(/const globalInput=([^;\n]+);/)?.[0];
+  const dispatch=host.match(/if\(globalInput\)\{[^{}]*return globalActions\.execute\(args,\{\.\.\.context,inputPower\}\);\s*\}/)?.[0];
+  assert(predicate && dispatch && host.indexOf(predicate)<host.indexOf(dispatch));
+  const route=vm.runInNewContext('(command,args,context,globalActions)=>{'+predicate+dispatch+'}');
+  for(const field of ['padPersona','gyroEnabled','gyroPreset','gyro.sensitivity']){
+    const args={field},calls=[];
+    let active=true;
+    const permit={current:()=>active};
+    const context={checkpoint:()=>calls.push('checkpoint'),globalControlPowerPermit:permit};
+    const owner={execute:(a,c)=>{assert.equal(a,args);assert.equal(c.inputPower,permit);calls.push('execute');return true;}};
+    assert.equal(route('game.setField',args,context,owner),true);
+    active=false;
+    assert.throws(()=>route('game.setField',args,context,owner),/GLOBAL_MIRROR_POWER_NOT_READY/);
+    assert.equal(route('frame.setField',args,context,owner),undefined);
+    assert.equal(route('game.setField',{field:'profile'},context,owner),undefined);
+    assert.deepEqual(calls,['checkpoint','execute','checkpoint']);
+  }
 });
 console.log(JSON.stringify({pass:true,count:results.length,cases:results,configurationIO:false,hardwareIO:false}));

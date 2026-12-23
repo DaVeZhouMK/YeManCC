@@ -12,7 +12,7 @@ export async function createPerformancePreviewServer(port=0, options={}) {
 const sourcePins={},pin=(file,body=fs.readFileSync(file))=>{sourcePins[path.resolve(file)]=createHash('sha256').update(body).digest('hex');return body;};
 const assetRoot=path.resolve(options.simulationAssetRoot||path.join(root,'public/performance-simulation'));
 const mocks={
- 'ccdRuntime':`import {reactive,computed} from 'vue';export const ccdState=reactive({mode:0,busy:false,notice:''});export const ccdAvailable=computed(()=>false);export const ccdOptions=computed(()=>[]);export const retryCurrentCcd=computed(()=>false);export const refreshCcdRuntime=async()=>{};export const selectCcdMode=async()=>{};export const recordCcdVisibility=()=>{};`,
+ 'ccdRuntime':`import {reactive,computed} from 'vue';export const ccdState=reactive({mode:0,busy:false,notice:''});export const ccdAvailable=computed(()=>false);export const ccdOptions=computed(()=>[]);export const retryCurrentCcd=computed(()=>false);export const watchCcdSettingsTopology=()=>()=>{};export const selectCcdMode=async()=>{};export const recordCcdVisibility=()=>{};`,
  'ipc':`export const isNativeRuntime=true;export const on=()=>()=>{};export const emitNativeEvent=async()=>{};export const invoke=async(command,args)=>{if(command==='diagnostics.frontendTrace'&&window.__ccdPorts){window.__ccdPorts.traces.push(args);return {ok:true};}return null;};`,
  'monitorAppliedTdp':`export const subscribeMonitorTdpState=fn=>{const listeners=window.__tdpRuntimeListeners??=new Set();listeners.add(fn);return()=>listeners.delete(fn)};`,
  'gameproc':`export const closeJoyxoffIfRunning=async()=>{};`,
@@ -61,7 +61,7 @@ if(options.ccdRuntime){
  export const on=()=>()=>{};export const isNativeRuntime=true;export const emitNativeEvent=async()=>{};
  export async function invoke(command,args){const f=window.__ccdPorts,count=Number(params.get('ccd')||2),logicalPerDomain=params.get('cpu')==='388'?12:params.get('cpu')==='395'?16:8,masks=(logicalPerDomain===12?['0xfff','0xfff000']:logicalPerDomain===16?['0xffff','0xffff0000']:['0xff','0xff00','0xff0000']).slice(0,count);const lease=()=>({owner:'native.ccd',generation:f.writes.length,mode:f.mode,active:f.active});
  if(command==='diagnostics.frontendTrace'){f.traces.push(args);return {ok:true};}if(command==='cpu.topology'){f.probes++;return {supported:true,available:true,performanceSupported:!['single','missing'].includes(params.get('die'))||params.get('cpuid')==='ccd',multiCcdConfirmed:!['single','missing'].includes(params.get('die'))||params.get('cpuid')==='ccd',multiCcdSource:params.get('cpuid')==='ccd'?'amd_cpuid_80000026_and_l3':'windows_processor_die',coreArchitectureDetected:params.get('arch')!=='unknown',heterogeneous:params.get('uniform')!=='1',l3Domains:count,logical:count*logicalPerDomain,physicalCores:count*logicalPerDomain/2,ccdMasks:masks,domains:masks.map((mask,i)=>({index:i+1,mask,logical:logicalPerDomain})),singleGroupRepresentable:params.get('cross')!=='1',operation:'process_affinity',effectScope:'global_process_affinity_by_l3_domain',mechanism:'SetProcessAffinityMask',physicalCcdPowerOff:false,topologySource:'windows_relation_cache_l3',lease:lease()};}
- if(command==='cpu.setCcdMode'){f.writes.push(args.mode);if(f.hold)await new Promise(resolve=>f.release=resolve);if(f.failNext){f.failNext=false;return {ok:false,error:'fixture CCD failure'};}f.mode=args.mode;f.active=true;const pending=f.pendingNext;f.pendingNext=false;return {ok:true,requestId:'fixture-'+f.writes.length,generation:f.writes.length,mode:f.mode,operation:'process_affinity',effectScope:'global_process_affinity_by_l3_domain',mechanism:'SetProcessAffinityMask',physicalCcdPowerOff:false,targetMask:args.mode?masks[args.mode-1]:'0xffff',accepted:true,applicationState:pending?'pending':'applied',applied:!pending,observed:null,verification:'per_process_affinity_readback',affected:{attempted:4,verified:pending?2:4,openFailed:pending?2:0,setFailed:0,verifyFailed:0},backgroundRefresh:true,lease:lease()};}return null;}`;
+ if(command==='cpu.setCcdMode'){f.writes.push(args.mode);if(f.hold)await new Promise(resolve=>f.release=resolve);if(f.failNext){f.failNext=false;return {ok:false,error:'fixture CCD failure'};}f.mode=args.mode;f.active=true;const pending=f.pendingNext;f.pendingNext=false;return {ok:true,requestId:'fixture-'+f.writes.length,generation:f.writes.length,mode:f.mode,operation:'process_affinity',effectScope:'global_process_affinity_by_l3_domain',mechanism:'SetProcessAffinityMask',physicalCcdPowerOff:false,targetMask:args.mode?masks[args.mode-1]:'0x'+masks.reduce((all,mask)=>all|BigInt(mask),0n).toString(16),accepted:true,applicationState:pending?'pending':'applied',applied:!pending,observed:null,verification:'per_process_affinity_readback',affected:{attempted:4,verified:pending?2:4,openFailed:pending?2:0,setFailed:0,verifyFailed:0},backgroundRefresh:true,lease:lease()};}return null;}`;
 }
 if(options.simulationPower){
  mocks.ipc=`export const isNativeRuntime=true;const listeners=new Map();
@@ -114,7 +114,22 @@ if(options.draftHarness){
 }
 if(options.topProfile){
  mocks.gamedetect="export const refreshGameStatus=async()=>window.__fixture.game;export const refreshGameStatusStrict=refreshGameStatus;export const subscribeGameStatus=cb=>{cb(window.__fixture.game);return()=>{}};export const detectedGameName=g=>g?.name||'';";
- mocks.ipc="export const on=()=>()=>{};";
+ if(options.profileNavigation){
+  // The recognition menu is read-only here. Unexpected mutations must fail.
+  assert(options.simulationPower);
+  mocks.gamedetect+=`
+   export const getCurrentGame=()=>window.__fixture.game;
+   export async function refreshSummonedGameStatus(pid,scope){
+    const game=await refreshGameStatusStrict();
+    return scope.current()&&game?.pid===pid&&game.processCreated===scope.processCreated?{...game}:null;
+   }`;
+  mocks.performanceSchedule+=`
+   async function refuseWrite(){
+    window.__profileWriteAttempted=true;
+    throw Error('Read-only profile navigation');
+   }
+   export const createGameCustomProfile=refuseWrite,setGameCustomAutoMemory=refuseWrite;`;
+ }else mocks.ipc="export const on=()=>()=>{};";
  mocks.gameQuickSession="export const getLockedGameTarget=()=>null;export const isGameTargetSame=(a,b)=>a?.pid===b?.pid;export const unlockGameTarget=()=>{};";
  mocks.virtualTargetPolicyState="import {ref} from 'vue';export const useVirtualTargetPolicy=()=>ref(null);export const currentVirtualTargetPolicy=()=>null;";
  mocks.virtualTargetPolicy="export const virtualTargetOptions=items=>items;export const virtualTargetSelectionError=()=>null;export const requireVirtualTargetAllowed=()=>{};export const STEAM_DECK_SELF_OUTPUT_MESSAGE='';";

@@ -121,6 +121,7 @@ import { tdpRuntimeStore } from '@/bridge/tdpRuntimeState';
 import {
   getFanFeatureSettings,
   isFanFeatureRequested,
+  confirmFanStartupCurve,
   getFanPresetCurve,
   initializeFanFeature,
   rememberFanDevice,
@@ -257,7 +258,7 @@ function ensureFanAutoStart(reason: 'boot' | 'resume', generation = 0): Promise<
         if (stillOn.fanControl !== true || !mayProceed()) return;
       }
       const preset = await runWakeStep(async () => {
-        if (!mayProceed()) return;
+        if (!mayProceed() || !isFanFeatureRequested()) return;
         const fanSettings = getFanFeatureSettings();
         if (fanSettings.featureEnabled !== true) return;
         // Keep the saved curve, including when public permission was retried.
@@ -281,13 +282,18 @@ function fanStartupPreferenceReader(current: () => boolean) {
   // One extra read per request, never a retry of a Host or device operation.
   let retried = false;
   return async () => {
+    let startup;
     try {
-      return await read();
+      startup = await read();
     } catch (error) {
       if (retried || !current() || getSettingsRecoveryState().reason !== 'read-failed') throw error;
       retried = true;
-      return read();
+      startup = await read();
     }
+    if (startup.fanControl !== true || isFanFeatureRequested()) return startup;
+    if (!await confirmFanStartupCurve(current) || !current()) return { fanControl: false };
+    // Recovery crossed a settings read; a later OFF must still win.
+    return read();
   };
 }
 
@@ -2497,7 +2503,7 @@ function matchesOrdinaryPowerScope(scope: SharedPowerWriteScope, state = getShar
   return !state?.scopeReadbackPending && sharedPowerWriteScope(state)?.every((value, index) => value === scope[index]) === true;
 }
 
-async function powerLifecycleReadyForWrites(scope = sharedPowerWriteScope(getSharedPowerLifecycle()), signal?: AbortSignal): Promise<boolean> {
+async function powerLifecycleReadyForWrites(scope = sharedPowerWriteScope(getSharedPowerLifecycle()), signal?: AbortSignal, retryBootRead = false): Promise<boolean> {
   const power = getSharedPowerLifecycle();
   const operation = sharedPowerOperationKey(power);
   if (!scope || !operation || !matchesOrdinaryPowerScope(scope, power)) return false;
@@ -2506,6 +2512,10 @@ async function powerLifecycleReadyForWrites(scope = sharedPowerWriteScope(getSha
   const accept = beginSharedPowerLifecycleReadback();
   const state = await powerLifecycle.get(undefined, signal).catch(() => null);
   if (!current()) return false;
+  // The startup watcher may already have seen Ready before CCD was armed.
+  // Retry only a missing read, never a denial, a new publication or a write.
+  if (retryBootRead && state == null && power?.publicationRevision === getSharedPowerLifecycle()?.publicationRevision)
+    return powerLifecycleReadyForWrites(scope, signal);
   accept(state);
   return matchesOrdinaryPowerScope(scope, state) && current();
 }
@@ -2514,6 +2524,7 @@ function waitForBootModePower(signal: AbortSignal, rejectedPublication?: number)
   if (signal.aborted || !resumeLifecycleActive) return Promise.resolve(null);
   return new Promise(resolve => {
     const attempted = new Set<string>();
+    let readRetryAvailable = true;
     let finished = false;
     let checking: { permit: NonNullable<ReturnType<typeof captureSharedPowerPublicationPermit>>; controller: AbortController } | undefined;
     let stop: (() => void) | undefined;
@@ -2544,7 +2555,14 @@ function waitForBootModePower(signal: AbortSignal, rejectedPublication?: number)
       checking = { permit: candidate, controller };
       void confirmSharedPowerPublication(candidate, controller.signal).then(ready => {
         if (!finished && !controller.signal.aborted && ready && candidate.current()) finish(candidate);
-      }).catch(() => {}).finally(() => {
+      }, () => {
+        // A lost IPC reply is not a denial. Allow one fresh confirmation
+        // inside the original deadline, before any boot claim is submitted.
+        if (readRetryAvailable && !finished && !controller.signal.aborted && candidate.current()) {
+          readRetryAvailable = false;
+          attempted.delete(key);
+        }
+      }).finally(() => {
         checking = undefined;
         // A newer Ready may have arrived before the old confirmation returned.
         check();
@@ -2561,7 +2579,7 @@ function waitForBootModePower(signal: AbortSignal, rejectedPublication?: number)
   });
 }
 
-async function runOrdinaryPowerRestore(work: (scope: SharedPowerWriteScope, current: () => boolean, signal: AbortSignal) => Promise<void>): Promise<void> {
+async function runOrdinaryPowerRestore(work: (scope: SharedPowerWriteScope, current: () => boolean, signal: AbortSignal) => Promise<void>, retryBootRead = false): Promise<void> {
   const power = getSharedPowerLifecycle();
   const scope = sharedPowerWriteScope(power);
   const operation = sharedPowerOperationKey(power);
@@ -2571,7 +2589,7 @@ async function runOrdinaryPowerRestore(work: (scope: SharedPowerWriteScope, curr
   const off = onSharedPowerLifecycle(() => { if (!current()) controller.abort(); },
     { observeSuspendSerial: true, observeNotificationSequence: true });
   try {
-    if (await powerLifecycleReadyForWrites(scope, signal) && current()) await work(scope, current, signal);
+    if (await powerLifecycleReadyForWrites(scope, signal, retryBootRead) && current()) await work(scope, current, signal);
   } finally { off(); }
 }
 
@@ -3753,7 +3771,7 @@ onMounted(async () => {
       } else if (performanceOwnerAtBoot === 'none') {
         await applyProgramControls(current).catch(() => {});
       }
-    });
+    }, true);
   } finally {
     stopStartupPerformanceWatch?.();
     stopStartupPerformanceWatch = null;

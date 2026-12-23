@@ -16,8 +16,20 @@ const settings=raw.gamepad&&raw.rtss?raw:await (async()=>{
 // The release toolchain runs plain Node 22; bundle TS instead of relying on a TS loader.
 const hud=await fixtureRequire('esbuild').build({entryPoints:['src/bridge/monitorHudVisibility.ts'],
  bundle:true,write:false,format:'esm',platform:'node'})
-const {legacySwitchedHudTiming,withSharedHudTiming}=await import('data:text/javascript;base64,'+
+const {legacySwitchedHudTiming,withSharedHudTiming,effectiveMonitorOutput}=await import('data:text/javascript;base64,'+
  Buffer.from(hud.outputFiles[0].contents).toString('base64'))
+const monitor=process.argv.includes('--saved-monitor')
+ ? (await (await import('./boot_modes_fixture/monitorOwner.mjs')).compileMonitorOwner(null,{inMemory:true})).m.monitor
+ : null
+async function seedMonitor(p){
+ if(!monitor)return
+ p.state.monitor=structuredClone(await monitor.readMonitorOutputPreferences(async()=>({
+  ...p.settings.rtss,monitorOutput:effectiveMonitorOutput(p.settings)
+ })))
+}
+// Explicit synthetic panel only. Never infer hardware capabilities from a saved request.
+const panel=process.argv.find(arg=>arg.startsWith('--panel='))?.slice(8)
+if(panel!==undefined)assert.ok(['1080p120','60-only','rotated'].includes(panel))
 const deck=process.argv.includes('--physical-deck')
 if(deck)assert.ok(settings.input?.outputTarget&&settings.gamepad?.mouseBackend==='ymcc')
 const deckState=deck?{controlAllowed:false,ymccAvailable:false,reason:'backend_stopped'}:{}
@@ -28,6 +40,13 @@ const {createPerformanceMemoryFixture}=await import('./fixtures/performance_memo
 const {schedule}=createPerformanceMemoryFixture()
 function resetPorts(p){
  p.reset()
+ if(panel){
+  const base={id:'1920x1080@60/0',width:1920,height:1080,refresh:60,orientation:0}
+  const angle=panel==='rotated'?2:0
+  const fast={...base,id:'1920x1080@120/'+angle,refresh:120,orientation:angle}
+  p.state.displayModes={current:base.id,modes:panel==='60-only'?[base]:[base,fast]}
+  p.hooks.bootDisplaySnapshot=()=>({brightness:50,resolution:'1920x1080',hz:'60'})
+ }
  // Physical capability is independent of the mouse provider, and is published again after restart.
  if(deck)p.state.bootPadSnapshot={virtualTargetPolicy:{steamDeckSelfOutputBlocked:true,reason:'physical-steamdeck-self-output-blocked'}}
  p.state.performanceSnapshot=schedule.snapshotPerformanceSchedule
@@ -45,6 +64,8 @@ for(const id of ['global','xbox','steam','xbox-steam'])for(const filesPresent of
   if(deck)p.settings.input=structuredClone(settings.input)
   p.settings.gamepad=structuredClone(settings.gamepad)
   p.settings.rtss=structuredClone(settings.rtss)
+  if(monitor&&config)p.settings.extensions.bootModes=structuredClone(config)
+  await seedMonitor(p)
   p.state.nativeGamepadFlags.mouseBackend=settings.gamepad.mouseBackend
   Object.assign(p.state.mouse,{mode:settings.gamepad.mouseMode,backend:settings.gamepad.mouseBackend,on:false,...deckState})
   const doc=config==null?a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot()):structuredClone(config)
@@ -66,6 +87,7 @@ for(const id of ['global','xbox','steam','xbox-steam'])for(const filesPresent of
   p=a.ports
   resetPorts(p)
   Object.assign(p.settings,saved)
+  await seedMonitor(p)
   p.state.nativeGamepadFlags.mouseBackend=p.settings.gamepad.mouseBackend
   Object.assign(p.state.mouse,{mode:p.settings.gamepad.mouseMode,backend:p.settings.gamepad.mouseBackend,on:false,...deckState})
   // Carry the already prepared command across the restart, independently of service files.
@@ -87,6 +109,7 @@ for(const id of ['global','xbox','steam','xbox-steam'])for(const filesPresent of
    await p.emitMemoryIpc('gamepad.state',pending)
    await settle()
    assert.equal(p.settings.extensions.bootModesStartupResult.modules.input.state,'saved')
+   assert.equal(p.settings.extensions.bootModesStartupResult.modules.gyro.state,'saved',id+' no gyro receipt during physical handback')
   }
   await p.emitMemoryIpc('gamepad.state',proof)
   await settle()
@@ -132,6 +155,15 @@ for(const id of ['global','xbox','steam','xbox-steam'])for(const filesPresent of
      assert.equal(p.state.touch[persona]?.[key],prior[key],id+' restored '+persona+' '+key)
     }
    }
+   if(effective==='disabled'){
+    // A temporary gyro toggle in the exported runtime is not a virtual
+    // sensor grant. A blocked portable bank must remain editable elsewhere.
+    assert.equal(p.settings.input.outputTarget.gyroEnabled,false,id+' virtual sensor without output')
+    assert.equal(r.modules.gyro.state,'disabled',id+' disabled sensor requires matching proof')
+    assert.equal(r.modules.gyro.proof?.inputRevision,p.settings.input.revision,id+' stale sensor proof')
+    assert.equal(r.modules.input.proof?.inputRevision,p.settings.input.revision,id+' stale input proof')
+    assert.equal(resolved.gyro.motion?.enabled,expected.gyro.motion?.enabled,id+' portable gyro intent changed')
+   }
    if(blocked){
     assert.ok(r.skipped.some(s=>s.includes('真实 Steam Deck 已跳过同型号虚拟输出')))
     assert.equal(p.settings.input.outputTarget.buttonMappingEnabled,false)
@@ -144,12 +176,44 @@ for(const id of ['global','xbox','steam','xbox-steam'])for(const filesPresent of
   assert.equal(resolved.input.mouse,expected.input.mouse)
   assert.equal(resolved.input.mouseBackend,expected.input.mouseBackend)
   assert.equal(resolved.monitor.preferences.ymccVisibility,expected.monitor.preferences.ymccVisibility)
+  const deckyWrites=p.calls.filter(c=>c.op==='decky.set').map(c=>c.value)
+  if(typeof expected.steamDecky.enabled!=='boolean'){
+   assert.equal(r.modules.steamDecky.state,'skipped')
+   assert.equal(r.modules.steamDecky.detail,'预设选择尚未确认')
+   assert.deepEqual(deckyWrites,[])
+  }
+  if(panel){
+   assert.equal(expected.display.resolution,'1920x1080')
+   assert.equal(String(expected.display.hz),'120')
+   const active=p.settings.extensions.bootModes.activeSnapshot.display
+   const supported=panel==='1080p120'
+   assert.equal(r.modules.display.state,supported?'active':'skipped')
+   assert.equal(active.resolution,'1920x1080')
+   assert.equal(String(active.hz),supported?'120':'60')
+   assert.equal(active.brightness,expected.display.brightness)
+   assert.equal(resolved.display.resolution,'1920x1080')
+   assert.equal(String(resolved.display.hz),'120')
+   assert.deepEqual(p.calls.filter(c=>c.op==='display.set').map(c=>c.value.id),supported?['1920x1080@120/0']:[])
+  }
+  let hudTiming,monitorDispatches
+  if(monitor){
+   const requests=p.calls.filter(c=>c.op==='monitor.apply')
+   monitorDispatches=requests.length
+   const reopened=await monitor.readMonitorOutputPreferences(async()=>({
+    ...p.settings.rtss,monitorOutput:effectiveMonitorOutput(p.settings)
+   }))
+   hudTiming=reopened.ymccVisibility
+   for(const prefs of [reopened,p.state.monitor,...requests.map(c=>c.value)]){
+    assert.equal(prefs.ymccVisibility,expected.monitor.preferences.ymccVisibility,id+' shared timing')
+    assert.equal(prefs.ymcc.visibility,hudTiming,id+' display mirror')
+   }
+  }
   assert.equal(r.skipped.some(s=>s.includes('EarlyStart')),steam&&!availableAtBoot)
   assert.deepEqual(steamWrites(),steam&&availableAtBoot&&!filesPresent?[true]:[])
   // Report only fixed module identifiers, never diagnostic text or user application paths.
   const skippedModules=Object.keys(r.modules).filter(key=>a.model.BOOT_MODE_MODULES.includes(key)&&r.modules[key].state==='skipped')
   rows.push({id,filesPresent,availableAtBoot,step,status:r.status,skipped:r.skipped.length,pending:r.pending.length,
-   skippedModules,deckSelfOutputBlocked:deck&&expected.input.persona==='steamdeck'})
+   skippedModules,hudTiming,monitorDispatches,panel,deckyWrites,deckSelfOutputBlocked:deck&&expected.input.persona==='steamdeck'})
  }finally{
   stopReceipts?.()
   a.boot.cancelBootModeLaunches()

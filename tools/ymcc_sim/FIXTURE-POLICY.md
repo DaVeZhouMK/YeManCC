@@ -14,9 +14,11 @@
 
 Run.ps1 -SnapshotSources 按单个目录和一个 16 MiB 以内的 ZIP 预留 2 个条目，额外保留原来的目录开销。临时文件在同一目录内改名发布，内容相同的复用已有包并清理本轮空目录。
 
-通过 withBrowserFixtureOutput 运行的浏览器夹具独立临时运行预留 2048 个条目。同一父目录下的 boot-file-ui 随机目录和 browser-failures 内的压缩包合计达到 64 个、内部条目超过 2048、已有文件超过 112 MiB 或遇链接时拒绝临时运行。使用 -StorageStatus 查看 usage.browserRetention 和 capacity.smallRuns.browser.remainingFailureSlots。这是启动检查，不限制单轮实际写入峰值。临时浏览器配置和报告同属本轮目录，浏览器关闭后核对总量再回收配置。独立临时运行结束且无未关闭会话时，对 ERR_ASSERTION 的非空现场尝试写入 Sim/Temp/browser-failures/<SHA256>.zip，限制 128 项、64 MiB 输入、16 MiB 压缩包。核对归档和原文件后回收本轮副本。浏览器断言失败的归档包含命令和错误摘要，同一父目录已有逐字节相同的包时复用原件。相同断言的新内容和不同断言的相同内容各自保留。未关闭、超时、超限或核验失败时保留原件。显式留证或受管轮次仍使用原有预算。monitor_hud_scaling_browser_selftest.mjs --local-edge 可使用工作区 Playwright 和本机无头 Edge 验证当前源码的浏览器布局与模拟窗口回执。历史回放和安装版本检查仍只接受原来的工作区浏览器路径。
+通过 withBrowserFixtureOutput 运行的浏览器夹具独立临时运行预留 2048 个条目。同一父目录下的 boot-file-ui 随机目录和 browser-failures 内的压缩包合计达到 64 个、内部条目超过 2048、已有文件超过 112 MiB 或遇链接时拒绝临时运行。browser-failures 中的单个压缩包及 boot-file-ui、hwinfo-boot 临时目录直属的 failure.zip 必须非空且不超过 16 MiB；启动检查与详细容量扫描均按文件长度判定，不展开或删除异常包。使用 -StorageStatus 查看 usage.browserRetention 和 capacity.smallRuns.browser.remainingFailureSlots。这是启动检查，不限制单轮实际写入峰值。临时浏览器配置和报告同属本轮目录，浏览器关闭后核对总量再回收配置。独立临时运行结束且无未关闭会话时，对 ERR_ASSERTION 的非空现场尝试写入 Sim/Temp/browser-failures/<SHA256>.zip，限制 128 项、64 MiB 输入、16 MiB 压缩包。核对归档和原文件后回收本轮副本。浏览器断言失败的归档包含命令和错误摘要，同一父目录已有逐字节相同的包时复用原件。相同断言的新内容和不同断言的相同内容各自保留。未关闭、超时、超限或核验失败时保留原件。显式留证或受管轮次仍使用原有预算。monitor_hud_scaling_browser_selftest.mjs --local-edge 可使用工作区 Playwright 和本机无头 Edge 验证当前源码的浏览器布局与模拟窗口回执。历史回放和安装版本检查仍只接受原来的工作区浏览器路径。
 
 独立临时运行 committed-delivery.mjs 和 boot_modes_selftest.mjs 时分别按 256 和 512 个条目预留整轮，另计写锁及原有额外开销。归档前和结束时核对上限。容量报告中的 capacity.standaloneScratchMargins 提供两种入口的剩余条目，实际能否启动还要检查字节、磁盘和互斥锁。上述启动和恢复入口保持 2 GiB 字节上限。
+
+SD 与虚拟手柄启动复查：工作区 Node 执行 `tools/boot_modes_selftest.mjs --sd-input-stdout-only`。固定 8 项原有内存用例，覆盖四模式虚拟输出默认关闭、旧配置迁移及 SteamDeck 鼠标归属。只输出 JSON，不接收额外参数，不创建 Boot 归档，不代表真机验证。
 
 启动模式定向复查可在主线运行工作区 Node，参数为 `tools/boot_modes_selftest.mjs --runtime-stdout-only --case "global mouse defaults to automatic YMCC and explicit scene overrides remain independent"`。支持 canRunInMemory 清单内的精确用例，可以重复传入不同的 --case，结果 JSON 输出到控制台。无需创建运行目录。此模式不接受 --out-dir、--filter、历史源码替换或磁盘设置用例。需要磁盘证据时使用原有 --out-dir。
 
@@ -97,6 +99,8 @@ Run.ps1 -SnapshotSources 按单个目录和一个 16 MiB 以内的 ZIP 预留 2 
 - 本机共享睡眠夹具临时目录及 Win5 Guide 写入回放使用 Sim\Temp，受管时改用当前轮次。Guide 默认独占 ymcc-guide-writer-scratch，超时或中断保留，已有目录拒绝覆盖。Guide 和静态唤醒调度显式留证限 Sim\Runs 或 Sim\Temp 的子目录，受管时只准当前轮次内。静态调度实跑只读主线 json.hpp 并核验编译依赖，--prepare-only 仍生成可独立使用的副本。直接调用 Python 的路径检查不替代 Run.ps1 的容量守护。
 
 ### 启动模式与浏览器输出
+
+启动模式独立临时归档使用固定 ZIP 时间，成员注释绑定命令摘要。仅当同类旧包逐字节一致且读回复核通过时复用原件并回收本次空目录，仍报告失败。受管轮次不跨目录复用。保留数达到 16 时仍拒绝新临时运行。
 
 启动模式运行时、浏览器、文件 UI、原生启动、输入启动兼容页和陀螺仪启动这六个入口的独立留证共用 withBootFixtureOutput。先校验参数和输出边界，再获取与监控夹具相同的独立写锁，检查受管任务占用和整轮容量，最后才创建结果目录。指定目录的父目录须已存在。执行前后检查该目录的条目和字节，退出时复核目录身份及盘上余量。兼容页的两份报告在同一次锁内写入；异步报错时保留现场，并恢复临时环境、释放写锁。
 

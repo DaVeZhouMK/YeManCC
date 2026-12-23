@@ -245,7 +245,7 @@ static struct {std::string deviceClass;YmccFamily family=YmccFamily::Unknown;} g
 static void appendNativeLifecycleLog(const char*,const json&){}
 namespace ymcc::diskstats {
 struct Item {std::string token,label;};
-struct Lifetime {std::string reads,writes,hours;};
+struct Lifetime {std::string reads,writes,hours,readUnits,writeUnits;};
 static std::vector<Item> listDevices(const std::function<bool()>&){throw std::logic_error("unexpected disk list");}
 static Lifetime readSelected(const std::string&,const std::function<bool()>&){throw std::logic_error("unexpected disk query");}
 }
@@ -1013,7 +1013,7 @@ static json runCleanupHistory(const json& defaults, const fspath::path& root, co
   seedSpent(); // Leave the real pair valid; scope restores default-refusing port.
  }
  });
- ymcc::steamsession::Session session;session.root=L"C:\FixtureSteam";session.pid=41;session.created=123456;session.account=9;
+ ymcc::steamsession::Session session;session.root=L"C:\\FixtureSteam";session.pid=41;session.created=123456;session.account=9;
  const auto save=[&](unsigned route){if(route==1)return ymSettingsWriteSection("music",{{"volume",0.37}});if(route==2)return ymSettingsPatchSection("music",{{"volume",0.37}});if(route==3)return ymSettingsResetApplication(defaults).value("ok",false);const auto before=ymSettingsReadUnlocked();auto next=before;next["music"]["volume"]=0.37;return ymSettingsWriteDocument(next.dump(),nullptr,&before);};
  for(unsigned mode=0;mode<2;++mode)check(std::string("cleanup unknown recovery ")+(mode?"overlimit":"malformed"),[&]{
   seed();need(deckySidebarReserveContextCleanup(session,[]{return true;}),"original pair reservation failed");const std::string damaged=mode?std::string(4*1024*1024+1,'x'):"{broken-history";write(damaged);backupWrite(damaged);const json empty=json::object();json committed;
@@ -1066,8 +1066,11 @@ static int runUpgradeBoundaries(int argc,char** argv){
     for(int i=0;i<depth;++i)leaf=json{{"next",leaf}};saved["future"]=leaf;
    }
    if(name=="legacy-schema-key")saved["schema"]={{"legacyModule",99}};
+   if(name=="boot-performance-preferences"||name=="damaged-primary-boot-ownership"){
+    saved["cpu"]["undervolt"]={{"schema",1},{"enabled",true},{"value",-4},{"vendor","amd"},{"unit","co_step"},{"identity",{{"vendor","amd"},{"family","fixture"}}}};
+    saved["cpu"]["autostart"]["uv"]["enabled"]=true;
+   }
    if(name=="boot-performance-preferences"){
-    saved["cpu"]["ccdMode"]=2;
     need(defaults["gamepad"]["mouseMode"]=="auto"&&defaults["gamepad"]["mouseBackend"]=="ymcc","unexpected shipped mouse defaults");
     saved["gamepad"]["mouseMode"]="off";
     saved["gamepad"]["mouseBackend"]="joyxoff";
@@ -1090,6 +1093,7 @@ static int runUpgradeBoundaries(int argc,char** argv){
    if(name=="damaged-primary-boot-ownership"){
     saved["cpu"]["ccdMode"]=2;
     auto& schedule=saved["performanceSchedule"];
+    schedule["hyperThreadPolicy"]="off";
     schedule["configured"]=true;schedule["enabled"]=false;schedule["suspended"]=false;
     schedule["profiles"]["ac"]["balanced"]["coreMode"]="only-big";
     schedule["profiles"]["dc"]["balanced"]["coreMode"]="only-small";
@@ -1238,9 +1242,10 @@ static int runUpgradeBoundaries(int argc,char** argv){
     }
     if(name=="damaged-primary-boot-ownership"){
      need(result["source"]=="backup"&&result["automaticHardwareDeactivated"]==true,"damaged primary did not enter backup safe recovery");
-     auto suspended=saved["performanceSchedule"];suspended["suspended"]=true;
+     auto suspended=saved["performanceSchedule"];suspended["suspended"]=true;suspended["hyperThreadPolicy"]="default";
      need(repaired["performanceSchedule"]==suspended,"recovered manual performance can reapply or lost saved banks");
      need(!repaired["cpu"].contains("ccdMode"),"damaged primary recovery retained an armed CCD startup preference");
+     need(!repaired["cpu"].contains("undervolt")&&repaired["cpu"]["autostart"]["uv"]["enabled"]==false,"damaged primary retained startup undervolt");
      need(repaired["extensions"]==json{{"unrelated",{{"keep",true}}}},"recovered backup retained four-mode claims or lost unrelated data");
     }
     if(name=="deep-extension"||name=="limit-extension")need(repaired["future"]==saved["future"]&&repaired["music"]["volume"]==0.29,"compatible extension or preference discarded");
@@ -1685,16 +1690,37 @@ static int run(const json& defaults){
  };
  for(bool be:{false,true}){
   auto saved=defaults;saved["music"]["folder"]="\xe6\xb5\x8b\xe8\xaf\x95";saved["future"]={{"keep",true}};
+  // Preserve explicit choices through transcoding and a second startup read.
+  saved["cpu"]["ccdMode"]=be?2:1;
+  auto& schedule=saved["performanceSchedule"];
+  schedule["hyperThreadPolicy"]="off";
+  schedule["profiles"]["ac"]["elite"]["coreMode"]="only-big";
+  schedule["profiles"]["dc"]["medium"]["coreMode"]="only-small";
+  saved["extensions"]["bootModes"]={{"schema",1},{"current","xbox-steam"},{"revision",7}};
   const auto encoded=utf16(saved.dump(),be);pair(encoded,encoded);
   need(upgrade()["status"]=="repaired","UTF16 deemed ready while real settings reader cannot parse it");
   const auto normalized=ymSettingsReadUnlocked();need(normalized["music"]["folder"]==saved["music"]["folder"]&&normalized["future"]["keep"]==true,"UTF16 normalization lost compatible values");
   need(ymcc::settingsBaseline::supported(json::parse(rawFile(YM_SETTINGS_BACKUP_FILE))),"encoded backup left unreadable");
   const auto stable=rawFile(YM_SETTINGS_FILE);need(upgrade()["status"]=="compatible"&&rawFile(YM_SETTINGS_FILE)==stable,"encoding recovery keeps writing every startup");
+  const auto reread=ymSettingsReadUnlocked();
+  for(const auto* section:{"cpu","performanceSchedule","extensions"}){
+   need(normalized.at(section)==saved.at(section),"UTF16 normalization changed a startup preference");
+   need(reread.at(section)==saved.at(section),"second startup read lost a normalized preference");
+  }
  }
  auto armedBackup=defaults;armedBackup["extensions"]["bootModes"]={{"enabled",true},{"activeMode","performance"}};
  armedBackup["extensions"]["bootModesAppliedBoot"]="old-boot";armedBackup["extensions"]["unrelated"]={{"keep",true}};
+ armedBackup["cpu"]["ccdMode"]=2;
+ armedBackup["performanceSchedule"]["hyperThreadPolicy"]="off";
+ armedBackup["performanceSchedule"]["profiles"]["dc"]["medium"]["coreMode"]="only-small";
  pair("{broken",armedBackup.dump());need(upgrade()["status"]=="repaired","armed compatible backup cannot recover");safePair();
  need(!ymSettingsReadUnlocked()["extensions"].contains("bootModes")&&ymSettingsReadUnlocked()["extensions"]["unrelated"]["keep"]==true,"recovered backup can rearm old startup scenario or loses unrelated fields");
+ const auto recoveredBoot=ymSettingsReadUnlocked();
+ need(!recoveredBoot.at("cpu").contains("ccdMode"),"backup recovery armed a stale CCD mode");
+ const auto& recoveredSchedule=recoveredBoot.at("performanceSchedule");
+ need(recoveredSchedule.at("suspended")==true&&recoveredSchedule.at("hyperThreadPolicy")=="default"&&
+      recoveredSchedule.at("profiles")==armedBackup.at("performanceSchedule").at("profiles"),
+      "backup recovery armed SMT or lost the inactive CPU bank");
  pair("{broken","{backup-broken");const auto archiveThrow=[](const std::wstring&,const std::wstring&)->bool{throw std::runtime_error("archive IO fault");};
  need(ymcc::settingsUpgrade::prepare(true,YM_SETTINGS_FILE,upgradeDefaults,sgWriteFileAtomic,archiveThrow)["status"]=="repaired","archive exception vetoes upgrade");safePair();
  auto healthyLegacy=defaults;healthyLegacy["schemaVersion"]=0;healthyLegacy.erase("configurationBaseline");healthyLegacy["future"]={{"keep",true}};
@@ -1809,7 +1835,7 @@ static bool failMainWrite=false;
 static std::uint64_t virtualStartClock=1234;
 static unsigned virtualStartMainAttempts=0;
 #endif
-static int failWriteOrdinal=0,corruptWriteOrdinal=0,writeAttempts=0;
+static int failWriteOrdinal=0,corruptWriteOrdinal=0,missingWriteOrdinal=0,writeAttempts=0;
 static int failArchiveAt=0,archiveAttempts=0;
 static bool failMainRead=false,failBackupRead=false;
 struct SettingsFileGuard {};
@@ -1821,7 +1847,7 @@ static bool sgWriteFileAtomic(const std::wstring& file,const std::string& value)
 #if defined(YMCC_SETTINGS_SERIAL_CONFIG_SCOPE)
  serialConfigFixture::observeAtomicWrite(file,value);
 #endif
-++writeAttempts;if(failWriteOrdinal&&writeAttempts==failWriteOrdinal)return false;if(corruptWriteOrdinal&&writeAttempts==corruptWriteOrdinal){files[file]="{partial-write";++writes;return true;}if(failMainWrite&&file==YM_SETTINGS_FILE)return false;if((file.find(L".before-auto-recovery-")!=std::wstring::npos||file.find(L".before-backup-replacement-")!=std::wstring::npos)&&++archiveAttempts==failArchiveAt)return false;files[file]=value;++writes;return true;}
+++writeAttempts;if(missingWriteOrdinal&&writeAttempts==missingWriteOrdinal)return true;if(failWriteOrdinal&&writeAttempts==failWriteOrdinal)return false;if(corruptWriteOrdinal&&writeAttempts==corruptWriteOrdinal){files[file]="{partial-write";++writes;return true;}if(failMainWrite&&file==YM_SETTINGS_FILE)return false;if((file.find(L".before-auto-recovery-")!=std::wstring::npos||file.find(L".before-backup-replacement-")!=std::wstring::npos)&&++archiveAttempts==failArchiveAt)return false;files[file]=value;++writes;return true;}
 static std::function<void()> beforeAtomicCommit;
 static bool sgWriteFileAtomicFlags(const std::wstring& file,const std::string& value,bool durable,const std::function<void()>& prepare=nullptr,const std::function<bool()>& current={},BY_HANDLE_FILE_INFORMATION* installed=nullptr){
  if(installed)*installed={};
@@ -1934,7 +1960,7 @@ static void registerWriteHandler(){
 }
 
 static void need(bool condition,const char* message){if(!condition)throw std::runtime_error(message);}
-static void seed(const json& current){files.clear();files[YM_SETTINGS_FILE]=current.dump();writes=0;admitted=0;failMainWrite=false;failWriteOrdinal=corruptWriteOrdinal=writeAttempts=0;}
+static void seed(const json& current){files.clear();files[YM_SETTINGS_FILE]=current.dump();writes=0;admitted=0;failMainWrite=false;failWriteOrdinal=corruptWriteOrdinal=missingWriteOrdinal=writeAttempts=0;}
 static json disk(){return json::parse(files.at(YM_SETTINGS_FILE));}
 
 static void checkFanPresetWrite(json baseline, const std::filesystem::path& owned) {
@@ -2140,6 +2166,30 @@ static int runMonitorUnderlayScope(int argc,char** argv) {
    need(reply.value("ok",false)&&disk()==legacy,"legacy global underlay shape was lost");
    ++cases;
   }
+  // Legacy mirrors contain only shared switches. Appearance lives in B.
+  for(const auto* bank:{"A","B"})for(const bool liveMirror:{false,true})for(const bool globalMirror:{false,true}){
+   if(!liveMirror&&!globalMirror)continue;
+   auto legacy=base,proposed=next;
+   for(auto* prefs:{&monitor(legacy),&bootPrefs(legacy),&monitor(proposed)}){
+    (*prefs)["ymccTemplate"]=bank;
+    if(std::string_view(bank)=="A")std::swap((*prefs)["ymccTemplates"]["A"],(*prefs)["ymccTemplates"]["B"]);
+   }
+   if(liveMirror)monitor(legacy)["ymcc"]={{"visibility","game-running"},{"dragLocked",false}};
+   if(globalMirror)bootPrefs(legacy)["ymcc"]={{"visibility","game-focused"}};
+   auto peer=legacy;
+   if(liveMirror)monitor(peer)["ymcc"]["dragLocked"]=true;
+   if(globalMirror)bootPrefs(peer)["ymccTemplates"][bank]["radius"]=11;
+   seed(peer);effectCalls.clear();
+   const auto reply=monitorUnderlayWriteHandler(request(legacy,proposed));
+   if(!liveMirror)monitor(peer)["ymcc"]["underlayImage"]=wanted;
+   if(!globalMirror)bootPrefs(peer)["ymcc"]["underlayImage"]=wanted;
+   monitor(peer)["ymccTemplates"][bank]["underlayImage"]=wanted;
+   bootPrefs(peer)["ymccTemplates"][bank]["underlayImage"]=wanted;
+   peer["extensions"]["bootModes"]["revision"]=9;
+   need(reply.value("ok",false)&&disk()==peer&&json::parse(reply["content"].get<std::string>())==peer,
+    "underlay import rejected or expanded a timing-only mirror");
+   ++cases;
+  }
   {
    auto alreadySaved=base;
    auto& prefs=bootPrefs(alreadySaved);
@@ -2199,7 +2249,7 @@ static int runMonitorEditorScope(int argc, char** argv) {
   const auto reject=[&](const char* name,const json& peer,const json& args,const char* reason="monitor-editor-conflict"){
    seed(peer);files[YM_SETTINGS_BACKUP_FILE]=before.dump();effectCalls.clear();const auto original=files;
    const auto reply=monitorEditorWriteHandler(args);
-   if(reply.value("ok",true)||reply.value("reason","")!=reason)throw std::runtime_error(name+std::string(": wrong conflict reply ")+reply.dump());
+   if(reply.value("ok",true)||reply.value("reason","")!=reason)throw std::runtime_error(name+std::string(": wrong conflict reply ok=")+reply.at("ok").dump()+" reason="+reply.value("reason",""));
    if(std::string_view(reason)=="monitor-editor-conflict")need(json::parse(reply.at("content").get<std::string>())==peer,"wrong current document");
    need(files==original&&writes==0&&admitted==0&&effectCalls.empty(),"refusal changed files or ran refreshes");
    cases.push_back(name);
@@ -2263,6 +2313,21 @@ static int runMonitorEditorScope(int argc, char** argv) {
   reject("passive gamepad disabled before commit",statusPeer,request(statusBefore,statusNext));
   statusPeer=statusBefore;monitor(statusPeer)["ymcc"]["dragLocked"]=true;
   reject("passive gamepad locked before commit",statusPeer,request(statusBefore,statusNext));
+  {
+   auto legacy=statusBefore;
+   monitor(legacy)["ymcc"]={{"visibility","game-running"}};
+   auto moved=legacy;
+   monitor(moved)["gamepadStatusPosition"]=monitor(statusNext)["gamepadStatusPosition"];
+   auto locked=legacy;
+   monitor(locked)["ymccTemplates"]["B"]["dragLocked"]=true;
+   reject("passive gamepad inherits bank lock through timing mirror",locked,request(legacy,moved));
+   for(auto* doc:{&locked,&moved,&legacy})monitor(*doc)["ymcc"]["dragLocked"]=false;
+   seed(locked);
+   const auto reply=monitorEditorWriteHandler(request(legacy,moved));
+   monitor(locked)["gamepadStatusPosition"]=monitor(statusNext)["gamepadStatusPosition"];
+   need(reply.value("ok",false)&&disk()==locked,"explicit mirror unlock must outrank the old bank lock");
+   cases.push_back("passive gamepad explicit mirror unlock");
+  }
   statusPeer=statusBefore;monitor(statusPeer)["gamepadStatusPosition"]["y"]=.6;
   reject("passive gamepad full position preimage changed",statusPeer,request(statusBefore,statusNext));
   statusPeer=statusBefore;monitor(statusPeer)["ymcc"]["gap"]=11;
@@ -2646,11 +2711,16 @@ int run(int argc,char** argv){try{
   requested["performanceSchedule"]["enabled"]=true;requested["input"]["appliedRevision"]=23;requested["input"]["applyStatus"]="active";
   requested["extensions"]["bootModes"]={{"bootEnabled",true},{"boot","steam"},{"current","steam"},{"schema",1}};
   requested["extensions"]["bootModesAppliedBoot"]="stale";
+  requested["cpu"]["undervolt"]={{"schema",1},{"enabled",true},{"value",-4},{"vendor","amd"},{"unit","co_step"},{"identity",{{"vendor","amd"},{"family","fixture"}}}};
+  requested["cpu"]["autostart"]["uv"]["enabled"]=true;
+  requested["performanceSchedule"]["hyperThreadPolicy"]="off";
   requested["extensions"]["unrelated"]={{"keep",true}};
   need(ymSettingsWriteDocumentUnlocked(requested.dump(),nullptr,&emptyBaseline,nullptr,true),"both-corrupt initialization does not self-heal");
   need(!disk()["extensions"].contains("bootModes")&&!disk()["extensions"].contains("bootModesAppliedBoot")&&
        disk()["extensions"]["unrelated"]["keep"]==true,"both-corrupt initialization retained armed mode or lost unrelated data");
   need(disk()["startupDesired"]["virtualGamepadPersona"]=="disabled"&&disk()["performanceSchedule"]["enabled"]==false,"recovery activates remembered hardware intent");
+  need(disk()["performanceSchedule"]["hyperThreadPolicy"]=="default","recovery retained automatic SMT override");
+  need(!disk()["cpu"].contains("undervolt")&&disk()["cpu"]["autostart"]["uv"]["enabled"]==false,"recovery retained startup undervolt");
   need(disk()["input"]["appliedRevision"].is_null()&&disk()["input"]["applyStatus"]=="safe-stop","recovery fabricates an applied input receipt");
   bool savedMain=false,savedBackup=false;for(const auto& [file,value]:files){if(file.starts_with(YM_SETTINGS_FILE+L".before-auto-recovery-"))savedMain=value==broken;if(file.starts_with(YM_SETTINGS_BACKUP_FILE+L".before-auto-recovery-"))savedBackup=value=="{broken-backup";}
   need(savedMain&&savedBackup,"automatic recovery did not archive both exact originals including empty file");
@@ -2773,6 +2843,7 @@ int run(int argc,char** argv){try{
   saved["extensions"]["bootModes"]={{"boot","steam"}};
   saved["fan"]["configured"]=true;saved["input"]["revision"]=27;saved["input"]["outputTarget"]["persona"]="xbox";
   saved["unknownSetting"]=true;saved["ui"]["theme"]="red-black";
+  saved["cpu"]["ccdMode"]=2;saved["performanceSchedule"]["hyperThreadPolicy"]="off";
   const json request={{"requestedAtUnixMs",resetNow()},{"path",W2U(YM_SETTINGS_FILE)},{"confirm","reset-all-ymcc-settings"},{"defaults",defaults},
     {"powerScope",{7,3,19}},{"powerPublicationRevision",11u},{"localPreferences",{{"ymcc.appearance.v1","old"}}}};
   const auto prepareReset=[&]{seed(saved);files[YM_SETTINGS_BACKUP_FILE]="old-backup";};
@@ -2801,8 +2872,18 @@ int run(int argc,char** argv){try{
        actual.at("input").at("revision")==28&&actual.at("input").at("outputTarget")==defaults.at("input").at("outputTarget")&&
        actual.at("ui")==defaults.at("ui")&&actual.at("tdp").at("autoApply").at("boot")==false&&
        json::parse(files.at(YM_SETTINGS_BACKUP_FILE))==actual,"full reset retained old configuration");
+  // An unreadable recovery file explicitly blocks both Decky budgets.
+  // A valid pair with no history has no such markers. Compare every other
+  // field exactly, and require the precise safety marker for each bad slot.
+  auto cleanReset=actual;
+  for(const auto* key:{"deckyContextCleanup","deckyBigPictureRecovery"}){
+   need(actual.at(key)==json{{"schemaVersion",1},{"history","unconfirmed"}},"damaged backup reset lost its cleanup fence");
+   need(!saved.contains(key)&&!defaults.contains(key),"unexpected fixture cleanup history");
+   cleanReset.erase(key);
+  }
   auto armed=saved;
   armed["extensions"]["bootModes"]={{"schema",1},{"boot","steam"},{"current","steam"},{"bootEnabled",true}};
+  armed["cpu"]["ccdMode"]=1;
   const auto armedBytes=armed.dump();
   const auto seedArmed=[&]{seed(saved);files[YM_SETTINGS_BACKUP_FILE]=armedBytes;};
   for(int failure:{4,5}){
@@ -2820,20 +2901,69 @@ int run(int argc,char** argv){try{
   beforeAtomicCommit=[&]{if(++resetCommits==2)inputRuntimePowerFixture::revoke();};
   try{(void)resetHandler(request);}catch(const std::runtime_error&){refused=true;}
   beforeAtomicCommit={};inputRuntimePowerFixture::ready();
-  need(refused&&resetCommits==2&&disk()==saved&&json::parse(files.at(YM_SETTINGS_BACKUP_FILE))==actual,
-       "lost permit after staging changed primary or authorized a late rollback");
+  need(refused,"lost permit accepted full reset");
+  if(resetCommits!=2)throw std::runtime_error("lost permit changed commit count: "+std::to_string(resetCommits));
+  need(disk()==saved,"lost permit after staging changed primary");
+  const auto afterRevocation=json::parse(files.at(YM_SETTINGS_BACKUP_FILE));
+  need(writeAttempts==4&&afterRevocation==cleanReset,"lost permit after staging authorized a late rollback");
   seedArmed();refused=false;resetCommits=0;
   auto delayed=request;delayed["requestedAtUnixMs"]=resetNow()-10000;
   beforeAtomicCommit=[&]{if(++resetCommits==2)resetTickAdvance=5000;};
   try{(void)resetHandler(delayed);}catch(const std::runtime_error&){refused=true;}
   beforeAtomicCommit={};resetTickAdvance=0;
-  need(refused&&resetCommits==2&&disk()==saved&&json::parse(files.at(YM_SETTINGS_BACKUP_FILE))==actual,
+  need(refused&&resetCommits==2&&disk()==saved&&writeAttempts==4&&json::parse(files.at(YM_SETTINGS_BACKUP_FILE))==cleanReset,
        "reset timeout ignored earlier dispatch delay, changed primary or retried rollback");
+  for(const bool unreadable:{false,true}){
+   seedArmed();refused=false;effectCalls.clear();resetCommits=0;
+   if(unreadable)beforeAtomicCommit=[&]{if(++resetCommits==2)failMainRead=true;};
+   else corruptWriteOrdinal=5;
+   try{(void)resetHandler(request);}catch(const std::runtime_error& e){
+    refused=std::string(e.what())=="Cannot verify reset primary settings";
+   }
+   beforeAtomicCommit={};failMainRead=false;
+   need(refused&&effectCalls.empty(),"unverified reset primary returned success or refreshed consumers");
+   need(writeAttempts==5&&json::parse(files.at(YM_SETTINGS_BACKUP_FILE))==cleanReset,
+        "unconfirmed primary resurrected an armed backup");
+   need(ymSettingsReadUnlocked()==cleanReset,"unconfirmed primary lost safe recovery");
+  }
+  prepareReset();refused=false;effectCalls.clear();corruptWriteOrdinal=4;
+  try{(void)resetHandler(request);}catch(const std::runtime_error&){refused=true;}
+  need(refused&&effectCalls.empty()&&writeAttempts==4&&files.at(YM_SETTINGS_BACKUP_FILE)=="old-backup",
+       "unverified primary allowed postcommit backup rotation or effects");
+  auto repairRequest=request;repairRequest["confirm"]="reset-application-settings";repairRequest.erase("localPreferences");
+  for(int ordinal:{1,2}){
+   seedArmed();refused=false;effectCalls.clear();corruptWriteOrdinal=ordinal;
+   try{(void)resetHandler(repairRequest);}catch(const std::runtime_error&){refused=true;}
+   need(refused&&effectCalls.empty()&&writeAttempts==ordinal&&files.at(YM_SETTINGS_FILE)==saved.dump()&&
+        files.at(YM_SETTINGS_BACKUP_FILE)==armedBytes,"ordinary repair accepted a damaged archive");
+  }
+  for(const bool full:{false,true}){
+   seed(saved);files[YM_SETTINGS_BACKUP_FILE]="";missingWriteOrdinal=2;refused=false;effectCalls.clear();
+   try{(void)resetHandler(full?request:repairRequest);}catch(const std::runtime_error&){refused=true;}
+   need(refused&&writeAttempts==2&&effectCalls.empty()&&disk()==saved&&files.at(YM_SETTINGS_BACKUP_FILE).empty(),
+        "missing empty archive mistaken for a verified file");
+   seed(saved);files[YM_SETTINGS_BACKUP_FILE]="";
+   const auto emptyReceipt=resetHandler(full?request:repairRequest);
+   need(emptyReceipt.at("ok")==true&&files.at(U2W(emptyReceipt.at("backups").at(1).get<std::string>())).empty(),
+        "real empty archive rejected");
+  }
+  pass("ordinary recovery verifies both archives before replacing settings");
+  seedArmed();refused=false;effectCalls.clear();corruptWriteOrdinal=3;
+  try{(void)resetHandler(repairRequest);}catch(const std::runtime_error&){refused=true;}
+  need(refused&&effectCalls.empty()&&writeAttempts==3&&files.at(YM_SETTINGS_BACKUP_FILE)==armedBytes,
+       "unverified ordinary repair reported success or changed recovery slot");
+  pass("reset verifies primary before acknowledging, activating consumers or rotating backup");
   seedArmed();const auto stagedReceipt=resetHandler(request);
-  need(stagedReceipt.at("backupReady")==true&&disk()==actual,"usable backup reset failed");
-  need(files.at(U2W(stagedReceipt.at("backups").at(1).get<std::string>()))==armedBytes,"old mode missing from user archive");
+  need(stagedReceipt.at("backupReady")==true&&disk()==cleanReset&&json::parse(files.at(YM_SETTINGS_BACKUP_FILE))==cleanReset,"usable backup reset failed");
+  const auto archivePath=[&](size_t i){return U2W(stagedReceipt.at("backups").at(i).get<std::string>());};
+  need(stagedReceipt.at("backups").size()==3&&files.at(archivePath(0))==saved.dump()&&
+       files.at(archivePath(1))==armedBytes&&files.at(archivePath(2))==request.at("localPreferences").dump(),
+       "prior primary, armed backup or UI preferences missing from user archive");
+  need(!cleanReset.at("cpu").contains("ccdMode")&&
+       cleanReset.at("performanceSchedule").value("hyperThreadPolicy",std::string("default"))=="default",
+       "reset armed a saved CCD or disabled-SMT preference");
   files[YM_SETTINGS_FILE]="{lost-after-reset";
-  need(ymSettingsReadUnlocked()==actual,"post-reset primary loss resurrected old mode");
+  need(ymSettingsReadUnlocked()==cleanReset,"post-reset primary loss resurrected old mode");
   pass("full reset fences armed backup before primary commit and preserves sole usable copy");
   prepareReset();failWriteOrdinal=5;const auto partial=resetHandler(request);
   need(partial.at("allSettingsReset")==true&&partial.at("backupReady")==false&&disk()==actual,"lost primary reset receipt on backup failure");

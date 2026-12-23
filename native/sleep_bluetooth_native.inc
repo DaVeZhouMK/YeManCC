@@ -85,17 +85,32 @@ static void releaseQueued(uint64_t token) noexcept {
 }
 // Observe only this pending disable. A delayed event owns just its own tick,
 // never a stack pointer, radio reference, permission or recovery action.
+// Receipt order alone cannot distinguish a prompt observation from a
+// delayed callback delivered after a long sleep but before the next PBT.
+static constexpr ULONGLONG suspendWindowMs=1000;
+static bool inSuspendWindow(ULONGLONG receipt,ULONGLONG tick) noexcept {
+    return receipt&&tick>=receipt&&tick-receipt<suspendWindowMs;
+}
+static const char* offWindowEvidence(bool restore,ULONGLONG receipt,ULONGLONG request,
+        ULONGLONG event,ULONGLONG sample,ULONGLONG readback,bool sameSequence) noexcept {
+    if(restore||!request)return "not-applicable";
+    const auto prompt=[&](ULONGLONG tick){return tick>=request&&inSuspendWindow(receipt,tick);};
+    if(prompt(event)||prompt(sample)||(sameSequence&&prompt(readback)))return "off-in-window";
+    if(readback&&!sameSequence)return "off-readback-sequence-changed-at-log";
+    if(event||sample||readback)return "off-outside-window";
+    return "unknown";
+}
 struct OffObservation {
     std::shared_ptr<std::atomic<ULONGLONG>> eventTick;
     ULONGLONG sampleTick=0;
     bool subscribed=false,sampleFailed=false;
-    void arm(const BluetoothRadio& radio,uint64_t sequence,BluetoothRadio::StateChanged_revoker& revoker) noexcept {
+    void arm(const BluetoothRadio& radio,uint64_t sequence,ULONGLONG receipt,BluetoothRadio::StateChanged_revoker& revoker) noexcept {
         using winrt::Windows::Devices::Radios::RadioState;
         try{
             eventTick=std::make_shared<std::atomic<ULONGLONG>>(0);
-            revoker=radio.StateChanged(winrt::auto_revoke,[stamp=eventTick,sequence](const BluetoothRadio& sender,const auto&) noexcept {
+            revoker=radio.StateChanged(winrt::auto_revoke,[stamp=eventTick,sequence,receipt](const BluetoothRadio& sender,const auto&) noexcept {
                 try{
-                    if(stamp->load()||g_sleepPowerDispatch.observedSequence()!=sequence||
+                    if(stamp->load()||!inSuspendWindow(receipt,GetTickCount64())||g_sleepPowerDispatch.observedSequence()!=sequence||
                        sender.State()!=RadioState::Off)return;
                     const auto tick=GetTickCount64();
                     ULONGLONG empty=0;
@@ -107,7 +122,7 @@ struct OffObservation {
         // The state may already have changed before subscription. One sample,
         // no waiting for an event and no retries on failure.
         try{
-            if(g_sleepPowerDispatch.observedSequence()==sequence&&radio.State()==RadioState::Off){
+            if(inSuspendWindow(receipt,GetTickCount64())&&g_sleepPowerDispatch.observedSequence()==sequence&&radio.State()==RadioState::Off){
                 const auto tick=GetTickCount64();
                 if(g_sleepPowerDispatch.observedSequence()==sequence)sampleTick=tick;
             }
@@ -126,7 +141,7 @@ static void run(bool restore,uint64_t token,uint64_t generation,uint64_t serial,
         const auto phase=g_powerLifecycle.load();
         // The one-second budget starts at receipt ingress, including time
         // queued behind the window thread and any suspension of this worker.
-        return topology==g_cpuPolicyTopologyEpoch.load()&&interactiveCycle.load()!=token&&GetTickCount64()-receiptTick<1000&&
+        return topology==g_cpuPolicyTopologyEpoch.load()&&interactiveCycle.load()!=token&&inSuspendWindow(receiptTick,GetTickCount64())&&
             (phase==PowerLifecycle::Suspending||phase==PowerLifecycle::Suspended)&&
             g_sleepPowerDispatch.observedSequence()==sequence;
     };
@@ -178,7 +193,7 @@ static void run(bool restore,uint64_t token,uint64_t generation,uint64_t serial,
         BluetoothRadio::StateChanged_revoker revoker;
         return setRadioPower(device,restore?RadioState::On:RadioState::Off,
             restore?RadioAction::Restore:RadioAction::Suspend,current,mode==SleepBluetooth::Temporary,&evidence,
-            [&]() noexcept {if(!restore&&current())off.arm(device,sequence,revoker);});
+            [&]() noexcept {if(!restore&&current())off.arm(device,sequence,receiptTick,revoker);});
     };
     json result;
     try{result=operate();}catch(...){result=fail("radio-operation-failed");}
@@ -200,7 +215,9 @@ static void run(bool restore,uint64_t token,uint64_t generation,uint64_t serial,
         const char* timing=restore||!evidence.requestTick?"not-applicable":
             beforeNext?"off-observed-before-next-receipt":"unknown";
         sgRecordFact("sleep-bluetooth",{{"generation",generation},{"cycle",token},
-        {"timingSchema",2},{"selectionPath",selection},{"selectionTopology",topology},
+        {"timingSchema",3},{"offWindowMs",suspendWindowMs},
+        {"offWindowEvidence",offWindowEvidence(restore,receiptTick,evidence.requestTick,eventTick,
+            off.sampleTick,checkedOff?evidence.readbackTick:0,observed==sequence)},{"selectionPath",selection},{"selectionTopology",topology},
         {"preparedTopology",cachedTopology},{"preparedForCycle",cachedCycle},{"preparedPublishedTickMs",publishedTick},
         {"initialState",stateName(evidence.initialState)},{"initialStateTickMs",evidence.initialTick},
         {"setStateSubmittedTickMs",evidence.submittedTick},{"readbackTickMs",evidence.readbackTick},

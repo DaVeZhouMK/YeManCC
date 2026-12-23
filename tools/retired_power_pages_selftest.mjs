@@ -23,8 +23,12 @@ assert(!args.length||(args.length===2&&args[0]==='--scope'&&['bridge','ccd'].inc
 assert(!process.env.YMCC_CCD_FIXTURE_VCVARS&&!process.env.YMCC_CCD_FIXTURE_SDK,'CCD uses the shared offline workspace toolchain');
 const bridgeOnly=args.length===2,ccdOnly=bridgeOnly&&args[1]==='ccd';
 const reportName='retired-power-pages-test.json';
-const report=await withHwinfoFixtureOutput(explicit,'ccd',async directory=>{
- const out=path.resolve(directory);
+// Only the offline, non-retained CCD pair uses the shared native scratch
+// reservation. Measure both builds together before retiring their objects.
+const scratchPair=ccdOnly&&!explicit;
+const report=await withHwinfoFixtureOutput(explicit,scratchPair?'native-scratch':'ccd',async (directory,_env,measure)=>{
+ const out=scratchPair?path.join(directory,'ccd'):path.resolve(directory);
+ if(scratchPair)fs.mkdirSync(out);
  for(const name of [reportName,'native-pure','native-lifecycle']){
   assert(!fs.lstatSync(path.join(out,name),{throwIfNoEntry:false}),'CCD evidence already exists: '+name);
  }
@@ -32,6 +36,7 @@ const report=await withHwinfoFixtureOutput(explicit,'ccd',async directory=>{
  let result,failure;
  try{result=await runChecks(out,builds);}catch(error){failure=error;}
  const cleanupErrors=[];
+ if(scratchPair)try{measure(out);}catch(error){cleanupErrors.push(error);}
  for(const scratch of builds){
   try{scratch.remove();}catch(error){cleanupErrors.push(error);}
  }
@@ -195,6 +200,23 @@ static BOOL fixtureGetLogicalProcessorInformationEx(LOGICAL_PROCESSOR_RELATIONSH
 #define GetLogicalProcessorInformationEx fixtureGetLogicalProcessorInformationEx
 `.split(String.fromCharCode(10)),
   ...blocks,
+  String.raw`
+namespace architectureFixture {
+static std::vector<BYTE> classes;
+static BOOL readSets(PSYSTEM_CPU_SET_INFORMATION out,ULONG bytes,PULONG length,HANDLE,ULONG){
+ *length=static_cast<ULONG>(classes.size()*sizeof(SYSTEM_CPU_SET_INFORMATION));
+ if(!out||bytes<*length){SetLastError(ERROR_INSUFFICIENT_BUFFER);return FALSE;}
+ for(size_t i=0;i<classes.size();++i){
+  auto& row=out[i];ZeroMemory(&row,sizeof(row));row.Size=sizeof(row);row.Type=CpuSetInformation;
+  row.CpuSet.EfficiencyClass=classes[i];
+ }
+ return TRUE;
+}
+#define GetSystemCpuSetInformation readSets
+`,
+  extractNative(source,'struct CoreArchitecture {','static void ccdForgetProcess(DWORD pid);'),
+  '#undef GetSystemCpuSetInformation',
+  '}',
   ...String.raw`
 struct CcdLeaseState{bool active=false;unsigned long long generation=0;int mode=0;};
 static CcdLeaseState g_ccdLease;
@@ -231,6 +253,24 @@ static void rotateOneLogFile(const std::wstring&,unsigned long long){}
   extractNative(source,'static void decorateFrontendLogWriter(json& entry) {','static void appendWebViewDiagnostic(json entry) {'),
   extractNative(source,'static std::string boundedJsonString(const json& value, const char* key, size_t limit) {','static bool appendFrontendDiagnostic(const json& input) noexcept {'),
   'int main(){int failed=0;auto check=[&](const char* name,bool ok){std::cout<<name<<(ok?"=PASS":"=FAIL")<<"\\n";if(!ok)++failed;};',
+  String.raw`
+ {
+  const auto testArchitecture=[&](const char* name,std::vector<BYTE> classes,std::vector<ULONG_PTR> cores,
+      const char* source,int threads,bool mixed){
+   architectureFixture::classes=classes;osCores=cores;
+   const auto a=architectureFixture::detectCoreArchitecture();
+   check(name,a.source==source&&a.logical==threads&&a.physical==static_cast<int>(cores.size())&&
+       a.heterogeneous==mixed&&a.detected==(threads>0));
+  };
+  testArchitecture("architecture_hybrid_no_double_count",{2,2,0,0},{3,4,8},"cpu-set",4,true);
+  testArchitecture("architecture_uniform_fallback",{0,0,0,0},{3,12},"processor-relationship",4,false);
+  testArchitecture("architecture_relationship_only",{},{3,12},"processor-relationship",4,false);
+  testArchitecture("architecture_sets_only",{0,0,0,0},{},"cpu-set",4,false);
+  testArchitecture("architecture_count_from_preferred_sets",{1,1,0,0},{3},"cpu-set",4,true);
+  testArchitecture("architecture_count_from_relationship_fallback",{0,0},{3,12},"processor-relationship",4,false);
+  testArchitecture("architecture_no_sources",{},{},"none",0,false);
+ }
+`,
   'CcdTopology valid;valid.architectureDetected=true;valid.multiCcdConfirmed=true;valid.logical=24;valid.l3Domains=3;valid.groupRepresentable=true;valid.ccdMasks={"0xff","0xff00","0xff0000"};valid.domainLogical={8,8,8};check("real_three_domains",ccdTopologySupported(valid));',
   'check("uniform_multi_ccd_performance",ccdPerformanceSupported(valid));',
   ...String.raw`
@@ -435,7 +475,8 @@ function runNativeCcdLifecycleFixture(out){
  const source=read('native/main.cpp');
  const blocks=[
   extractNative(source,'static std::atomic<int>       g_ccdMode{0};','static void ccdEnsureSelfIdentity() {'),
-  extractNative(source,'static void ccdEnsureSelfIdentity() {','static void ccdForgetProcess(DWORD pid) {'),
+  extractNative(source,'static void ccdEnsureSelfIdentity() {','static bool ccdSkipProcessValue('),
+  extractNative(source,'static void gameCoreReleaseLeaseLocked() {','struct GameCorePolicyProcess {'),
   extractNative(source,'static bool ccdSkipProcessValue(DWORD pid','static bool ccdGenerationMatches('),
   extractNative(source,'static bool ccdGenerationMatches(unsigned long long sweepGeneration,','static bool ccdGenerationCurrent(unsigned long long generation) {'),
   extractNative(source,'static bool ccdGenerationCurrent(unsigned long long generation) {','static ULONGLONG ccdProcessCreated(HANDLE process) {'),
@@ -455,8 +496,9 @@ function runNativeCcdLifecycleFixture(out){
   'struct FakeProc { DWORD pid=0; ULONGLONG created=0; DWORD_PTR affinity=0; };',
   'static std::vector<FakeProc> g_fakeProcs;',
   'static int g_fakeWrites=0; static int g_fakeWarn=0; static int g_fakeRestore=0; static bool g_fakeCreateFail=false; static DWORD g_fakeWait=WAIT_OBJECT_0;',
-  'static unsigned g_powerEpoch=1; static bool g_revokeInTopology=false; static int g_inventoryReads=0; static std::function<void()> g_onSleep;',
+  'static unsigned g_powerEpoch=1; static bool g_revokeInTopology=false; static int g_inventoryReads=0,g_failedInventories=0; static std::function<void()> g_onSleep;',
   'static bool holdingSettings=false,scannedWhileLocked=false;',
+  'static bool g_failAffinity=false,g_failAffinityRead=false;',
   'static bool g_fakeTakeover=false; static bool g_powerCurrent=true,g_revokeOnRead=false; static DWORD g_fakeTakeoverPid=0;',
   'static std::atomic<DWORD> g_gameCorePolicyPid{0}; static std::mutex g_gameCorePolicyMutex;',
   'static FakeProc* fakeProc(DWORD pid){for(auto& p:g_fakeProcs)if(p.pid==pid)return &p;return nullptr;}',
@@ -465,8 +507,8 @@ function runNativeCcdLifecycleFixture(out){
   'static HANDLE OpenProcess(DWORD,DWORD,DWORD pid){if(!fakeProc(pid))return nullptr;if(g_fakeTakeover&&pid==g_fakeTakeoverPid)g_gameCorePolicyPid.store(pid);return (HANDLE)(ULONG_PTR)pid;}',
   'static BOOL CloseHandle(HANDLE){return TRUE;}',
   'static BOOL GetProcessTimes(HANDLE h,FILETIME* c,FILETIME*,FILETIME*,FILETIME*){auto* p=fakeProc((DWORD)(ULONG_PTR)h);if(!p)return FALSE;c->dwLowDateTime=(DWORD)p->created;c->dwHighDateTime=(DWORD)(p->created>>32);return TRUE;}',
-  'static BOOL GetProcessAffinityMask(HANDLE h,DWORD_PTR* cur,DWORD_PTR* sys){auto* p=fakeProc((DWORD)(ULONG_PTR)h);if(!p)return FALSE;*cur=p->affinity;*sys=0xffff;if(g_revokeOnRead)g_powerCurrent=false;return TRUE;}',
-  'static BOOL SetProcessAffinityMask(HANDLE h,DWORD_PTR mask){auto* p=fakeProc((DWORD)(ULONG_PTR)h);if(!p)return FALSE;p->affinity=mask;++g_fakeWrites;return TRUE;}',
+  'static BOOL GetProcessAffinityMask(HANDLE h,DWORD_PTR* cur,DWORD_PTR* sys){auto* p=fakeProc((DWORD)(ULONG_PTR)h);if(!p||g_failAffinityRead)return FALSE;*cur=p->affinity;*sys=0xffff;if(g_revokeOnRead)g_powerCurrent=false;return TRUE;}',
+  'static BOOL SetProcessAffinityMask(HANDLE h,DWORD_PTR mask){auto* p=fakeProc((DWORD)(ULONG_PTR)h);if(!p||g_failAffinity)return FALSE;p->affinity=mask;++g_fakeWrites;return TRUE;}',
   'static HANDLE CreateThread(void*,size_t,DWORD(*)(LPVOID),void*,DWORD,DWORD*){return g_fakeCreateFail?nullptr:(HANDLE)(ULONG_PTR)1;}',
   'static DWORD WaitForSingleObject(HANDLE,DWORD){return g_fakeWait;}',
   'static void Sleep(DWORD){if(g_onSleep)g_onSleep();}',
@@ -477,8 +519,8 @@ function runNativeCcdLifecycleFixture(out){
   'static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p){return g_powerCurrent&&p.epoch==g_powerEpoch;}',
   'struct Revocation {unsigned epoch; explicit operator bool()const{return epoch!=0;} bool cancelled()const{return epoch!=g_powerEpoch;}};',
   'static Revocation observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& p){return {p.epoch};}',
-  'namespace ymcc::processInventory {enum class Status {Complete}; struct Row{DWORD pid;std::wstring name;}; struct View{Status status=Status::Complete;std::vector<Row> rows;};',
-  'static int resolveQuery(){return 0;} static int currentTime=0; static auto read(int,int,int){++g_inventoryReads;if(holdingSettings)scannedWhileLocked=true;auto r=std::make_shared<View>();for(auto& p:g_fakeProcs)r->rows.push_back({p.pid,L"fixture.exe"});return r;} }',
+  'namespace ymcc::processInventory {enum class Status {Complete,Failed}; struct Row{DWORD pid;std::wstring name;}; struct View{Status status=Status::Complete;std::vector<Row> rows;};',
+  'static int resolveQuery(){return 0;} static int currentTime=0; static auto read(int,int,int){++g_inventoryReads;if(holdingSettings)scannedWhileLocked=true;auto r=std::make_shared<View>();if(g_failedInventories>0){--g_failedInventories;r->status=Status::Failed;}for(auto& p:g_fakeProcs)r->rows.push_back({p.pid,L"fixture.exe"});return r;} }',
   'namespace ymcc::capabilities::tdp {constexpr auto ccdOperation="process_affinity",ccdEffectScope="test",ccdMechanism="fixture";constexpr bool ccdPhysicalPowerOff=false;}',
   'using json=nlohmann::json;struct PowerWriteAdmissionRejected:std::runtime_error{using std::runtime_error::runtime_error;};',
   '#include "'+path.join(root,'native/runtime_build_identity.h').replaceAll('\\','/')+'"',
@@ -494,13 +536,20 @@ function runNativeCcdLifecycleFixture(out){
   'struct SettingsFileGuard{SettingsFileGuard(){holdingSettings=true;}~SettingsFileGuard(){holdingSettings=false;}};',
   'static std::string ymSettingsReadRaw(const std::wstring& p){if(!holdingSettings||p!=YM_SETTINGS_FILE)throw std::runtime_error("not a guarded primary read");++settingsReads;if(revokeDuringRead)g_powerCurrent=false;std::ifstream in(std::filesystem::path(p),std::ios::binary);if(!in)throw std::runtime_error("fixture primary read failed");return std::string(std::istreambuf_iterator<char>(in),{});}',
   'struct CcdTopology{std::vector<std::string> ccdMasks;}; static CcdTopology detectCcdTopology(const std::function<bool()>&){if(g_revokeInTopology)g_powerCurrent=false;return {{"00ff","ff00"}};}',
-  'static bool ccdTopologySupported(const CcdTopology&){return true;}static std::string toHexU(ULONG_PTR value){return std::to_string(value);}static ULONGLONG GetTickCount64(){return 10;}',
+  extractNative(source,'static std::string toHexU(ULONG_PTR v) {','static std::vector<ULONG_PTR> ccdProcessorRelationMasks('),
+  'static bool ccdTopologySupported(const CcdTopology&){return true;}static ULONGLONG GetTickCount64(){return 10;}',
   'static std::function<json(const json&)> ccdHandler; static void ipc_on(const char*,std::function<json(const json&)> cb){ccdHandler=std::move(cb);}',
   'static void ccdRestoreOriginals(){++g_fakeRestore;}',
+  'using ULONG=unsigned long;',
+  extractNative(source,'struct GameCorePolicyLease {','static std::mutex g_gameCorePolicyMutex;'),
+  'static GameCorePolicyLease g_gameCorePolicyLease;struct GameCorePolicyAdmission {bool current()const{return g_powerCurrent;}};',
+  'static ULONGLONG nativeProcessCreatedFromHandle(HANDLE h){return fakeProc((DWORD)(ULONG_PTR)h)->created;}',
+  'static bool g_failCpuSets=false;static auto gameCoreSetProcessDefaultCpuSets(){return +[](HANDLE,ULONG*,ULONG){return g_failCpuSets?FALSE:TRUE;};}',
   ...blocks,
+  extractNative(source,'static bool gameCoreRestoreLeaseOnHandleLocked(HANDLE process,','static bool gameCoreRestoreLeaseLocked('),
   'static void bindCcd(){',handler,'}',
   'int main(){const std::function<bool()> current=[] {return g_powerCurrent;};int failed=0;auto check=[&](const char* name,bool ok){std::cout<<name<<(ok?"=PASS":"=FAIL")<<"\\n";if(!ok)++failed;};',
-  'auto reset=[&](){g_fakeProcs={{100,5,0xff00},{200,6,0xff00}};g_fakeWrites=0;g_fakeWarn=0;g_fakeRestore=0;g_fakeCreateFail=false;g_fakeWait=WAIT_OBJECT_0;g_fakeTakeover=false;g_fakeTakeoverPid=0;g_powerCurrent=true;g_revokeOnRead=false;g_powerEpoch=1;g_inventoryReads=0;g_revokeInTopology=false;g_onSleep={};std::lock_guard<std::mutex> lk(g_ccdMutex);g_ccdOriginal.clear();g_ccdLease={true,7,1};g_ccdThread=nullptr;g_ccdRunning.store(false);g_ccdStop.store(false);g_ccdNeedsFull.store(false);g_ccdSeen.clear();g_ccdMasks={0x00ff};g_ccdMode.store(0);g_gameCorePolicyPid.store(0);};',
+  'auto reset=[&](){g_fakeProcs={{100,5,0xff00},{200,6,0xff00}};g_fakeWrites=0;g_fakeWarn=0;g_fakeRestore=0;g_fakeCreateFail=false;g_fakeWait=WAIT_OBJECT_0;g_fakeTakeover=false;g_fakeTakeoverPid=0;g_powerCurrent=true;g_revokeOnRead=false;g_powerEpoch=1;g_inventoryReads=0;g_failedInventories=0;g_revokeInTopology=false;g_onSleep={};std::lock_guard<std::mutex> lk(g_ccdMutex);g_ccdOriginal.clear();g_ccdLease={true,7,1};g_ccdThread=nullptr;g_ccdRunning.store(false);g_ccdStop.store(false);g_ccdNeedsFull.store(false);g_ccdSeen.clear();g_ccdMasks={0x00ff};g_ccdMode.store(0);g_gameCorePolicyPid.store(0);};',
   'reset();CcdSweepResult a;bool ok=ccdApplyToPid(100,0x00ff,7,a,current);check("apply_verified",ok&&a.verified==1&&g_fakeWrites==1&&fakeProc(100)->affinity==0x00ff);',
   'reset();g_fakeTakeover=true;g_fakeTakeoverPid=100;fakeProc(100)->affinity=0xff00;CcdSweepResult b;bool okb=ccdApplyToPid(100,0x00ff,7,b,current);check("game_takeover_zero_write",!okb&&b.ownerChanged==1&&g_fakeWrites==0&&fakeProc(100)->affinity==0xff00);',
   'reset();g_ccdLease.generation=8;CcdSweepResult c;bool okc=ccdApplyToPid(100,0x00ff,7,c,current);check("stale_generation_zero_write",!okc&&c.staleAborted==1&&g_fakeWrites==0);',
@@ -514,6 +563,11 @@ function runNativeCcdLifecycleFixture(out){
   'reset();auto receipt=ccdHandler(req);check("ccd_current_ipc_commits_and_verifies",receipt.at("applied")==true&&g_ccdLease.generation==8&&g_fakeWrites==2&&!g_ccdNeedsFull.load());',
   'auto startup=req;startup["origin"]="startup-restore";startup["mode"]=2;',
   'check("ccd_manual_does_not_read_settings",settingsReads==0);',
+  'auto staleMask=[&](const char* name,json request,json mask){reset();replacePrimary(savedCcd(2).dump());const int beforeReads=settingsReads;request["expectedTargetMask"]=mask;auto rejected=ccdHandler(request);check(name,!rejected.value("accepted",true)&&rejected.value("reason","")=="ccd_topology_changed"&&g_ccdLease.generation==7&&g_ccdLease.mode==1&&g_ccdMasks.size()==1&&g_fakeWrites==0&&g_inventoryReads==0&&settingsReads==beforeReads);};',
+  'staleMask("ccd_manual_reject_changed_mask",req,"0xFF00");staleMask("ccd_restore_reject_changed_mask",startup,"0xFF");',
+  'auto allGuard=req;allGuard["mode"]=0;staleMask("ccd_all_reject_partial_union",allGuard,"0xFF");staleMask("ccd_reject_numeric_mask",req,255);',
+  'reset();allGuard["expectedTargetMask"]="0xFFFF";auto allOk=ccdHandler(allGuard);check("ccd_matches_full_union",allOk.at("targetMask")=="0xFFFF"&&allOk.at("accepted")==true);',
+  'startup["expectedTargetMask"]="0xFF00";',
   'auto rejectChanged=[&](const char* name,std::string raw){reset();g_ccdLease={};replacePrimary(raw);auto stale=ccdHandler(startup);check(name,!stale.value("accepted",true)&&!g_ccdLease.active&&!g_ccdLease.generation&&g_ccdMode.load()==0&&g_ccdMasks.size()==1&&g_fakeWrites==0&&g_inventoryReads==0&&!g_ccdThread&&!holdingSettings);};',
   'rejectChanged("ccd_saved_all_supersedes_queued_restore_without_a_lease",savedCcd(0).dump());',
   'rejectChanged("ccd_saved_other_supersedes_queued_restore_without_a_lease",savedCcd(1).dump());',
@@ -530,6 +584,36 @@ function runNativeCcdLifecycleFixture(out){
   'reset();auto all=req;all["mode"]=0;auto released=ccdHandler(all);const auto allWrites=g_fakeWrites;auto afterAll=ccdHandler(startup);check("ccd_late_startup_preserves_explicit_all",released.at("accepted")==true&&!afterAll.value("accepted",true)&&g_ccdLease.generation==8&&g_ccdLease.mode==0&&g_ccdMode.load()==0&&g_fakeWrites==allWrites);',
   'reset();g_revokeOnRead=true;check("ccd_committed_but_retired_ipc_has_no_success_receipt",denied(req)&&g_ccdLease.generation==8&&g_fakeWrites==0&&g_ccdNeedsFull.load());',
   'int ticks=0;bool stoppedWhileDenied=false;g_onSleep=[&]{if(++ticks==1){stoppedWhileDenied=g_inventoryReads==1&&g_fakeWrites==0;g_revokeOnRead=false;g_powerCurrent=true;++g_powerEpoch;}else g_ccdStop.store(true);};ccdWorker(nullptr);check("ccd_worker_resumes_only_committed_policy_in_a_fresh_scope",stoppedWhileDenied&&g_inventoryReads==2&&g_fakeWrites==2&&!g_ccdNeedsFull.load());',
+  'GameCorePolicyAdmission gameAdmission;auto releaseGame=[&](const GameCorePolicyAdmission* gate){std::lock_guard<std::mutex> lock(g_gameCorePolicyMutex);return gameCoreRestoreLeaseOnHandleLocked((HANDLE)(ULONG_PTR)100,true,gate);};',
+  'auto takeGame=[&](){reset();ccdHandler(req);g_fakeWait=WAIT_TIMEOUT;g_gameCorePolicyPid.store(100);g_gameCorePolicyLease={true,100,5,fakeProc(100)->affinity,true,{},true};fakeProc(100)->affinity=0x0003;ccdHandler(all);};',
+  'takeGame();check("ccd_all_skips_active_game",fakeProc(100)->affinity==3&&fakeProc(200)->affinity==0xffff);',
+  'check("ccd_all_release_does_not_restore_stale_domain",releaseGame(&gameAdmission)&&fakeProc(100)->affinity==0xffff&&g_ccdOriginal.at(100).lastWrittenMask==0xffff&&g_ccdOriginal.at(100).originalMask==0xff00);',
+  'takeGame();g_failAffinity=true;check("ccd_handoff_failure_keeps_game_and_previous_mask",!releaseGame(&gameAdmission)&&g_gameCorePolicyPid.load()==100&&g_gameCorePolicyLease.affinityPending&&g_ccdOriginal.at(100).lastWrittenMask==0xff);',
+  'g_failAffinity=false;auto second=req;second["mode"]=2;ccdHandler(second);check("ccd_handoff_retry_uses_newest_domain",fakeProc(100)->affinity==3&&releaseGame(&gameAdmission)&&fakeProc(100)->affinity==0xff00&&g_ccdOriginal.at(100).lastWrittenMask==0xff00&&g_gameCorePolicyPid.load()==0);',
+  'auto partialRelease=[&](){takeGame();ccdHandler(second);g_failCpuSets=true;const bool restored=releaseGame(&gameAdmission);g_failCpuSets=false;const bool partial=!restored&&g_gameCorePolicyPid.load()==100&&g_gameCorePolicyLease.cpuSetsPending&&!g_gameCorePolicyLease.affinityPending&&fakeProc(100)->affinity==0xff00;ccdHandler(all);return partial&&fakeProc(100)->affinity==0xff00;};',
+  'check("ccd_partial_release_keeps_game_while_cpu_sets_pending",partialRelease());',
+  'check("ccd_partial_release_rechecks_latest_all",releaseGame(&gameAdmission)&&fakeProc(100)->affinity==0xffff&&g_ccdOriginal.at(100).lastWrittenMask==0xffff&&g_gameCorePolicyPid.load()==0);',
+  'partialRelease();fakeProc(100)->affinity=0x0f00;const int beforeExternal=g_fakeWrites;check("ccd_partial_release_external_change_wins",releaseGame(&gameAdmission)&&fakeProc(100)->affinity==0x0f00&&g_fakeWrites==beforeExternal);',
+  'partialRelease();g_failAffinity=true;check("ccd_partial_release_failed_retarget_keeps_owner",!releaseGame(&gameAdmission)&&g_gameCorePolicyPid.load()==100&&g_ccdOriginal.at(100).lastWrittenMask==0xff00);g_failAffinity=false;',
+  'check("ccd_partial_release_retry_after_write_failure",releaseGame(&gameAdmission)&&fakeProc(100)->affinity==0xffff&&g_gameCorePolicyPid.load()==0);',
+  'partialRelease();const int beforeReadFail=g_fakeWrites;g_failAffinityRead=true;check("ccd_partial_unreadable_keeps_owner",!releaseGame(&gameAdmission)&&g_gameCorePolicyPid.load()==100&&g_fakeWrites==beforeReadFail);g_failAffinityRead=false;',
+  'g_revokeOnRead=true;check("ccd_partial_power_retired_after_read",!releaseGame(&gameAdmission)&&g_gameCorePolicyPid.load()==100&&g_fakeWrites==beforeReadFail);g_revokeOnRead=false;g_powerCurrent=true;',
+  'check("ccd_partial_fresh_retry_after_read",releaseGame(&gameAdmission)&&fakeProc(100)->affinity==0xffff&&g_fakeWrites==beforeReadFail+1);',
+  'partialRelease();ccdHandler(second);const int beforeSame=g_fakeWrites;check("ccd_partial_same_mask_no_repeat_write",releaseGame(&gameAdmission)&&g_fakeWrites==beforeSame&&g_gameCorePolicyPid.load()==0);',
+  'partialRelease();const int beforeReuse=g_fakeWrites;fakeProc(100)->created=88;check("ccd_partial_pid_reuse_no_write",releaseGame(&gameAdmission)&&g_fakeWrites==beforeReuse);',
+  'partialRelease();const int beforeExit=g_fakeWrites;check("ccd_partial_teardown_no_new_global_write",releaseGame(nullptr)&&g_fakeWrites==beforeExit&&g_gameCorePolicyPid.load()==0);',
+  'takeGame();g_ccdOriginal.clear();check("ccd_release_no_owned_baseline",releaseGame(&gameAdmission)&&fakeProc(100)->affinity==0xff&&g_ccdOriginal.empty());',
+  'takeGame();fakeProc(100)->created=9;const int writesBeforeReuse=g_fakeWrites;check("ccd_release_pid_reuse_zero_writes",releaseGame(&gameAdmission)&&fakeProc(100)->affinity==3&&g_fakeWrites==writesBeforeReuse);',
+  'takeGame();g_gameCorePolicyLease.originalAffinity=0x0f00;check("ccd_release_preserves_external_baseline",releaseGame(&gameAdmission)&&fakeProc(100)->affinity==0x0f00);',
+  'takeGame();g_ccdOriginal.at(100).created=4;check("ccd_release_rejects_old_ccd_pid",releaseGame(&gameAdmission)&&fakeProc(100)->affinity==0xff);',
+  'takeGame();g_powerCurrent=false;check("ccd_release_revoked_keeps_owner",!releaseGame(&gameAdmission)&&fakeProc(100)->affinity==3&&g_gameCorePolicyPid.load()==100);',
+  'check("ccd_teardown_restores_captured_mask_before_global_cleanup",releaseGame(nullptr)&&fakeProc(100)->affinity==0xff);',
+  'reset();ticks=0;g_failedInventories=2;auto unavailable=ccdHandler(all);',
+  'check("ccd_inventory_failure_pending_no_partial_writes",unavailable.at("applicationState")=="pending"&&unavailable.at("reason")=="process_inventory_unavailable"&&g_fakeWrites==0&&g_ccdNeedsFull.load());',
+  'bool retained=false;g_onSleep=[&]{if(++ticks==1)retained=g_ccdNeedsFull.load()&&g_inventoryReads==2&&g_fakeWrites==0;if(ticks==3)g_ccdStop.store(true);};ccdWorker(nullptr);',
+  'check("ccd_all_inventory_recovers_then_idle",retained&&g_inventoryReads==3&&g_fakeWrites==2&&fakeProc(100)->affinity==0xffff&&fakeProc(200)->affinity==0xffff&&!g_ccdNeedsFull.load());',
+  'reset();g_fakeProcs.clear();auto empty=ccdHandler(all);check("ccd_complete_empty_inventory_does_not_spin",empty.at("reason")=="no_current_process_targets"&&!g_ccdNeedsFull.load()&&g_fakeWrites==0);',
+  'reset();g_failedInventories=1;ccdHandler(all);auto newer=ccdHandler(req);check("ccd_new_domain_supersedes_delayed_all",newer.at("applied")==true&&!g_ccdNeedsFull.load()&&g_ccdMode.load()==1&&g_fakeWrites==2&&fakeProc(100)->affinity==0xff);',
   'reset();ticks=0;g_ccdNeedsFull.store(true);g_revokeOnRead=true;g_onSleep=[&]{if(++ticks==1){g_revokeOnRead=false;g_powerCurrent=true;++g_powerEpoch;}else g_ccdStop.store(true);};ccdWorker(nullptr);check("ccd_mode_zero_interrupted_sweep_retries_without_losing_seen_targets",g_inventoryReads==2&&g_fakeWrites==2&&!g_ccdNeedsFull.load());',
   'reset();g_ccdLease.active=false;g_ccdNeedsFull.store(true);g_onSleep=[] {g_ccdStop.store(true);};ccdWorker(nullptr);check("ccd_worker_cannot_create_a_lease_after_ready",g_inventoryReads==0&&g_fakeWrites==0&&!g_ccdNeedsFull.load());',
   'reset();g_ccdThread=nullptr;g_ccdRunning.store(false);g_ccdOriginal[100]={100,5,0xff00,0x00ff};ccdShutdown();check("no_worker_quiet_restore",g_fakeRestore==1&&g_fakeWarn==0&&g_ccdThread==nullptr);',
@@ -672,7 +756,16 @@ await check('CCD quick action waiting behind the panel probe cannot borrow a lat
   await probe;assert.equal(await pending,false);
  }finally{ccdReadCurrent=true;}
 });
-await check('CCD accepted pending receipt is not promoted to applied',async()=>{ccdReply=ccdReceipt({applicationState:'pending',applied:false,reason:'no_current_process_targets'});const r=await retained.setCcdMode(2);assert.equal(r.ok,true);assert.equal(r.receipt.applicationState,'pending');assert.equal(r.receipt.applied,false);assert.equal(r.receipt.observed,null);ccdReply=ccdReceipt();});
+await check('CCD accepted pending receipt is not promoted to applied',async()=>{
+ const empty={applicationState:'pending',applied:false,reason:'no_current_process_targets'};
+ ccdReply=ccdReceipt(empty);
+ assert.equal((await retained.setCcdMode(2)).ok,false,'empty sweep cannot report four verified targets');
+ ccdReply=ccdReceipt({...empty,affected:{...ccdReply.affected,attempted:0,verified:0}});
+ const r=await retained.setCcdMode(2);
+ assert.equal(r.ok,true);assert.equal(r.receipt.applicationState,'pending');
+ assert.equal(r.receipt.applied,false);assert.equal(r.receipt.observed,null);
+ ccdReply=ccdReceipt();
+});
 await check('CCD receipt rejects physical power-off, missing identity, invalid state and not-accepted claims',async()=>{for(const reply of [ccdReceipt({physicalCcdPowerOff:true}),ccdReceipt({requestId:''}),ccdReceipt({operation:'firmware_power_off'}),ccdReceipt({applicationState:'inline',applied:false}),ccdReceipt({accepted:false}),ccdReceipt({generation:0})]){ccdReply=reply;assert.equal((await retained.setCcdMode(2)).ok,false,JSON.stringify(reply));}ccdReply=ccdReceipt();});
 await check('CCD runtime native refusal cannot be promoted by otherwise valid library-domain masks',async()=>{
  const saved=topology;const valid=ccdTopology(2,16,32,['ffff','ffff0000'],[{index:1,mask:'ffff',logical:16},{index:2,mask:'ffff0000',logical:16}]);
@@ -770,7 +863,8 @@ async function verifyTrialCard(base,intel,plane,deferred){
    events.push(cmd);
    if(cmd==='cpu.undervolt.state')return current;
    if(cmd==='cpu.undervolt.begin'){
-    assert.deepEqual(normalize(args),ccdReadWire);
+    assert.deepEqual(normalize(args),args.restoreTrialToken===undefined?ccdReadWire:{...ccdReadWire,restoreTrialToken:token});
+    if(args.restoreTrialToken!==undefined)assert(current.pending);
     token++;
     return current=snapshot('applying');
    }

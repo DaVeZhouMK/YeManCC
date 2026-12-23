@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {spawnSync} from 'node:child_process';
+
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {desktopMouseFixtureEnv,pinMouseBuild} from './fixtures/desktop_mouse_fixture_output.mjs';
-import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {withTrackedMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 // Windows-only: the compiled fixture owns its HWND and never activates its
 // private desktop, launches YMCC, or accesses an input device.
 const root=path.resolve(import.meta.dirname,'..');
 assert.equal(process.platform,'win32','Ordinary window self-test requires Windows');
-await withMotionOutput(path.resolve(root,'../../..'),process.argv[2],out=>{
+await withTrackedMotionOutput(path.resolve(root,'../../..'),process.argv[2],(out,_keep,spawnSync)=>{
   const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8').replaceAll('\r\n','\n');
   const body=name=>extract(main,name).code;
   const write=(name,text)=>fs.writeFileSync(path.join(out,name+'.inc'),text,{flag:'wx'});

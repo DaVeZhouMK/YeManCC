@@ -38,6 +38,7 @@ button.focused.primary,
 button.focused.action-btn:not(.ghost),
 button.focused.smt-btn-ok,
 button.focused.profile-button.active,
+.y-ls-settings button:enabled.focused,
 .db-row button.focused,
 .steam-launch-popup-actions button:first-child.focused,
 .quick-dialog-actions button:first-child.focused {

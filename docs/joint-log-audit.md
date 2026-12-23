@@ -188,6 +188,27 @@ For attested report versions, `outcomes.disabledFinalCleanupCoverage` counts qua
 
 Run `./tools/joint_log_audit_selftest.ps1` from the repository root to exercise the entry point with temporary ZIP fixtures. It checks complete and partial results, ordered input and report bindings, and rejection of missing inputs or existing output directories.
 
+## Reading sampling roles
+
+For a matching Native index, the offline AI reader exposes a validated
+`file_begin.cadenceV1` as `indexDeclaredCadenceV1` on the corresponding
+member in both index-only and full output. This describes the intended
+file role, not a measured rate or proof that logging was enabled.
+`indexCadenceIssueV1` means the declaration was not usable; a digest match
+alone does not establish the label. Older exports without a declaration
+remain unlabelled. Use the event type and actual timestamps for rate analysis.
+
+For labelled JSONL files, full reads also emit `file_end.cadenceWriterRowsV1`.
+Use `byRelation` to distinguish the reported export writer from other writers,
+PID reuse and unresolved identity. Only decoded object rows count, not
+packed copies or unique reports. Within each writer group, `classesByRelation`
+counts the actual row type. Keep `sample`, `controller-family-imu` and
+`sample-queue-drop` separate. Other named events are `other`; missing or
+invalid discriminators are `unclassified`. These are not rate estimates.
+An index-only read does not inspect rows.
+A rotated periodic file can consist entirely of other writers' history;
+it is not evidence that the current process produced periodic samples.
+
 ## Steam Deck motion triage
 
 Use the manual replay below with the original ZIP. Read each sidecar input's
@@ -202,6 +223,21 @@ rotated files across exports or treat file timestamps as process identity.
   records by writer PID and birth, power and raw generations, capture tick,
   revision and sequence. Top-level Windows gyro counters are not Neptune
   sequences. A conflicting sequence scope is excluded from this join.
+- A high-frequency row with `neptuneCopiesV1` represents 2–16 consecutive
+  identical pending diagnostics, including the stored row. Omission means one.
+  Queue, eviction and retained-row counts describe physical slots/rows. For
+  validated export-writer rows add each member's optional `additionalCopies`
+  to `rows` in `reports.adjacentCaptureBytesV1.members` for represented offers.
+  Do not multiply matched report keys or infer the device's sample rate.
+  In a drop notice, `dropped` counts evicted slots; `neptuneExtraCopiesDroppedV1`
+  counts only the additional copies in those slots (capped at 2^53−1).
+  The same field in the queue snapshot covers pending evictions since the last
+  drain/reset. Never sum snapshots and notices or treat legacy absence as zero.
+- `exportTimingV1` splits valid export-writer rows by producer tick relative to
+  manifest `startedTickMs`: capture uses `t`, status uses `sampleTickMs`.
+  `captureOffers` includes packed copies. `atStart` is unordered within the
+  same millisecond, and `after` need not mean after export completion.
+  Full archive report-key matches are not limited to the pre-start window.
 - For unmatched keys, prefer `reports.captureContextRangeV1` over the global
   tick range. `no-retained-context` means no capture key survived for that
   writer and generation pair. Even an in-range key does not prove continuous
@@ -215,6 +251,24 @@ rotated files across exports or treat file timestamps as process identity.
 For a new device run, keep the original ZIP intact and check its running build,
 operation binding and selection reasons before comparing captures. If the
 detail stream is absent, report that gap rather than inferring sensor failure.
+
+## Monitor detail writer
+
+Read `laneAuditDecisionSummary.inputs[].monitorWriterV1` per export. A
+missing `buffer` or `separator` is unknown, not a zero count. Use
+`buffer.reported` only when its state is `reported`. These are process
+totals at availability capture, not counts for the retained time window.
+`hintAccepted` does not prove the effective buffer size. `hintDeclined`
+selects per-row flush fallback. Boundary flushes exclude ordinary timed,
+row-count, close and export flushes. A successful flush is not a durability
+guarantee.
+
+Compare `separator.offsetMatchState` and optional `suffixMatchState`
+separately. The former looks for a malformed line ending at the reported
+offset, while the latter checks up to 256 preceding bytes even for valid
+JSON. Their candidate members can differ. See the full report's
+`commonEvidence.monitorTailSeparatorEvidence` for per-file results.
+A candidate match does not identify the writer of the preceding row.
 
 ## Manual replay
 

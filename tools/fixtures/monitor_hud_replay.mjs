@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import {resolveHwinfoInput, resolveHwinfoOutput, withHwinfoFixtureOutput} from './hwinfo_fixture_output.mjs';
+import {resolveHwinfoInput, resolveHwinfoOutput, withHwinfoFixtureOutput, withMonitorModelOutput} from './hwinfo_fixture_output.mjs';
 
 export function openHudReplay(variable, inputName, resultName) {
   const inputVariable = variable.replace(/_OUT$/, '_INPUT');
@@ -58,7 +58,7 @@ export async function loadHudModel({sampleSource = false} = {}) {
     ['./api', 'export const fs={};export const windowApi={};'],
     ['./monitorAppliedTdp', 'export function advanceMonitorTdpDisplay(){}export function subscribeMonitorTdpState(){return()=>{}}'],
   ]);
-  const bundle = await build({
+  const bundle = await withMonitorModelOutput(null,'hud-replay',()=>build({
     stdin: {resolveDir: root, loader: 'ts', contents: modules.map(name =>
       "export * from './src/bridge/" + name + ".ts';").join('\n')},
     bundle: true, platform: 'node', format: 'esm', write: false, alias: {'@': path.join(root, 'src')},
@@ -66,7 +66,7 @@ export async function loadHudModel({sampleSource = false} = {}) {
       b.onResolve({filter: /.*/}, a => mocks.has(a.path) ? {path:a.path, namespace:'mock'} : null);
       b.onLoad({filter: /.*/, namespace:'mock'}, a => ({contents:mocks.get(a.path), loader:'ts'}));
     }}],
-  });
+  }));
   const text = bundle.outputFiles[0].text + '\n//# sourceURL=monitor-hud-replay.mjs';
   return import('data:text/javascript;base64,' + Buffer.from(text).toString('base64'));
 }

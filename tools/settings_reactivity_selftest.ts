@@ -13,11 +13,18 @@ async function main(): Promise<void> {
   let nativeVersion: { content: string; stamp: string } | undefined;
   const readVersions: { requested: string | null; unchanged: boolean }[] = [];
   let failNextWrite = false;
+  let malformedReply: ((content: string) => unknown) | undefined;
   let deferNextRead = false;
   let deferredReadStarted: (() => void) | null = null;
   let releaseDeferredRead: (() => void) | null = null;
   (globalThis as any).__mockShellDryRun = true;
   (globalThis as any).__mockIpcResponder = (cmd: string, args: any) => {
+    // The schedule bridge subscribes to power. Supply a stable read-only
+    // snapshot so its failed-read retry cannot outlive this memory fixture.
+    if (cmd === 'power.lifecycle') return {
+      known: true, phase: 'ready', generation: 1, suspendSerial: 0, inputReady: true,
+      observedNotificationSequence: 0, notificationPending: false, publicationRevision: 1, hardwareWritesAllowed: true,
+    };
     if (cmd === 'settings.read') {
       nativeReads++;
       const content = files.get(args.path) || '';
@@ -42,6 +49,7 @@ async function main(): Promise<void> {
       return files.get(args.path);
     }
     if (cmd === 'settings.write') {
+      if (malformedReply) return malformedReply(args.content);
       if (failNextWrite) { failNextWrite = false; return false; }
       const parsed = JSON.parse(args.content);
       files.set(args.path, args.content);
@@ -180,11 +188,14 @@ async function main(): Promise<void> {
   });
 
   const current = reactive(repo.normalizeSettings({}).input);
-  const overlayPatch = reactive({ gameOverride: { profileId: 'A', values: { keep: true } } });
+  const overlayPatch = reactive({ gameOverride: { profileId: 'A', values: { keep: true } }, buttonMapping: { profileId: 'A' } });
   const decision = repo.evaluateInputCas(current, current.revision, overlayPatch);
-  check('pure input CAS accepts reactive current and replacement overlay', () => {
+  check('pure input CAS detaches the active mapping and retires the legacy overlay', () => {
     assert.equal(decision.ok, true); assertDetached(decision.value);
-    assert.equal(decision.value.gameOverride.profileId, 'A');
+    assert.equal(decision.value.gameOverride, null);
+    assert.equal(overlayPatch.gameOverride.profileId, 'A');
+    overlayPatch.buttonMapping.profileId = 'late';
+    assert.equal(decision.value.buttonMapping.profileId, 'A');
   });
   const conflict = repo.evaluateInputCas(current, current.revision + 1, overlayPatch);
   check('CAS conflict snapshots also accept reactive current', () => {
@@ -206,6 +217,21 @@ async function main(): Promise<void> {
   });
 
   const beforeFailure = files.get(repo.SETTINGS_FILE);
+  for (const reply of [
+    (content: string) => ({ ok: 'false', content }),
+    (content: string) => ({ ok: 1, content }),
+    () => ({ ok: true, content: null }),
+    () => 'true',
+  ]) {
+    malformedReply = reply;
+    await assert.rejects(repo.saveSettingsSection('performanceSchedule', { fixtureRejected: true }), /统一配置写入回执无效/);
+    malformedReply = undefined;
+    const after = await repo.loadSettings();
+    check('invalid write receipt cannot confirm a performance preference', () => {
+      assert.equal(after.performanceSchedule.fixtureRejected, undefined);
+      assert.equal(files.get(repo.SETTINGS_FILE), beforeFailure);
+    });
+  }
   failNextWrite = true;
   await assert.rejects(repo.saveSettingsSection('fan', reactive({ deviceIdentity: { model: 'failed' } })), /统一配置写入失败/);
   loaded = await repo.loadSettings();

@@ -4,7 +4,7 @@ import fs from 'node:fs';import path from 'node:path';import assert from 'node:a
 import {monitorHudVuePlugin} from './monitor_hud_vue_build.mjs';
 import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
 import {launchBootBrowser,displayOwnerDirectory,captureBootFixturePng,fixtureOutputDirectory} from './boot_modes_fixture/harness.mjs';
-import {withHwinfoFixtureOutput,resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+import {fixtureBrowserExecutable,withHwinfoFixtureOutput,resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
 import {publishBatteryFixtures} from './monitor_battery_publication_selftest.mjs';
 const root=path.resolve(import.meta.dirname,'..'),workspace=path.resolve(root,'../../..');
 assert.equal(path.relative(root,process.cwd()),'');
@@ -13,7 +13,7 @@ const requested=process.env.YMCC_BATTERY_BROWSER_OUT;
 if(requested)fixtureOutputDirectory(requested);
 const historical=process.env.YMCC_BATTERY_CHAIN_FIXTURE;
 const runtime=displayOwnerDirectory(process.env.YMCC_UI_BROWSER_MODULE_DIR||path.join(workspace,'Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
-const executablePath=resolveHwinfoInput(process.env.YMCC_UI_BROWSER_EXE||path.join(workspace,'Temp/WakePasswordPw-20261207/chromium_headless_shell-1194/chrome-win/headless_shell.exe'));
+const executablePath=fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE);
 function readHistorical(file){
  const input=resolveHwinfoInput(file);
  assert(fs.statSync(input).size<=1024*1024,'Oversize battery chain');

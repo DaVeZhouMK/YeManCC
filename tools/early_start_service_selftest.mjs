@@ -1,6 +1,6 @@
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import vm from 'node:vm';import {createRequire} from 'node:module';import {spawnSync} from 'node:child_process';import {createHash} from 'node:crypto';
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import vm from 'node:vm';import {createRequire} from 'node:module';import {pinEarlyStartBuild} from './fixtures/baseline_build_storage.mjs';import {createHash} from 'node:crypto';
 const repo=path.resolve(import.meta.dirname,'..'),require=createRequire(path.join(repo,'package.json'));
-import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {withTrackedMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {createFixtureCaseScratch} from './boot_modes_fixture/harness.mjs';
 import {resolveHwinfoInput,monitorReportJson} from './fixtures/hwinfo_fixture_output.mjs';
 import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
@@ -13,11 +13,11 @@ for(let i=2;i<process.argv.length;i+=2){
  if(flag!=='--out-dir')resolveHwinfoInput(value);
 }
 const index=process.argv.indexOf('--out-dir');
-await withMotionOutput(path.resolve(repo,'../../..'),index<0?undefined:process.argv[index+1],async (root,keep)=>{
+await withTrackedMotionOutput(path.resolve(repo,'../../..'),index<0?undefined:process.argv[index+1],async (root,keep,spawnSync,terminal)=>{
 const scratch=keep?createFixtureCaseScratch(root):null;
 const out=scratch?.root??root;
 try{
-const inputs=['native/early_start_service.h','native/steam_native_launch_windows.h','native/steam_launch_path.h','native/boot_mode_platform.h','native/maintenance_registry_receipt.h','native/main.cpp','src/bridge/yeman.ts','src/bridge/bootModes.ts','src/bridge/gamingHomePolicy.ts','src/components/BootModesPanel.vue','tools/early_start_service_selftest.cpp','tools/early_start_service_selftest.mjs'];
+const inputs=['tools/fixtures/baseline_build_storage.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','native/early_start_service.h','native/steam_native_launch_windows.h','native/steam_launch_path.h','native/boot_mode_platform.h','native/maintenance_registry_receipt.h','native/main.cpp','src/bridge/yeman.ts','src/bridge/bootModes.ts','src/bridge/gamingHomePolicy.ts','src/components/BootModesPanel.vue','tools/early_start_service_selftest.cpp','tools/early_start_service_selftest.mjs'];
 const captureHashes=()=>Object.fromEntries(inputs.map(file=>[file,createHash('sha256').update(fs.readFileSync(path.join(repo,file))).digest('hex')]));
 const sourceHashes=captureHashes();
 const ts=require('typescript'),{transformSync}=require('esbuild'),cases=[];
@@ -276,7 +276,9 @@ const native=[];
 for(const [name,header,expected] of [['current',original,true],['negative-no-auto',original.replace('if(result.state.startType!=SERVICE_AUTO_START){','if(false){'),false],['negative-no-start',original.replace('if(result.state.status==SERVICE_STOPPED){','if(false){'),false]]){
  const dir=path.join(out,name);fs.mkdirSync(dir,{recursive:true});const h=path.join(dir,'early_start_service.h');fs.writeFileSync(h,header);const source=cpp.replace('"../native/early_start_service.h"',JSON.stringify(h.replaceAll('\\','/'))).replace('"../native/boot_mode_platform.h"',JSON.stringify(path.join(repo,'native/boot_mode_platform.h').replaceAll('\\','/')));const file=path.join(dir,'consumer.cpp'),exe=path.join(dir,'consumer.exe');fs.writeFileSync(file,source);
  const compile=spawnSync(vc,['/nologo','/EHsc','/std:c++20','/utf-8','/W4','/DNOMINMAX','/DUNICODE','/D_UNICODE',file,'/Fo'+path.join(dir,'consumer.obj'),'/Fe'+exe,'/link','Advapi32.lib','User32.lib','Shell32.lib','Ole32.lib'],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:45000});fs.writeFileSync(path.join(dir,'build.log'),(compile.stdout||'')+(compile.stderr||''));assert.equal(compile.status,0,compile.stdout+compile.stderr);
- const run=spawnSync(exe,[],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:10000});fs.writeFileSync(path.join(dir,'result.log'),(run.stdout||'')+(run.stderr||''));assert.ifError(run.error);assert.notEqual(run.status,null);assert.equal(run.status===0,expected,name+' unexpected result '+run.stdout+run.stderr);if(!expected)assert.match(run.stderr,/disabled stopped service becomes automatic and running/);native.push({name,pass:expected?run.status===0:run.status!==0,negative:!expected});
+ const artifacts=pinEarlyStartBuild(dir);
+ artifacts.releaseObject();
+ const run=spawnSync(exe,[],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:10000});fs.writeFileSync(path.join(dir,'result.log'),(run.stdout||'')+(run.stderr||''));assert.ifError(run.error);assert.notEqual(run.status,null);assert.equal(run.status===0,expected,name+' unexpected result '+run.stdout+run.stderr);if(!expected)assert.match(run.stderr,/disabled stopped service becomes automatic and running/);artifacts.retire(false);native.push({name,pass:expected?run.status===0:run.status!==0,negative:!expected});
 }
 assert.deepEqual(captureHashes(),sourceHashes,'Early start source drift');
 const nativeOutput=fs.readFileSync(path.join(out,'current/result.log'),'utf8'),countLine=nativeOutput.trim().split(/\r?\n/).findLast(line=>line.startsWith('{'));
@@ -284,7 +286,7 @@ const nativeCount=JSON.parse(countLine);assert.equal(nativeCount.pass,true);asse
 const result={pass:true,cases,native,nativeCount,bridgeNegative,homeSelectionNegative,sourceHashes,scope:'actual native service policy plus compiled Win32 adapter; memory service/registry/IPC terminals; no real services, registry, applications or keyboard input executed'};if(keep)fs.writeFileSync(path.join(root,'RESULT.json'),monitorReportJson(result),{flag:'wx'});console.log(JSON.stringify({pass:true,bridgeAndRegistryCases:cases.length,nativeCases:nativeCount.passed,negativeCases:native.filter(row=>row.negative).length+(bridgeNegative?1:0)}));
 
 }finally{
- if(scratch){
+ if(scratch&&terminal()){
   try{
    for(const name of ['getter-adaptation.json',...['current','negative-no-auto','negative-no-start'].flatMap(n=>[n+'/build.log',n+'/result.log'])]){
     const source=path.join(out,name);

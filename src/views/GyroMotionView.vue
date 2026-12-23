@@ -3,7 +3,12 @@ import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, feedbackOn
 // [AI:USER:GYRO] 开启→按当前全局预设使用体感；关闭→停止体感效果；预设修改保存到全局输入设置。
 // 体感开关与“虚拟手柄联动”是不同选择；未识别来源不能当作已开启，校准未确认不能当作已保存。
 // 切页不代表关闭，用户关闭后旧请求不能重新开启；输入来源/输出支持查总库与现有实现，不按设备名称猜测。
-import { migrateControllerPersona, type ControllerPersona } from '@/bridge/controllerPersona';
+import { VirtualStartProtectionView } from '@/bridge/virtualStartProtectionView';
+import type { VirtualStartProtectionState } from '@/bridge/virtualOutputStatus';
+import { useVirtualTargetPolicy } from '@/bridge/virtualTargetPolicyState';
+import { closeJoyxoffIfRunning } from '@/bridge/gameproc';
+import { getLastGamepadState } from '@/bridge/ipc';
+import { needsSteam, orderedControllerOptions, isVirtualOutputPersona, migrateControllerPersona, type ControllerPersona } from '@/bridge/controllerPersona';
 import GyroInputOutputPreview from '@/components/GyroInputOutputPreview.vue';
 import GameProfileRemoveDialog from '@/components/GameProfileRemoveDialog.vue';
 import { allowsGameCustomAutoMemory, loadGameCustomConfig, removeGameCustomProfile, restorePerformanceScheduleIfConfigured, type GameCustomProfileTarget } from '@/bridge/performanceSchedule';
@@ -26,7 +31,7 @@ import { invoke, isNativeRuntime, on, setGyroTelemetryInterest } from '@/bridge/
 import { useInputShortcutRuntime } from '@/bridge/inputShortcutRuntimeState';
 import { readGameInputEditor, onGameInputEditorChanged, type GameInputEditor } from '@/bridge/gameInputEditor';
 import {saveGyroEditorPatch} from '@/bridge/gyroPresetSave';
-import {gyroMotionParamsForPreset} from '@/bridge/gyroPresetModel';
+import {gyroMotionParamsForPreset, gyroPresetDefaults, readSensitivityCurve} from '@/bridge/gyroPresetModel';
 import {equalSettingsDocuments} from '@/bridge/settingsBaseline';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGyroPresentationGate, gyroStickPreviewSample } from '@/bridge/gyroPresentation';
@@ -43,7 +48,7 @@ const stickPreviewTarget = ref('');
 const stickPreviewReceivedAt = ref(-Infinity);
 const simulationAdmitted = ref(false);
 function openSimulation(event: MouseEvent) {
-  if (simulationOpen.value || !virtualControllerReady.value) return;
+  if (controlsLocked.value || simulationOpen.value || !gyroRequested.value || !virtualControllerReady.value) return;
   simulationFeedbackOrigin = captureKeyFeedbackPopupActivation(event);
   simulationOpen.value = true;
 }
@@ -60,7 +65,30 @@ const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:str
 const inputEditor = ref<GameInputEditor | null>(null);
 const editingGame = computed(() => inputEditor.value?.gameName || '');
 const gameLocked = computed(() => !inputEditor.value);
-const controlsLocked = computed(() => busy.value || removalBusy.value || gameLocked.value);
+// Same monotonic, request-scoped native lease as ButtonMappingView. Never extend it on replay.
+const startView = new VirtualStartProtectionView();
+const startLocked = ref(false);
+const submittingTarget = ref(false);
+let startTimer: number | undefined;
+let startDeadline: number | null = null;
+function observeStart(state?: VirtualStartProtectionState) {
+  const now = performance.now();
+  const view = startView.observe(state, now);
+  startLocked.value = view.locked;
+  if (startDeadline === view.deadline) return;
+  if (startTimer !== undefined) window.clearTimeout(startTimer);
+  startTimer = undefined;
+  startDeadline = view.deadline;
+  if (startDeadline !== null) {
+    startTimer = window.setTimeout(() => {
+      startDeadline = null;
+      startTimer = undefined;
+      observeStart();
+    }, Math.max(1, Math.ceil(startDeadline - now)));
+  }
+}
+const switching = computed(() => startLocked.value || submittingTarget.value);
+const controlsLocked = computed(() => switching.value || busy.value || removalBusy.value || gameLocked.value);
 async function requestProfileRemoval(): Promise<void> {
   const editor=inputEditor.value;
   if(!editor?.profile || controlsLocked.value)return;
@@ -82,7 +110,7 @@ async function requestProfileRemoval(): Promise<void> {
 function cancelProfileRemoval(): void {
   if(removalBusy.value)return;
   removal.value=null;
-  void nextTick(()=>focusGamepadElement(gyroSettingsRoot.value?.querySelector<HTMLElement>('[data-gyro-profile-exit],.gyro-power-row button:not(:disabled)') || null));
+  void nextTick(()=>focusGamepadElement(gyroSettingsRoot.value?.querySelector<HTMLElement>('[data-gyro-profile-exit],.gyro-gate button:not(:disabled)') || null));
 }
 async function confirmProfileRemoval(): Promise<void> {
   const request=removal.value;
@@ -103,7 +131,7 @@ async function confirmProfileRemoval(): Promise<void> {
     else removalError.value=(error as Error).message;
   } finally {
     removalBusy.value=false;release();
-    if(deleted){await load().catch(()=>undefined);await nextTick();focusGamepadElement(gyroSettingsRoot.value?.querySelector<HTMLElement>('.gyro-power-row button:not(:disabled)') || null);}
+    if(deleted){await load().catch(()=>undefined);await nextTick();focusGamepadElement(gyroSettingsRoot.value?.querySelector<HTMLElement>('.gyro-gate button:not(:disabled)') || null);}
   }
 }
 let stopOverride: (() => void) | null = null;
@@ -152,11 +180,6 @@ const preset = ref<GyroPresetKind>('fps');
 const activePreset = ref<GyroPresetKind>('fps');
 const virtualPersona = ref<VirtualPadPersona>('disabled');
 const virtualPadEnabled = ref(false);
-const virtualPadOn = computed(() => virtualPadEnabled.value && virtualPersona.value !== 'disabled');
-// 用户裁决（2026-09-29）：启动陀螺仪改「2 个并排按钮」，去掉「陀螺仪已链接」小字。
-// 左按钮的运行状态独立于开关意图；已请求但虚拟手柄未就绪时显示黄灯。
-// 未识别以 gyroConnected（真实传感器证据，1s 无 telemetry 回退）为准。
-// 右按钮 = 虚拟手柄联动（开启虚拟手柄即启动陀螺仪，关闭一起关闭）。
 type GyroPowerState = 'on' | 'off' | 'unknown' | 'pending' | 'warning';
 // 用户裁决（2026-09-29）：默认开启（3 个虚拟手柄任开一个即默认联动）。
 const virtualPadLink = ref(true);
@@ -222,19 +245,20 @@ const gyroPowerState = computed<GyroPowerState>(() => {
   }
   return shortcutGyroEnabled.value === false || gyroConnected.value ? 'off' : 'unknown';
 });
-const gyroPowerLabel = computed(() => ({
-  on: '已开启', off: '已关闭', unknown: '信号无', pending: '等待手柄就绪', warning: '虚拟手柄不可用',
-})[gyroPowerState.value]);
-// 联动落点：仅当联动开启时把陀螺仪电源同步到全局虚拟手柄状态。
-function applyVirtualPadLink(): void {
-  // Loading a page is not a user power action: preserve native boot gyro off.
-  if (!loaded.value || gameLocked.value) return;
-  if (!virtualPadLink.value) return;
-  const next = virtualPadOn.value;
-  if (enabled.value === next) return;
-  enabled.value = next;
-  if (next) outputMode.value = 'virtual-stick';
-}
+const targetPolicy = useVirtualTargetPolicy();
+const physicalDeck = computed(() => targetPolicy.value?.steamDeckSelfOutputBlocked === true || deckBuiltIn.value);
+const steamOnline = computed(() => virtualOutputRuntime.value?.steamRunning);
+// An off-page selection is only a local draft: no target patch, preset change or runtime shortcut clear.
+const draftTarget = ref<ControllerPersona|null>(null);
+const liveTarget = computed(() => deckSteamDirect.value ? 'steamdeck' : effectiveVirtualPersona());
+const displayedTarget = computed(() => draftTarget.value ?? liveTarget.value);
+const steamWarning = computed(() => steamOnline.value === false && needsSteam(displayedTarget.value));
+const outputChoices = computed(() => orderedControllerOptions(steamOnline.value)
+  .filter(option => option.value !== 'disabled').map(option => {
+    const muted = steamOnline.value === false && needsSteam(option.value);
+    return {value:option.value, muted, label: muted ? option.label + ' - 不可用'
+      : physicalDeck.value && option.value === 'steamdeck' ? 'SteamDeck · 直连' : option.label};
+  }));
 function applyVirtualPad(target: { persona?: unknown; buttonMappingEnabled?: unknown } | null | undefined): void {
   const persona = migrateControllerPersona(target?.persona);
   const requested = target?.buttonMappingEnabled === true && persona !== 'disabled';
@@ -351,8 +375,8 @@ const deckBuiltIn = ref(false);
 const deckRawZero = ref(false);
 // Only the onboard Steam route can operate without a virtual target.
 // This presentation must never grant a virtual output or simulation permit.
-const deckSteamDirect = computed(() => deckBuiltIn.value && preset.value === 'steam' &&
-  virtualControllerStatus.value.tone === 'off');
+const deckSteamDirect = computed(() => physicalDeck.value && preset.value === 'steam' &&
+  effectiveVirtualPersona() === 'disabled' && !shortcutTargetUnconfirmed.value);
 const deckMotionLabel = computed(() => deckRawZero.value ? '原始六轴全零' :
   gyroConnected.value ? '有读数' : '等待读数');
 let gyroConnectedTimer: ReturnType<typeof window.setTimeout> | null = null;
@@ -647,6 +671,8 @@ const presetOptions = [
   { value: 'custom', label: '自定义' },
   { value: 'steam', label: 'Steam' },
 ];
+const availablePresets = computed(() => effectiveVirtualPersona() === 'elite'
+  ? presetOptions.filter(o => o.value !== 'steam') : presetOptions);
 function asGyroPreset(value: unknown): GyroPresetKind | null {
   return value === 'fps' || value === 'racing' || value === 'custom' || value === 'steam' ? value : null;
 }
@@ -708,6 +734,15 @@ function buildCurveNodes(preset: 'high' | 'default' | 'low'): Array<[number, num
     return [key, key <= 0.5 ? lowBand : 0.5];
   });
 }
+// 档位只能用于显示，首节点相同的曲线其余节点未必相同。
+const savedCurve = shallowRef<Array<[number, number]> | null>(null);
+function restoreSensitivityCurve(nodes: Array<[number, number]> | null): void {
+  savedCurve.value = nodes;
+  curvePreset.value = nodes ? snapCurvePreset(nodes[0][1]) : 'default';
+}
+function captureSensitivityCurve(): Array<[number, number]> {
+  return savedCurve.value ? structuredClone(savedCurve.value) : buildCurveNodes(curvePreset.value);
+}
 function onSensitivityPreset(value: string | number): void {
   if (gameLocked.value) return;
   if (value === 'high' || value === 'default' || value === 'low') {
@@ -729,7 +764,9 @@ function onSensitivityLevel(value: number): void {
 }
 function onCurvePreset(value: string | number): void {
   if (gameLocked.value) return;
-  if (value === 'high' || value === 'default' || value === 'low') curvePreset.value = value;
+  if (value !== 'high' && value !== 'default' && value !== 'low') return;
+  savedCurve.value = null;
+  curvePreset.value = value;
   markCustom();
 }
 const motionInputOptions = [
@@ -753,6 +790,11 @@ const outputShapeOptions = [
   { value: 'cross', label: '十字' },
   { value: 'square', label: '方形' },
 ];
+
+// “默认”保留原始摇杆形状，不等于圆形修正。旧配置顶层和独立预设使用同一判定。
+function isOutputShape(value: unknown): value is typeof outputShape.value {
+  return outputShapeOptions.some(option => option.value === value);
+}
 
 function number(value: unknown, fallback: number): number {
   const n = Number(value);
@@ -788,7 +830,7 @@ function capturePresetParams(): Record<string, unknown> {
     steeringDeadzone: steeringDeadzone.value,
     aimingSightsMultiplier: aimingSightsMultiplier.value,
     aimingSightsTrigger: aimingSightsTrigger.value,
-    motionSensitivityArray: buildCurveNodes(curvePreset.value),
+    motionSensitivityArray: captureSensitivityCurve(),
     responseCurvePoints: null,
     autoCalibrate: autoCalibrate.value,
   };
@@ -814,8 +856,7 @@ function applyPresetParams(p: Record<string, unknown> | null | undefined): void 
   if (typeof p.outerDeadzone === 'number') outerDeadzone.value = p.outerDeadzone;
   antiDeadzone.value = typeof p.antiDeadzone === 'number' ? p.antiDeadzone : 20;
   if (typeof p.gyroWeight === 'number') gyroWeight.value = p.gyroWeight;
-  if (p.outputShape === 'default' || p.outputShape === 'circle' || p.outputShape === 'cross' || p.outputShape === 'square')
-    outputShape.value = p.outputShape;
+  if (isOutputShape(p.outputShape)) outputShape.value = p.outputShape;
   if (typeof p.invertHorizontal === 'boolean') invertHorizontal.value = p.invertHorizontal;
   if (typeof p.invertVertical === 'boolean') invertVertical.value = p.invertVertical;
   if (typeof p.steeringMaxAngle === 'number') steeringMaxAngle.value = p.steeringMaxAngle;
@@ -828,73 +869,39 @@ function applyPresetParams(p: Record<string, unknown> | null | undefined): void 
   if (typeof p.motionSensitivityX === 'number' && typeof p.motionSensitivityY === 'number' &&
       p.motionSensitivityX === p.motionSensitivityY)
     sensitivityPreset.value = snapSensitivityPreset(p.motionSensitivityX);
-  const storedCurve = Array.isArray(p.motionSensitivityArray) ? p.motionSensitivityArray : null;
-  const firstNode = Array.isArray(storedCurve) && storedCurve.length > 0 ? storedCurve[0] : null;
-  if (Array.isArray(firstNode)) curvePreset.value = snapCurvePreset(Number(firstNode[1]));
+  const curve = readSensitivityCurve(p.motionSensitivityArray);
+  if (curve) restoreSensitivityCurve(curve);
   // 2026-10-04 用户裁决：按住触发/按住抑制/切换 必须有触发键（默认 LT 防呆）。
   ensureMotionTrigger();
 }
 function applyPreset(raw: string | number, event: MouseEvent): void {
-  if (!inputEditor.value || !loaded.value || removalBusy.value) return;
+  if (!inputEditor.value || !loaded.value || controlsLocked.value) return;
   const next = asGyroPreset(raw);
-  if (!next) return;
+  if (!next || deckSteamDirect.value || (next === 'steam' && effectiveVirtualPersona() === 'elite')) return;
+  const keepPower = enabled.value;
   const matches = (input: InputSettingsSnapshot) => input.gyroMotion.activePreset === next &&
-    input.gyroMotion.preset === next && input.gyroMotion.outputMode === 'virtual-stick' && gyroPowerMatches(input, true);
-  if (next === activePreset.value && enabled.value && outputMode.value === 'virtual-stick' && matches(inputEditor.value.input)) return;
+    input.gyroMotion.preset === next && input.gyroMotion.outputMode === 'virtual-stick' && gyroPowerMatches(input, keepPower);
+  if (next === activePreset.value && outputMode.value === 'virtual-stick' && matches(inputEditor.value.input)) return;
   if (next !== activePreset.value) retirePresetParameterFeedback();
   saveFeedback.delete('enabled');
   registerSaveConfirmation('preset', event, matches);
 
   // 用户裁决（2026-09-15）：预设切换不再顺带开启/关闭。先保存当前预设，
   // 再加载目标预设；有独立记忆用记忆，没有则用该预设默认。
-  if (next !== preset.value) {
-    presetStore.value[activePreset.value] = capturePresetParams();
-  }
-  preset.value = next;
-  activePreset.value = next;
-  // 选任何预设时，若陀螺仪未开则自动开启（总开关仍可单独关掉）。
-  enabled.value = true;
+  switchMotionPreset(next);
   outputMode.value = 'virtual-stick';
-  const stored = presetStore.value[next];
-  if (stored) {
-    applyPresetParams(stored);
-    queueSave(true);
-    return;
-  }
-  autoCalibrate.value = true;
-  innerDeadzone.value = 1;
-  antiDeadzone.value = 20;
-  if (next === 'steam') {
-    // 用户裁决（2026-09-29）：Steam 预设输入方式默认「本地」(local-space)。
-    motionMode.value = 'off';
-    motionTrigger.value = '';
-    aimingSightsTrigger.value = '';
-    motionInput.value = 'local-space';
-  } else if (next === 'fps') {
-    // FPS 默认权重倍率 1.3（2026-11-04）；已有预设记忆由原加载分支保留。
-    gyroWeight.value = 1.3;
-    // FPS 默认按住 LT 触发（2026-11-05）；native 的 off 表示按住触发。
-    motionMode.value = 'off';
-    motionTrigger.value = 'LT';
-    outputStick.value = 'right';
-    outputAxis.value = 'xy';
-    motionInput.value = 'local-space';
-    // LT 负责触发体感，默认不绑定变速触发键。
-    aimingSightsTrigger.value = '';
-  } else if (next === 'racing') {
-    motionMode.value = 'on';
-    motionTrigger.value = '';
-    outputStick.value = 'left';
-    outputAxis.value = 'x';
-    motionInput.value = 'joystick-steering';
-  } else if (next === 'custom') {
-    // 用户裁决（2026-09-29）：自定义预设触发模式为「常开」。
-    motionMode.value = 'on';
-    motionTrigger.value = '';
-  }
   queueSave(true);
 }
-type GyroSwitch = 'enabled' | 'virtualPadLink' | 'autoCalibrate' | 'invertHorizontal' | 'invertVertical';
+function switchMotionPreset(next: GyroPresetKind): void {
+  if (next === activePreset.value) return;
+  presetStore.value[activePreset.value] = capturePresetParams();
+  activePreset.value = preset.value = next;
+  // 先给目标预设补齐默认值，旧预设缺项不能从上一档继承。
+  applyDefaultParamsForPreset(next);
+  applyPresetParams(presetStore.value[next]);
+  ensureMotionTrigger();
+}
+type GyroSwitch = 'enabled' | 'persona' | 'autoCalibrate' | 'invertHorizontal' | 'invertVertical';
 type GyroPresetChoice = 'velocityMode' | 'outputStick';
 type GyroConfirmation = GyroPresetChoice | 'preset' | 'reset';
 type GyroReceiptMatch = (input: InputSettingsSnapshot) => boolean;
@@ -938,6 +945,7 @@ function registerSaveConfirmation(key: GyroConfirmation, event: MouseEvent, matc
 }
 function commitGyroDropdown(key: GyroDropdown, value: string | number, accepted: () => void): void {
   if (!loaded.value || controlsLocked.value || activePreset.value === 'steam' || typeof value !== 'string') return;
+  if (key === 'motionTrigger' && motionMode.value === 'on') return;
   const { state, options } = gyroDropdowns[key];
   if (!options.some(option => option.value === value)) return;
   // All six controls use string values; the selected field's existing options validate the union.
@@ -975,28 +983,58 @@ function commitPresetChoice(key: GyroPresetChoice, value: string | number, event
 }
 const gyroPowerMatches = (input: InputSettingsSnapshot, value: boolean) =>
   input.gyroMotion.enabled === value && input.outputTarget.gyroEnabled === value;
-// 用户裁决（2026-09-29）：左按钮=陀螺仪电源，可点击切换开/关；「未识别」不可到达。
-function toggleGyroPower(event: MouseEvent): void {
-  if (controlsLocked.value || !loaded.value || gyroPowerState.value === 'unknown') return;
-  feedbackOnSwitch(event, !gyroRequested.value, () => gyroRequested.value, (value, accepted) => {
-    enabled.value = value;
-    if (value) outputMode.value = 'virtual-stick';
-    saveFeedback.delete('preset');
-    saveFeedback.set('enabled', { accepted, matches: input => gyroPowerMatches(input, value) });
-    queueSave(true);
-  });
+// Stage target changes only for a user action. A settings read never creates a device.
+type TargetEdit = { persona: ControllerPersona; direct: boolean };
+let targetEdit: TargetEdit | null = null;
+const targetLocked = computed(() => !loaded.value || controlsLocked.value ||
+  shortcutTargetUnconfirmed.value || calibrating.value || calibrationStarting.value || sourceProbeRunning.value);
+function targetAllowed(edit: TargetEdit) {
+  if (edit.direct) return physicalDeck.value;
+  const state = getLastGamepadState() as { hidHideUnsupportedVersion?: string } | null;
+  return !(edit.persona === 'steamdeck' && physicalDeck.value) && !state?.hidHideUnsupportedVersion;
 }
-// 用户裁决（2026-09-29）：右按钮=虚拟手柄联动，可点击切换（开启=联动，关闭=不联动）。
-function toggleVirtualPadLink(event: MouseEvent): void {
-  if (controlsLocked.value || !loaded.value) return;
-  feedbackOnSwitch(event, !virtualPadLink.value, () => virtualPadLink.value, (value, accepted) => {
-    virtualPadLink.value = value;
-    applyVirtualPadLink();
-    const linkedPower = enabled.value;
-    saveFeedback.set('virtualPadLink', { accepted, matches: input => input.gyroMotion.virtualPadLink === value &&
-      (!value || gyroPowerMatches(input, linkedPower)) });
-    queueSave(true);
-  });
+function stageTarget(value: string | number, accepted?: () => void): boolean {
+  if (!isVirtualOutputPersona(value) || targetLocked.value || (isNativeRuntime && !editorPower?.current())) return false;
+  const direct = value === 'steamdeck' && physicalDeck.value;
+  const persona = direct ? 'disabled' : value;
+  if (!targetAllowed({persona,direct})) { status.value='虚拟手柄切换失败，请检查驱动'; return false; }
+  const next = direct ? 'steam' : activePreset.value === 'steam' && (value === 'elite' || deckSteamDirect.value) ? 'fps' : activePreset.value;
+  if (next !== activePreset.value) {
+    retirePresetParameterFeedback();
+    switchMotionPreset(next);
+  }
+  targetEdit = {persona,direct};
+  if (accepted) saveFeedback.set('persona', {accepted, matches: input =>
+    input.outputTarget.persona === persona && input.outputTarget.buttonMappingEnabled === !direct &&
+    input.gyroMotion.activePreset === next });
+  return true;
+}
+function commitTarget(value: string | number, accepted: () => void) {
+  if (targetLocked.value || !isVirtualOutputPersona(value)) return;
+  if (!gyroRequested.value) {
+    draftTarget.value = value === liveTarget.value ? null : value;
+    accepted();
+    return;
+  }
+  if (!stageTarget(value, accepted)) return;
+  submittingTarget.value = true;
+  queueSave(true);
+}
+function commitGyroPower(value: boolean, accepted: () => void) {
+  if (targetLocked.value || (isNativeRuntime && !editorPower?.current())) return;
+  if (value && (draftTarget.value || liveTarget.value === 'disabled')) {
+    if (!draftTarget.value && !physicalDeck.value && typeof steamOnline.value !== 'boolean') {
+      status.value = '开启失败，请先选择虚拟手柄'; return;
+    }
+    const next = draftTarget.value ?? (physicalDeck.value || steamOnline.value ? 'steamdeck' : 'elite');
+    if (!stageTarget(next)) return;
+  }
+  submittingTarget.value = value;
+  enabled.value = value;
+  if (value) outputMode.value = 'virtual-stick';
+  saveFeedback.delete('preset');
+  saveFeedback.set('enabled', { accepted, matches: input => gyroPowerMatches(input, value) });
+  queueSave(true);
 }
 function commitPresetSwitch(key: 'autoCalibrate' | 'invertHorizontal' | 'invertVertical', value: boolean, accepted: () => void): void {
   if (controlsLocked.value || !loaded.value) return;
@@ -1029,7 +1067,9 @@ function ensureMotionTrigger(): void {
     aimingSightsTrigger.value = '';
     return;
   }
-  if (motionMode.value !== 'on' && motionTrigger.value.trim() === '') {
+  if (!motionModeOptions.some(o => o.value === motionMode.value)) motionMode.value = 'off';
+  if (!aimingTriggerOptions.some(o => o.value === aimingSightsTrigger.value)) aimingSightsTrigger.value = '';
+  if (motionMode.value !== 'on' && !triggerOptions.some(o => o.value === motionTrigger.value)) {
     motionTrigger.value = 'LT';
   }
 }
@@ -1071,7 +1111,12 @@ function onGyroPreviewPointerDown(e: PointerEvent): void {
 function onGyroPreviewPointerUp(): void {
   previewPointerDown = false;
 }
+watch(gyroRequested, on => {
+  if (gyroPageActive) setGyroTelemetryInterest(telemetry, on);
+  if (!on) { retireGyroPresentation(); if (simulationOpen.value) closeSimulation(); }
+});
 function telemetry(event: Event): void {
+  if (!gyroRequested.value) return;
   const receipt = (event as CustomEvent<unknown>).detail;
   if (isNativeRuntime && !gyroTelemetryReceiptCurrent(receipt, getSharedPowerLifecycle())) return;
   const detail = normalizeGyroTelemetry(receipt);
@@ -1126,6 +1171,7 @@ async function load(): Promise<void> {
   const permit = isNativeRuntime ? captureSharedPowerPublicationPermit() : null;
   if (isNativeRuntime && !permit) return;
   const generation = ++loadGeneration;
+  draftTarget.value = null;
   editorPower = permit;
   saveFeedback.clear();
   loaded.value = false;
@@ -1135,7 +1181,7 @@ async function load(): Promise<void> {
   const settings = { input: editor.input };
   const motion = settings.input.gyroMotion || {};
   snapshot.value = settings.input;
-  enabled.value = motion.enabled === true;
+  enabled.value = motion.enabled === true && settings.input.outputTarget.gyroEnabled === true;
   provider.value = String(motion.provider || 'unselected');
   calibrationId.value = String(motion.calibrationId || '');
   motionInput.value = String(motion.motionInput || 'local-space');
@@ -1161,9 +1207,7 @@ async function load(): Promise<void> {
   sensitivityPreset.value = motionSensitivityX.value === motionSensitivityY.value
     ? snapSensitivityPreset(motionSensitivityX.value)
     : 'default';
-  const storedCurve = Array.isArray(motion.motionSensitivityArray) ? motion.motionSensitivityArray : null;
-  const firstNode = Array.isArray(storedCurve) && storedCurve.length > 0 ? storedCurve[0] : null;
-  curvePreset.value = Array.isArray(firstNode) ? snapCurvePreset(Number(firstNode[1])) : 'default';
+  restoreSensitivityCurve(readSensitivityCurve(motion.motionSensitivityArray));
   accelerometerMultiplier.value = number(motion.accelerometerMultiplier, 1);
   gyroWeight.value = number(motion.gyroWeight, 1.8);
   velocityMode.value = String(motion.velocityMode || 'default');
@@ -1171,7 +1215,7 @@ async function load(): Promise<void> {
   innerDeadzone.value = number(motion.innerDeadzone ?? motion.deadzone, 1);
   outerDeadzone.value = number(motion.outerDeadzone, 0);
   antiDeadzone.value = number(motion.antiDeadzone, 20);
-  outputShape.value = motion.outputShape === 'circle' || motion.outputShape === 'cross' || motion.outputShape === 'square' ? motion.outputShape : 'circle';
+  outputShape.value = isOutputShape(motion.outputShape) ? motion.outputShape : 'circle';
   invertHorizontal.value = motion.invertHorizontal === true;
   invertVertical.value = motion.invertVertical === true;
   autoCalibrate.value = motion.autoCalibrate !== false;
@@ -1182,7 +1226,9 @@ async function load(): Promise<void> {
   // 用户裁决（2026-09-30）：无数据时默认预设为 FPS（fps 是缺省档）。
   const presetRaw = asGyroPreset(motion.preset);
   const activeRaw = asGyroPreset(motion.activePreset);
-  activePreset.value = activeRaw ?? presetRaw ?? 'fps';
+  const requestedPreset = activeRaw ?? presetRaw ?? 'fps';
+  const incompatible = requestedPreset === 'steam' && settings.input.outputTarget.persona === 'elite';
+  activePreset.value = incompatible ? 'fps' : requestedPreset;
   preset.value = activePreset.value;
   outputStick.value = motion.outputStick === 'left' ? 'left' : 'right';
   outputAxis.value = motion.outputAxis === 'x' ? 'x' : 'xy';
@@ -1214,6 +1260,7 @@ async function load(): Promise<void> {
   const currentStored = presetStore.value[activePreset.value];
   applyVirtualPad(settings.input.outputTarget);
   if (currentStored) {
+    if (incompatible) applyDefaultParamsForPreset(activePreset.value);
     applyPresetParams(currentStored);
   } else {
     // 无该预设记忆：老配置零迁移——顶层参数归当前预设（其余预设待首次切换建默认）。
@@ -1224,7 +1271,7 @@ async function load(): Promise<void> {
       && motionMode.value === 'off'
       && motionTrigger.value === ''
       && aimingSightsTrigger.value === '';
-    if (unconfigured) applyDefaultParamsForPreset(activePreset.value);
+    if (unconfigured || incompatible) applyDefaultParamsForPreset(activePreset.value);
     presetStore.value[activePreset.value] = capturePresetParams();
   }
   // 2026-10-04 用户裁决：按住触发/按住抑制/切换 必须有触发键（默认 LT 防呆）。
@@ -1243,6 +1290,8 @@ let saveTimer: ReturnType<typeof window.setTimeout> | null = null;
 let pendingSave: { permit: GyroPowerPermit; generation: number } | null = null;
 let saveImmediate = false;
 function retireQueuedSave(): void {
+  submittingTarget.value = false;
+  targetEdit = null;
   if (saveTimer !== null) window.clearTimeout(saveTimer);
   saveTimer = null;
   pendingSave = null;
@@ -1251,60 +1300,8 @@ function retireQueuedSave(): void {
 // 用户裁决（2026-09-14）：重置此预设——把当前激活预设重置为该预设自身默认
 // （fps/赛车/steam/custom 各不同，与 applyPreset 无记忆分支同口径），随后走
 // 正常保存链。off 时 activePreset 仍是上次激活预设，同样重置它。
-function applyDefaultParamsForPreset(kind: 'fps' | 'racing' | 'steam' | 'custom'): void {
-  // 通用默认（与各 ref 初始默认一致）
-  motionMode.value = 'on';
-  motionTrigger.value = '';
-  outputStick.value = 'right';
-  outputAxis.value = 'xy';
-  motionInput.value = 'local-space';
-  steeringAxis.value = 'roll';
-  gyroMultiplier.value = 1;
-  accelerometerMultiplier.value = 1;
-  motionSensitivityX.value = 1.5;
-  motionSensitivityY.value = 1.5;
-  velocityMode.value = 'default';
-  velocityScale.value = 1;
-  innerDeadzone.value = 1;
-  outerDeadzone.value = 0;
-  antiDeadzone.value = 20;
-  gyroWeight.value = 1.8;
-  outputShape.value = 'circle';
-  invertHorizontal.value = false;
-  invertVertical.value = false;
-  steeringMaxAngle.value = 30;
-  steeringPower.value = 1;
-  steeringDeadzone.value = 0.5;
-  aimingSightsMultiplier.value = 0.3;
-  aimingSightsTrigger.value = '';
-  sensitivityPreset.value = 'default';
-  curvePreset.value = 'default';
-  autoCalibrate.value = true;
-  // 预设特定默认（对齐 applyPreset 无记忆分支）
-  if (kind === 'fps') {
-    // FPS 默认权重倍率 1.3（2026-11-04）；已有预设记忆由原加载分支保留。
-    gyroWeight.value = 1.3;
-    // FPS 默认按住 LT 触发（2026-11-05）；native 的 off 表示按住触发。
-    motionMode.value = 'off';
-    motionTrigger.value = 'LT';
-    outputStick.value = 'right';
-    outputAxis.value = 'xy';
-    motionInput.value = 'local-space';
-    // LT 负责触发体感，默认不绑定变速触发键。
-    aimingSightsTrigger.value = '';
-  } else if (kind === 'racing') {
-    motionMode.value = 'on';
-    motionTrigger.value = '';
-    outputStick.value = 'left';
-    outputAxis.value = 'x';
-    motionInput.value = 'joystick-steering';
-  } else if (kind === 'steam') {
-    // 用户裁决（2026-09-29）：Steam 预设输入方式默认「本地」(local-space)。
-    motionMode.value = 'off';
-    motionTrigger.value = '';
-    motionInput.value = 'local-space';
-  }
-  // custom 即通用默认
+function applyDefaultParamsForPreset(kind: GyroPresetKind): void {
+  applyPresetParams(gyroPresetDefaults(kind));
 }
 const PRESET_LABELS: Record<'fps' | 'racing' | 'steam' | 'custom', string> = {
   fps: 'FPS射击', racing: '赛车', steam: 'Steam', custom: '自定义',
@@ -1352,12 +1349,18 @@ async function saveNow(): Promise<void> {
   const request = pendingSave;
   if (!request || busy.value) return;
   pendingSave = null;
+  const edit = targetEdit;
+  targetEdit = null;
   const { permit, generation: saveGeneration } = request;
   const current = () => saveGeneration === loadGeneration && (permit?.current() ?? !isNativeRuntime);
   const saveOwner = inputEditor.value;
-  if (!current() || gameLocked.value || !snapshot.value || !saveOwner) return;
+  if (!current() || gameLocked.value || !snapshot.value || !saveOwner) {
+    submittingTarget.value = false;
+    return;
+  }
   busy.value = true;
   const submittedFeedback = Array.from(saveFeedback);
+  let confirmed = false;
   try {
     // 用户裁决（2026-09-14）：预设独立记忆——保存前把当前 refs 收进当前预设，
     // 未定义过的预设不落盘（null 跳过），落盘 presets 对象 + activePreset。
@@ -1377,7 +1380,10 @@ async function saveNow(): Promise<void> {
       delete cloned.gyroMode;
       presetsOut[key] = key === 'steam' ? gyroMotionParamsForPreset('steam', { steam: cloned }) : cloned;
     }
-    const outputTarget = { gyroEnabled: enabled.value };
+    if (edit && !targetAllowed(edit)) throw new Error('虚拟手柄不可用');
+    const outputTarget = { gyroEnabled: enabled.value, ...(edit ? {
+      buttonMappingEnabled: !edit.direct, persona: edit.persona,
+    } : {}) };
     const saved = await saveGyroEditorPatch(saveOwner, {
       outputTarget,
       gyroMotion: {
@@ -1421,34 +1427,52 @@ async function saveNow(): Promise<void> {
         // 曲线响应点已从 UI 移除：responseCurvePoints 始终 null（线性恒等），
         // 敏感曲线由下方曲线预设 Dropdown 写入（6）。
         responseCurvePoints: null,
-        // 6：按所选曲线预设写入 49 节点数组；批96 起「默认」档=线性直通
-        // （y=x 恒等），高/低档保留低段压缩。native main.cpp:5629-5638 已读数组。
-        motionSensitivityArray: buildCurveNodes(curvePreset.value),
+        // 保留独立预设的完整曲线；明确选档或重置后才按档位生成节点。
+        motionSensitivityArray: captureSensitivityCurve(),
         // 用户裁决（2026-09-14）：预设独立记忆。activePreset 持久化（off 时
         // 也保留，用于记住上次激活预设）；presets 为四预设各自独立全套参数。
         activePreset: activePreset.value,
         presets: presetsOut,
       },
-    }, () => current() && inputEditor.value === saveOwner, undefined, permit ?? undefined);
+    }, () => current() && inputEditor.value === saveOwner && (!edit || targetAllowed(edit)), undefined, permit ?? undefined);
     const {result} = saved;
     if (!current() || inputEditor.value !== saveOwner) return;
     inputEditor.value = saved.editor;
     // 抖动根因 B（2026-09-14）：保存失败不再整页 load() 回填（拖动中的
     // 滑块会被快照回跳造成"页面刷新"观感）；仅提示，保留当前编辑值。
-    if (!result.ok) { status.value = '配置保存失败，请核对当前设置后重试。'; return; }
+    if (result.ok === false) {
+      if (result.reason === 'virtual-start-protection-active') observeStart(result.startProtection);
+      status.value = '配置保存失败，请核对当前设置后重试。';
+      return;
+    }
+    if (edit && (result.value.outputTarget.persona !== edit.persona ||
+        result.value.outputTarget.buttonMappingEnabled !== !edit.direct)) {
+      status.value = '虚拟手柄切换失败，请检查驱动';
+      return;
+    }
+    confirmed = true;
+    if (edit) draftTarget.value = null;
+    if (edit?.persona === 'steamdeck') void closeJoyxoffIfRunning(permit ?? undefined).catch(() => undefined);
     // Only an explicit page save ends the temporary shortcut; hydration never saves.
     const committedEditor = inputEditor.value;
-    const cleared = await invoke<boolean | { ok?: boolean }>('input.shortcutRuntime.clear', permit?.wire ?? {}, {timeoutMs:1500}).catch(() => undefined);
+    const cleared = await invoke<boolean | { ok?: boolean; startProtection?: VirtualStartProtectionState }>(
+      'input.shortcutRuntime.clear', { observeProtection: true, ...permit?.wire }, {timeoutMs:1500}).catch(() => undefined);
     const followUpCurrent = () => current() && inputEditor.value === committedEditor;
     if (!followUpCurrent()) return;
     if (permit && !await confirmSharedPowerPublication({ wire: permit.wire, current: followUpCurrent })) return;
     if (!followUpCurrent()) return;
-    if (cleared === true || (cleared && typeof cleared === 'object' && cleared.ok === true)) shortcutGyroEnabled.value = null;
+    if (cleared && typeof cleared === 'object' && cleared.startProtection) observeStart(cleared.startProtection);
+    if (cleared === true || (cleared && typeof cleared === 'object' && cleared.ok === true)) {
+      shortcutGyroEnabled.value = null;
+      shortcutVirtualTarget.value = null;
+      shortcutTargetUnconfirmed.value = false;
+    }
     // The save helper already returns the exact confirmed editor/revision.
     // Another game-detect/read here could block the next queued preset.
     snapshot.value = result.value;
     if (!pendingSave) applyVirtualPad(result.value.outputTarget);
     status.value = editingGame.value ? `已保存 ${editingGame.value} 专属陀螺仪设置` : `已记录（修订 ${result.revision}），等待 InputHost 确认。`;
+    submittingTarget.value = false;
     // Dropdown checks its updated disabled prop before sending the receipt cue.
     busy.value = false;
     for (const [key, feedback] of submittedFeedback) {
@@ -1457,10 +1481,16 @@ async function saveNow(): Promise<void> {
   } catch (error) {
     if (current()) status.value = `保存失败：${(error as Error).message}`;
   } finally {
+    submittingTarget.value = false;
     for (const [key, feedback] of submittedFeedback) {
       if (saveFeedback.get(key) === feedback) saveFeedback.delete(key);
     }
     busy.value = false;
+    if (!confirmed && current() && !pendingSave && (edit || submittedFeedback.some(([key]) => key === 'enabled'))) {
+      const failure = status.value;
+      await load().catch(() => undefined);
+      if (gyroPageActive && failure.includes('失败')) status.value = failure;
+    }
     if (editorRefreshPending) {
       editorRefreshPending = false;
       if (current()) {
@@ -1485,12 +1515,11 @@ watch([
   invertHorizontal, invertVertical, steeringMaxAngle, steeringPower, steeringDeadzone,
   aimingSightsMultiplier, aimingSightsTrigger, autoCalibrate,
 ], () => queueSave());
-// 用户裁决（2026-09-29）：虚拟手柄联动开启时，虚拟手柄开关状态变化需同步陀螺仪电源。
-watch(virtualPadOn, () => { applyVirtualPadLink(); });
 function applyVirtualReceipt(output: VirtualOutputRuntimeState | null): void {
   // A missing observation withdraws success, but does not erase request ordering.
   const accepted = acceptVirtualOutputRuntime(virtualOutputRuntime.value, output, requestFloor);
   const id = accepted?.startProtection?.requestId;
+  if (accepted?.startProtection && accepted === output) observeStart(accepted.startProtection);
   if (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) requestFloor = Math.max(requestFloor, id);
   if (accepted) lastReceiptPersona = accepted.requestedPersona;
   virtualOutputRuntime.value = accepted;
@@ -1584,7 +1613,7 @@ onMounted(() => {
     void load().catch(() => undefined);
   });
   window.addEventListener('input:motion-telemetry', telemetry);
-  setGyroTelemetryInterest(telemetry, true);
+  setGyroTelemetryInterest(telemetry, gyroRequested.value);
   // 抖动根因 A 配套：拖拽检测（冻结页面级 XYZ 刷新；气泡照常）
   window.addEventListener('pointerdown', onGyroPreviewPointerDown, { capture: true });
   window.addEventListener('pointerup', onGyroPreviewPointerUp, { capture: true });
@@ -1596,12 +1625,13 @@ onMounted(() => {
 onActivated(() => {
   gyroPageActive = true;
   if (!calibrationAdmission) readCalibrationStatus();
-  setGyroTelemetryInterest(telemetry, true);
+  setGyroTelemetryInterest(telemetry, gyroRequested.value);
   gyroPresentation.setActive(true);
   if ((busy.value || pendingSave || saveTimer) && (!isNativeRuntime || editorPower?.current())) return;
   void load().catch(() => undefined);
 });
 onDeactivated(() => {
+  draftTarget.value = null;
   gyroPageActive = false;
   retireCalibrationPresentation();
   retireGyroRange();
@@ -1615,6 +1645,7 @@ onDeactivated(() => {
   retireGyroPresentation();
 });
 onBeforeUnmount(() => {
+  if (startTimer !== undefined) window.clearTimeout(startTimer);
   gyroPageActive = false;
   retireCalibrationPresentation();
   ++loadGeneration;
@@ -1735,85 +1766,66 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
     <header v-if="!simulationOpen" class="gyro-page-heading">
       <h1>陀螺仪</h1>
       <div class="gyro-heading-status" role="status" aria-live="polite" aria-atomic="true">
-        <span class="gyro-virtual-status" :class="{ on: gyroConnected }"><i aria-hidden="true"/>{{ deckBuiltIn ? 'Steam Deck 内置陀螺仪 · ' + deckMotionLabel : (gyroConnected ? '陀螺仪信号有' : '陀螺仪信号无') }}</span>
-        <span v-if="!deckSteamDirect" class="gyro-virtual-status" :class="virtualControllerStatus.tone" :title="virtualControllerStatus.detail"><i aria-hidden="true"/>{{virtualControllerStatus.text}}</span>
+        <span class="gyro-virtual-status" :class="{ on: gyroConnected }"><i aria-hidden="true"/>{{ !gyroRequested ? '信号已断开' : deckBuiltIn ? 'Steam Deck 内置陀螺仪 · ' + deckMotionLabel : (gyroConnected ? '陀螺仪信号有' : '陀螺仪信号无') }}</span>
+        <span v-if="!deckSteamDirect && gyroRequested && virtualControllerStatus.tone!=='on'" class="gyro-virtual-status" :class="virtualControllerStatus.tone" :title="virtualControllerStatus.detail"><i aria-hidden="true"/>{{virtualControllerStatus.text}}</span>
       </div>
-      <button v-if="!deckSteamDirect" type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" data-key-feedback-own-cue :disabled="!virtualControllerReady" :title="virtualControllerStatus.detail" @click="openSimulation"><InlineIcon v-if="virtualControllerReady" name="play"/>{{virtualControllerReady ? '模拟陀螺仪' : virtualControllerStatus.tone === 'pending' ? '等待手柄就绪' : virtualControllerStatus.tone === 'warning' ? '虚拟手柄不可用' : '未启用虚拟手柄'}}</button>
+      <button v-if="!deckSteamDirect && gyroRequested" type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" data-key-feedback-own-cue :disabled="controlsLocked || !virtualControllerReady" :title="virtualControllerStatus.detail" @click="openSimulation"><InlineIcon v-if="virtualControllerReady" name="play"/>{{virtualControllerReady ? '模拟测试陀螺仪' : virtualControllerStatus.tone === 'pending' ? '等待手柄就绪' : virtualControllerStatus.tone === 'warning' ? '虚拟手柄不可用' : '未启用虚拟手柄'}}</button>
     </header>
     <GameProfileModeBanner v-if="editingGame" :game-name="editingGame"><template #actions><button class="gyro-profile-exit" data-gyro-profile-exit data-gp-row="-1" data-gp-col="2" :disabled="controlsLocked" @click="requestProfileRemoval">退出专属</button></template></GameProfileModeBanner>
     <section class="card gyro-overview-card" aria-label="陀螺仪状态与预设">
       <div class="field-stack">
-        <div v-if="deckSteamDirect" class="deck-steam-status" :class="{ on: gyroConnected }" role="status">
-          <span>内置陀螺仪</span>
-          <strong>{{ gyroConnected ? '读取成功' : deckMotionLabel }}</strong>
+        <div class="gyro-gate">
+          <div class="gyro-signal" :class="{powered:gyroRequested}">
+            <InlineIcon name="rotate" aria-hidden="true"/>
+            <Toggle :model-value="gyroRequested" label="体感陀螺仪" :description="gyroRequested?'已开启':'已关闭'"
+              :disabled="targetLocked"
+              :gp-row="0" :gp-col="0" :commit="commitGyroPower"/>
+          </div>
+          <div class="field"><span>{{switching?'虚拟手柄启动中':draftTarget?'虚拟手柄 · 预选':deckSteamDirect?'Steam Deck 真机手柄':'虚拟手柄'}}</span>
+            <Dropdown :model-value="displayedTarget" placeholder="选择手柄" :options="outputChoices" :disabled="targetLocked"
+              :gp-row="0" :gp-col="1" :commit="commitTarget"/>
+          </div>
         </div>
-        <div v-else class="gyro-power-row">
-          <button
-            type="button"
-            class="gyro-power-btn"
-            :aria-label="`陀螺仪：${gyroPowerLabel}`"
-            :aria-pressed="gyroRequested"
-            :class="gyroPowerState"
-            :disabled="controlsLocked || gyroPowerState === 'unknown'"
-            data-gp-row="0"
-            data-gp-col="0"
-            data-key-feedback-own-cue
-            @click="toggleGyroPower"
-          >
-            <span>{{ deckBuiltIn ? '体感映射' : '陀螺仪' }}</span><small><i v-if="gyroPowerState === 'warning'" aria-hidden="true"/>{{gyroPowerLabel}}</small>
-          </button>
-          <button
-            type="button"
-            class="gyro-power-btn link"
-            :aria-label="virtualPadLink ? '虚拟手柄联动已开启' : '虚拟手柄联动已关闭'"
-            :aria-pressed="virtualPadLink"
-            :disabled="controlsLocked"
-            :class="{ on: virtualPadLink }"
-            data-gp-row="0"
-            data-gp-col="1"
-            data-key-feedback-own-cue
-            @click="toggleVirtualPadLink"
-          >
-            <span>虚拟手柄联动</span><small>{{virtualPadLink?'已开启':'已关闭'}}</small>
-          </button>
-        </div><p v-if="busy || status.includes('失败')" class="hint live-status">{{busy?'正在记录…':status}}</p>
+        <div v-if="steamWarning" class="steam-advisory" role="status">未检测到 Steam，可能无法使用</div>
+        <p v-if="busy || status.includes('失败')" class="hint live-status">{{busy?'正在记录…':status}}</p>
         <UsbipUpgradeStatus errors-only />
         <div class="field gyro-preset-field">
           <span>使用预设</span>
-          <SegButton :model-value="preset" :options="presetOptions" full :disabled="!loaded || removalBusy || gameLocked" :gp-row="1" :commit="applyPreset" />
+          <SegButton :model-value="preset" :options="availablePresets" full :disabled="!loaded || controlsLocked || deckSteamDirect" :gp-row="1" :commit="applyPreset" />
         </div>
-      </div>
-    </section>
-
-    <section class="card gyro-workflow-card" aria-label="陀螺仪预览、输入和输出">
-      <h3 class="card-title"><InlineIcon name="rotate" /> 陀螺仪控制</h3>
-      <GyroInputOutputPreview :persona="virtualPersona" :trigger="motionTrigger" :mode="motionMode" :aiming-trigger="aimingSightsTrigger" :input-label="motionInputOptions.find(option=>option.value===motionInput)?.label || motionInput" :output-stick="outputStick" :output-axis="outputAxis" :steam="preset==='steam'" :motion="stickPreviewMotion" :receiving="gyroConnected && gyroPowerState === 'on' && stickPreviewAdmitted && stickPreviewTarget===outputStick" :sample-received-at="stickPreviewReceivedAt" :output-shape="outputShape" :axes="gyroAxes" :raw-zero="deckBuiltIn && deckRawZero" :connected="gyroConnected" :power="gyroPowerState === 'warning' ? 'off' : gyroPowerState === 'pending' ? 'unknown' : gyroPowerState" :calibration="calibUiStatus" :calibration-text="calibStatusText" :calibration-error="calibError" />
-      <div class="gyro-workflow-section gyro-input-section">
-        <h4>输入</h4>
-        <div v-if="preset !== 'steam'" class="gyro-trigger-fields">
-<div class="field-stack">
+        <p v-if="deckSteamDirect" class="steam-preset-hint">使用内置陀螺仪，触发方式在 Steam 中设置。</p>
+        <template v-if="preset!=='steam'">
         <div
           class="field-grid"
           :class="{ 'three-col': motionMode !== 'on' }"
         >
           <label class="field">
             <span>触发方式</span>
-            <Dropdown :model-value="motionMode" :options="motionModeOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="0" :commit="(value, accepted) => commitGyroDropdown('motionMode', value, accepted)" />
+            <Dropdown :model-value="motionMode" :options="motionModeOptions" :disabled="controlsLocked" :gp-row="2" :gp-col="0" :commit="(value, accepted) => commitGyroDropdown('motionMode', value, accepted)" />
           </label>
           <label v-if="motionMode !== 'on'" class="field">
             <span>触发键</span>
-            <Dropdown :model-value="motionTrigger" :options="triggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="1" :commit="(value, accepted) => commitGyroDropdown('motionTrigger', value, accepted)" />
+            <Dropdown :model-value="motionTrigger" :options="triggerOptions" :disabled="controlsLocked" :gp-row="2" :gp-col="1" :commit="(value, accepted) => commitGyroDropdown('motionTrigger', value, accepted)" />
           </label>
           <label class="field">
             <span>变速触发键</span>
-            <Dropdown :model-value="aimingSightsTrigger" :options="aimingTriggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="motionMode !== 'on' ? 2 : 1" :commit="(value, accepted) => commitGyroDropdown('aimingSightsTrigger', value, accepted)" />
+            <Dropdown :model-value="aimingSightsTrigger" :options="aimingTriggerOptions" :disabled="controlsLocked" :gp-row="2" :gp-col="motionMode !== 'on' ? 2 : 1" :commit="(value, accepted) => commitGyroDropdown('aimingSightsTrigger', value, accepted)" />
           </label>
         </div>
+        </template>
+      </div>
+    </section>
+
+    <section class="card gyro-workflow-card" aria-label="陀螺仪预览、输入和输出">
+      <h3 class="card-title"><InlineIcon name="rotate" /> 陀螺仪控制</h3>
+      <GyroInputOutputPreview :persona="virtualPersona" :trigger="motionTrigger" :mode="motionMode" :aiming-trigger="aimingSightsTrigger" :input-label="motionInputOptions.find(option=>option.value===motionInput)?.label || motionInput" :output-stick="outputStick" :output-axis="outputAxis" :steam="preset==='steam'" :motion="stickPreviewMotion" :receiving="gyroConnected && gyroPowerState === 'on' && stickPreviewAdmitted && stickPreviewTarget===outputStick" :sample-received-at="stickPreviewReceivedAt" :output-shape="outputShape" :axes="gyroAxes" :raw-zero="deckBuiltIn && deckRawZero" :connected="gyroRequested && gyroConnected" :power="gyroRequested?'on':'off'" :calibration="calibUiStatus" :calibration-text="calibStatusText" :calibration-error="calibError" />
+      <div class="gyro-workflow-section gyro-input-section">
+        <h4 v-if="preset!=='steam'">输入</h4>
+        <div v-if="preset !== 'steam'" class="gyro-trigger-fields">
+<div class="field-stack">
         <Slider v-bind="rangeBindings.aimingSightsMultiplier" :model-value="gyroRangeValue('aimingSightsMultiplier')" label="变速触发键倍率" :min="0" :max="2" :step="0.1" :value-text="aimingSightsMultiplierText" :disabled="controlsLocked || !aimingSightsTrigger" :gp-row="4" :gp-col="0" />
       </div>
         </div>
-        <p v-else-if="deckSteamDirect" class="steam-preset-hint">使用 Steam Deck 内置陀螺仪，无需开启虚拟手柄。请在 Steam 中设置体感触发方式。</p>
-        <p v-else class="steam-preset-hint">请在 Steam 内设置触发方式，支持 SteamDeck 和 PS5 虚拟手柄</p>
         <div v-if="preset !== 'steam'" class="field-stack">
         <div class="field-grid">
           <label class="field">
@@ -1849,7 +1861,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
     <section class="card">
       <div class="advanced-head">
         <h3 class="card-title"><InlineIcon name="settings" /> 高级</h3>
-        <button type="button" class="expand" :aria-expanded="advancedOpen" data-gp-row="15" data-gp-col="0" data-key-feedback-own-cue @click="toggleAdvanced">
+        <button type="button" class="expand" :disabled="controlsLocked" :aria-expanded="advancedOpen" data-gp-row="15" data-gp-col="0" data-key-feedback-own-cue @click="toggleAdvanced">
           {{ advancedOpen ? '收起' : '展开' }}
         </button>
       </div>
@@ -1858,7 +1870,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
         <div class="inner gyro-advanced-calibration"><div class="modifier-title">校准</div><div class="calib-row integrated-calib-row">
           <div class="calib-static">
             <span class="row-label">静态校准</span>
-            <button type="button" class="calib-btn" :disabled="!loaded || calibrating || calibrationStarting || controlsLocked" data-gp-row="16" data-gp-col="0" data-key-feedback-own-cue @click="startCalibration">
+            <button type="button" class="calib-btn" :disabled="!gyroRequested || !loaded || calibrating || calibrationStarting || controlsLocked" data-gp-row="16" data-gp-col="0" data-key-feedback-own-cue @click="startCalibration">
               {{ calibrating ? '校准中' : '开始校准' }}
             </button>
           </div>
@@ -1872,7 +1884,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
         </div></div>
 
         <div class="inner">
-          <button type="button" class="calib-btn" :disabled="!loaded || sourceProbeRunning || controlsLocked || calibrating || calibrationStarting" data-gp-row="17" data-gp-col="0" data-key-feedback-own-cue @click="detectMotionSources">
+          <button type="button" class="calib-btn" :disabled="!gyroRequested || !loaded || sourceProbeRunning || controlsLocked || calibrating || calibrationStarting" data-gp-row="17" data-gp-col="0" data-key-feedback-own-cue @click="detectMotionSources">
             {{ sourceProbeRunning ? '检测中' : '检测体感来源' }}
           </button>
           <p v-if="sourceProbeMessage" class="calib-result" role="status" aria-live="polite">{{ sourceProbeMessage }}</p>
@@ -1931,14 +1943,14 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
   </div>
 
   </Teleport>
-  <GyroSimulationWindow v-if="simulationOpen" :motion="simulationMotion" :connected="gyroConnected" :enabled="gyroPowerState === 'on'" :admitted="virtualControllerReady && preset !== 'steam' && simulationAdmitted" :feedback-origin="simulationFeedbackOrigin" @settings-host="element=>simulationSettings=element" @close="closeSimulation" />
+  <GyroSimulationWindow v-if="simulationOpen" :motion="simulationMotion" :connected="gyroRequested && gyroConnected" :enabled="gyroPowerState === 'on'" :admitted="virtualControllerReady && preset !== 'steam' && simulationAdmitted" :feedback-origin="simulationFeedbackOrigin" @settings-host="element=>simulationSettings=element" @close="closeSimulation" />
   <GameProfileRemoveDialog v-if="removal" :game-name="removal.gameName" :auto-memory="removal.exclude" :busy="removalBusy" :error="removalError" @cancel="cancelProfileRemoval" @confirm="confirmProfileRemoval" />
   </IntegratedPage>
 </template>
 
 <style scoped>
 .game-override-notice{margin:0 0 12px;color:var(--accent);font-size:12px;font-weight:700}
-.gyro-power-btn:disabled{opacity:.5;cursor:default}
+
 .page { padding-bottom: 20px; }
 /* Nine mono cells also fit signed six-digit rates and finite scientific notation.
    Reserving them up front keeps axis labels and the decimal point stationary. */
@@ -2010,63 +2022,6 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
   background:var(--bg-input); color:var(--text-dim);
 }
 .deck-steam-status.on { color:var(--accent); }
-.gyro-power-row {
-  display: flex;
-  align-items: stretch;
-  gap: 8px;
-}
-.gyro-power-btn {
-  flex: 1 1 0;
-  min-width: 0;
-  min-height: 38px;
-  padding: 0 8px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: var(--radius-ctrl);
-  background: var(--bg-input);
-  color: var(--text);
-  font-size: 11px;
-  font-weight: 700;
-  cursor: pointer;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
-}
-.gyro-power-btn.on {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: #06121d;
-}
-.gyro-power-btn.off {
-  border-color: var(--danger);
-  background: var(--danger);
-  color: #fff;
-}
-.gyro-power-btn.warning {
-  border-color: color-mix(in srgb, #e5b66e 60%, transparent);
-  background: color-mix(in srgb, #e5b66e 14%, var(--bg-input));
-  color: #e5b66e;
-}
-.gyro-power-btn.warning small { display:flex; align-items:center; gap:5px; opacity:1; }
-.gyro-power-btn.warning i { width:6px; height:6px; flex:0 0 auto; border-radius:50%; background:currentColor; }
-.gyro-power-btn.unknown {
-  border-color: rgba(255, 255, 255, 0.08);
-  background: var(--bg-input);
-  color: var(--text-dim);
-}
-.gyro-power-btn.unknown:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-/* YMCC 规则：实心强调按钮手柄聚焦时保留蓝色外发光并加白色内描边。 */
-.gyro-power-btn.on.focused {
-  box-shadow: inset 0 0 0 2px #fff, var(--focus-ring);
-}
-.gyro-power-btn.link.on {
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg-input));
-  color: var(--accent);
-}
-.gyro-power-btn.link.on.focused {
-  box-shadow: var(--focus-ring);
-}
 .field-stack { display: grid; gap: 10px; }
 .field { display: grid; gap: 6px; min-width: 0; }
 .field > span {
@@ -2135,28 +2090,38 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
 .reset-preset-btn:focus-visible { box-shadow: var(--focus-ring); }
 
 .gyro-simulation-open{border-color:var(--accent-border);color:var(--accent);background:var(--accent-surface)}
-.gyro-integrated-page .gyro-power-btn{white-space:nowrap;font-size:13px}.gyro-integrated-page .gyro-power-btn.link{flex:1.25 1 0}.gyro-integrated-page .gyro-simulation-open{flex:.85 1 0}
+.gyro-integrated-page .gyro-simulation-open{flex:.85 1 0}
 
 .gyro-profile-exit{min-height:34px;padding:5px 12px;border:1px solid color-mix(in srgb,var(--danger) 50%,transparent);border-radius:7px;background:color-mix(in srgb,var(--danger) 12%,var(--bg-input));color:var(--danger);font:inherit;font-size:13px;font-weight:650;white-space:nowrap;cursor:pointer}.gyro-profile-exit:disabled{opacity:.5}
 .gyro-workflow-section{border-top:1px solid var(--console-line);padding-top:12px;margin-top:12px;min-width:0}.gyro-workflow-section h4{font-size:14px;line-height:1.4;margin:0 0 10px;font-weight:650;color:var(--text)}.gyro-trigger-fields{margin-bottom:12px}.gyro-steam-output{font-size:14px;margin:0;color:var(--accent)}.gyro-advanced-calibration .modifier-title{margin-top:0}.gyro-advanced-calibration .calib-row{margin-top:8px}
+.gyro-gate{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:center;gap:14px}
+.gyro-signal{display:flex;align-items:center;gap:10px;padding-right:14px;border-right:1px solid var(--console-line)}
+.gyro-signal :deep(svg){width:20px;height:20px;color:var(--text-dim)}
+.gyro-signal.powered :deep(svg){color:var(--accent)}
+.gyro-signal :deep(.toggle-text){text-align:center}
+.gyro-signal :deep(.toggle-row){flex:1}
+.gyro-signal :deep(.toggle-label){font-weight:600;white-space:nowrap;font-size:16px}
+.gyro-signal.powered :deep(.toggle-desc){color:var(--accent)}
+.gyro-signal :deep(.toggle-desc){white-space:nowrap;font-size:13px}
+.steam-advisory{padding:8px 10px;background:#322b21;color:#ffd394;border-radius:7px;font-size:14px}
 </style>
 
 <style>
-.gyro-integrated-page .integrated-calib-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;margin:0;padding:0;border:0;background:transparent}.gyro-integrated-page .integrated-calib-row .calib-static{display:flex;flex-direction:column;align-items:stretch;gap:6px}.gyro-integrated-page .integrated-calib-row .calib-auto{min-width:0}.gyro-integrated-page .integrated-calib-row .row-label{font-size:12px;color:var(--text-dim)}.gyro-integrated-page .integrated-calib-row .calib-btn{min-height:36px;font-size:13px}.gyro-integrated-page .integrated-calib-row .calib-auto .toggle-row{min-height:36px!important;padding:0!important;gap:5px}.gyro-integrated-page .integrated-calib-row .calib-auto .toggle-label{font-size:13px}.gyro-integrated-page .gyro-power-row{gap:8px}.gyro-integrated-page .gyro-power-btn{font-size:13px;padding:8px 6px;line-height:1.4;min-height:42px}.gyro-integrated-page .gyro-status-preview{margin-bottom:12px}
+.gyro-integrated-page .integrated-calib-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;margin:0;padding:0;border:0;background:transparent}.gyro-integrated-page .integrated-calib-row .calib-static{display:flex;flex-direction:column;align-items:stretch;gap:6px}.gyro-integrated-page .integrated-calib-row .calib-auto{min-width:0}.gyro-integrated-page .integrated-calib-row .row-label{font-size:12px;color:var(--text-dim)}.gyro-integrated-page .integrated-calib-row .calib-btn{min-height:36px;font-size:13px}.gyro-integrated-page .integrated-calib-row .calib-auto .toggle-row{min-height:36px!important;padding:0!important;gap:5px}.gyro-integrated-page .integrated-calib-row .calib-auto .toggle-label{font-size:13px}.gyro-integrated-page .gyro-status-preview{margin-bottom:12px}
 
 /* The heading status is read-only and does not add a gamepad navigation stop. */
 .gyro-page-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0;padding:3px 1px 2px}
 .gyro-page-heading h1{font-size:20px;line-height:1.3;margin:0;font-weight:650;flex:0 0 auto}
 .gyro-heading-status{display:flex;align-items:center;flex:1 1 auto;min-width:0;flex-wrap:wrap;gap:2px 12px}
-.gyro-virtual-status{display:inline-flex;align-items:center;gap:6px;font-size:13px;line-height:1.4;color:var(--text-dim);white-space:nowrap}
+.gyro-virtual-status{max-width:100%;overflow:hidden;display:inline-flex;align-items:center;gap:6px;font-size:13px;line-height:1.4;color:var(--text-dim);white-space:nowrap}
 .gyro-virtual-status i{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:currentColor}
 .gyro-virtual-status.on{color:var(--accent)}.gyro-virtual-status.warning{color:#e5b66e}
 .gyro-page-heading .gyro-simulation-open{display:flex;align-items:center;justify-content:center;gap:6px;min-height:36px;padding:6px 12px;border:1px solid var(--accent-border);border-radius:8px;font:inherit;font-size:14px;color:var(--accent);background:var(--accent-surface);white-space:nowrap;cursor:pointer}
 .gyro-page-heading .gyro-simulation-open:disabled{color:var(--text-dim);border-color:var(--console-line);background:var(--bg-input);cursor:default}
 .gyro-overview-card>.field-stack{gap:12px}
-.gyro-integrated-page .gyro-power-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.gyro-integrated-page .gyro-power-row .gyro-power-btn{display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:42px;padding:8px 10px;font-size:14px;line-height:1.35;flex:initial}
-.gyro-power-btn>span{font-weight:650;white-space:nowrap}.gyro-power-btn>small{font-size:12px;font-weight:500;white-space:nowrap;opacity:.85}
+
+
+
 .gyro-preset-field{gap:7px}.gyro-preset-field>span{font-size:12px;color:var(--text-dim)}
 .gyro-preset-field :deep(.seg){display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
 .gyro-preset-field :deep(.seg-btn){min-width:0;min-height:36px;padding:6px 5px;white-space:nowrap}

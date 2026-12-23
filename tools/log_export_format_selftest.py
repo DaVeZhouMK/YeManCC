@@ -357,9 +357,23 @@ def jsonl_range_source(before_header):
 
 
 FINITE_OUTCOME_GUIDE_TESTS = r'''
-int wmain(int argc,wchar_t**){
+int wmain(int argc,wchar_t**argv){
  if(argc!=2)return 2;DWORD before=0,after=0;GetProcessHandleCount(GetCurrentProcess(),&before);
  const auto guide=ymcc::logexport::aiReadingGuide();
+ const auto& monitorWriter=guide.at("monitorDetailWriter");
+ const auto bufferGuide=monitorWriter.at("bufferEvidenceV1").get<std::string>();
+ check("monitor-buffer-guide-separates-hint-and-capacity-flushes",
+     bufferGuide.find("hintDeclined")!=std::string::npos&&bufferGuide.find("boundaryFlushFailed")!=std::string::npos&&
+     bufferGuide.find("not timed, close or export flushes")!=std::string::npos);
+ const auto deckGuide=json::parse(guide.dump()).at("neptuneMotionV1");
+ const auto& copies=deckGuide.at("neptuneCopiesV1");
+ check("deck-packed-physical-rows-not-report-keys",copies.at("min")==2&&copies.at("max")==16&&copies.at("absent")==1&&
+     copies.at("scope").get<std::string>().find("including this physical row")!=std::string::npos);
+ check("deck-same-writer-generation-and-sequence-join",
+     deckGuide.at("join").get<std::string>().find("writerPid, writerProcessCreation100ns, powerGeneration, rawGeneration, capturedTickMs=capturedAt and [revision,sequence]=neptuneRevSeqV1")!=std::string::npos&&
+     deckGuide.at("status").get<std::string>().find("Windows sensors")!=std::string::npos);
+ check("deck-queue-notice-and-snapshot-distinct",deckGuide.at("neptuneExtraCopiesDroppedV1").get<std::string>().find("Never add snapshot and notice counts")!=std::string::npos&&
+     deckGuide.at("snapshot").get<std::string>().find("exportOperation")!=std::string::npos);
  check("finite-outcome-guide-lists-fourteen-exact-existing-events",guide.contains("finiteNativeOutcomeReceipts")&&guide["finiteNativeOutcomeReceipts"]["schemaVersion"]==1&&guide["finiteNativeOutcomeReceipts"]["events"]==json::array({"shortcut-action-request","shortcut-action-result","msi-claw-return-debt","steam-overlay-startup","process-efficiency-startup","input-module-replay-unverified","hwinfo-recovery-launch","hwinfo-recovery-result-discarded","controller-motion-raw-registration","gyro-power-early-pause-completed","gyro-power-start-current","fxsound-toggle","settings-upgrade-repaired","gamepad-feedback-stop-pending"}));
  const auto& fan=guide["fanLifecycleLogFailures"];
  check("fan-failure-guide-current-export-field",fan["field"]=="availability fanLifecycleLogFailureEvidence");
@@ -378,6 +392,34 @@ int wmain(int argc,wchar_t**){
  const auto windowsReport=guide["ordinaryExportStages"]["windowsReport"].get<std::string>();
  check("windows-report-guide-keeps-query-budget-and-deadline-scope",windowsReport.find("10000ms")!=std::string::npos&&windowsReport.find("same-generation consecutive deadlines within 300000ms cool down for 60000, 120000, then at most 240000ms")!=std::string::npos&&windowsReport.find("previous UNKNOWN, not a current report or success")!=std::string::npos);
  GetProcessHandleCount(GetCurrentProcess(),&after);check("guide-construction-returns-owned-handles",before==after);
+ {
+  const fs::path root(argv[1]);
+  fs::create_directories(root/L"steam"/L"logs");
+  std::vector<std::pair<std::wstring,std::wstring>> entries;
+  for(const auto* name:{L"input-capture.jsonl.prev",L"gyro-motion-samples.log.1",L"monitor-detail.log",
+                        L"gyro-motion.log",L"controller-motion-evidence.json",L"unrelated.log"}){
+   std::ofstream(root/name,std::ios::binary)<<"{}\n";
+   entries.emplace_back(root.wstring(),name);
+  }
+  std::ofstream(root/L"steam"/L"logs"/L"monitor-detail.log",std::ios::binary)<<"{}\n";
+  entries.emplace_back(root.wstring(),L"steam");
+  check("real-cadence-index-written",ymcc::logexport::writeAiLogIndex(root/L"ai",entries,sha256File));
+  std::ifstream index(root/L"ai"/L"ai-log-index.jsonl");json byName=json::object();
+  for(std::string line;std::getline(index,line);){
+   const auto frame=json::parse(line);
+   if(frame.at("record")=="file_begin")byName[frame.at("entry").get<std::string>()]=frame;
+  }
+  check("cadence-keeps-original-lanes",byName.size()==7&&byName.at("input-capture.jsonl.prev").at("lane")=="detail"&&
+      byName.at("controller-motion-evidence.json").at("lane")=="unclassified-or-mixed");
+  check("cadence-distinguishes-samples-events-and-export",guide.contains("cadenceV1")&&
+      byName.at("input-capture.jsonl.prev").value("cadenceV1","")=="frame-detail-and-events"&&
+      byName.at("gyro-motion-samples.log.1").value("cadenceV1","")=="periodic-status"&&
+      byName.at("monitor-detail.log").value("cadenceV1","")=="gated-monitor-snapshots"&&
+      byName.at("gyro-motion.log").value("cadenceV1","")=="events-or-legacy-mixed"&&
+      byName.at("controller-motion-evidence.json").value("cadenceV1","")=="export-snapshot");
+  check("cadence-excludes-third-party-and-unknown",!byName.at("steam/logs/monitor-detail.log").contains("cadenceV1")&&
+      !byName.at("unrelated.log").contains("cadenceV1"));
+ }
  unsigned failed=0;for(const auto& row:checks)failed+=!row["pass"].get<bool>();std::cout<<json{{"checks",checks},{"failures",failed},{"guide",guide},{"handlesBefore",before},{"handlesAfter",after},{"hardwareActions",0},{"productOrSteamActions",0}}.dump(2)<<'\n';return failed?3:0;
 }
 '''

@@ -2495,6 +2495,8 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
 
 
       'tools/performance_manual_idle_selftest.mjs', [...performanceOwnershipInputs,
+        'src/components/BootSharedPerformance.vue', 'src/bridge/settingsRepository.ts', 'src/bridge/api.ts',
+        'tools/fixtures/settings_baseline.mjs',
         'tools/ymcc_sim/global/runner.mjs', 'tools/boot_modes_fixture/harness.mjs', 'tools/ymcc_sim/global/release-host-environment.mjs',
       ], {args:['{outDir}'],resultFiles:['performance-ownership.json']}),
 

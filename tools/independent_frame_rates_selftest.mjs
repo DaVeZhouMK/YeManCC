@@ -89,7 +89,9 @@ if(sharedPowerOnly){
  const kind='performance-panel-successor-ready-while-edit-pending';
  try {
   const source=fs.readFileSync('src/components/ContinuousPerformancePanel.vue','utf8');
-  const fragment=source.slice(source.indexOf('function invalidateDraft()'),source.indexOf('function saveFrame('));
+  const owner=source.match(/^const tracksEffectiveOwner = .*;$/m);
+  assert(owner,'performance panel owner predicate missing');
+  const fragment=owner[0]+'\n'+source.slice(source.indexOf('function cancelPerformanceReadRetry()'),source.indexOf('function saveFrame('));
   for(const retiredRejects of [false,true]){
    let publication=8, reads=0;
    const writes=[];
@@ -97,6 +99,8 @@ if(sharedPowerOnly){
    const data=fps=>({bank:{},side:'ac',powerScheme:'yeman',frameRates:{ac:{fps}},identity:{side:'ac'}});
    const c={alive:true,epoch:0,readEpoch:0,draftRevision:0,pending:null,editingInput:null,contextInvalidated:false,
     writingScheme:undefined,refreshPending:false,editSide:ref(null),saving:ref(false),savingChoice:ref(false),
+    performanceReadRetry:undefined,clearTimeout,setTimeout,performanceReadFailed:ref(false),snapshotIsPreview:ref(false),
+    awaitingPerformanceOwner:ref(false),waitingForPerformancePower:ref(false),removal:ref(null),
     removalBusy:ref(false),panelElement:ref(null),props:{scope:'global'},cpuManaged:ref(true),draft:ref({}),powerScheme:ref('yeman'),
     snapshot:ref(data(60)),frames:ref({}),frame:ref(null),note:ref(''),activeCommit:undefined,observedPowerPublication:undefined,
     window:{dispatchEvent(){}},CustomEvent:class{},structuredClone,emit(){},usesNativePerformancePower:()=>true,
@@ -174,6 +178,42 @@ if(sharedPowerOnly){
    publish({publicationRevision:1});await flush();
    assert.equal(await limits.applyIndependentFrameRates(),true,'a complete current Ready can still resume');
    assert.deepEqual([trace.rtss,trace.reloads,trace.targets],[[30],[30],[30]]);
+   // Ready power cannot turn a cached preference into a fresh RTSS request.
+   const {compileSettingsConsumer,createSettingsFixture}=await import('./fixtures/settings_baseline.mjs');
+   const code=await compileSettingsConsumer(process.cwd()),read=repository.readSettingsSection;
+   try{
+    for(const legacy of [false,true]){
+     const saved=await createSettingsFixture(code).repo.loadSettings({requireReady:true});
+     saved.rtss.templateDefaults=false;
+     if(legacy){delete saved.rtss.frameRates;saved.tdp.fpsLimit=45;}
+     else saved.rtss.frameRates=rates(45,30);
+     const store=createSettingsFixture(code,saved);
+     await store.repo.loadSettings({requireReady:true});
+     repository.readSettingsSection=(key,options)=>{
+      store.state.readFailure=!legacy||key!=='rtss';
+      return store.repo.readSettingsSection(key,options);
+     };
+     actual=80;optimizer.target=75;resetTrace();
+     await assert.rejects(limits.applyIndependentFrameRates(undefined,true),/fixture sharing\/read error/);
+     assert.equal(store.repo.getSettingsRecoveryState().source,'cache');
+     await assert.rejects(limits.ensureGlobalFrameRates(),/fixture sharing\/read error/);
+     assert.equal((await limits.loadGlobalFrameRates()).ac.fps,45,'read-only view should retain the cached preference');
+     assert.deepEqual([trace.rtss,trace.reloads,trace.targets,trace.writes],[[],[],[],[]]);
+     store.state.readFailure=false;repository.readSettingsSection=store.repo.readSettingsSection;
+     assert.equal(await limits.applyIndependentFrameRates(undefined,true),true);
+     assert.deepEqual([trace.rtss,trace.reloads,trace.targets],[[45],[45],[45]]);
+    }
+    const backup=await createSettingsFixture(code).repo.loadSettings({requireReady:true});
+    backup.rtss.templateDefaults=false;backup.rtss.frameRates=rates(60,30);
+    const recovery=createSettingsFixture(code,'{broken',backup);
+    repository.readSettingsSection=recovery.repo.readSettingsSection;
+    recovery.state.writeFailure=true;resetTrace();
+    await assert.rejects(limits.applyIndependentFrameRates(undefined,true),/atomic write interrupted/);
+    assert.deepEqual([trace.rtss,trace.reloads,trace.targets,recovery.state.writes],[[],[],[],[]]);
+    recovery.state.writeFailure=false;
+    assert.equal(await limits.applyIndependentFrameRates(undefined,true),true);
+    assert.deepEqual([trace.rtss,trace.reloads,trace.targets],[[60],[60],[60]]);
+   }finally{repository.readSettingsSection=read;}
    results.push({kind,status:'PASS'});
   }catch(error){results.push({kind,status:'FAIL',error:{message:error.message,stack:error.stack}});}
   finally{off();sharedLifecycleReadHook=null;releasePublic(null);powerFact=null;assert.equal(powerTimers.size,0);}

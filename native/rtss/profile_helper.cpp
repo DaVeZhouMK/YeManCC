@@ -79,6 +79,22 @@ static BOOL CALLBACK notifyMatchingRtss(HWND hwnd, LPARAM cookie) {
     CloseHandle(process);
     return matches ? FALSE : TRUE;
 }
+// No profile reload, SaveProfile or limiter changes on the startup OSD path.
+static DWORD hideOsd(HMODULE dll,const ymcc::rtss::ProfilePower& power) {
+    using SetFlagsFn=DWORD (*)(DWORD,DWORD);
+    auto flags=reinterpret_cast<SetFlagsFn>(GetProcAddress(dll,"SetFlags"));
+    if(!flags)return ERROR_PROC_NOT_FOUND;
+    __try {
+        constexpr DWORD visible=1;
+        if(!power.current())return ERROR_CANCELLED;
+        if(flags(MAXDWORD,0)&visible){
+            if(!power.current())return ERROR_CANCELLED;
+            flags(~visible,0);
+        }
+        if(!power.current())return ERROR_CANCELLED;
+        return (flags(MAXDWORD,0)&visible)?ERROR_WRITE_FAULT:ERROR_SUCCESS;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {return ERROR_UNHANDLED_EXCEPTION;}
+}
 int wmain(int argc, wchar_t** argv) {
     (void)ymcc::processEfficiency::applyCurrent();
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
@@ -86,7 +102,9 @@ int wmain(int argc, wchar_t** argv) {
     int next=2;
     const bool requireGui=next<argc&&!std::wcscmp(argv[next],L"--require-frame-limit-ui");
     const bool refreshGui=requireGui||(next<argc&&!std::wcscmp(argv[next],L"--refresh-frame-limit-ui"));
-    if(refreshGui)++next;
+    const bool hideOnly=next<argc&&!std::wcscmp(argv[next],L"--hide-osd");
+    if(refreshGui||hideOnly)++next;
+    if(hideOnly&&next==argc)return ERROR_INVALID_PARAMETER;
     ymcc::rtss::ProfilePower power;
     if(next<argc){
         if(argc-next!=3||std::wcscmp(argv[next],ymcc::rtss::kProfileScopeArgument))return ERROR_INVALID_PARAMETER;
@@ -103,6 +121,7 @@ int wmain(int argc, wchar_t** argv) {
     HMODULE dll = LoadLibraryExW(path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!dll) return static_cast<int>(GetLastError());
+    if(hideOnly)return static_cast<int>(hideOsd(dll,power));
     auto load = reinterpret_cast<LoadProfileFn>(GetProcAddress(dll, "LoadProfile"));
     auto update = reinterpret_cast<UpdateProfilesFn>(GetProcAddress(dll, "UpdateProfiles"));
     if (!load || !update) return ERROR_PROC_NOT_FOUND;

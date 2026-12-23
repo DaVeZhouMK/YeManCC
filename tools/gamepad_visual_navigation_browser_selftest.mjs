@@ -8,13 +8,15 @@ import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 const root = process.cwd();
-const out = process.env.YMCC_VISUAL_NAV_OUT || path.resolve(root,'../../Build/Validation/gamepad-visual-navigation-20261010/browser');
-fs.mkdirSync(out,{recursive:true});
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+import {fixtureBrowserExecutable} from './fixtures/hwinfo_fixture_output.mjs';
+import {launchBootBrowser,displayOwnerDirectory,captureBootFixturePng,writeBootFixtureFile,fixtureOutputDirectory} from './boot_modes_fixture/harness.mjs';
+assert.equal(path.relative(path.resolve(import.meta.dirname,'..'),root),'');
+const requested=process.env.YMCC_VISUAL_NAV_OUT||null;
+if(requested)fixtureOutputDirectory(requested);
 const require = createRequire(path.join(root, 'package.json'));
 const { build } = require('esbuild');
 const { parse, compileScript, compileStyle } = require('vue/compiler-sfc');
-const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
-const { chromium } = createRequire(path.join(runtime, '_visual-navigation.cjs'))('playwright');
 const monitorOnly = process.argv.includes('--monitor');
 const shared = fs.readFileSync(monitorOnly ? 'tools/monitor_steam_ui_selftest.mjs' : 'tools/performance_schedule_frame_layout_browser_selftest.mjs', 'utf8');
 const fixtureStart = shared.indexOf(monitorOnly ? 'const mocks={' : 'const mocks = {');
@@ -22,20 +24,43 @@ const fixtureEnd = shared.indexOf(monitorOnly ? 'const result=' : 'const styles 
 assert(fixtureStart >= 0 && fixtureEnd > fixtureStart);
 const { mocks, entry: originalEntry } = monitorOnly ? {
   mocks: vm.runInNewContext('(function(){' + shared.slice(fixtureStart, fixtureEnd) + 'return mocks;})()'),
-  entry: `import {createApp} from 'vue';import Page from './src/views/RtssView.vue';window.__fixture={events:{},calls:[],rtss:true,monitor:true,limit:120,limitReads:0,frames:{ac:{fps:120,ceiling:120,lastFps:120},dc:{fps:60,ceiling:60,lastFps:60}},autoMode:'never',rtssWrites:[],overlayWrites:[],zoomWrites:[],limitWrites:[],fpsWrites:[],steam:{ok:true,available:window.__auditSteamAvailable!==false,pending:false,position:1,detail:1,scale:.8,saturation:1,opacity:1}};const app=createApp(Page);app.mount('#app');window.__unmount=()=>app.unmount();`,
+  entry: `import {createApp} from 'vue';import Page from './src/views/RtssView.vue';window.__fixture={events:{},calls:[],rtss:true,monitor:true,limit:120,limitReads:0,frames:{ac:{fps:120,ceiling:120,lastFps:120},dc:{fps:60,ceiling:60,lastFps:60}},autoMode:'never',rtssWrites:[],overlayWrites:[],zoomWrites:[],limitWrites:[],fpsWrites:[],steam:{ok:window.__auditSteamAvailable!==false,reason:window.__auditSteamAvailable===false?"localconfig-not-found":undefined,available:window.__auditSteamAvailable!==false,pending:false,position:1,detail:1,scale:.8,saturation:1,opacity:1}};const app=createApp(Page);app.mount('#app');window.__unmount=()=>app.unmount();`,
 } : vm.runInNewContext('(function(){' + shared.slice(fixtureStart, fixtureEnd) + 'return {mocks,entry};})()');
 const engine = fs.readFileSync('src/gamepad/engine.ts', 'utf8');
 const focusStart = engine.indexOf('function focusables(');
 const focusEnd = engine.indexOf('function isRangeInput(', focusStart);
 assert(focusStart >= 0 && focusEnd > focusStart);
 const focusCode = engine.slice(focusStart, focusEnd);
-mocks['@/gamepad/engine'] = `import {focusGamepadElement,setGamepadFocused} from './src/gamepad/focus.ts';import {spatialNavigationTarget,createSpatialMeasurements,type SpatialMeasurements} from './src/gamepad/spatial.ts';const FOCUSABLE='button:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), input:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), select:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), [tabindex]:not([tabindex="-1"]):not([data-gp-ignore])';const activeFanNodeEditor=()=>null;export const isMouseModeSuppressed=()=>false;${focusCode}\nexport const testMoveFocus=moveFocus;export const testFocusables=focusables;`;
+function engineSection(from,to){
+ const start=engine.indexOf(from),end=engine.indexOf(to,start);
+ assert(start>=0&&start===engine.lastIndexOf(from)&&end>start,from);
+ return engine.slice(start,end);
+}
+mocks['@/gamepad/engine'] = `
+import {focusGamepadElement,setGamepadFocused,recoverGamepadFocus} from '@/gamepad/focus';
+import {spatialNavigationTarget,createSpatialMeasurements,type SpatialMeasurements} from '@/gamepad/spatial';
+import {performancePanelTarget} from '@/gamepad/performanceNavigation';
+import {GAMEPAD_DROPDOWN_MENU,gamepadTargetInCurrentLayer,isGamepadFocusCandidate,openGamepadDropdown,topGamepadModal} from '@/gamepad/controlScope';
+const feedbackOnGamepadFocusMove=()=>{},sendKeyFeedback=()=>{};
+export const isMouseModeSuppressed=()=>false;
+${engineSection('const FOCUSABLE =','const CONFIRMABLE =')}
+${engineSection('function offerPageCommand(','function handleGamepadStart(')}
+${engineSection('let inlineEditElement:', 'function fanNodeEditRepeatInterval(')}
+${focusCode}
+export const testMoveFocus=moveFocus;export const testFocusables=focusables;`;
+if(monitorOnly){
+ const ipc=mocks['@/bridge/ipc'];
+ assert(ipc.includes('throw Error(command)'));
+ mocks['@/bridge/ipc']=ipc.replace('throw Error(command)',"if(command==='power.lifecycle')return {phase:'ready',known:true,generation:1,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1,hardwareWritesAllowed:true,inputReady:true,notificationPending:false};throw Error(command)");
+}
 if (!monitorOnly) mocks['@/bridge/yeman'] = mocks['@/bridge/yeman'].replace('heterogeneous:true', 'heterogeneous:window.__auditHeterogeneous!==false');
 if(monitorOnly) mocks['@/bridge/gamedetect']=mocks['@/bridge/gamedetect'].replace('return null','return window.__fixture.game || null');
 const entry = originalEntry + `\nimport {testMoveFocus,testFocusables} from '@/gamepad/engine';import {focusGamepadElement,getGamepadViewportSafeArea} from '@/gamepad/focus';window.__move=testMoveFocus;window.__auditFocusables=testFocusables;window.__auditFocus=focusGamepadElement;window.__auditSafe=getGamepadViewportSafeArea;`;
 const styles = [];
-const built = await build({ stdin: { contents: entry, resolveDir: root, loader: 'ts' }, bundle: true, write: false, platform: 'browser', format: 'iife', alias: { '@': path.join(root, 'src') }, define: { 'process.env.NODE_ENV': '"production"' }, plugins: [{ name: 'visual-nav-fixture', setup(builder) {
-  builder.onResolve({ filter: /.*/ }, args => args.path === './ipc' && args.importer.endsWith('steamSettings.ts') ? { path:'@/bridge/ipc',namespace:'fixture' } : args.path in mocks ? { path: args.path, namespace: 'fixture' } : undefined);
+const bundleOnly=process.argv.includes('--bundle-only');
+async function run(out) {
+const built = await build({ stdin: { contents: entry, resolveDir: root, loader: 'ts' }, bundle: true, write: false, outfile:'fixture.js', loader:{'.svg':'dataurl','.png':'dataurl'}, platform: 'browser', format: 'iife', alias: { '@': path.join(root, 'src') }, define: { 'process.env.NODE_ENV': '"production"' }, plugins: [{ name: 'visual-nav-fixture', setup(builder) {
+  builder.onResolve({ filter: /.*/ }, args => args.path === './ipc' && (args.importer.endsWith('steamSettings.ts')||monitorOnly&&args.importer.endsWith('powerLifecycleState.ts')) ? { path:'@/bridge/ipc',namespace:'fixture' } : args.path in mocks ? { path: args.path, namespace: 'fixture' } : undefined);
   builder.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: mocks[args.path], loader: 'ts', resolveDir: root }));
   builder.onLoad({ filter: /\.vue$/ }, args => {
     const { descriptor, errors } = parse(fs.readFileSync(args.path, 'utf8'), { filename: args.path });
@@ -49,9 +74,23 @@ const built = await build({ stdin: { contents: entry, resolveDir: root, loader: 
     return { contents: script.content.replace('export default', 'const _component=') + '\n_component.__scopeId=' + JSON.stringify(id) + ';export default _component;', loader: 'ts', resolveDir: path.dirname(args.path) };
   });
 } }] });
+const script=built.outputFiles.find(file=>file.path.endsWith('.js'));
+assert(script?.contents.length);
+for(const file of built.outputFiles) {
+  if(file===script)continue;
+  assert(file.path.endsWith('.css') && file.contents.length);
+  styles.push(file.text);
+}
 const css = fs.readFileSync('src/styles/tokens.css', 'utf8') + '\n' + styles.join('\n');
 const html = '<!doctype html><meta charset="utf-8"><title>Read-only controller visual navigation audit</title><style>' + css + '\n*{box-sizing:border-box}body{margin:0;background:var(--bg-solid);color:var(--text);font-family:system-ui;overflow:hidden}.app-stage{height:100vh;overflow:hidden}.app-content{height:100%;min-height:0;overflow-y:auto;scrollbar-gutter:stable;padding:12px 12px calc(var(--gamepad-safe-bottom,24px) + var(--gamepad-clip-bottom,0px));scroll-padding:24px 0 var(--gamepad-safe-bottom,24px)}#app{height:auto;max-width:720px;margin:auto}</style><div class="app-stage"><main class="app-content"><div id="app"></div></main></div><script src="/fixture.js"></script>';
-const server = createServer((req, res) => { res.setHeader('Content-Type', req.url === '/fixture.js' ? 'text/javascript' : 'text/html; charset=utf-8'); res.end(req.url === '/fixture.js' ? built.outputFiles[0].text : html); });
+if(bundleOnly){
+  console.log(JSON.stringify({monitorOnly,bundleOnly,browser:false,bytes:script.contents.length}));
+  return;
+}
+const runtime=displayOwnerDirectory(process.env.YMCC_UI_BROWSER_MODULE_DIR||path.resolve(root,'../../../Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
+const {chromium}=createRequire(path.join(runtime,'_visual-navigation.cjs'))('playwright');
+const executablePath=fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE);
+const server = createServer((req, res) => { res.setHeader('Content-Type', req.url === '/fixture.js' ? 'text/javascript' : 'text/html; charset=utf-8'); res.end(req.url === '/fixture.js' ? script.text : html); });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const reports = [], pageErrors = [], screenshots = [];
 const scenarios = monitorOnly ? [
@@ -79,16 +118,23 @@ const scenarios = monitorOnly ? [
   { state: 'manual-monitor-on', width: 580, zoom: 1 },
   { state: 'ac-unlocked', width: 580, zoom: 1 },
 ];
-let browser;
+let browser,session;
 try {
-  browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
+  session=await launchBootBrowser(()=>chromium,{executablePath});browser=session.browser;
   for (const scenario of scenarios) {
-    const page = await browser.newPage({ viewport: { width: scenario.width, height: 720 } });
-    page.on('pageerror', error => pageErrors.push({ scenario, error: error.message }));
+    const page = await browser.newPage({ serviceWorkers:'block', viewport: { width: scenario.width, height: 720 } });
+    page.on('pageerror',error=>{pageErrors.push({scenario,error:error.message});console.error('Navigation page error:',error.message.slice(0,240));});
     await page.addInitScript(heterogeneous => window.__auditHeterogeneous = heterogeneous, scenario.state !== 'editor-homogeneous');
     await page.addInitScript(available => window.__auditSteamAvailable = available, scenario.state !== 'steam-unavailable');
-    await page.goto('http://127.0.0.1:' + server.address().port);
-    if (monitorOnly) await page.waitForFunction(() => document.querySelector('.steam-monitor .dd-trigger')?.disabled === (window.__auditSteamAvailable===false));
+    const origin='http://127.0.0.1:'+server.address().port;
+    await page.route('**/*', route=>new URL(route.request().url()).origin===origin ? route.continue() : route.abort());
+    await page.goto(origin);
+    if(monitorOnly)await page.waitForFunction(()=>{
+      const missing=window.__auditSteamAvailable===false;
+      return window.__fixture.calls.some(call=>call.command==='steam.settings.get') &&
+        document.querySelector('.steam-monitor .dd-trigger')?.disabled===missing &&
+        (!missing||document.querySelector('.steam-monitor-status')?.textContent.includes('\u672a\u627e\u5230\u53ef\u8bfb\u53d6\u7684 Steam'));
+    },null,{timeout:5000});
     else await page.waitForFunction(() => document.querySelector('.schedule-card .mode-picker button')?.disabled === false);
     await page.evaluate(zoom => {
       const stage = document.querySelector('.app-stage');
@@ -108,7 +154,10 @@ try {
     }
     if (scenario.state === 'monitor-game-warning') {
       await page.evaluate(()=>window.__fixture.game={name:'Fixture Game',pid:42});
-      await page.locator('.monitor-template-head .switch').first().click();await page.waitForSelector('.game-warn-bar');
+      const rtss=page.getByRole('switch',{name:'RTSS',exact:true});
+      await page.waitForFunction(()=>document.querySelector('[role="switch"][aria-label="RTSS"]')?.getAttribute('aria-checked')==='true',null,{timeout:3000});
+      await rtss.click();await page.waitForSelector('.game-warn-bar',{timeout:3000});
+      assert.deepEqual(await page.evaluate(()=>window.__fixture.rtssWrites),[]);
     }
     if (scenario.state.startsWith('manual')) { await page.getByRole('button', { name: '切换为手动模式', exact: true }).click(); await page.waitForSelector('.power-mode-row.frames-only'); }
     if (scenario.state === 'ac-unlocked') { await page.getByRole('button', { name: '插电锁帧上限', exact: true }).click(); await page.getByRole('option', { name: '不锁帧', exact: true }).click(); await page.waitForFunction(() => document.querySelector('.power-mode-row.ac input').disabled); await page.waitForSelector('[role=listbox]',{state:'detached'}); }
@@ -152,9 +201,26 @@ try {
       const actual=graph.edges.find(item=>item.fromName===from && item.dir===dir);
       assert.equal(actual?.toName,to,scenario.state+': '+from+' '+dir);
     };
-    if (monitorOnly && scenario.state !== 'steam-unavailable') {
+    if(scenario.state==='steam-unavailable'){
+      assert(!graph.nodes.some(node=>node.region==='Steam\u76d1\u63a7'));
+      assert(graph.nodes.some(node=>node.row==='7'));
+    } else if (scenario.state==='monitor-reset-confirm') {
+      assert.deepEqual(graph.nodes.map(node=>node.name),['RTSS/\u786e\u8ba4\u590d\u4f4d','RTSS/\u53d6\u6d88']);
+      const [confirm,cancel]=graph.nodes;
+      edge(confirm.name,'right',cancel.name);
+      edge(cancel.name,'left',confirm.name);
+      assert(graph.edges.length===8 && graph.edges.every(e=>e.to===confirm.id||e.to===cancel.id),'Modal focus escaped');
+    } else if (monitorOnly && scenario.state !== 'steam-unavailable') {
       edge('Steam监控/Steam监控位置','up','RTSS/横版监控');
-      if (scenario.state !== 'monitor-reset-confirm') edge('Steam监控/背景不透明度','down','RTSS/复位 RTSS 全部设置');
+      if(scenario.state==='monitor-game-warning'){
+        assert(await page.locator('.danger-btn').isDisabled());
+        assert(!graph.nodes.some(node=>node.row==='7'));
+        const cancel=graph.nodes.filter(node=>node.row==='-1');
+        assert.equal(cancel.length,1);
+        assert(graph.edges.some(e=>e.to===cancel[0].id&&e.from!==e.to),'Warning cancel unreachable');
+        const bottom=graph.nodes.find(n=>n.region==='Steam\u76d1\u63a7'&&n.row==='6');
+        assert(bottom);edge(bottom.name,'down',bottom.name);
+      }else{edge('Steam监控/背景不透明度','down','RTSS/复位 RTSS 全部设置');}
     } else if (!monitorOnly && !scenario.state.startsWith('manual')) {
       edge('AC/AC 性能档位','down','DC/DC 性能档位');
       edge('DC/DC 性能档位','up','AC/AC 性能档位');
@@ -167,16 +233,32 @@ try {
     assert(alignment.every(delta=>delta<=1),'Frame track/dropdown must align at '+scenario.zoom+'x: '+JSON.stringify(alignment));
     reports.push({ ...scenario, ...graph, alignment });
     if ((['auto-monitor-on', 'editor-monitor-on', 'manual-monitor-on'].includes(scenario.state) || monitorOnly) && scenario.width === 580) {
-      await page.evaluate(monitor => { document.querySelector('.app-content').scrollTop = 0; window.__auditFocus(document.querySelector(monitor ? '.monitor-template-head .switch' : '.power-mode-row.dc input')); window.__move(monitor ? -1 : 1, 0); }, monitorOnly);
-      const screenshot = path.join(out, scenario.state + '-' + scenario.width + (monitorOnly ? '-left-from-rtss.png' : '-right-from-dc.png'));
-      await page.screenshot({ path: screenshot, animations: 'disabled' }); screenshots.push(screenshot);
+      if(scenario.state!=='monitor-reset-confirm')await page.evaluate(monitor => { document.querySelector('.app-content').scrollTop = 0; window.__auditFocus(document.querySelector(monitor ? '.monitor-template-head [role="switch"][aria-label="RTSS"]' : '.power-mode-row.dc input')); window.__move(monitor ? -1 : 1, 0); }, monitorOnly);
+      if(requested){
+        const screenshot = scenario.state + '-' + scenario.width + (monitorOnly ? '-left-from-rtss.png' : '-right-from-dc.png');
+        await captureBootFixturePng(page,out,screenshot,{animations:'disabled'});screenshots.push(path.join(out,screenshot));
+      }
     }
     console.log(JSON.stringify({ state: scenario.state, width: scenario.width, zoom: scenario.zoom, nodes: graph.nodes.length, reverseDirection: graph.reverseDirection.length, crossRow: graph.horizontalCrossRow.length, unreachable: graph.unreachableFromFirst.length, trapped: graph.regionTraps.length, unsafeFocus: graph.unsafeFocus.length, duplicates: graph.duplicateCoordinates.length }));
+    if(scenario.state==='monitor-reset-confirm'){
+      await page.locator('.confirm-bar .ghost').click();
+      await page.waitForFunction(()=>!document.querySelector('.confirm-bar')&&document.activeElement?.matches('.danger-btn:not(:disabled)'),null,{timeout:3000});
+      assert(await page.evaluate(()=>window.__auditFocusables().some(node=>node.closest('.steam-monitor'))));
+    }
+    if(scenario.state==='monitor-game-warning'){
+      await page.locator('.game-warn-bar button').click();
+      await page.waitForSelector('.game-warn-bar',{state:'detached',timeout:3000});
+      assert.deepEqual(await page.evaluate(()=>window.__fixture.rtssWrites),[]);
+    }
     await page.evaluate(()=>window.__unmount());
     await page.close();
   }
   const report = { title: monitorOnly ? 'Monitor controller visual movement audit' : 'Schedule controller visual movement audit', date: '2026-10-10', scope: 'Current uncommitted mainline Vue page and exact production focus/navigation code; memory configuration/native fixtures; simulated focus directions, not a physical-controller/installed-app acceptance test; app-content scroll/zoom fixture', scenarioCount: reports.length, directionCount: reports.reduce((total,item) => total + item.edges.length, 0), passed:reports.length,pageErrors, screenshots, reports };
-  fs.writeFileSync(path.join(out, monitorOnly ? 'monitor-results.json' : 'results.json'), JSON.stringify(report, null, 2));
+  if(requested)writeBootFixtureFile(out,monitorOnly?'monitor-results.json':'results.json',JSON.stringify(report,null,2));
   assert.deepEqual(pageErrors, []);
-  console.log('Saved ' + path.join(out, monitorOnly ? 'monitor-results.json' : 'results.json'));
-} finally { if (browser) await browser.close(); await new Promise(resolve => server.close(resolve)); }
+  if(requested)console.log('Saved ' + path.join(out, monitorOnly ? 'monitor-results.json' : 'results.json'));
+  else console.log(JSON.stringify({monitorOnly,passed:reports.length,pageErrors,screenshots}));
+} finally { try{await session?.close();}finally{await new Promise(resolve => server.close(resolve));} }
+}
+if(bundleOnly)await run(null);
+else await withBrowserFixtureOutput(requested,run);

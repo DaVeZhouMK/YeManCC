@@ -15,7 +15,7 @@ import { brightnessBusy, brightnessDraft, brightnessView, brightnessEditScope, c
 onBeforeUnmount(showBrightness())
 const volume=ref({action:'system.volume',label:'音量',source:'',draft:0,value:0,busy:false,key:''})
 let alive=true
-type Receipt={ok:boolean;source:string;value:number}
+import {confirmedVolume,type VolumeReceipt} from '@/bridge/gameMenuTools'
 async function transact(r:typeof volume.value,value?:number){
  if(!alive||r.busy)return
  const power=captureSharedPowerPublicationPermit()
@@ -24,9 +24,9 @@ async function transact(r:typeof volume.value,value?:number){
  }
  r.busy=true
  try{
-  const result=await invoke<Receipt>('game.menuLevel',{action:r.action,...power.wire,
+  const result=await invoke<VolumeReceipt>('game.menuLevel',{action:r.action,...power.wire,
    ...(value===undefined?{}:{value,expected:r.value,source:r.source,expiresAt:Date.now()+2500})},{timeoutMs:3000})
-  if(!alive||!power.current()||!result?.ok||!Number.isInteger(result.value)||result.value<0||result.value>100)throw Error()
+  if(!alive||!power.current()||!confirmedVolume(result,value===undefined?undefined:r.source,value))throw Error()
   r.source=result.source;r.draft=r.value=result.value;r.key=power.operationKey
  }catch{r.source=''}finally{r.busy=false}
 }

@@ -311,6 +311,7 @@ const pageStyle=`
 .ymcc-gear .music-controls .music-main{background:#275475!important}
 .ymcc-gear .music-controls .music-main:is(:focus,.gpfocus){background:#387ca9!important;outline:2px solid #93cafa}
 .ymcc-gear .gear-split{grid-template-columns:minmax(0,1fr) 42px;align-items:stretch}
+.ymcc-gear .gear-toolbar{grid-template-columns:repeat(4,minmax(0,1fr))}
 .ymcc-gear .gear-toolbar .gear-heading{padding:9px 1px!important;flex-direction:column;gap:4px;font-size:12px!important}
 .ymcc-gear .gear-toolbar svg,.ymcc-gear .gear-split svg{color:var(--gear-blue)}
 .ymcc-gear .gear-danger,.ymcc-gear .gear-danger svg{color:#ffa1a1!important}
@@ -470,6 +471,7 @@ export function MenuPage({host,ui,client,kind,identity='',nativePanel,Dropdown,f
  </>
  const icons:Record<string,string>={
   switch:'M2 4h20v13H2zM7 21h10M12 17v4',desktop:'M5 5l7 6 7-6M5 12l7 6 7-6',
+  download:'M3 4h18v12H3zM8 20h8M12 16v4M12 7v5M9 10l3 3 3-3',
   close:'M5 5l14 14M19 5L5 19'}
  const toolbar=primary.filter((r:any)=>icons[r.id])
  const apps=quick?primary.filter((r:any)=>typeof r.id==='string'&&/^app:\d+$/.test(r.id)):[]

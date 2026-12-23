@@ -1,6 +1,6 @@
 // Data repair/intent regressions against the actual normalization/storage/merge helpers.
 import fs from 'node:fs';import path from 'node:path';import {createRequire}from'node:module';
-import {withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {withMonitorModelOutput,withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
 const requested=process.argv[2]?.startsWith('--')?undefined:process.argv[2];
 const options=process.argv.slice(requested===undefined?2:3);
@@ -16,12 +16,12 @@ if(selection){
  report=JSON.parse(fs.readFileSync(catalog,'utf8'));
  if(!report.pass||report.selection!=='definitions')throw Error('Verified native definitions required');
 }
-if(requested===undefined)run();
-else withFreshFixtureOutput(requested,run);
-function run(out){
+if(requested===undefined)await run();
+else await withFreshFixtureOutput(requested,run);
+async function run(out){
 const save=(name,value)=>{if(out)writeBootFixtureFile(out,name,JSON.stringify(value,null,2));};
 const root=process.cwd();
-const req=createRequire(path.join(root,'package.json')),m={exports:{}};new Function('module','exports','require',req('esbuild').buildSync({stdin:{contents:"export * from './src/bridge/controllerShortcutRules';export * from './src/bridge/controllerShortcutStorage';export * from './src/bridge/controllerOemPresentation';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text)(m,m.exports,req);const p=m.exports,checks=[],failures=[];
+const req=createRequire(path.join(root,'package.json')),m={exports:{}};new Function('module','exports','require',(await withMonitorModelOutput(null,'shortcut-repair',()=>req('esbuild').build({stdin:{contents:"export * from './src/bridge/controllerShortcutRules';export * from './src/bridge/controllerShortcutStorage';export * from './src/bridge/controllerOemPresentation';",resolveDir:root,loader:'ts'},bundle:true,platform:'node',format:'cjs',write:false}))).outputFiles[0].text)(m,m.exports,req);const p=m.exports,checks=[],failures=[];
 const check=(ok,name)=>{checks.push({name,pass:!!ok});if(!ok)failures.push(name)};const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 
 if(selection==='definitions'){

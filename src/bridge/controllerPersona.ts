@@ -22,3 +22,13 @@ export function migrateControllerPersona(value: unknown): ControllerPersona {
   if (value === 'dualshock4' || value === 'dualsense') return 'dualsense-edge';
   return isControllerPersona(value) ? value : 'disabled';
 }
+
+// Unknown presence is not evidence of an offline Steam session.
+export function needsSteam(persona: unknown): boolean {
+  return persona === 'steamdeck' || persona === 'dualsense-edge';
+}
+export function orderedControllerOptions(steam: boolean | null | undefined) {
+  return steam === false
+    ? [...CONTROLLER_PERSONA_OPTIONS].sort((a,b) => Number(needsSteam(a.value)) - Number(needsSteam(b.value)))
+    : CONTROLLER_PERSONA_OPTIONS;
+}

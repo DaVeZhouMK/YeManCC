@@ -19,7 +19,7 @@ check('combined-cap-and-power-fence-precede-unified-cache-commit',
   combinedAt>=0&&combinedAt<discardAt&&discardAt<lockAt&&lockAt<fenceAt&&fenceAt<fpsCommitAt);
 check('completed-file-content-is-checked-at-commit-before-writing',commit.indexOf('monitorsnapshot::topFits(content)')<commit.indexOf('sgWriteMonitorSnapshotDurable(')&&commit.indexOf('monitorsnapshot::fpsFits(content)')<commit.indexOf('sgWriteMonitorSnapshotTransient('));
 const topBuildAt=worker.indexOf('nativeMonitorTopPayloadText(');
-const topOutputAt=worker.indexOf('&monitorTopText, original.is_null()?nullptr:&original);',topBuildAt);
+const topOutputAt=worker.indexOf('&monitorTopText, original.is_null()?nullptr:&original,rates,controlOutput && (*controlOutput)[0]);',topBuildAt);
 const topWriteAt=worker.indexOf('monitorWriteSnapshotGuarded(MONITOR_TOP_JSON');
 check('top-construction-is-not-gated-by-empty-unconstructed-text',
   !worker.includes('topFits(monitorTopText)')&&topBuildAt>=0&&topBuildAt<topOutputAt&&topOutputAt<topWriteAt);

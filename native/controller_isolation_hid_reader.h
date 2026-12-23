@@ -28,7 +28,7 @@ struct Key {
     bool rogFse=false;
     bool operator==(const Key&) const=default;
     const char* role() const noexcept {
-        return rogFse?"rog-fse-sd":wakeSuspend?"win5-kept-sd-wake":coldIntent?"cold-fse":"original-isolation";
+        return rogFse?"rog-fse-virtual":wakeSuspend?"win5-kept-sd-wake":coldIntent?"cold-fse":"original-isolation";
     }
 };
 // Both interface classes on RC73XA name the same MI05 gamepad devnode.

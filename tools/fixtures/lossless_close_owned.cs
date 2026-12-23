@@ -25,6 +25,8 @@ public static class OwnedLosslessCloseWindow {
   if(main==IntPtr.Zero)Environment.Exit(3);
   if(mode=="ambiguous"&&CreateWindowEx(0,name,"Lossless Scaling",0,-32000,-32000,80,60,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero)==IntPtr.Zero)Environment.Exit(4);
   Console.WriteLine("READY");Console.Out.Flush();Message msg;while(GetMessage(out msg,IntPtr.Zero,0,0)>0){TranslateMessage(ref msg);DispatchMessage(ref msg);}GC.KeepAlive(callback);
+  // Window destruction precedes the final in-process settings save.
+  if(mode=="slow")System.Threading.Thread.Sleep(3500);
  }
 }
 

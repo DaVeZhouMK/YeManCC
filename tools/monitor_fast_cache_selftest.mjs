@@ -4,9 +4,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 const root=process.cwd(),task=path.resolve(process.env.YMCC_MONITOR_FAST_TASK||'../../../Build/Tasks/YMCC-Steam-HUD-Probe/monitor-fast-cache-pass-20261016');
-const out=path.join(task,'native-tests');fs.mkdirSync(out,{recursive:true});
+import {resolveHwinfoInput,withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 const load=p=>fs.readFileSync(p,'utf8').replaceAll('\r\n','\n');
-const before=load(path.join(task,'before/main.cpp')),after=load('native/main.cpp');
+// Pin the 2026-10-16 BASELINE.json bytes before allocating any scratch.
+const baseline=fs.readFileSync(resolveHwinfoInput(path.join(task,'before/main.cpp')));
+if(crypto.createHash('sha256').update(baseline).digest('hex')!=='dff76b8f893b8c061f9de12d6d0f0b3e44539f882bcc2f0cdfda551764c3fe6f')
+ throw Error('Unexpected fast-cache historical baseline');
+const before=baseline.toString('utf8').replaceAll('\r\n','\n'),after=load('native/main.cpp');
 function extract(source,signature){
  const start=source.indexOf(signature);if(start<0)throw Error('missing '+signature);
  const masked=source.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,m=>' '.repeat(m.length));
@@ -75,9 +79,11 @@ int main(int argc,char**argv){if(argc!=2)return 3;json checks=json::array();int 
  json result={{"ok",failed==0},{"failures",failed},{"checks",checks},{"tenFastUpdatesTopTextAllocations",{{"before",oldAllocs},{"after",newAllocs}}},{"measuredCpuUsage",false},{"hardwareIo",false},{"installedProcessChanged",false}};std::ofstream(argv[1])<<result.dump(2);std::cout<<result.dump(2)<<"\n";return failed?2:0;
 }
 `;
-fs.writeFileSync(out+'/fast-cache.cpp',prelude+variant(before,'previous')+variant(after,'current')+checks);
+const source=prelude+variant(before,'previous')+variant(after,'current')+checks;
+withHwinfoFixtureOutput(null,'monitor-native',(out,env)=>{
+fs.writeFileSync(out+'/fast-cache.cpp',source);
 fs.writeFileSync(out+'/build.cmd',`@echo off\r\ncall "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul\r\ncl /nologo /std:c++20 /utf-8 /EHsc /O2 /W4 "${out}/fast-cache.cpp" /I"${root}/deps/json" /I"${root}/native" /Fo"${out}/fast-cache.obj" /Fe"${out}/fast-cache.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/fast-cache.exe" "${out}/RESULT.json"\r\nexit /b %errorlevel%\r\n`);
-const run=spawnSync('cmd.exe',['/d','/c',out+'/build.cmd'],{cwd:out,encoding:'utf8',timeout:45000,maxBuffer:2e6});
+const run=spawnSync('cmd.exe',['/d','/c','build.cmd'],{cwd:out,env,encoding:'utf8',timeout:45000,maxBuffer:2e6});
 fs.writeFileSync(out+'/BUILD.log',(run.stdout||'')+(run.stderr||''));
 fs.writeFileSync(out+'/SOURCE-PINS.json',JSON.stringify({before:crypto.createHash('sha256').update(before).digest('hex'),after:crypto.createHash('sha256').update(after).digest('hex'),fastFunctionPresent:after.includes('static void monitorSnapshotPublishFrames(')},null,2));
 const worker=after.slice(after.indexOf('static void nativeMonitorLoop()'),after.indexOf('static bool nativeMonitorSetMode(')),fastLane=worker.slice(worker.indexOf('if (fps && game.pid && g_monitorFastFrames'));
@@ -85,3 +91,4 @@ const publisher=after.includes('static void monitorSnapshotPublishFrames(')?extr
 const wiring={oneFullPublication:(worker.match(/monitorSnapshotPublish\(/g)||[]).length===1,oneFramePublication:(worker.match(/monitorSnapshotPublishFrames(?:Borrowed)?\(/g)||[]).length===2&&fastLane.includes("monitorSnapshotPublishFrames(iterGeneration,static_cast<long long>(frameNow),{},publishCurrent);"),frameLaneNoFullPublication:!fastLane.includes('monitorSnapshotPublish('),noCachedHardwareTextCopy:!worker.includes('cachedTopText'),framePublisherPreservesHardwareProof:!/(hwinfoOkAt|hwDown|monitorReadHWiNFO|nativeCpuUsagePct|WriteFile|ofstream|appendNativeLifecycleLog)/.test(publisher),frameOverflowOnlyReleasesWholeTopText:publisher.includes("monitorsnapshot::textFits(g_monitorSnapshot.topText, fpsText)")&&publisher.includes("monitorsnapshot::discard(g_monitorSnapshot.topText)"),generationAndValidityFenced:publisher.includes('g_monitorSnapshot.generation != expectedGeneration || !g_monitorSnapshot.valid'),noNewCollectionThread:((worker.match(/monitorReadHWiNFO\(/g)||[]).length===1)&&!publisher.includes('std::thread'),fastLaneDoesNotRecordSnapshots:!fastLane.includes('monitorRecordDetailedSnapshot(')};
 fs.writeFileSync(out+'/WIRING.json',JSON.stringify({ok:Object.values(wiring).every(Boolean),checks:wiring},null,2));
 console.log(((run.stdout||'')+(run.stderr||'')).slice(-6500));console.log(JSON.stringify({wiring},null,2));if(run.status!==0||!Object.values(wiring).every(Boolean))process.exitCode=2;
+});

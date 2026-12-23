@@ -88,12 +88,11 @@ async function main(){
   const nativeDefault='native/sleep_steam_preferences.h';
   assert.match(fs.readFileSync(path.join(root,nativeDefault),'utf8'),/inline\s+constexpr\s+bool\s+kAutoWakeRecoveryDefaultEnabled\s*=\s*true\s*;/,'native default must already be ON (read only)');
   assert.match(fs.readFileSync(path.join(root,'native/main.cpp'),'utf8'),/g_sleepRecoveryAutoEnabled\{ymcc::sleepprefs::kAutoWakeRecoveryDefaultEnabled\}/);
-  const {withHwinfoFixtureOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
+  const {fixtureBrowserExecutable,withHwinfoFixtureOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
   const {displayOwnerDirectory}=await import('./boot_modes_fixture/harness.mjs');
   const workspace=path.resolve(root,'../../..');
   const runtime=displayOwnerDirectory(path.join(workspace,'Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
-  const browserDir=displayOwnerDirectory(path.join(workspace,'Temp/WakePasswordPw-20261207/chromium_headless_shell-1194/chrome-win'));
-  const browser=path.join(browserDir,'headless_shell.exe');
+  const browser=fixtureBrowserExecutable();displayOwnerDirectory(path.dirname(browser));
   assert(fs.lstatSync(browser).isFile()&&!path.relative(browser,fs.realpathSync.native(browser)));
   if(mode==='negative')assert(fs.lstatSync(path.join(base,'SettingsView.before.vue')).isFile());
   return withHwinfoFixtureOutput(null,'browser',async (scratch,childEnv)=>{

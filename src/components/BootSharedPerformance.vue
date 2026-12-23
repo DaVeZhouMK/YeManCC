@@ -8,18 +8,18 @@ import {isNativeRuntime} from '@/bridge/ipc';
 import {captureSharedPowerPublicationPermit} from '@/bridge/powerLifecycleState';
 import {captureKeyFeedbackAction} from '@/bridge/keyFeedback';
 import {getContinuousPerformanceSnapshot,updateContinuousPerformanceControls} from '@/bridge/performanceSchedule';
-import {ccdState as ccd,ccdAvailable,ccdOptions,retryCurrentCcd,refreshCcdRuntime,selectCcdMode,transientTopologyFailure} from '@/bridge/ccdRuntime';
+import {ccdState as ccd,ccdAvailable,ccdOptions,retryCurrentCcd,watchCcdSettingsTopology,selectCcdMode} from '@/bridge/ccdRuntime';
 import {undervoltState as uv,undervoltLabel,undervoltAvailable,useUndervoltPresentation,toggleUndervolt} from '@/bridge/undervoltRuntime';
 const props=defineProps<{disabled:boolean;support:BootDeviceCapabilities}>();
 let alive=true;
 const busy=ref(false),error=ref('');
 const showCcd=computed(()=>props.support.hybridCores?.state==='unsupported'&&ccdAvailable.value);
 useUndervoltPresentation(()=>alive&&isNativeRuntime&&!props.disabled);
+let stopCcd: (()=>void)|undefined;
 onMounted(()=>{
-  if(isNativeRuntime&&(!ccd.capability||transientTopologyFailure(ccd.capability)))
-    void refreshCcdRuntime().catch(()=>{});
+  if(isNativeRuntime)stopCcd=watchCcdSettingsTopology('boot');
 });
-onBeforeUnmount(()=>{alive=false});
+onBeforeUnmount(()=>{alive=false;stopCcd?.()});
 const smt=ref<boolean>();
 const current=computed(()=>smt.value??props.support.smt?.enabled);
 // Global SMT is independent of the selected scene and the active game's policy.
@@ -28,10 +28,12 @@ function scheduleChanged(event:Event){
   const schedule=(event as CustomEvent).detail;
   if(!schedule||!alive)return;
   ++smtRead;
+  error.value='';
   smt.value=normalizeHyperThreadMode(schedule.hyperThreadPolicy)!=='off';
 }
 watch(()=>props.support.smt?.state,async(state,_,cleanup)=>{
   const read=++smtRead;
+  error.value='';
   smt.value=undefined;
   if(!isNativeRuntime||state!=='supported')return;
   window.addEventListener('performance-schedule:changed',scheduleChanged);
@@ -63,7 +65,10 @@ async function switchSmt(event:MouseEvent) {
       return;
     }
     const enabled=!shown;
-    const result=await updateContinuousPerformanceControls(prior.identity,{hyperThreadMode:enabled?'default':'off'},valid);
+    // Keep the click's exact publication through the queued settings commit.
+    const owner={scope:power.wire.powerScope,publication:power.wire.powerPublicationRevision,
+      key:power.operationKey,current:power.current};
+    const result=await updateContinuousPerformanceControls(prior.identity,{hyperThreadMode:enabled?'default':'off'},valid,undefined,owner);
     if(!valid())return;
     // A saved-policy event (including our own) outranks a delayed reply.
     if(read===smtRead){
@@ -94,7 +99,9 @@ async function switchUv(event:MouseEvent) {
   <button type="button" :disabled="disabled||uv.busy||uv.pending||!undervoltAvailable" :aria-pressed="uv.enabled" data-key-feedback-own-cue @click="switchUv">
     降压<b>{{undervoltLabel}}</b>
   </button>
-  <small v-if="error||uv.notice||ccd.notice" role="status">{{error||uv.notice||ccd.notice}}</small>
+  <small v-if="error" role="status">{{error}}</small>
+  <small v-if="uv.notice" role="status">{{uv.notice}}</small>
+  <small v-if="showCcd&&ccd.notice" role="status">{{ccd.notice}}</small>
 </div>
 </template>
 <style scoped>

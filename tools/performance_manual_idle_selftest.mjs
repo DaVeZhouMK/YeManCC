@@ -310,7 +310,7 @@ for(const dedicated of [false,true])await check((dedicated?'专属':'全局')+' 
   assert.equal((await f.schedule.getContinuousPerformanceSnapshot()).bank.auto.coreLow,'littleOnly');
  }finally{unsubscribe?.();stop();}
 });
-for(const [stage,boundary] of [['Native power receipt','new wake'],['active scheme','new wake'],['active scheme','same scope reopens'],['submitted core write','new wake']])await check('core-only edit retires '+stage+' on '+boundary,async()=>{
+for(const [stage,boundary] of [['Native power receipt','new wake'],['active scheme','new wake'],['active scheme','same scope reopens'],['core topology','new wake'],['core topology','same scope reopens'],['submitted core write','new wake']])await check('core-only edit retires '+stage+' on '+boundary,async()=>{
  const turn=()=>new Promise(resolve=>setImmediate(resolve));
  const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:4,observedNotificationSequence:6,publicationRevision:1};
  const sameScope=boundary==='same scope reopens',inFlightWrite=stage==='submitted core write';
@@ -319,6 +319,8 @@ for(const [stage,boundary] of [['Native power receipt','new wake'],['active sche
  const scopes=[],ports={lifecycle:ready,onScopedCoreWrite:scope=>scopes.push(clone(scope))};
  const f=fixture({mode:'auto',ports}),stop=f.observePower();
  let edit,restore,release,aborts=0,restored;
+ const probe=f.powerTerminals.detectCoreArchitecture;
+ if(stage==='core topology')f.powerTerminals.detectCoreArchitecture=async()=>null;
  try{
   await turn();assert.equal(f.readRuntimePower()?.generation,2);
   await f.schedule.restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true});
@@ -330,7 +332,10 @@ for(const [stage,boundary] of [['Native power receipt','new wake'],['active sche
    return new Promise(resolve=>{release=resolve});
   };
   if(stage==='Native power receipt')ports.beforeSchedulePowerRead=hold;
-  else if(inFlightWrite){
+  else if(stage==='core topology'){
+   f.powerTerminals.detectCoreArchitecture=probe;
+   ports.beforeArchitectureRead=hold;
+  }else if(inFlightWrite){
    const write=f.powerTerminals.setCoreModeAc;
    f.powerTerminals.setCoreModeAc=async mode=>{await write(mode);await hold()};
   }else ports.beforeActiveSchemeRead=hold;
@@ -713,6 +718,161 @@ for(const boundary of ['timer after wake','new receipt','old receipt','wake duri
   assert.deepEqual(scopes,expected.map(()=>[2,2,2,2]),'both native requests carry the original scope and publication');
  }finally{stop();}
  assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const side of ['ac','dc'])for(const outcome of ['limited','full','rejected','invalid','changed','floating','float-rejected','revoked','below-minimum'])
+await check('delayed core watts '+side+' '+outcome,async()=>{
+ const lifecycle={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+ const floating=['floating','float-rejected','revoked'].includes(outcome);
+ const ports={lifecycle,tdpMinimum:2};
+ const f=fixture({side,mode:'auto',ports}),stop=f.observePower();
+ const bank=f.settings.performanceSchedule.controls[side];
+ Object.assign(bank,{tdp:30,tdpCeiling:35});
+ Object.assign(bank.auto,{saving:floating?'medium':'none',coreSplit:15,coreLow:'littleOnly',coreHigh:'bigOnly'});
+ if(outcome==='invalid')bank.tdpValid=false;
+ const write=f.powerTerminals.setTdp;
+ f.powerTerminals.setTdp=(side,w,opts)=>['rejected','float-rejected'].includes(outcome)?false:write(side,w,{...opts,onAccepted:()=>opts.onAccepted(outcome==='full'?30:12)});
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  await f.schedule.restorePerformanceScheduleIfConfigured(side,{automaticOnly:true,restoreRemembered:true});
+  const mode=outcome==='full'?'only-big':'only-small';
+  const initial=['limited','full','changed','floating','revoked','below-minimum'].includes(outcome);
+  assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='core'),initial?[{kind:'core',side,mode}]:[],'initial command');
+  assert.equal(f.floating,floating);
+  if(outcome==='revoked')f.ownerLease.revoke();
+  if(outcome==='below-minimum')ports.tdpMinimum=14;
+  f.hardwareWrites.length=0;
+  if(outcome==='changed')f.settings.performanceSchedule.controls[side].tdp=24;
+  const refreshed=await f.schedule.refreshPerformanceScheduleCoreMode([2,2,2],2);
+  const expected=['limited','full','floating'].includes(outcome);
+  assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='core'),expected?[{kind:'core',side,mode}]:[],'delayed command');
+  assert.equal(refreshed,expected);
+  assert.deepEqual(f.hardwareWrites.map(w=>w.kind),expected?['core','active-scheme']:[]);
+  assert.equal(f.settings.performanceSchedule.controls[side].tdp,outcome==='changed'?24:30);
+ }finally{stop();}
+});
+for(const side of ['ac','dc'])for(const crossing of ['edge','pending','recovered','confirmed','in-flight','replaced'])
+await check('delayed core dwell '+side+' '+crossing,async()=>{
+ const lifecycle={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+ let now=100000,tick;
+ const ports={lifecycle,profileReadNow:()=>now,onFloatCore:callback=>{tick=callback}};
+ const f=fixture({side,mode:'auto',ports}),stop=f.observePower();
+ const bank=f.settings.performanceSchedule.controls[side];
+ Object.assign(bank,{tdp:17,tdpCeiling:35});
+ Object.assign(bank.auto,{saving:'aggressive',coreSplit:15,coreLow:'littleOnly',coreHigh:'bigOnly'});
+ const commands=()=>f.hardwareWrites.filter(w=>w.kind==='core').map(w=>w.mode);
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  await f.schedule.restorePerformanceScheduleIfConfigured(side,{automaticOnly:true,restoreRemembered:true});
+  assert.equal(typeof tick,'function');
+  assert.deepEqual(commands(),['only-big']);
+  now+=2000;await tick(crossing==='edge'?15:13);
+  if(crossing==='in-flight'){
+   let entered,release;
+   const submitted=new Promise(resolve=>{entered=resolve}),hold=new Promise(resolve=>{release=resolve});
+   const write=f.powerTerminals.setCoreModeForPowerScope;
+   f.powerTerminals.setCoreModeForPowerScope=async(...args)=>{
+    await write(...args);
+    if(args[1]==='only-small'&&entered){entered();entered=null;await hold;}
+   };
+   now+=8000;
+   const change=tick(13);
+   try{
+    await Promise.race([submitted,change.then(()=>{throw Error('transition did not dispatch')})]);
+    assert.equal(await f.schedule.refreshPerformanceScheduleCoreMode([2,2,2],2),false);
+    assert.deepEqual(commands(),['only-big','only-small']);
+   }finally{release();await change;}
+   return;
+  }
+  if(crossing==='replaced'){
+   f.settings.performanceSchedule.controls[side].auto.coreHigh='littleFirst';
+   assert.equal(await f.schedule.refreshPerformanceScheduleCoreMode([2,2,2],2),false);
+   assert.deepEqual(commands(),['only-big']);
+   return;
+  }
+  if(crossing==='recovered')await tick(17);
+  if(crossing==='confirmed'){now+=8000;await tick(13);}
+  assert.deepEqual(commands(),crossing==='confirmed'?['only-big','only-small']:['only-big']);
+  now+=1000;
+  f.hardwareWrites.length=0;
+  assert.equal(await f.schedule.refreshPerformanceScheduleCoreMode([2,2,2],2),true);
+  assert.deepEqual(commands(),[crossing==='confirmed'?'only-small':'only-big'],'refresh must preserve the confirmed core interval');
+  assert.deepEqual(f.hardwareWrites.map(w=>w.kind),['core','active-scheme']);
+  f.hardwareWrites.length=0;
+  now+=7000;await tick(crossing==='edge'?15:13);
+  assert.deepEqual(commands(),crossing==='pending'?['only-small']:[],'refresh must not reset the pending transition');
+ }finally{stop();}
+});
+for(const side of ['ac','dc'])for(const stage of ['late','rejected','retired','overlap','side','game','settings','retry'])
+await check('delayed core handoff '+side+' '+stage,async()=>{
+ const lifecycle={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+ let now=100000,tick,reads=0;
+ const ports={lifecycle,profileReadNow:()=>now,onFloatCore:callback=>{tick=callback}};
+ const f=fixture({side,mode:'auto',ports}),stop=f.observePower();
+ const bank=f.settings.performanceSchedule.controls[side];
+ Object.assign(bank,{tdp:17,tdpCeiling:35});
+ Object.assign(bank.auto,{saving:'aggressive',coreSplit:15,coreLow:'littleOnly',coreHigh:'bigOnly'});
+ f.powerTerminals.detectCoreArchitecture=async()=>{
+  reads++;
+  return stage==='overlap'||stage==='retry'||reads>2?{detected:true,heterogeneous:true}:null;
+ };
+ const commands=()=>f.hardwareWrites.filter(w=>w.kind==='core').map(w=>w.mode);
+ const refresh=()=>f.schedule.refreshPerformanceScheduleCoreMode([2,2,2],2);
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  await f.schedule.restorePerformanceScheduleIfConfigured(side,{automaticOnly:true,restoreRemembered:true});
+  assert.equal(typeof tick,'function');
+  assert.deepEqual(commands(),stage==='overlap'||stage==='retry'?['only-big']:[]);
+  if(['side','game','settings'].includes(stage)){
+   f.hardwareWrites.length=0;
+   ports.onScopedCoreWrite=()=>{
+    if(stage==='side')f.sourceMode.value=side==='ac'?'dc':'ac';
+    if(stage==='game')f.setGame({pid:312,processCreated:'born312',name:'other.exe',path:'C:/other.exe'});
+    if(stage==='settings')ports.generation=2;
+   };
+   assert.equal(await refresh(),false);
+   assert.deepEqual(f.hardwareWrites.map(w=>w.kind),['core'],'no activation after replacement');
+   return;
+  }
+  if(stage==='retry'){
+   const activate=f.powerTerminals.setActiveSchemeForPowerScope;
+   f.powerTerminals.setActiveSchemeForPowerScope=async()=>{throw Error('rejected')};
+   now+=3000;assert.equal(await refresh(),false);
+   f.powerTerminals.setActiveSchemeForPowerScope=activate;
+   now+=1000;await tick(13);now+=7000;await tick(13);
+   assert.deepEqual(commands(),['only-big','only-big','only-small'],'failed refresh must release the resident writer');
+   return;
+  }
+  if(stage==='overlap'){
+   now+=2000;await tick(13);
+   let enter,release;
+   const entered=new Promise(r=>{enter=r}),hold=new Promise(r=>{release=r});
+   const write=f.powerTerminals.setCoreModeForPowerScope;
+   f.powerTerminals.setCoreModeForPowerScope=async(...args)=>{
+    if(args[1]==='only-big'){enter();await hold;}
+    await write(...args);
+   };
+   now+=1000;
+   const pending=refresh();
+   try{
+    await Promise.race([entered,pending.then(()=>{throw Error('no delayed dispatch')})]);
+    now+=7000;await tick(13);
+    assert.deepEqual(commands(),['only-big'],'no competing writes during delayed refresh');
+   }finally{release();await pending;}
+   await tick(13);
+   assert.deepEqual(commands(),['only-big','only-big','only-small']);
+   return;
+  }
+  now+=3000;
+  if(stage==='rejected')f.powerTerminals.setActiveSchemeForPowerScope=async()=>{throw Error('activation rejected')};
+  if(stage==='retired')ports.onScopedActivation=()=>f.publishRuntimePower({...lifecycle,publicationRevision:3});
+  assert.equal(await refresh(),stage==='late');
+  assert.deepEqual(commands(),['only-big']);
+  now+=2000;await tick(13);
+  assert.deepEqual(commands(),['only-big'],'first observation cannot skip dwell');
+  now+=8000;await tick(13);
+  assert.deepEqual(commands(),stage==='late'?['only-big','only-small']:['only-big']);
+  assert.equal(reads,3,'no topology polling from float');
+ }finally{stop();}
 });
 await check('delayed core refresh does not confirm a scheme switched away during the write',async()=>{
  const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
@@ -1248,8 +1408,25 @@ for (const mode of ['auto','manual']) await check('SMT '+mode+' 同构ROG/无游
  assert.equal(f.settings.performanceSchedule.hyperThreadPolicy,'off');assert.deepEqual(f.hardwareWrites,[]);assert.deepEqual(f.corePolicyCalls,[]);
  assert.equal(f.settings.performanceSchedule.configured,configured);assert.equal(f.settings.performanceSchedule.enabled,enabled);
  assert.equal(Object.keys((await f.schedule.loadGameCustomConfig()).entries).length,0);
+ // A previously confirmed global preference is display-only when the new target's read fails.
+ const initial=await initialRepositorySettings();
+ initial.performanceSchedule=clone(f.settings.performanceSchedule);
+ const store=createSettingsFixture(freshSettingsCode,initial);
+ const read=store.repo.readPerformanceScheduleSettings;
+ assert.equal((await read()).performanceSchedule.hyperThreadPolicy,'off');
+ const original=f.settingsRepository.readPerformanceScheduleSettings;
+ f.settingsRepository.readPerformanceScheduleSettings=read;
  f.runtime.startGamePolicyRuntime();await flushRuntime(f);
  const games=[{pid:101,processCreated:'born101',name:'a.exe',path:'C:/a.exe'},null,{pid:102,processCreated:'born102',name:'b.exe',path:'C:/b.exe'}];
+ store.state.readFailure=true;
+ const beforeFailure=f.corePolicyCalls.length;
+ f.setGame(games[0]);await flushRuntime(f);
+ assert.equal(store.repo.getSettingsRecoveryState().source,'cache');
+ assert.equal(f.corePolicyCalls.length,beforeFailure,'stale schedule reached the new game');
+ assert(f.tasks.has('game-policy-runtime-retry'));
+ store.state.readFailure=false;await flushRuntime(f);
+ assert.equal(f.corePolicyCalls.filter(c=>c.kind==='apply'&&c.args[0].pid===101&&c.args[2]==='off').length,1);
+ f.settingsRepository.readPerformanceScheduleSettings=original;
  for(const game of games){f.setGame(game);await flushRuntime(f);snap=await f.schedule.getContinuousPerformanceSnapshot('global');assert.equal(snap.hyperThreadMode,'off');assert.equal(f.settings.performanceSchedule.hyperThreadPolicy,'off');}
  assert(f.corePolicyCalls.some(c=>c.kind==='apply'&&c.args[0].pid===101&&c.args[2]==='off'));
  assert(f.corePolicyCalls.some(c=>c.kind==='apply'&&c.args[0].pid===102&&c.args[2]==='off'));
@@ -1260,6 +1437,70 @@ for (const mode of ['auto','manual']) await check('SMT '+mode+' 同构ROG/无游
  assert.equal(f.settings.performanceSchedule.hyperThreadPolicy,'default');assert.equal(f.corePolicyCalls.filter(c=>c.kind==='apply').length,0);
  assert(f.corePolicyCalls.some(c=>c.kind==='clear'));assert.deepEqual(f.hardwareWrites,[]);
  f.runtime.stopGamePolicyRuntime();
+});
+for(const mode of ['manual','auto'])for(const side of ['ac','dc'])for(const lost of [false,true])
+await check('core-only edit final read '+mode+' '+side+(lost?' unavailable':' ready'),async()=>{
+ const f=fixture({mode,side}),stop=f.observePower();
+ const initial=await initialRepositorySettings();
+ Object.assign(initial,clone(f.settings));
+ const store=createSettingsFixture(freshSettingsCode,initial);
+ await store.repo.loadSettings({requireReady:true});
+ let published=false;
+ let unsubscribe;
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  await f.schedule.restorePerformanceScheduleIfConfigured(side,{restoreRemembered:true});
+  f.hardwareWrites.length=0;
+  const shown=await f.schedule.getContinuousPerformanceSnapshot('global');
+  f.settingsRepository.updateSettings=async(...args)=>{
+   await store.repo.updateSettings(...args);
+   f.settings.performanceSchedule=clone(store.document().performanceSchedule);
+  };
+  f.settingsRepository.readPerformanceScheduleSettings=store.repo.readPerformanceScheduleSettings;
+  unsubscribe=f.schedule.onPerformanceScheduleChanged(()=>{
+   const bank=store.document().performanceSchedule.controls[side];
+   if((mode==='manual'?bank.manual.coreMode:bank.auto.coreHigh)!=='littleOnly')return;
+   published=true;
+   if(lost)store.state.readFailure=true;
+  });
+  const patch=mode==='manual'?{manual:{coreMode:'littleOnly'}}:{auto:{coreSplit:0,coreHigh:'littleOnly'}};
+  const change=f.schedule.updateContinuousPerformanceControls(shown.identity,patch);
+  if(lost)await assert.rejects(change,/fixture sharing\/read error/);else await change;
+  assert(published,'no saved schedule notification');
+  const bank=store.document().performanceSchedule.controls[side];
+  assert.equal(mode==='manual'?bank.manual.coreMode:bank.auto.coreHigh,'littleOnly');
+  assert.equal(store.repo.getSettingsRecoveryState().reason,lost?'read-failed':null);
+  assert.deepEqual(f.hardwareWrites.map(w=>w.kind),lost?[]:['core','active-scheme']);
+  if(!lost)assert.deepEqual(f.hardwareWrites[0],{kind:'core',side,mode:'only-small'});
+ }finally{unsubscribe?.();stop();}
+});
+for(const mode of ['manual','auto'])for(const recovery of ['boot','edit','persistent','uniform'])
+await check('core topology '+mode+' '+recovery,async()=>{
+ const f=fixture({mode}),stop=f.observePower();
+ let reads=0,editing=false;
+ f.powerTerminals.detectCoreArchitecture=async()=>{
+  reads++;
+  if(recovery==='uniform')return {detected:true,heterogeneous:false};
+  if(recovery==='boot'&&reads>1||recovery==='edit'&&editing)return {detected:true,heterogeneous:true};
+  return mode==='manual'?null:{detected:false,heterogeneous:false};
+ };
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  await f.schedule.restorePerformanceScheduleIfConfigured('ac',{restoreRemembered:true});
+  const core=()=>f.hardwareWrites.filter(w=>w.kind==='core');
+  assert.equal(core().length,recovery==='boot'?1:0,'startup core dispatch');
+  if(recovery==='uniform'){assert.equal(reads,1);return;}
+  f.hardwareWrites.length=0;
+  editing=true;
+  const snap=await f.schedule.getContinuousPerformanceSnapshot('global');
+  const patch=mode==='manual'?{manual:{coreMode:'littleOnly'}}:{auto:{coreSplit:0,coreHigh:'littleOnly'}};
+  await f.schedule.updateContinuousPerformanceControls(snap.identity,patch);
+  const saved=f.settings.performanceSchedule.controls.ac;
+  assert.equal(mode==='manual'?saved.manual.coreMode:saved.auto.coreHigh,'littleOnly');
+  assert.deepEqual(core(),recovery==='persistent'?[]:[{kind:'core',side:'ac',mode:'only-small'}]);
+  assert.deepEqual(f.hardwareWrites.map(w=>w.kind),recovery==='persistent'?[]:['core','active-scheme']);
+  assert.equal(reads,recovery==='boot'?2:3);
+ }finally{stop();}
 });
 await check('cold configuration restores manual core banks and foreground SMT without opening the editor',async()=>{
  const controls=models.normalizeContinuousControls(undefined);
@@ -1422,6 +1663,90 @@ for(const field of ['acFps','acCeiling','dcFps'])await check('专属帧率保存
   assert.equal(frameRates.ac.ceiling,field==='acCeiling'?120:90);
   if(field==='dcFps')assert.equal(frameRates.dc.fps,45);
   else assert.deepEqual(frameRates.dc,before.frameRates.dc);
+ }finally{unsubscribe();stop();}
+});
+for(const prior of ['off','default'])for(const transition of ['stable','republished','suspended'])await check('四模式SMT提交电源边界 '+prior+' '+transition,async()=>{
+ const next=prior==='default'?'off':'default';
+ const f=fixture({ports:{smtAvailable:true,heterogeneous:false},configured:false});
+ const stop=f.observePower();
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  f.publishRuntimePower({publicationRevision:7});
+  f.settings.performanceSchedule.hyperThreadPolicy=prior;
+  const initial=await initialRepositorySettings();
+  initial.performanceSchedule.hyperThreadPolicy=prior;
+  const store=createSettingsFixture(freshSettingsCode,initial);
+  await store.repo.loadSettings();
+  store.state.calls.length=0;
+  let attempted=false,feedback=0;
+  f.settingsRepository.updateSettings=async(mutate,options,scoped)=>{
+   await store.repo.updateSettings(settings=>{
+    mutate(settings);attempted=true;
+    if(transition!=='stable')f.publishRuntimePower({publicationRevision:8,...(transition==='suspended'?{phase:'suspended',hardwareWritesAllowed:false}:{})});
+   },options,scoped);
+   f.settings.performanceSchedule.hyperThreadPolicy=store.document().performanceSchedule.hyperThreadPolicy;
+  };
+  const raw=source('src/components/BootSharedPerformance.vue');
+  const script=/<script setup[^>]*>([\s\S]*?)<\/script>/.exec(raw)[1];
+  const ast=ts.createSourceFile('BootSharedPerformance.vue.ts',script,ts.ScriptTarget.Latest,true);
+  const toggle=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='switchSmt');
+  const power=f.readRuntimePower(),key=f.sharedPowerOperationKey(power);
+  const wire={powerScope:f.powerWriteScope(power),powerPublicationRevision:power.publicationRevision};
+  const permit={wire,operationKey:key,current:()=>f.sharedPowerOperationKey(f.readRuntimePower())===key&&f.readRuntimePower()?.publicationRevision===7};
+  assert(permit.current());
+  const button=evaluatePerformanceModule('let smtRead=0;export '+toggle.getText(ast),{},{
+   isNativeRuntime:true,alive:true,props:{disabled:false,support:{smt:{state:'supported'}}},
+   busy:{value:false},error:{value:''},current:{value:prior!=='off'},smt:{value:prior!=='off'},
+   captureSharedPowerPublicationPermit:()=>permit,captureKeyFeedbackAction:()=>()=>feedback++,
+   getContinuousPerformanceSnapshot:f.schedule.getContinuousPerformanceSnapshot,
+   updateContinuousPerformanceControls:f.schedule.updateContinuousPerformanceControls
+  });
+  await button.switchSmt({});
+  assert(attempted,'the SMT choice did not reach the settings transaction');
+  const writes=store.state.calls.filter(c=>c.cmd==='settings.write');
+  const live=transition==='stable';
+  assert.equal(writes.length,live?1:0,'retired SMT choice reached Native');
+  assert.equal(store.document().performanceSchedule.hyperThreadPolicy,live?next:prior);
+  if(live){
+   assert.deepEqual(Array.from(writes[0].args.powerScope??[]),Array.from(wire.powerScope));
+   assert.equal(writes[0].args.powerPublicationRevision,7);
+  }
+  assert.equal(feedback,live?1:0);
+  assert.deepEqual(f.corePolicyCalls,[]);
+ }finally{stop()}
+});
+for(const requested of ['off','default'])for(const fault of ['ready','unsupported','unreadable'])await check('全局SMT保存后必须确认原档 '+requested+' '+fault,async()=>{
+ const prior=requested==='off'?'default':'off';
+ const f=fixture({gameActive:true,configured:false,ports:{smtAvailable:true,heterogeneous:false}});
+ const initial=await initialRepositorySettings();
+ initial.performanceSchedule.hyperThreadPolicy=prior;
+ const store=createSettingsFixture(freshSettingsCode,initial);
+ await store.repo.loadSettings({requireReady:true});
+ f.settings.performanceSchedule.hyperThreadPolicy=prior;
+ f.settingsRepository.updateSettings=async(...args)=>{
+  await store.repo.updateSettings(...args);
+  f.settings.performanceSchedule.hyperThreadPolicy=store.document().performanceSchedule.hyperThreadPolicy;
+ };
+ f.settingsRepository.readSettingsSection=store.repo.readSettingsSection;
+ const stop=f.observePower();
+ let committed=false;
+ const unsubscribe=f.schedule.onPerformanceScheduleChanged(config=>{
+  if(config.hyperThreadPolicy!==requested||committed)return;
+  committed=store.document().performanceSchedule.hyperThreadPolicy===requested;
+  if(fault==='unsupported')store.seed(store.state.file,{...store.document(),schemaVersion:99});
+  if(fault==='unreadable')store.state.readFailure=true;
+ });
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  const before=await f.schedule.getContinuousPerformanceSnapshot('global');
+  assert.equal(before.hyperThreadMode,prior);
+  const change=f.schedule.updateContinuousPerformanceControls(before.identity,{hyperThreadMode:requested});
+  const rejected=await change.then(()=>false,()=>true);
+  assert(committed,'preference was not committed before the final read');
+  assert.equal(store.repo.getSettingsRecoveryState().reason,fault==='ready'?null:fault==='unsupported'?'unsupported':'read-failed');
+  assert.deepEqual(f.corePolicyCalls.map(c=>c.kind),fault==='ready'?[requested==='off'?'apply':'clear']:[]);
+  assert.equal(rejected,fault!=='ready');
+  assert.equal(store.document().performanceSchedule.hyperThreadPolicy,requested);
  }finally{unsubscribe();stop();}
 });
 for(const requested of ['off','default'])await check('全局SMT保存后被替换不得再应用旧策略 '+requested,async()=>{
@@ -1643,6 +1968,19 @@ await check('TDP safety: wake and late OEM override recover without FPS/GPU or v
  assert.equal(f.tasks.size,0);ports.now+=30000;f.publishMonitor({top:{tdpW:70,cpuPowerValid:true,ts:ports.now}});assert.equal(f.tasks.size,0);
 });
 await check('TDP safety: invalid targets, explicit OFF, unknown source and superseded cached owner cannot dispatch',async()=>{
+ const cached=fixture({mode:'auto',ports:{}});
+ const initial=await initialRepositorySettings();
+ initial.performanceSchedule=clone(cached.settings.performanceSchedule);
+ const store=createSettingsFixture(freshSettingsCode,initial);
+ await store.repo.loadSettings({requireReady:true});
+ cached.settingsRepository.readPerformanceScheduleSettings=store.repo.readPerformanceScheduleSettings;
+ store.state.readFailure=true;
+ await assert.rejects(cached.reconcileResidentTdp(),/fixture sharing\/read error/,'stale schedule authorized TDP correction');
+ assert.equal(store.repo.getSettingsRecoveryState().source,'cache');
+ assert.equal(cached.hardwareWrites.length,0);
+ store.state.readFailure=false;
+ assert.equal(await cached.reconcileResidentTdp(),true);
+ assert.equal(cached.hardwareWrites.length,1);
  for(const state of ['invalid','off','source','power']){const ports={},f=fixture({mode:'auto',ports});if(state==='invalid')f.settings.performanceSchedule.controls.ac.tdpValid=false;if(state==='off')f.settings.performanceSchedule.suspended=true;if(state==='source')f.sourceMode.value=null;if(state==='power')ports.lifecycle={phase:'resuming',hardwareWritesAllowed:false,generation:2};assert.equal(await f.reconcileResidentTdp(),false);assert.equal(f.hardwareWrites.length,0,state);}
  const ports={},f=fixture({mode:'auto',ports});ports.beforeTdpWrite=async()=>{const c=await f.schedule.loadPerformanceSchedule();c.controls.ac.tdp=15;await f.schedule.savePerformanceSchedule(c)};assert.equal(await f.reconcileResidentTdp(),false);assert.equal(f.hardwareWrites.length,0);
  const rawPorts={},raw=fixture({mode:'auto',ports:rawPorts});rawPorts.beforeTdpWrite=async()=>{raw.settings.performanceSchedule.controls.ac.tdp=15};assert.equal(await raw.reconcileResidentTdp(),false);assert.equal(raw.hardwareWrites.length,0,'direct settings commit invalidates the old cached ceiling without a full reload');
@@ -1820,7 +2158,7 @@ await check('TDP safety: shell starts its sole resident writer before optional f
  assert(app.includes('requestGamePolicyTdpReconciliation(targetGeneration)'),'committed wake must schedule TDP-only settle checks');
 });
 assert(results.length>0,'No selected performance ownership case');
-const report={pass:results.every(x=>x.pass),count:results.length,failed:results.filter(x=>!x.pass).length,cases:results,selection:filter??'all',notRun,hardwareCalls:0,scope:'Actual performanceSchedule.ts, gamePolicyRuntime.ts, gameCorePolicy.ts and powerLifecycleState.ts with in-memory external boundaries; frame template cases also execute frameRateLimits.ts. AST checks passive callsite wiring. No YMCC process, OS power, service or device execution.',sources:Object.fromEntries(['src/bridge/performanceSchedule.ts','src/bridge/performanceControls.ts','src/bridge/gamePolicyRuntime.ts','src/bridge/gameCorePolicy.ts','src/bridge/powerLifecycleState.ts','src/bridge/frameRateLimits.ts','src/App.vue','src/bridge/bootModeGlobalPreferences.ts','src/bridge/inputConfigHash.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json','tools/fixtures/performance_memory_fixture.mjs','tools/performance_manual_idle_selftest.mjs'].map(file=>[file,crypto.createHash('sha256').update(source(file)).digest('hex')]))};
+const report={pass:results.every(x=>x.pass),count:results.length,failed:results.filter(x=>!x.pass).length,cases:results,selection:filter??'all',notRun,hardwareCalls:0,scope:'Actual performanceSchedule.ts, gamePolicyRuntime.ts, gameCorePolicy.ts and powerLifecycleState.ts with in-memory external boundaries; frame template cases also execute frameRateLimits.ts. AST checks passive callsite wiring. No YMCC process, OS power, service or device execution.',sources:Object.fromEntries(['src/bridge/performanceSchedule.ts','src/bridge/performanceControls.ts','src/bridge/gamePolicyRuntime.ts','src/bridge/gameCorePolicy.ts','src/bridge/powerLifecycleState.ts','src/bridge/frameRateLimits.ts','src/App.vue','src/components/BootSharedPerformance.vue','src/bridge/bootModeGlobalPreferences.ts','src/bridge/inputConfigHash.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json','tools/fixtures/performance_memory_fixture.mjs','tools/performance_manual_idle_selftest.mjs'].map(file=>[file,crypto.createHash('sha256').update(source(file)).digest('hex')]))};
 if(freshSettingsCompilation)report.repositoryCompilation=freshSettingsCompilation;
 const out=process.argv[2]&&!process.argv[2].startsWith('--')?process.argv[2]:null;
 const reportPath=arg('--report')||(out?path.join(out,'performance-ownership.json'):null);

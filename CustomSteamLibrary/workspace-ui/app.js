@@ -1161,10 +1161,23 @@ function repairLegacyTitleText(value) {
     return code === 0xC2 || code === 0xC3 ? pair : code === 0xA0 ? ' ' : String.fromCharCode(code);
   }).replace(/(?:[ \t\r\n\u00A0]|&#[xX]20;|&#32;|&#160;|&nbsp;)+$/, '');
 }
+// Only the current scan owns the native manifest. A cached account plan
+// can describe a previous installation in the same directory.
+function nativeCardManifestName(game) {
+  const native = game?.nativeSteam;
+  const id = String(game?.nativeSteamAppId || '');
+  if (!/^[1-9]\d*$/.test(id) || Number(id)>2147483647 || String(native?.appId) !== id ||
+      [game.steam?.nativeSteamAppId,game.steam?.steamStoreAppId].some(value=>value && String(value)!==id)) return '';
+  const name = typeof native.manifestName === 'string' ? native.manifestName.trim() : '';
+  return executableLikeName(name) ? '' : name;
+}
 function projectedGameNames(game) {
   const formal = game?.resolvedIdentity?.formalName || game?.steam?.formalName;
   const directory = game?.directoryName;
-  return isNativeSteamGame(game) ? {formal, directory} :
+  return isNativeSteamGame(game) ? {
+    formal: formal && !executableLikeName(formal) ? formal : nativeCardManifestName(game) || formal,
+    directory
+  } :
     {formal: repairLegacyTitleText(formal), directory: repairLegacyTitleText(directory)};
 }
 function gameDisplayName(game) {
@@ -1328,7 +1341,7 @@ function retainedNativeSteamCards(liveGames) {
     if (!key || liveDirectories.has(key) || (row.nativeSteamAppId && liveIds.has(String(row.nativeSteamAppId)))) continue;
     liveDirectories.add(key);
     // Display only: do not attach an executable, cached AppID or editor identity.
-    const name = [row.primaryProductName, row.nativeSteam?.manifestName, row.directoryName]
+    const name = [nativeCardManifestName(row), row.primaryProductName, row.directoryName]
       .find(value => typeof value === 'string' && value.trim());
     cards.push({gameDirectory: row.gameDirectory, directoryName: name, nativeScanUnconfirmed: true});
   }
@@ -7460,7 +7473,14 @@ function closeSharedWallpaperPlayback(restoreFocus=true){
 
 // Left library presentation reuses the existing snapshot, native IPC and write owners.
 function librarySidebarState(){return document.getElementById('library-view')?._sidebarState||null;}
-function librarySidebarMatches(game){const query=librarySidebarState()?.query||'';return !query||String(gameDisplayName(game)||'').toLocaleLowerCase().includes(query);}
+function librarySidebarMatches(game){
+  const query=librarySidebarState()?.query||'';
+  if(!query || String(gameDisplayName(game)||'').toLocaleLowerCase().includes(query))return true;
+  if(!isNativeSteamGame(game))return false;
+  const manifest=nativeCardManifestName(game);
+  return Boolean(manifest) && [manifest,game.primaryProductName,game.primaryFileDescription,game.directoryName]
+    .some(name=>typeof name==='string' && name.toLocaleLowerCase().includes(query));
+}
 function librarySidebarIcon(name){const icons=LIBRARY_SIDEBAR_ICONS;return `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${icons[name]||icons.grid}</svg>`;}
 function librarySidebarCurrentGame(){
  if(activeLibraryCard()?.dataset.nativeScanUnconfirmed==='true')return null;

@@ -27,6 +27,15 @@ try {
         if($index.schema -ne 1){throw 'Unsupported snapshot index'}
         CheckOperation $index.exportOperation
     }
+    $domains=$summary.domainReceipts
+    if($null -ne $domains){
+        CheckOperation $domains.exportOperation
+        if($domains.schema -ne 1 -or $domains.writerPid -ne $op.writerPid -or
+           $domains.writerProcessCreation100ns -cne $op.writerProcessCreation100ns -or
+           $domains.completeHistory -ne $false -or $domains.hardwareQueryAdded -ne $false){
+            throw 'Invalid model domain receipt'
+        }
+    }
     $streams=[ordered]@{
         catalogAndFacts=@('model-adaptation-session.jsonl',$a.modelAdaptation.currentProcessFactsExport)
         signals=@('model-adaptation-signals-session.jsonl',$a.modelAdaptation.currentProcessSignalsExport)
@@ -63,5 +72,5 @@ try {
         }
         [ordered]@{file=$name;rows=$end.writtenFacts;copiedJournalBudgetOmitted=$omitted}
     }
-    [ordered]@{id=$op.id;deviceClass=$summary.machine.deviceClass;compatibility=$summary.compatibility;binding=if($index){'export-operation'}else{'legacy-process-only'};streams=$result}|ConvertTo-Json -Depth 4
+    [ordered]@{id=$op.id;deviceClass=$summary.machine.deviceClass;compatibility=$summary.compatibility;binding=if($index){'export-operation'}else{'legacy-process-only'};streams=$result;domainReceipts=$domains;feedback=$summary.feedback}|ConvertTo-Json -Depth 12
 } finally {$zip.Dispose()}

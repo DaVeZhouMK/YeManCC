@@ -711,6 +711,7 @@ static double sgNowEpoch(){return static_cast<double>(fake::now)/1000.0;}
 static std::string inputHostConfiguredPersona(){return fake::persona;}
 static std::atomic<unsigned> g_inputHostVirtualIntentWriters{0};
 static std::atomic<unsigned long long> g_inputHostVirtualIntentRevision{1};
+#include "actual_light_intent.inc"
 class InputHostMutex {
 public:
  bool owned=false,busy=false;
@@ -771,7 +772,7 @@ static void resetVirtualPorts(){
  fixtureSharedPower::value={};fixtureSharedPower::value.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;fixtureSharedPower::available=true;fixtureSharedPower::unavailableReads=0;fixtureSharedPower::afterRead=nullptr;
  g_hardwareWriteGate=true;g_focusLightSuspendProofAfter=0;
  g_sharedPowerSuspendSerial=0;
- g_inputHostVirtualIntentWriters=0;g_inputHostVirtualIntentRevision=1;g_inputHostMx={};g_virtualStartProtection.request={};
+ InputHostVirtualIntentMutation::lightWriters=0;InputHostVirtualIntentMutation::lightRevision=1;g_inputHostVirtualIntentWriters=0;g_inputHostVirtualIntentRevision=1;g_inputHostMx={};g_virtualStartProtection.request={};
  g_inputHostEpoch=0;g_inputHostRunId.clear();
  g_inputHostProcess=g_inputHostPrimaryThread=g_inputHostServerPipe=g_inputHostUnadoptedPipe=nullptr;
  g_inputHostHello=g_inputHostPrepared=g_inputHostPrepareMayHaveReachedHost=false;
@@ -1109,7 +1110,7 @@ static void ticketEpochs(){
    case 4:++ymcc::gameInventory::invalidation;break;
    case 5:fake::now=31001;break;
    case 6:fake::persona="steamdeck";break;
-   case 7:++g_inputHostVirtualIntentRevision;break;
+   case 7:++InputHostVirtualIntentMutation::lightRevision;break;
   }
   fake::check(!focusLightIsolationCurrent()&&!g_focusLightIsolationTicket.load(),"changed epoch or expired proof retained ticket");
   publishProof();fake::check(!focusLightIsolationCurrent(),"fresh proof resurrected revoked ticket without begin");
@@ -1154,7 +1155,7 @@ static void lightWrapper(){
  for(unsigned revoked=0;revoked<4;++revoked){
   reset();publishProof();fake::integrated=true;
   fake::onShow=[revoked]{
-   if(revoked==0)++g_inputHostVirtualIntentRevision;
+   if(revoked==0)++InputHostVirtualIntentMutation::lightRevision;
    if(revoked==1)fixtureSharedPower::value.flags|=ymcc::sleeppower::kNotificationPending;
    if(revoked==2)fake::persona="steamdeck";
    if(revoked==3)++g_msiMainSourceRevision;
@@ -1507,7 +1508,7 @@ static void lightUiFallbackReentry(){
  focusLightRecheckOnUi();
  fake::check(steamLightGamepadAttemptActive()&&g_steamLightGamepadIntent.load()->enabled,
   "fixture did not start the original Steam lease");
- ++g_inputHostVirtualIntentRevision;
+ ++InputHostVirtualIntentMutation::lightRevision;
  focusLightRecheckOnUi();focusLightRecheckOnUi();
  fake::check(fake::nativeDesired&&fake::deviceWorkRequests==1&&!g_focusLightIsolationTicket.load()&&
   !g_steamLightGamepadIntent.load()->enabled,"old proof reopened Steam after the virtual intent changed");
@@ -1636,8 +1637,8 @@ static void lightStaleIntentFastRelease(){
    const auto lease=g_steamLightGamepadLeaseState.load();
    fake::check(lease&&current(),"current light owner was not admitted");
    const auto reads=fixtureSharedPower::reads.load(std::memory_order_relaxed);
-   if(changeDuringQualification)fixtureSharedPower::afterRead=[] {++g_inputHostVirtualIntentRevision;};
-   else ++g_inputHostVirtualIntentRevision;
+   if(changeDuringQualification)fixtureSharedPower::afterRead=[] {++InputHostVirtualIntentMutation::lightRevision;};
+   else ++InputHostVirtualIntentMutation::lightRevision;
    fake::check(!current(),steamAttempt?"stale Steam attempt delayed ordinary isolation":"stale ticket delayed ordinary isolation");
    fake::check(fixtureSharedPower::reads.load(std::memory_order_relaxed)-reads==(changeDuringQualification?1u:0u),
     steamAttempt?"already-stale Steam attempt repeated light qualification":"already-stale ticket repeated light qualification");
@@ -1989,7 +1990,7 @@ static void lightVirtualIdleBoundaries(){
  namespace pipe=ymcc::inputHost::pipeTransport;
  namespace targets=ymcc::inputHost::targetReturnRuntime;
  const std::vector<std::pair<const char*,std::function<void()>>> blockers={
-  {"writer",[]{g_inputHostVirtualIntentWriters=1;}},
+  {"writer",[]{InputHostVirtualIntentMutation::lightWriters=1;}},
   {"pending",[]{g_virtualStartProtection.request={11,"steamdeck","pending"};}},
   {"verifying",[]{g_virtualStartProtection.request={11,"elite","verifying"};}},
   {"host-lock",[]{g_inputHostMx.busy=true;}},
@@ -2016,7 +2017,7 @@ static void lightVirtualIdleBoundaries(){
   {"session-record",[]{targets::state.session=std::make_shared<targets::FixtureSession>();targets::state.session->hasRecord=false;}},
   {"target-obligation",[]{targets::state.session=std::make_shared<targets::FixtureSession>();targets::state.session->value.obligations.push_back(1);}},
   {"visibility-history",[]{fixtureNativeVisibilityHistoryPending=true;}},
-  {"late-writer",[]{pipe::fixturePresent=true;pipe::fixtureRuntime.onSnapshot=[] {g_inputHostVirtualIntentWriters=1;};}},
+  {"late-writer",[]{pipe::fixturePresent=true;pipe::fixtureRuntime.onSnapshot=[] {InputHostVirtualIntentMutation::lightWriters=1;};}},
   {"late-persona",[]{pipe::fixturePresent=true;pipe::fixtureRuntime.onSnapshot=[] {fake::persona="elite";};}}
  };
  for(const auto& blocker:blockers){
@@ -2038,12 +2039,12 @@ static void lightVirtualIdleBoundaries(){
  }
  startLight(false);fake::exerciseSteamLease=true;focusLightRecheckOnUi();
  const auto previous=g_steamLightGamepadIntent.load();
- fake::persona="steamdeck";++g_inputHostVirtualIntentRevision;
- fake::persona="disabled";++g_inputHostVirtualIntentRevision;
+ fake::persona="steamdeck";++InputHostVirtualIntentMutation::lightRevision;
+ fake::persona="disabled";++InputHostVirtualIntentMutation::lightRevision;
  fake::check(!focusLightIsolationCurrent()&&!steamLightGamepadAttemptActive()&&!steamLightGamepadIntentCurrent(previous),"virtual intent ABA revived an old light ticket");
  focusLightRecheckOnUi();fake::check(!g_focusSession.active&&!g_steamLightGamepadIntent.load()->enabled,"virtual intent ABA retained the old focus or lease owner");
  startLight();
- fixtureSharedPower::afterRead=[] {++g_inputHostVirtualIntentRevision;};
+ fixtureSharedPower::afterRead=[] {++InputHostVirtualIntentMutation::lightRevision;};
  fake::check(!focusLightIsolationCurrent(),"virtual intent ABA revived an old light ticket");
  for(unsigned fault=0;fault<6;++fault){
   startLight();fake::exerciseSteamLease=true;focusLightRecheckOnUi();
@@ -2103,7 +2104,7 @@ static void lightLeasePublicationBoundary(){
   const auto oldIntent=g_steamLightGamepadIntent.load();
   fake::onUiOutputEligibility=[change]{
    if(change==0)fixtureSharedPower::value.flags|=ymcc::sleeppower::kNotificationPending;
-   if(change==1){++g_inputHostVirtualIntentRevision;fake::persona="elite";}
+   if(change==1){++InputHostVirtualIntentMutation::lightRevision;fake::persona="elite";}
    if(change!=2)fake::check(!focusLightIsolationCurrent(),"fixture failed to retire the old proof during output gating");
    else fake::check(focusLightIsolationBegin(),"fixture failed to replace the old proof during output gating");
   };

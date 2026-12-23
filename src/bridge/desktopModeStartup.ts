@@ -22,7 +22,7 @@ async function readConfirmedSettings(generation: number, power: TaskPower) {
         throw new Error('配置尚未确认，未修改桌面模式开机任务。');
     return settings;
 }
-async function commit(enabled: boolean, generation: number, power: TaskPower, beforeWrite?: () => void): Promise<void> {
+async function commit(enabled: boolean, generation: number, power: TaskPower, startup?: { beforeWrite: () => void }): Promise<void> {
     const check = () => { assertSettingsGeneration(generation); power.check(); };
     check();
     const before = await taskExists(DESKTOP_MODE_BOOT_TASK, power);
@@ -32,14 +32,18 @@ async function commit(enabled: boolean, generation: number, power: TaskPower, be
     let settingsMayHaveCommitted = false;
     try {
         if (changed) {
-            beforeWrite?.();
+            startup?.beforeWrite();
             confirmedTaskChange = await toggleTask(DESKTOP_MODE_BOOT_TASK, enabled, power) === enabled;
             if (!confirmedTaskChange) throw new Error('未确认桌面模式开机任务状态');
         }
         check();
-        beforeWrite?.();
+        startup?.beforeWrite();
         await updateSettings(settings => {
             check();
+            // The task query can overlap another window's first explicit choice.
+            const latest = settings.startupDesired.desktopModeOnBoot;
+            if (startup && latest !== undefined && latest !== enabled)
+                throw new Error('桌面模式开机偏好已变化，已停止默认设置。');
             settings.startupDesired = { ...settings.startupDesired, desktopModeOnBoot: enabled };
         }, {}, { powerScope: power.powerScope, powerPublicationRevision: power.publicationRevision, check, confirm: async () => {
             await power.confirm(); check(); settingsMayHaveCommitted = true;
@@ -66,8 +70,10 @@ export function ensureDesktopModeStartupDefault(signal: AbortSignal): Promise<vo
         const settings = await readConfirmedSettings(generation, power);
         // An explicit ON or OFF is also the migration receipt. Page reads and
         // later renderer/app restarts never silently replace the user's choice.
-        if (typeof settings.startupDesired.desktopModeOnBoot === 'boolean') return;
-        await commit(true, generation, power, beforeWrite);
+        const saved = settings.startupDesired.desktopModeOnBoot;
+        if (typeof saved === 'boolean') return;
+        if (saved !== undefined) throw new Error('桌面模式开机偏好无效，请在通用开机启动中重新设置。');
+        await commit(true, generation, power, { beforeWrite });
     }));
 }
 export async function setDesktopModeStartup(enabled: boolean, submitted = captureTaskBatchPower(),

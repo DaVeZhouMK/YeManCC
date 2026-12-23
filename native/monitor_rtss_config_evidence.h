@@ -196,7 +196,18 @@ inline Json capture(const std::wstring& registeredGlobalPath,std::uint64_t obser
             result["status"]="invalid-registered-path";return result;
         }
         result["status"]="observed";
-        result["files"].push_back(captureFile(global,"Profiles/Global"));
+        // Keep the v2 slots expected by existing readers without opening
+        // the retired layout. Only the shared visibility bit leaves Config.
+        auto& files=result["files"];
+        files.push_back(Json{{"entry","Plugins/Client/OverlayEditor.cfg"},{"status","retired"},{"capturedBytes",0}});
+        files.push_back(captureFile(global,"Profiles/Global"));
+        std::string configBytes;
+        auto config=captureFile(global.parent_path()/L"Config","Profiles/Config",&configBytes);
+        if(config["status"]=="captured"){
+            try { config["sharedOsdVisibility"]=sharedVisibility(decode(configBytes)); }
+            catch(...) { config["sharedOsdVisibility"]="decode-error"; }
+        } else config["sharedOsdVisibility"]="unavailable";
+        files.push_back(std::move(config));
         return result;
     }catch(...){return Json();} // No diagnostic exception may escape.
 }

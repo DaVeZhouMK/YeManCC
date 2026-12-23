@@ -11,6 +11,26 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
  await withBootBrowserScratch(profile,()=>measure(profile),async()=>{
   const runtime=await runtimeBundle(dir,{inMemory:true})
   const seed=await runtime.boot.captureBootModeSnapshot()
+  // Native detects efficiency classes and SMT independently. Feed real
+  // support decisions to the editor, not a hand-authored combined flag.
+  const capabilities=async(detected,smtLogical,smtPhysical)=>{
+   runtime.ports.state.corePolicyCapabilities={detected,heterogeneous:detected,efficiencyClasses:detected?[0,1]:[],
+    smtAvailable:smtLogical>smtPhysical&&smtPhysical>0,smtLogical,smtPhysical}
+   const {smt,hybridCores}=await runtime.boot.readBootModeSupport('performance')
+   return {smt,hybridCores}
+  }
+  const stopPower=await runtime.ports.startAppPowerWatch()
+  let smtOnly,missingSmt
+  try{
+   smtOnly=await capabilities(false,16,8)
+   missingSmt=await capabilities(true,0,0)
+   assert.deepEqual([smtOnly.smt.state,smtOnly.hybridCores.state],['supported','unknown'])
+   assert.deepEqual([missingSmt.smt.state,missingSmt.hybridCores.state],['unknown','supported'])
+   for(const detected of [true,false]){
+    assert.equal((await capabilities(detected,8,8)).smt.state,'unsupported')
+    assert.equal((await capabilities(detected,4,8)).smt.state,'unknown')
+   }
+  }finally{delete runtime.ports.state.corePolicyCapabilities;stopPower()}
   seed.steamDecky.enabled=null
   seed.frameGeneration.enabled=null
   const built=await buildBrowser(dir,seed,{inMemory:true})
@@ -33,12 +53,16 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
     const fields=[['steam','steamDecky','Decky 开机操作','停用','启用']]
     const unset='未设置（开机跳过）'
     // A transient topology failure is not a permanent unsupported CPU.
-    await page.evaluate(()=>{
+    await page.evaluate(partial=>{
      const m=window.__bootMemory
      m.setSmtFixture('off')
      m.support.smt.state=m.support.hybridCores.state=m.support.performance.state='unknown'
+     if(partial){
+      Object.assign(m.support,partial)
+      m.support.performance.state='supported'
+     }
      m.holdSupportCategory='performance'
-    })
+    },height===720?missingSmt:null)
     await button('编辑配置').click()
     const visit=async id=>editor.locator('[data-boot-category="'+id+'"]').click()
     const countCpu=()=>page.evaluate(()=>window.__bootMemory.supportReads.filter(v=>v==='performance').length)
@@ -51,8 +75,15 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
     const waitingSmt=editor.locator('.shared-quick button').filter({hasText:'超线程'})
     assert(await waitingSmt.isDisabled())
     assert.match(await waitingSmt.innerText(),/待确认/)
-    if(height===720)await visit('sound')
-    else{
+    if(height===720){
+     await visit('sound')
+     await page.evaluate(partial=>Object.assign(window.__bootMemory.support,partial),smtOnly)
+     await visit('performance')
+     await page.waitForFunction(()=>Array.from(document.querySelectorAll('.shared-quick button[aria-pressed="false"]:not(:disabled)')).some(el=>el.innerText.includes('超线程')))
+     assert.match(await waitingSmt.innerText(),/关闭/)
+     assert.equal(await countCpu(),2)
+     await visit('sound')
+    }else{
      const slider=editor.locator('[data-field="performance.controls.ac.tdpCeiling"] input')
      await slider.fill('39')
      await slider.dispatchEvent('change')
@@ -64,12 +95,12 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
     })
     if(height===720)await visit('performance')
     else await button('继续编辑').click()
-    assert.equal(await countCpu(),2,'re-entering performance must retry unknown CPU capabilities')
+    assert.equal(await countCpu(),height===720?3:2,'re-entering performance must retry unknown CPU capabilities')
     await editor.locator('[data-field="performance.controls.ac.auto.coreSplit"]').waitFor()
     assert.equal(await waitingSmt.getAttribute('aria-pressed'),'false')
     await visit('sound')
     await visit('performance')
-    assert.equal(await countCpu(),2,'do not re-probe confirmed capabilities')
+    assert.equal(await countCpu(),height===720?3:2,'do not re-probe confirmed capabilities')
     assert.equal(await button('保存配置').isDisabled(),height===720)
     if(height===800)assert.equal(await editor.locator('[data-field="performance.controls.ac.tdpCeiling"] input').inputValue(),'39')
     await page.goto(origin+'/')
@@ -151,6 +182,16 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
     await visit('sound')
     await visit('performance')
     assert.equal(await probes(),1,'reuse confirmed topology')
+    await visit('sound')
+    await page.evaluate(()=>{
+     window.__bootMemory.setCcdFailure('probe_failed')
+     window.__bootMemory.setCcdBusy(true)
+    })
+    await visit('performance')
+    assert.equal(await probes(),1,'do not overlap a pending CCD command')
+    await page.evaluate(()=>window.__bootMemory.setCcdBusy(false))
+    await editor.locator('[aria-label="CCD 调度"]').waitFor({timeout:2500})
+    assert.equal(await probes(),2,'retry a deferred topology read without leaving the editor')
     const ceilingDraft=editor.locator('[data-field="performance.controls.ac.tdpCeiling"] input')
     await ceilingDraft.fill('37')
     await ceilingDraft.dispatchEvent('change')
@@ -158,17 +199,20 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
     await page.evaluate(()=>window.__bootMemory.setCcdFailure('cache_read_failed'))
     await button('继续编辑').click()
     await editor.locator('[aria-label="CCD 调度"]').waitFor()
-    assert.equal(await probes(),2,'reopening a retained draft should recover a failed CCD probe')
+    assert.equal(await probes(),3,'reopening a retained draft should recover a failed CCD probe')
     assert.equal(await ceilingDraft.inputValue(),'37')
     await visit('sound')
     await page.evaluate(()=>window.__bootMemory.setCcdFailure('fewer_than_two_domains'))
     await visit('performance')
-    assert.equal(await probes(),2,'do not retry confirmed unsupported hardware')
+    assert.equal(await probes(),3,'do not retry confirmed unsupported hardware')
     assert.equal(await editor.locator('[aria-label="CCD 调度"]').count(),0)
     assert(await button('保存配置').isEnabled())
     assert.notEqual((await read()).global.performance.controls.ac.tdpCeiling,37)
     await page.goto(origin+'/')
-    await page.evaluate(()=>window.__bootMemory.seedCcdRetry())
+    await page.evaluate(smt=>{
+     window.__bootMemory.seedCcdRetry()
+     window.__bootMemory.support.smt=smt
+    },smtOnly.smt)
     await button('编辑配置').click()
     await editor.locator('[data-boot-category="performance"]').click()
     const ccd=editor.locator('[aria-label="CCD 调度"]')
@@ -186,12 +230,22 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
       window.__bootMemory.seedCcdRetry()
       window.__bootMemory.setCcdProbeAvailable(false)
      })
+     // No SMT port here: a failed global SMT read must not hide CCD feedback.
+     await editor.locator('.shared-quick button').filter({hasText:'超线程'}).click()
+     const smtError=editor.getByText('超线程未确认',{exact:true})
+     await smtError.waitFor()
      await retry()
-     await editor.getByText('CCD 当前档位未确认，未保存，请重试',{exact:true}).waitFor()
+     await editor.getByText('CCD 当前档位未确认，未保存，请重试',{exact:true}).waitFor({timeout:2500})
+     assert(await smtError.isVisible(),'CCD feedback must not erase an unresolved SMT failure')
      assert.equal(await page.evaluate(()=>window.__bootMemory.ccdSaved()),1)
      await page.evaluate(()=>window.__bootMemory.setCcdProbeAvailable(true))
      await retry()
-     await editor.getByText('CCD 全局设置已保存',{exact:true}).waitFor()
+     const ccdSaved=editor.getByText('CCD 全局设置已保存',{exact:true})
+     await ccdSaved.waitFor()
+     assert(await smtError.isVisible())
+     await page.evaluate(()=>window.__bootMemory.setSmtFixture('off'))
+     await smtError.waitFor({state:'hidden',timeout:2500})
+     assert(await ccdSaved.isVisible(),'SMT recovery must not erase CCD acknowledgement')
      assert.equal(await page.evaluate(()=>window.__bootMemory.ccdSaved()),2,'same CCD must retry an unconfirmed save')
      await retry()
      const calls=await page.evaluate(()=>window.__bootMemory.nativeCalls.map(c=>c.op))
@@ -379,6 +433,111 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
      await editor.waitFor({state:'hidden'})
     }
     assert.equal(await page.evaluate(()=>window.__bootMemory.applyAttempts.length),0)
+    // Exercise the actual dropdown and scene editor, including a partial
+    // old racing bank and an FPS curve that only exists at the top level.
+    await page.goto(origin+'/')
+    await page.waitForSelector('.boot-mode-cards')
+    const nodes=[[0,0.75],[0.2,0.1],[0.8,0.9],[1,0.4]]
+    await page.evaluate(curve=>window.__bootMemory.setGyroFixture({
+     activePreset:'fps',preset:'fps',enabled:false,virtualPadLink:false,outputMode:'disabled',
+     outputShape:'square',invertVertical:true,motionSensitivityArray:curve,
+     motionMode:'on',motionTrigger:'RB',outputAxis:'xy',outputStick:'right',
+     presets:{racing:{steeringMaxAngle:42},custom:{gyroWeight:1.4}}
+    }),nodes)
+    const initialGyro=(await read()).global.gyro
+    const gyroPanel=editor.locator('[data-boot-module="gyro"]')
+    const gyroScope=name=>gyroPanel.getByRole('button',{name,exact:true}).click()
+    const openGyro=async()=>{
+     await button('编辑配置').click()
+     await editor.locator('[data-preview-mode="xbox"]').click()
+     await visit('gyro')
+     await gyroPanel.waitFor()
+    }
+    const saveGyro=async()=>{
+     const revision=(await read()).revision
+     await button('保存配置').click()
+     await page.waitForFunction(r=>window.__bootMemory.document.revision>r,revision)
+     if(await editor.isVisible())await editor.locator('[data-boot-close]').click()
+     await editor.waitFor({state:'hidden'})
+     const doc=await read()
+     assert.deepEqual(doc.global.gyro,initialGyro)
+     assert.equal(doc.scenes.steam.overrides.gyro,undefined)
+     assert.equal(doc.scenes['xbox-steam'].overrides.gyro,undefined)
+     return doc.scenes.xbox
+    }
+    await openGyro()
+    await gyroScope('单独设置')
+    await choose('使用预设','赛车')
+    const race=(await saveGyro()).overrides.gyro.motion
+    assert.deepEqual([race.activePreset,race.outputStick,race.outputAxis,race.steeringMaxAngle,race.outputShape,race.invertVertical],
+     ['racing','left','x',42,'circle',false])
+    assert.equal(race.virtualPadLink,false)
+    assert.equal(race.presets.fps.motionMode,'suppress')
+    assert.deepEqual(race.presets.fps.motionSensitivityArray,nodes)
+    assert.equal(race.motionSensitivityArray.length,49)
+    await openGyro()
+    assert.equal((await gyroPanel.locator('[aria-label="使用预设"]').innerText()).trim(),'赛车')
+    await choose('使用预设','Steam')
+    assert.equal(await gyroPanel.locator('[aria-label="触发方式"]').count(),0)
+    await choose('使用预设','FPS 射击')
+    const fps=(await saveGyro()).overrides.gyro.motion
+    assert.deepEqual([fps.activePreset,fps.motionMode,fps.motionTrigger,fps.outputShape,fps.invertVertical],
+     ['fps','on','RB','square',true])
+    assert.deepEqual(fps.motionSensitivityArray,nodes)
+    assert.equal(fps.presets.steam.motionTrigger,null)
+    assert.equal(fps.presets.racing.steeringMaxAngle,42)
+    await openGyro()
+    await gyroScope('跟随全局')
+    const inherited=await saveGyro()
+    assert.equal(inherited.overrides.gyro,undefined)
+    assert.deepEqual(inherited.rememberedOverrides.gyro.motion,fps)
+    await openGyro()
+    await gyroScope('单独设置')
+    assert.deepEqual((await saveGyro()).overrides.gyro.motion,fps)
+    assert.equal(await page.evaluate(()=>window.__bootMemory.applyAttempts.length),0)
+    console.log('PASS',height,'gyro dropdown selection, legacy curve, Steam trigger ownership, reopen and inheritance')
+    // Pass the actual browser-authored bank through the production draft
+    // save and next-boot pipelines; only the IO ports are in memory.
+    const selectedMotion=height===720?race:fps
+    for(const id of runtime.model.BOOT_MODE_IDS){
+     const a=await runtimeBundle(dir,{inMemory:true,reuseCompiled:true}),q=a.ports
+     const stop=await q.startAppPowerWatch()
+     try{
+      const doc=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot())
+      doc.boot=id;doc.bootEnabled=true
+      doc.global.input.persona=doc.global.input.outputTarget.persona='elite'
+      q.settings.extensions.bootModes=doc
+      const {document:opened}=await a.boot.loadBootModes({editorOnly:true})
+      const draft=structuredClone(opened)
+      const layer=id==='global'?draft.global:draft.scenes[id].overrides
+      layer.gyro={motion:structuredClone(selectedMotion)}
+      const before=structuredClone(q.settings.input)
+      await a.boot.saveBootModes(draft,opened.revision,undefined,opened)
+      assert.deepEqual(q.settings.input,before,id+' saving editor must not apply input')
+      assert.equal(q.calls.some(c=>c.op==='input.cas'),false)
+      const durable=structuredClone(q.settings)
+      await a.boot.restoreSelectedBootMode()
+      assert.deepEqual(q.settings,durable,id+' explicit save must defer this boot')
+      const next=await runtimeBundle(dir,{inMemory:true,reuseCompiled:true}),p=next.ports
+      Object.assign(p.settings,JSON.parse(JSON.stringify(durable)))
+      const boot='fixture-windows-boot-2'
+      p.settings.input.startupObservedBoot=boot
+      p.hooks.bootIdentity=()=>boot
+      const release=await p.startAppPowerWatch()
+      try{
+       await next.boot.restoreSelectedBootMode()
+       assert.equal(p.settings.extensions.bootModesActiveBoot,boot)
+       const saved=(await next.boot.loadBootModes({overviewOnly:true})).document
+       assert.equal(saved.current,id)
+       for(const motion of [next.model.resolveBootMode(saved,id).gyro.motion,saved.activeSnapshot.gyro.motion,p.settings.input.gyroMotion]){
+        for(const key of ['enabled','activePreset','motionMode','motionTrigger','outputStick','outputAxis','outputShape','motionSensitivityArray'])
+         assert.deepEqual(motion[key],selectedMotion[key],id+' '+key)
+        assert.deepEqual(motion.presets.fps.motionSensitivityArray,nodes,id+' inactive or current FPS curve')
+       }
+      }finally{next.boot.cancelBootModeLaunches();next.boot.cancelBootModeDeferredMouse();release()}
+     }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();stop()}
+    }
+    console.log('PASS',height,'four-mode draft save and startup replay of browser-authored',selectedMotion.activePreset)
     await page.goto(origin+'/')
     await page.waitForSelector('.boot-mode-cards')
     await page.evaluate(()=>window.__bootMemory.setGlobalMonitor({
@@ -466,12 +625,20 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
     await page.locator('[data-app-module="frameGeneration"] button.play:enabled').waitFor()
     await page.evaluate(()=>{
      window.__bootMemory.setCommonApps({ok:true,fixed:{steamscale:{enabled:true,token:'on'},steamcheat:{enabled:false,token:'off'}},
-      custom:[{id:'a',exe:'C:/fixture/dup.exe',name:'dup.exe',enabled:false,token:'a-off'},
+      custom:[{id:'steamscale',exe:'C:/fixture/legacy.exe',name:'legacy.exe',enabled:true,token:'legacy-on'},
+       {id:'a',exe:'C:/fixture/dup.exe',name:'dup.exe',enabled:false,token:'a-off'},
        {id:'b',exe:'c:\\FIXTURE\\dup.exe',name:'dup.exe',enabled:true,token:'b-on'}]})
      window.dispatchEvent(new CustomEvent('ipc:steam.links.config.editCompleted',{detail:{requestId:'duplicate-fixture'}}))
     })
     const duplicates=page.locator('[data-app-module="custom"]')
-    await duplicates.nth(1).waitFor()
+    await duplicates.nth(2).waitFor()
+    const conflict=duplicates.filter({hasText:'legacy.exe'})
+    assert.match(await conflict.innerText(),/编号冲突，已跳过/)
+    assert.equal(await conflict.locator('button[aria-pressed]').count(),0)
+    await conflict.locator('button.remove').click()
+    await conflict.waitFor({state:'detached'})
+    const builtin=page.locator('[data-app-module="frameGeneration"]').getByRole('button',{name:'启动',exact:true})
+    assert.equal(await builtin.getAttribute('aria-pressed'),'true')
     assert.equal(await duplicates.filter({hasText:'路径重复，已跳过'}).count(),2)
     assert.equal(await duplicates.locator('button[aria-pressed]').count(),0)
     await button(height===720?'移除dup.exe启动项':'移除dup.exe不启动项').click()
@@ -518,6 +685,21 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
     const confirmedOff=await read()
     await disable.click()
     assert.deepEqual(await read(),confirmedOff,'second OFF should not create another revision')
+    // KeepAlive: the native custom file disappeared without an edit notification.
+    await page.evaluate(()=>window.__bootShowPower(false))
+    await page.locator('[data-boot-other-route]').waitFor({state:'attached'})
+    await page.evaluate(()=>{
+     window.__bootMemory.setCommonApps({ok:true,fixed:{steamscale:{enabled:true,token:'on'},steamcheat:{enabled:false,token:'off'}},custom:[]})
+     window.__holdCommonRead=true
+     window.__bootShowPower(true)
+    })
+    await page.waitForFunction(()=>!!window.__releaseCommonRead)
+    await disable.waitFor()
+    assert.equal(await custom.locator('button:enabled').count(),0,'stale custom row must not launch, edit or delete during revalidation')
+    assert.equal(await list.locator('[data-app-module="audioOptimization"] button:enabled').count(),2,'FxSound is independent of native linked files')
+    await page.evaluate(()=>window.__releaseCommonRead())
+    await usable.getByRole('button',{name:'启动',exact:true}).and(page.locator(':enabled')).waitFor()
+    assert.equal(await custom.count(),0)
     await shadow(null)
     await usable.waitFor()
     assert.equal(await usable.getByRole('button',{name:'启动',exact:true}).getAttribute('aria-pressed'),'false','disabled custom app must not revert to the old startup grant')
@@ -548,6 +730,32 @@ await withHwinfoFixtureOutput(null,'browser',async(dir,_env,measure)=>{
       assert.equal(launched.length,Number(grant),id+' missing custom row, original grant='+grant)
      }finally{a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();stop()}
     }
+    // An edit notification during suspend must not consume the next Ready refresh.
+    const commonState=()=>page.evaluate(()=>({
+     power:window.__bootMemory.commonPower(),
+     reads:window.__bootMemory.nativeCalls.filter(c=>c.op==='ipc.steam.links.config.get'&&!c.value?.key).length,
+     stale:document.querySelectorAll('[data-app-module="custom"] button.play:enabled').length
+    }))
+    await page.evaluate(()=>window.__bootMemory.switchCommonPower(false))
+    await page.waitForFunction(()=>window.__bootMemory.commonPower()?.phase==='suspended',null,{timeout:3000})
+    const sleeping=await commonState()
+    await shadow(false)
+    await shadow(true)
+    await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))))
+    const during=await commonState()
+    await page.evaluate(()=>{
+     window.__bootMemory.setCommonApps({ok:true,fixed:{steamscale:{enabled:true,token:'on'},steamcheat:{enabled:false,token:'off'}},custom:[]})
+     window.__bootMemory.switchCommonPower(true)
+    })
+    await page.waitForFunction(()=>window.__bootMemory.commonPower()?.phase==='ready',null,{timeout:3000})
+    await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))))
+    const awake=await commonState()
+    assert.equal(during.reads,sleeping.reads,'suspended notifications must wait for Ready')
+    assert.equal(awake.reads,during.reads+1,'coalesce pending notifications into one Ready read')
+    assert.equal(awake.stale,0,'removed custom program must not become launchable on resume')
+    assert.equal(await custom.count(),0)
+    await usable.getByRole('button',{name:'启动',exact:true}).and(page.locator(':enabled')).waitFor()
+    console.log('PASS',height,'suspended notifications and Ready',sleeping.reads,during.reads,awake.reads,awake.stale)
     console.log('PASS',height,'custom OFF survives missing native row without changing the quick library')
     assert.deepEqual(errors,[])
     await page.close()

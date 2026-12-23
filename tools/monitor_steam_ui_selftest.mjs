@@ -2,12 +2,63 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {createServer} from 'node:http';import {createHash} from 'node:crypto';
 const root=process.cwd(),req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
-const runtime='C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+import {fixtureBrowserExecutable} from './fixtures/hwinfo_fixture_output.mjs';
+import {displayOwnerDirectory,launchBootBrowser,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+assert.equal(path.relative(path.resolve(import.meta.dirname,'..'),root),'');
+if(process.argv[2]==='--current-frame-only'){
+ assert.equal(process.argv.length,3);
+ const read=file=>fs.readFileSync('src/'+file,'utf8');
+ assert.match(read('views/PerformanceScheduleView.vue'),/<ContinuousPerformancePanel\s+scope="effective"/);
+ const source=read('components/ContinuousPerformancePanel.vue').replaceAll('\r\n','\n');
+ const row=source.split('data-gp-game-row="continuous-frame"')[1]?.split('data-gp-game-row=')[0];
+ assert(row && /<Slider[^>]*:disabled="savingChoice \|\| frame.fps===0"[^>]*@commit="saveFrame"/.test(row));
+ assert.match(row,/<Dropdown[^>]*:model-value="frame.ceiling"[^>]*:commit="frameCeiling"/);
+ const {transformSync}=req('esbuild');
+ const compile=text=>transformSync(text,{loader:'ts',format:'cjs'}).code;
+ const mod={exports:{}};
+ new Function('module','exports',compile(read('bridge/frameRateModel.ts')))(mod,mod.exports);
+ const {frameRateSetting,FRAME_RATE_CEILINGS}=mod.exports;
+ const body=name=>{
+  const start=source.search(new RegExp('^(?:async )?function '+name+'\\(','m'));
+  const end=source.indexOf('\n}',start);
+  assert(start>=0&&end>start,name);
+  return source.slice(start,end+2);
+ };
+ for(const [side,initial] of [['ac',120],['dc',60]]){
+  const frame={value:frameRateSetting(initial)};
+  let accepted=0,writes=0,fault='';
+  const commit=(patch,matches)=>{
+   writes++;
+   assert.deepEqual(Object.keys(patch),['frameRate']);
+   const saved={...patch.frameRate};
+   if(fault==='stale')saved.lastFps++;
+   if(matches&&!matches({side:fault==='missing'?null:side,frameRates:{[side]:saved}}))return false;
+   frame.value=saved;return true;
+  };
+  const options=source.match(/^const frameOptions = FRAME_RATE_CEILINGS\.map.*;$/m)?.[0];assert(options);
+  const make=new Function('frame','frameRateSetting','FRAME_RATE_CEILINGS','commit',
+   compile(options+'let epoch=1,alive=true;'+['saveFrame','commitChoice','frameCeiling'].map(body).join('\n'))+';return {saveFrame,frameCeiling,retire(){epoch++}}');
+  const api=make(frame,frameRateSetting,FRAME_RATE_CEILINGS,commit);
+  const choose=v=>api.frameCeiling(v,()=>accepted++);
+  await choose(201);assert.equal(writes,0);
+  await choose(0);assert.deepEqual(frame.value,{fps:0,ceiling:0,lastFps:initial});
+  for(fault of ['stale','missing']){await choose(200);assert.equal(accepted,1);assert.equal(frame.value.fps,0);}
+  fault='';await choose(200);assert.equal(accepted,2);
+  assert.deepEqual(frame.value,{fps:200,ceiling:200,lastFps:200});
+  await api.saveFrame(199);assert.deepEqual(frame.value,{fps:199,ceiling:200,lastFps:199});
+  const late=choose(60);api.retire();await late;assert.equal(accepted,2);assert.equal(writes,6);
+ }
+ console.log(JSON.stringify({suite:'current-frame-only',sides:['ac','dc'],commit:'mock',browser:false,native:false}));
+}else{
+const runtime=displayOwnerDirectory(path.resolve(root,'../../../Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
 const {chromium}=createRequire(path.join(runtime,'_monitor-steam.cjs'))('playwright');
-const out=path.resolve(root,'../../Build/Validation/monitor-steam-settings-20261009/browser');fs.mkdirSync(out,{recursive:true});
+const executablePath=fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE);
+const requested=process.env.YMCC_MONITOR_STEAM_OUT||null;
 const cases=[],images=[],errors=[],styles=[];
 const rtss=fs.readFileSync('src/views/RtssView.vue','utf8'),schedule=fs.readFileSync('src/views/PerformanceScheduleView.vue','utf8'),router=fs.readFileSync('src/router.ts','utf8');
 assert(!rtss.includes('title="FPS 锁帧"'));assert(!rtss.includes('RTSS 锁定帧率上限'));assert(schedule.includes('<RtssFrameLimit v-slot='));assert(router.includes("name: 'rtss', title: '监控'"));
+await withBrowserFixtureOutput(requested,async out=>{
 const mocks={
  '@/bridge/frameRateLimits':`import {frameRatePair,frameRateSetting} from './src/bridge/frameRateModel.ts';export {frameRatePair};const listeners=new Set();export async function loadGlobalFrameRates(){return frameRatePair(window.__fixture.frames)};export function onFrameRatesChanged(cb){listeners.add(cb);return ()=>listeners.delete(cb)};export async function saveGlobalFrameRate(side,value){const f=window.__fixture;f.frames[side]=frameRateSetting(value);f.fpsWrites.push({side,...f.frames[side]});for(const cb of listeners)cb(frameRatePair(f.frames));return frameRatePair(f.frames)};export async function applyIndependentFrameRates(){const f=window.__fixture;f.limit=f.frames.ac.fps;f.limitWrites.push(f.limit);return true;}`,
  '@/bridge/yeman':`const f=()=>window.__fixture;export const FPS_MIN=20,FPS_CEILINGS=[0,30,60,90,120,200,300],RTSS_ZOOM_MIN=1,RTSS_ZOOM_MAX=12,BOOT_RTSS_TASK='rtss',BOOT_MIRROR_CHANGED_EVENT='boot-mirror';
@@ -28,9 +79,9 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`import {c
 }}]});
 const css=fs.readFileSync('src/styles/tokens.css','utf8')+'\n'+styles.join('\n');
 const html='<!doctype html><meta charset="utf-8"><style>'+css+'\nbody{margin:0;background:var(--bg-solid);font-family:system-ui;color:var(--text)}#app{max-width:720px;margin:auto;padding:14px;box-sizing:border-box}.card{background:var(--bg-panel);border:1px solid var(--border);border-radius:var(--radius);padding:12px 14px;margin-bottom:10px}.schedule-fixture h2{font-size:14px}</style><main id="app"></main><script src="/fixture.js"></script>';
-const server=createServer((r,res)=>{res.setHeader('Content-Type',r.url==='/fixture.js'?'text/javascript':'text/html; charset=utf-8');res.end(r.url==='/fixture.js'?result.outputFiles[0].text:html)});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));let browser;
+const server=createServer((r,res)=>{res.setHeader('Content-Type',r.url==='/fixture.js'?'text/javascript':'text/html; charset=utf-8');res.end(r.url==='/fixture.js'?result.outputFiles[0].text:html)});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));let browser,session;
 try{
- browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});const page=await browser.newPage({viewport:{width:720,height:1120}});page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:'+server.address().port);
+ session=await launchBootBrowser(()=>chromium,{executablePath});browser=session.browser;const page=await browser.newPage({viewport:{width:720,height:1120}});page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:'+server.address().port);
  await page.waitForFunction(()=>document.querySelector('.steam-monitor .dd-trigger:not(:disabled)') && document.querySelector('.rtss-frame-limit input[type=range]'));
  assert.equal(await page.locator('.page .state-card').count(),0);assert.equal(await page.locator('.page .rtss-frame-limit').count(),0);
  assert.equal(await page.locator('.monitor-template-head .switch').count(),2);assert.equal(await page.locator('.steam-monitor input[type=range]').count(),3);
@@ -74,9 +125,12 @@ try{
  for(const width of [720,580,420]){await page.setViewportSize({width,height:1120});await page.waitForTimeout(80);
   const rects=await page.locator('.steam-monitor-selects .dd-trigger').evaluateAll(nodes=>nodes.map(n=>{const r=n.getBoundingClientRect();return {y:r.y,h:r.height,w:r.width}}));assert(Math.abs(rects[0].y-rects[1].y)<1);assert(Math.abs(rects[0].h-rects[1].h)<1);assert(Math.abs(rects[0].w-rects[1].w)<1);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   const head=await page.locator('.monitor-template-head').evaluate(n=>{const t=n.querySelector('h3').getBoundingClientRect();return [...n.querySelectorAll('.switch')].map(s=>{const r=s.getBoundingClientRect();return Math.abs((r.y+r.height/2)-(t.y+t.height/2))})});assert(head.every(v=>v<1));
-  cases.push('Dropdown/switch rows have matching horizontal alignment and no overflow at '+width+'px');const file=path.join(out,'monitor-steam-'+width+'.png');await page.screenshot({path:file,fullPage:true});images.push(file);
+  cases.push('Dropdown/switch rows have matching horizontal alignment and no overflow at '+width+'px');if(requested){const name='monitor-steam-'+width+'.png';writeBootFixtureFile(out,name,await page.screenshot({fullPage:true}));images.push(path.join(out,name));}
  }
  await page.evaluate(()=>window.__unmount());assert.equal(await page.evaluate(()=>Object.values(window.__fixture.events).reduce((n,set)=>n+set.size,0)),0);assert.deepEqual(errors,[]);
  cases.push('Unmount clears native subscriptions; no page errors or real settings/hardware touched');
- const report={suite:'Monitor/Steam UI browser',passed:cases.length,cases,images,pageErrors:errors,scope:'Actual production Vue components and controls; IPC/process/settings mocked; no Steam instance or user settings changed'};fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
-}catch(error){console.error('UI test error',error);if(browser){const pages=browser.contexts().flatMap(c=>c.pages());for(const page of pages){console.error(await page.evaluate(()=>({menus:[...document.querySelectorAll('.dd-menu')].map(n=>n.textContent),active:document.activeElement?.outerHTML,fixture:{calls:window.__fixture.calls,steam:window.__fixture.steam}})));await page.screenshot({path:path.join(out,'failure.png'),fullPage:true});}}throw error;}finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}
+ const report={suite:'Monitor/Steam UI browser',passed:cases.length,cases,images,pageErrors:errors,scope:'Actual production Vue components and controls; IPC/process/settings mocked; no Steam instance or user settings changed'};if(requested)writeBootFixtureFile(out,'results.json',JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+}catch(error){console.error('UI test error',error);if(browser){const pages=browser.contexts().flatMap(c=>c.pages());for(const page of pages){console.error(await page.evaluate(()=>({menus:[...document.querySelectorAll('.dd-menu')].map(n=>n.textContent),active:document.activeElement?.outerHTML,fixture:{calls:window.__fixture.calls,steam:window.__fixture.steam}})));if(requested)writeBootFixtureFile(out,'failure.png',await page.screenshot({fullPage:true}));}}throw error;}finally{try{await session?.close();}finally{await new Promise(resolve=>server.close(resolve));}}
+});
+
+}

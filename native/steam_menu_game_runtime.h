@@ -230,6 +230,105 @@ static bool noTrackedMenuPid(const facts::TrackerSnapshot& observed,DWORD pid) n
     };
     return pid&&absent(source->processLifetime)&&absent(source->runningList);
 }
+// Only used on a manual foreground QAM miss. A log encoding discrepancy
+// can constrain an existing, independently pinned receiver, never establish
+// a tracker binding, authorize a card repair or become a sleep target.
+static bool menuPathSpelling(const std::wstring& image,std::string_view logged){
+    if(image.empty()||image.size()>32767||image.find(L'\0')!=image.npos||
+       logged.empty()||logged.size()>4*32767||logged.find('\0')!=logged.npos)return false;
+    const auto normalize=[](std::wstring path){
+        std::replace(path.begin(),path.end(),L'/',L'\\');
+        if(path.starts_with(L"\\\\?\\")){
+            if(path.size()>=8&&CompareStringOrdinal(path.data()+4,4,L"UNC\\",4,TRUE)==CSTR_EQUAL)
+                path.replace(0,8,L"\\\\");
+            else path.erase(0,4);
+        }
+        return path;
+    };
+    const auto wanted=normalize(image);
+    const auto file=wanted.rfind(L'\\');
+    if(file==wanted.npos||file+1==wanted.size()||
+       (!(wanted.size()>3&&wanted[1]==L':'&&wanted[2]==L'\\')&&!wanted.starts_with(L"\\\\")))return false;
+    const auto decode=[](UINT cp,std::string_view bytes)->std::wstring{
+        const auto n=static_cast<int>(bytes.size());
+        const int count=MultiByteToWideChar(cp,MB_ERR_INVALID_CHARS,bytes.data(),n,nullptr,0);
+        if(count<=0||count>32767)return {};
+        std::wstring text(count,L'\0');
+        if(MultiByteToWideChar(cp,MB_ERR_INVALID_CHARS,bytes.data(),n,text.data(),count)!=count)return {};
+        return text;
+    };
+    const auto same=[&](const std::wstring& path){
+        return wanted.size()==path.size()&&CompareStringOrdinal(wanted.data(),static_cast<int>(wanted.size()),
+            path.data(),static_cast<int>(path.size()),TRUE)==CSTR_EQUAL;
+    };
+    const auto utf=decode(CP_UTF8,logged);
+    if(!utf.empty()){
+        auto path=normalize(utf);
+        if(same(path))return true;
+        // A loss marker may stand for ONE non-ASCII scalar in a directory.
+        // Preserve every separator, all ASCII, and the entire executable name.
+        if(path.find_first_of(L"?\ufffd")!=path.npos){
+            std::wstring restored;
+            restored.reserve(wanted.size());
+            for(wchar_t ch:path){
+                if(ch==L'?'||ch==L'\ufffd'){
+                    const auto i=restored.size();
+                    if(i>=file||wanted[i]<128)return false;
+                    restored.push_back(wanted[i]);
+                    if(IS_HIGH_SURROGATE(wanted[i])&&i+1<file&&IS_LOW_SURROGATE(wanted[i+1]))
+                        restored.push_back(wanted[i+1]);
+                }else restored.push_back(ch);
+            }
+            return same(restored);
+        }
+    }
+    // Strict round trips only. Decode legacy bytes BEFORE folding separators:
+    // 0x5c can be the second byte of a Chinese character. No best-fit mapping.
+    if(std::none_of(logged.begin(),logged.end(),[](unsigned char c){return c>=128;}))return false;
+    const UINT acp=GetACP();
+    for(const UINT cp:{936u,1252u,(acp==936||acp==1252)?CP_UTF8:acp}){
+        if(cp==CP_UTF8)continue;
+        const auto legacy=utf.empty()?decode(cp,logged):std::wstring{};
+        const auto& text=utf.empty()?legacy:utf;
+        if(text.empty())continue;
+        BOOL lossy=FALSE;
+        std::string encoded(text.size()*2,'\0');
+        const int n=WideCharToMultiByte(cp,WC_NO_BEST_FIT_CHARS,text.data(),static_cast<int>(text.size()),
+            encoded.data(),static_cast<int>(encoded.size()),nullptr,&lossy);
+        if(!n||lossy)continue;
+        encoded.resize(n);
+        if(utf.empty()){
+            if(encoded==logged&&same(normalize(text)))return true;
+        }else if(decode(cp,encoded)==text&&same(normalize(decode(CP_UTF8,encoded))))return true;
+    }
+    return false;
+}
+static facts::TrackerIdentity menuEncodingConstraint(const facts::TrackerSnapshot& observed,DWORD pid){
+    const auto* source=observed.parsedSource.get();
+    const auto& game=observed.key.observation.selectedGame;
+    if(!pid||game.pid!=pid||observed.status!=facts::TrackerStatus::ParserUnknown||
+       !observed.observation.metadataComplete||!source||!source->sourceRevision||
+       source->sourceRevision!=observed.observation.sourceRevision||observed.earliestLocalSecond.empty())return {};
+    const auto rowFor=[&](const facts::TrackerScopeProjection& scope){
+        const auto& rows=scope.inventory.members;
+        if(!scope.inventory.complete||scope.inventory.sourceRevision!=source->sourceRevision||
+           scope.binding.sourceRevision!=source->sourceRevision||scope.binding.status!="unknown")return rows.end();
+        auto found=rows.end();
+        for(auto it=rows.begin();it!=rows.end();++it)if(it->pid==pid){
+            if(found!=rows.end()||it->identityConflict||!it->sourceLine||!it->fullGameIdKnown||
+               !exactGameId(it->appid,it->fullGameId)||it->at<observed.earliestLocalSecond||
+               it->at>observed.latestLocalSecond)return rows.end();
+            found=it;
+        }
+        return found;
+    };
+    const auto lifetime=rowFor(source->processLifetime),running=rowFor(source->runningList);
+    if(lifetime==source->processLifetime.inventory.members.end()||running==source->runningList.inventory.members.end()||
+       lifetime->sourceLine!=running->sourceLine||lifetime->appid!=running->appid||
+       lifetime->fullGameId!=running->fullGameId||lifetime->at!=running->at||lifetime->path!=running->path||
+       !menuPathSpelling(game.exactPath,lifetime->path))return {};
+    return {lifetime->appid,lifetime->fullGameId};
+}
 // Some launchers log "..\bin\game.exe". This is only a constraint on an
 // existing receiver, never a tracker binding or permission to publish a card.
 static DWORD relativeMenuApp(const facts::TrackerSnapshot& observed,DWORD pid){
@@ -577,10 +676,11 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
     const auto fallback=[&]{if(!current())return cancelled();if(mustKeepGame)return refused("steam-menu-game-original-route-lost");return finishWithContext(steamLiveRequest(account,request,current));};
     const bool existingOnly=negative&&origin&&origin->source==Source::Foreground&&
         request.value("operation",json())=="menu.button"&&request.value("menu",json())=="quick-access";
-    DWORD relativeApp=0;
+    facts::TrackerIdentity receiverConstraint{};
     if(existingOnly&&!noTrackedMenuPid(*association.observation,game.pid)){
-        relativeApp=relativeMenuApp(*association.observation,game.pid);
-        if(!relativeApp)return refused("steam-menu-game-not-tracked","menu-game-tracker-association");
+        if(const auto app=relativeMenuApp(*association.observation,game.pid))receiverConstraint={app,app};
+        else receiverConstraint=menuEncodingConstraint(*association.observation,game.pid);
+        if(!receiverConstraint.appid)return refused("steam-menu-game-not-tracked","menu-game-tracker-association");
     }
     if(negative&&!existingOnly)return origin?refused("steam-menu-game-not-tracked","menu-game-tracker-association"):fallback();
     const bool freshAssociation=!negative&&association.kind==Kind::ObservedAssociation&&trackedGame->provenance.sourceReadThisFlight;
@@ -658,7 +758,7 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
             if(app&&app<=MAXDWORD)hostObservation.reportedAppid=static_cast<DWORD>(app);
             std::uint64_t id=0;if(!pid||pid>MAXDWORD||!browser||browser>MAXDWORD||!app||app>MAXDWORD||
                !ymcc::sleepsteam::unsignedDecimal(row["gameid64"].get<std::string>(),id))continue;
-            if(relativeApp&&(app!=relativeApp||id!=relativeApp))continue;
+            if(receiverConstraint.appid&&(app!=receiverConstraint.appid||id!=receiverConstraint.fullGameId))continue;
             const facts::TrackerIdentity expected=existingOnly?facts::TrackerIdentity{static_cast<std::uint32_t>(app),id}:tracker;
             if(existingOnly?(!exactGameId(expected.appid,id)):
                 !menuRegistrationCandidate(tracker,lockedNativeQam,static_cast<std::uint32_t>(app),id))continue;

@@ -360,6 +360,23 @@ public:
         return split.reason!=28||(!split.acSplit.displayUs&&split.acSplit.sessionUs==parsed.sessionUs&&
                                   split.acSplit.sleepUs==parsed.sleepUs);
     }
+    // Separate from the shared completion watermark (which also accepts S4).
+    // Never turn a replay or a synthetic time into S3 wake authority.
+private:
+    KernelCycleSample liveS3_{};
+public:
+    void noteLiveS3(std::uint64_t generation,std::uint64_t at) noexcept {
+        std::lock_guard lock(mutex_);
+        if(generation&&at&&at>liveS3_.at)liveS3_={at,generation};
+    }
+    std::uint64_t liveS3For(std::uint64_t generation,std::uint64_t suspend) const noexcept {
+        std::lock_guard lock(mutex_);
+        if(!suspend||liveS3_.generation!=generation||liveS3_.at<=suspend||
+           unknownBoundaryGeneration_>=generation||entries_[0].at>=suspend||
+           latestExit_.at>=suspend||latestUnclassifiedExit_.at>=suspend||
+           latestUnclassifiedClassicResume_.at>=suspend||originalButtonWakeAt_>=suspend)return 0;
+        return liveS3_.at;
+    }
     void recordUnclassifiedClassicResume(KernelCycleSample sample) noexcept {
         if(!sample.at||!sample.generation)return;
         std::lock_guard lock(mutex_);
@@ -406,7 +423,7 @@ public:
         lastLongScreenOffReported_=lastBriefSleepScreenOffReported_=unknownBoundaryGeneration_=0;
         pendingScreenOffExit_={};idleDisplayExits_={};pendingIdleDisplayExits_={};
         controlSuspendEntry_={};
-        originalButtonWakeAt_=originalButtonWakeGeneration_=0;
+        originalButtonWakeAt_=originalButtonWakeGeneration_=0;liveS3_={};
         controlSuspendEntryAt_.store(0,std::memory_order_release);
         cancellationReadyVetoEntryAt_.store(0,std::memory_order_release);
     }

@@ -354,7 +354,8 @@ static bool checkClearQueue(const std::wstring& root) {
     resetFixture();
     const json permit={{"powerScope",json::array({7,2,11})},{"powerPublicationRevision",13}};
     const auto fill=[](const char* origin){
-        for(unsigned i=0;i<257;++i)inputCaptureQueueSample({{"kind","sample"},{"origin",origin},{"index",i}});
+        for(unsigned i=0;i<16;++i)inputCaptureQueueNeptune({100,1,2,90,10,22,0,{1,2,3,0,4,5}});
+        for(unsigned i=0;i<256;++i)inputCaptureQueueSample({{"kind","sample"},{"origin",origin},{"index",i}});
     };
     inputCaptureAppend({{"kind","pre-clear-disk"}});
     fill("detached");
@@ -693,9 +694,120 @@ static int neptuneFixture(unsigned count,bool mixed,bool pending=false){
     return 0;
 }
 
+static int neptuneConcurrentFixture() {
+    g_inputCapturePath=(fspath::current_path()/L"input-capture.jsonl").wstring();
+    const ymcc::logging::NeptuneCapture same{100,1,2,90,10,22,0,{1,2,3,0,4,5}};
+    for(unsigned i=0;i<7;++i)inputCaptureQueueNeptune(same);
+    // Hold the real writer until a second, identical run is in the fresh queue.
+    std::unique_lock<std::mutex> hold(g_inputCaptureMx);
+    std::thread detached([]{inputCaptureDrainQueuedSamples();});
+    const auto start=GetTickCount64();
+    while(g_inputCaptureSampleQueuePending.load() && GetTickCount64()-start<3000)std::this_thread::yield();
+    const bool swapped=!g_inputCaptureSampleQueuePending.load();
+    for(unsigned i=0;i<7;++i)inputCaptureQueueNeptune(same);
+    hold.unlock();
+    detached.join();
+    if(!swapped)return 31;
+    inputCaptureDrainQueuedSamples();
+    for(unsigned round=0;round<32;++round){
+        std::atomic<bool> ready{false};
+        const auto produce=[&](unsigned raw){
+            auto sample=same;
+            sample.tick+=round+1;
+            sample.raw=raw;
+            while(!ready.load(std::memory_order_acquire))std::this_thread::yield();
+            for(unsigned i=0;i<96;++i){
+                sample.sequence=(i/12u)-1u; // wrap after the first run
+                inputCaptureQueueNeptune(sample);
+            }
+        };
+        std::thread other(produce,4u);
+        std::thread writer([&]{
+            while(!ready.load(std::memory_order_acquire))std::this_thread::yield();
+            inputCaptureDrainQueuedSamples();
+        });
+        ready.store(true,std::memory_order_release);
+        produce(3u);
+        other.join();
+        writer.join();
+        inputCaptureDrainQueuedSamples();
+    }
+    g_inputCaptureLog.close();
+    std::ofstream("after.json")<<inputCaptureQueueEvidenceForExport().dump();
+    return g_inputCaptureLog.fail()?32:0;
+}
+
+static int neptuneRepeatFixture(bool overflow=false) {
+    g_inputCapturePath=(fspath::current_path()/L"input-capture.jsonl").wstring();
+    // Leave room for the independent age and capture tick increments below.
+    const ymcc::logging::NeptuneCapture sample{100,1,2,90,9,22,0,{1,2,3,0,4,5}};
+    if(overflow){
+        for(unsigned i=0;i<19;++i)inputCaptureQueueNeptune(sample);
+        for(unsigned i=0;i<256;++i)inputCaptureQueueSample({{"kind","sample"},{"index",i}});
+        std::ofstream("before.json")<<inputCaptureQueueEvidenceForExport().dump();
+        inputCaptureDrainQueuedSamples();
+        for(unsigned i=0;i<257;++i)inputCaptureQueueSample({{"kind","sample"},{"index",i}});
+        std::ofstream("next.json")<<inputCaptureQueueEvidenceForExport().dump();
+        inputCaptureDrainQueuedSamples();
+        g_inputCaptureLog.close();
+        return g_inputCaptureLog.fail()?29:0;
+    }
+    for(unsigned i=0;i<33;++i)inputCaptureQueueNeptune(sample);
+    auto changed=sample;
+    changed.axes[3]=-0.0;
+    inputCaptureQueueNeptune(changed);
+    for(auto* key:{&changed.tick,&changed.raw,&changed.power,&changed.age,&changed.captured}){
+        ++*key;
+        inputCaptureQueueNeptune(changed);
+    }
+    ++changed.sequence;
+    inputCaptureQueueNeptune(changed);
+    inputCaptureQueueSample({{"kind","controller-motion-owner"}});
+    inputCaptureQueueNeptune(changed);
+    inputCaptureDrainQueuedSamples();
+    inputCaptureQueueNeptune(changed);
+    auto legion=changed.record();
+    legion["family"]="legion-controller";
+    inputCaptureQueueSample(legion);
+    inputCaptureQueueSample(legion);
+    inputCaptureDrainQueuedSamples();
+    g_inputCaptureLog.close();
+    return g_inputCaptureLog.fail()?27:0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     if(argc==3 && std::wstring_view(argv[1])==L"--neptune"){
         const std::wstring_view scenario(argv[2]);
+        if(scenario==L"repeat-concurrent")return neptuneConcurrentFixture();
+        if(scenario==L"repeat")return neptuneRepeatFixture();
+        if(scenario==L"repeat-overflow")return neptuneRepeatFixture(true);
+        if(scenario==L"replay"){
+            // Offline queue replay, no device or file writer. Drain at fixed offer
+            // boundaries so both packed and uncompressed inputs fit in the queue.
+            std::string line;
+            unsigned offered=0;
+            const auto emit=[]{
+                for(const auto& row:g_inputCaptureSampleQueue)std::cout<<row.dump()<<'\n';
+                g_inputCaptureSampleQueue.clear();
+            };
+            while(std::getline(std::cin,line)){
+                auto row=json::parse(line);
+                if(row.value("family","")=="neptune-hid" && row.contains("neptuneRevSeqV1")){
+                    const auto& pair=row.at("neptuneRevSeqV1");
+                    const auto& g=row.at("g");
+                    const auto& d=row.at("dps");
+                    ymcc::logging::NeptuneCapture offer{row.at("t"),row.at("powerGeneration"),row.at("rawGeneration"),
+                        row.at("capturedAt"),row.at("sampleAgeMs"),pair.at(0),pair.at(1),
+                        {d.at("x"),d.at("y"),d.at("z"),g.at("x"),g.at("y"),g.at("z")}};
+                    row.erase("writerPid");row.erase("writerProcessCreation100ns");
+                    if(offer.record().dump()!=row.dump())return 30;
+                    inputCaptureQueueNeptune(offer);
+                } else inputCaptureQueueSample(std::move(row));
+                if(++offered%256==0)emit();
+            }
+            emit();
+            return g_inputCaptureSampleQueueDrops==0 && std::cout.good()?0:28;
+        }
         if(scenario==L"normal")return neptuneFixture(5,false);
         if(scenario==L"overflow")return neptuneFixture(257,false);
         if(scenario==L"mixed")return neptuneFixture(256,true);

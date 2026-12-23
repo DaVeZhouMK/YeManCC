@@ -1,3 +1,4 @@
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
 // End-to-end contract regressions: actual native-publisher fixtures -> single
 // YMCC hub -> HUD model -> both wire protocols -> display expiry/preview owner.
 // Uses injected time and replies, never another monitor/device collector.
@@ -11,7 +12,7 @@ const relative=path.relative(workspace,evidence);
 assert(!path.isAbsolute(relative)&&relative.split(path.sep)[0]!=='..','FPS evidence must stay inside the workspace');
 const {build}=createRequire(path.join(root,'package.json'))('esbuild');
 const mocks={'./ipc':'export class IpcRemoteError extends Error{}export async function invoke(){throw Error("no native IPC")}export const isNativeRuntime=false;export function on(){return()=>{}}','./api':'export const windowApi={};export const fs={};','./monitorAppliedTdp':'export function subscribeMonitorTdpState(){return()=>{}}export function advanceMonitorTdpDisplay(){}'};
-const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/monitorData.ts';export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/monitorHudFreshness.ts';export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorHudPreview.ts';export * from './src/bridge/desktopHudProtocol.ts';export * from './src/bridge/monitorHudProtocol.ts';`},bundle:true,format:'esm',platform:'node',write:false,alias:{'@':path.join(root,'src')},plugins:[{name:'isolate-runtime',setup(b){b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:null);b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));}}]});
+const result=await withMonitorModelOutput(null,'fps-limit',()=>build({stdin:{resolveDir:root,loader:'ts',contents:`export * from './src/bridge/monitorData.ts';export * from './src/bridge/monitorHudModel.ts';export * from './src/bridge/monitorHudFreshness.ts';export * from './src/bridge/monitorDisplayFeed.ts';export * from './src/bridge/monitorHudPreview.ts';export * from './src/bridge/desktopHudProtocol.ts';export * from './src/bridge/monitorHudProtocol.ts';`},bundle:true,format:'esm',platform:'node',write:false,alias:{'@':path.join(root,'src')},plugins:[{name:'isolate-runtime',setup(b){b.onResolve({filter:/.*/},a=>mocks[a.path]?{path:a.path,namespace:'mock'}:null);b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts'}));}}]}));
 const m=await import('data:text/javascript;base64,'+Buffer.from(result.outputFiles[0].contents).toString('base64'));
 const cases=[];async function test(name,fn){try{await fn();cases.push({name,ok:true});}catch(e){cases.push({name,ok:false,error:String(e.stack)});}}
 const flush=async()=>{for(let i=0;i<12;i++)await Promise.resolve();};

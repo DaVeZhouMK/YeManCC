@@ -1,8 +1,9 @@
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import assert from 'node:assert/strict';
-import {buildSync} from 'esbuild';
-const {outputFiles}=buildSync({stdin:{resolveDir:process.cwd(),contents:`
+import {build} from 'esbuild';
+const {outputFiles}=await withMonitorModelOutput(null,'cpu-alerts',()=>build({stdin:{resolveDir:process.cwd(),contents:`
 export {normalizeMonitorOutput,setCpuAlert} from './src/bridge/monitorHudModel';
-export {createCpuAlerts} from './src/bridge/monitorCpuAlerts';`},bundle:true,platform:'node',format:'cjs',write:false});
+export {createCpuAlerts} from './src/bridge/monitorCpuAlerts';`},bundle:true,platform:'node',format:'cjs',write:false}));
 const mod={exports:{}};
 new Function('module',outputFiles[0].text)(mod);
 const {normalizeMonitorOutput,setCpuAlert,createCpuAlerts}=mod.exports;

@@ -91,6 +91,10 @@ export async function launchSteamAddon(exe:string,options:any){
 }
 export async function invoke(command:string,args:any){
  if(command==='cpu.topology'&&state.ccdTopology){record('fixture.ccdProbe',args);return copy(state.ccdTopology);}
+ if(command==='steam.links.config.get' && !args?.key && (window as any).__holdCommonRead){
+  (window as any).__holdCommonRead=false;
+  await new Promise<void>(resolve=>{(window as any).__releaseCommonRead=resolve;});
+ }
  if(command==='steam.links.config.edit'){
   record('fixture.linkedEdit',args);
   const config=await invokeRuntimePort('steam.links.config.get',{});

@@ -71,8 +71,24 @@ const vibrationTestBusy = ref(false);
 const vibrationTestMessage = ref('');
 const vibrationTestFailed = ref(false);
 let retireVibrationTest: (() => void) | undefined;
-function lightingFailure(reason?: string): string {
+function lightingFailure(reason?: string, note?: string): string {
+  // The helper note may include an OS path or device name. Classify locally;
+  // never display it verbatim or repeat a possibly submitted write.
+  if (reason === 'light-setter-result-not-ok' && typeof note === 'string') {
+    if (/^Access to the path 'COM[0-9]+' is denied\.$/i.test(note))
+      return '灯光串口访问被拒绝。请检查是否有其他灯控程序占用，再手动重试。';
+    if (note.startsWith('OneX lighting serial port not found') || note === 'onex-serial-port-unavailable')
+      return '未找到可用的灯光串口，请检查设备连接和驱动。';
+    if (note === 'onex-write-queue-failed' || note === 'onex-write-queue-timeout')
+      return '灯光写入未确认，请检查实际灯效并导出日志。';
+  }
   switch (reason?.trim()) {
+    case 'owner-lease-busy':
+    case 'owner-quiesce-not-live':
+    case 'owner-initialization-not-complete':
+      return '手柄灯光接口正忙或尚未就绪，请稍后手动重试。';
+    case 'light-setter-result-not-ok':
+      return '灯光组件未完成设置，请导出本次日志。';
     case 'aura-device-unavailable':
     case 'aura-reopen-failed':
       return 'ROG Aura 灯光接口未连接或无法打开，请等待内置手柄连接后重试。';
@@ -489,7 +505,7 @@ async function applyLed(permit: LightingPermit): Promise<boolean> {
         ? '归还请求已完成，原厂灯光和充电显示仍需手动确认。'
         : `原厂灯光归还未完成：${result.reason ?? '回执未确认'}`
       : !result.ok
-      ? `灯光应用失败：${lightingFailure(result.reason)}`
+      ? `灯光应用失败：${lightingFailure(result.reason, result.note)}`
       : result.physicalEffectVerified === true
         ? '掌机灯光已应用并取得实体确认。'
         : '灯光请求已完成，实体效果仍需手动确认。';

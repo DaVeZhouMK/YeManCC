@@ -21,13 +21,16 @@ const read=file=>fs.readFileSync(file,'utf8').replaceAll('\r\n','\n');
 const main=read(mainFile),client=read(clientFile);
 const part=(s,start,end,include=0)=>{const a=s.indexOf(start),b=s.indexOf(end,a+start.length);assert(a>=0&&b>a,start);return s.slice(a,b+include);};
 const fixture=read('tools/fixtures/rtss_profile_power.cpp.in');
+// Extract the reload owner only. The legacy bridge may have its own #ifdef.
+const clientEnd=client.includes('#ifdef YMCC_RTSS_LEGACY_BRIDGE_FIXTURE\nstruct RtssBridgeSearch')
+  ? '#ifdef YMCC_RTSS_LEGACY_BRIDGE_FIXTURE\nstruct RtssBridgeSearch' : 'struct RtssBridgeSearch';
 const source='#define FIXTURE_SCOPED '+Number(!before)+'\n'+fixture
   .replace('// ACTUAL_POLICY',part(main,'class PowerPolicyWriteScope {','static PowerPolicyWriteScope requireMediaReadPermit('))
   .replace('// ACTUAL_ATOMIC_WRITE',before?'':part(main,'bool sgWriteFileAtomicFlags(const std::wstring& path, const std::string& content, bool durable,','static bool sgWriteFileAtomic(const'))
   .replace('// ACTUAL_CONFIG_TEXT',before?'':part(main,'static std::string decodeWindowsConfigText(','static void reg_fs() {'))
   .replace('// ACTUAL_FILE_INGRESS',before?'':part(main,'    ipc_on("fs.writeTextFileAtomic",','    // Frontend must discover the same effective root'))
   .replace('// ACTUAL_RUNNER',part(main,'static bool sgRunExeSync(','\n}\n',2))
-  .replace('// ACTUAL_CLIENT',part(client,'static std::mutex g_rtssBridgeMx;','struct RtssBridgeSearch'))
+  .replace('// ACTUAL_CLIENT',part(client,'static std::mutex g_rtssBridgeMx;',clientEnd))
   .replace('// ACTUAL_INGRESS',before?'':part(main,'static json rtssReloadRequest(','enum class RtssOverlayOperation'))
   .replace('// BASELINE_REGISTRATION',before?part(main,'    ipc_on("rtss.reloadProfiles",','    const auto withRtssOverlayPower='):'');
 const files=[mainFile,clientFile,helper,'native/rtss/profile_power.h','native/monitor_rtss_config_evidence.h','tools/fixtures/rtss_profile_power.cpp.in','tools/fixtures/rtss_profile_power_fake_sdk.cpp'];
@@ -71,7 +74,7 @@ const failed=result.checks.filter(c=>!c.ok).map(c=>c.name);
 assert.equal(run.status,before?1:0,JSON.stringify({status:run.status,failed}));
 assert.equal(result.checks.length,before?8:38);
 assert.deepEqual(failed,before?result.checks.filter((_,i)=>![3,4,6].includes(i)).map(c=>c.name):[]);
-return {out,before:!!before,checks:result.checks.length,failed};
+return {out,before:!!before,checks:result.checks.length,failed,syntheticProfile:result.syntheticProfile};
 }
 
 function cleanOwnedSlot(out,owner){

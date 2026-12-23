@@ -148,18 +148,22 @@ struct Refocus {
         }
         const bool searching=source==HudReading::any;
         if(searching&&(tick-checked<intervalMs||primaryPoll==lastPoll))return;
-        if(searching){checked=tick;lastPoll=primaryPoll;}
+        // A background game cannot spend the scan budget. Keep the due
+        // scan pending until foreground ownership is proved on a new poll.
+        if(searching)lastPoll=primaryPoll;
         const auto status=[&](const char* reason){
             if(!lastStatus||std::string_view(lastStatus)!=reason){lastStatus=reason;report(reason,source);}
         };
-        const auto withdraw=[&](const char* reason){
+        const auto withdraw=[&](const char* reason,bool attempted=true){
             if(!searching){
-                source=HudReading::any;checked=tick;lastPoll=primaryPoll;
+                source=HudReading::any;lastPoll=primaryPoll;
+                if(attempted)checked=tick;
                 output.reset();output.bind(pid,birth,now);
             }
             status(reason);
         };
-        if(!verify()){withdraw("foreground-unconfirmed");return;}
+        if(!verify()){withdraw("foreground-unconfirmed",false);return;}
+        if(searching)checked=tick;
         HudReading match;
         match.source=source;
         if(!read(match)){withdraw("no-matching-row");return;}

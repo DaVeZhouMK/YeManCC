@@ -40,6 +40,16 @@ template<class Ports> ScaleResult ensureScaling(Ports& p) {
     for (;;) {
         if (!p.ready()) { r.pending=r.invoked||r.stopInvoked; r.reason="context-changed"; return r; }
         if (!p.valid()) { r.reason="process-identity-changed"; return r; }
+        // On an explicit, identity-bound request the quick menu may still
+        // own focus. Wait within the existing total budget, without polling
+        // UIA or invoking against its previous profile. Never rejoin after
+        // the first foreground pin, stop, or invoke.
+        if(!pinned&&p.waitForGameReturn()){
+            if(p.now()-started>=4200){r.reason="target-not-foreground";return r;}
+            if(!p.foregroundMatches()){p.pauseForGameReturn();continue;}
+            pinned=true;
+            if(!p.ready()||!p.valid()){r.reason="context-changed";return r;}
+        }
         const bool fresh=p.now()>=nextRead;
         if(fresh){r.receipt=p.observe();nextRead=p.now()+1000;}
         const auto& snapshot=r.receipt;

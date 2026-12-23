@@ -5,12 +5,14 @@ import {gameMirrorIdentity} from './deckyGameActions'
 import {closeGame} from './gameproc'
 import {captureTaskBatchPower,launchSteamAddon} from './yeman'
 import {tryAcquireQuickAction} from './quickActionLock'
+import {SCREEN_DOWNLOAD_PATH} from './quickAppDefaults'
 import {menuTool,scheduleCapture} from './gameMenuTools'
 import {getSettingsGeneration,getSettingsRecoveryState,readSettingsSection,loadScopedSettings} from './settingsRepository'
 import {quickAppIconKind,quickAppIconVariant} from './quickAppIcons'
 import {loadGameCustomConfig,onGameCustomConfigChanged,setGameCustomAutoMemory} from './performanceSchedule'
 import {readSteamLinkedConfig} from './steamLinkedConfig'
 import {captureYSettings,yDefaults,yLosslessRows} from '../components/yLosslessOptions'
+import {captureLsFileChoice,lsFileChoices,losslessVersionLabel} from './quickapp'
 import {applyYSettings} from '../components/applyYSettings'
 import type {MenuScope,MenuView,MenuRow} from './deckyMenuPage'
 
@@ -142,21 +144,24 @@ export async function projectQuickMenu(scope:MenuScope,pane:string):Promise<Menu
   if(game&&!game.path?.trim())return {rows:[],notice:'游戏路径未确认，请稍后重试',async act(){throw Error('游戏路径未确认')}}
   const path=game?.path||''
   const preset=captureYSettings(path),initial=preset.value??yDefaults
-  const linked=await readSteamLinkedConfig(signal).catch(()=>null)
+  const selection=captureLsFileChoice()
+  const [linked,version]=await Promise.all([readSteamLinkedConfig(signal).catch(()=>null),
+   losslessVersionLabel(check).catch(()=>'启动版本 · 未识别')])
   check()
   const config=linked&&linked!=='pending'&&linked.fixed.steamscale.token?linked:null
   const rows:MenuRow[]=yLosslessRows.map(r=>({id:r.key,label:r.name,value:initial[r.key]??yDefaults[r.key],
    options:r.choices.map(([value,label])=>({value,label}))}))
   rows.splice(2,0,{id:'flow',label:'缩放比例',value:initial.flow,min:25,max:100,step:5})
   if(config)rows.push({id:'boot',label:'跟随 YMCC 开机启动',value:config.fixed.steamscale.enabled})
-  rows.push({id:'saveLossless',label:'应用'})
-  return {rows,defaults:{...yDefaults,boot:false},notice:(path?'当前游戏':'通用预设')+' · 新建 EXE 预设时生效'+(config?'':' · 开机联动未确认'),
+  rows.push({id:'fileChoice',label:'文件选择',value:selection.value,options:[...lsFileChoices]},
+   {id:'launchVersion',label:version,disabled:true},{id:'saveLossless',label:'应用'})
+  return {rows,defaults:{...yDefaults,boot:false,fileChoice:'auto'},notice:(path?'当前游戏':'通用预设')+' · 画面预设仅用于新增 EXE，文件选择在下次启动时生效'+(config?'':' · 开机联动未确认'),
    async act(key,raw){
     check()
     if(key!=='saveLossless'||!raw||typeof raw!=='object'||Array.isArray(raw))throw Error()
     const input=raw as Record<string,unknown>
     const selected={...yDefaults}
-    const unchanged=()=>owns()&&preset.current()
+    const unchanged=()=>owns()&&preset.current()&&selection.current()
     for(const row of yLosslessRows){
      const choice=row.choices.find(([value])=>value===input[row.key])
      if(!choice)throw Error()
@@ -164,13 +169,17 @@ export async function projectQuickMenu(scope:MenuScope,pane:string):Promise<Menu
     }
     if(typeof input.flow!=='number'||!Number.isInteger(input.flow)||input.flow<25||input.flow>100||input.flow%5||
        (config&&typeof input.boot!=='boolean'))throw Error()
+    const choice=lsFileChoices.find(item=>item.value===input.fileChoice)
+    if(!choice)throw Error()
     selected.flow=input.flow
     if(!unchanged())throw Error()
     const release=tryAcquireQuickAction('decky-y-settings')
     if(!release)throw Error()
     try{
-     await applyYSettings(path,selected,config,typeof input.boot==='boolean'?input.boot:null,power,unchanged,signal)
-     return {notice:'已保存，插帧设置仅在新建 EXE 预设时生效'}
+     await applyYSettings(path,selected,config,typeof input.boot==='boolean'?input.boot:null,power,unchanged,signal,{
+      initial,fileChanged:choice.value!==selection.value,saveFileChoice:()=>selection.save(choice.value),
+     })
+     return {notice:'已保存，文件选择在下次启动小黄鸭时生效'}
     }finally{release()}
    }}
  }
@@ -196,6 +205,7 @@ export async function projectQuickMenu(scope:MenuScope,pane:string):Promise<Menu
  const items=apps.items
  return {rows:[
   {id:'switch',label:'切换程序'},{id:'desktop',label:'返回桌面'},
+  {id:'download',label:'关屏下载'},
   {id:'close',label:'关闭游戏',disabled:!target},
   {id:'topology',label:'多显示器切换',options:topologyOptions},
   {id:'auto',label:'添加专属',value:config?.autoMemory?'auto':'manual',disabled:!config,
@@ -221,6 +231,19 @@ export async function projectQuickMenu(scope:MenuScope,pane:string):Promise<Menu
    return {notice:'已请求切换：'+mode.label}
   }
   if(key==='switch')return switchPrograms(scope)
+  if(key==='download' && value===undefined){
+   const release=tryAcquireQuickAction('decky-screen-download')
+   if(!release)throw Error()
+   let dispatched=false
+   try{
+    const batch=captureTaskBatchPower(signal,undefined,{wire:power.wire,current})
+    if(!await launchSteamAddon(SCREEN_DOWNLOAD_PATH,{userInitiated:true,power:batch,isCurrent:current,onNativeDispatch:()=>{dispatched=true}}))throw Error()
+    return {close:true}
+   }catch(error){
+    if(dispatched)return {notice:'启动请求已发出，后续状态未确认'}
+    throw error
+   }finally{release()}
+  }
   if(key==='desktop'){
    if(!await shell.returnDesktop(power))throw Error()
    return {close:true}

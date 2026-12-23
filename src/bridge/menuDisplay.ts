@@ -6,6 +6,15 @@ import {getSettingsGeneration} from './settingsRepository'
 import {loadGameCustomConfig,onGameCustomConfigChanged} from './performanceSchedule'
 type Choice={id:string;size:string;hz:number}
 type Screen={current:string;options:Choice[];key:string;angle:number}
+// Match GameMenuDisplay::request before comparing panel ownership. A broken
+// observation is not evidence of rotation, a new panel or an external edit.
+function validScreen(screen:Screen|null|undefined):screen is Screen{
+ return !!screen&&typeof screen.key==='string'&&!!screen.key.trim()&&
+  Number.isInteger(screen.angle)&&screen.angle>=0&&screen.angle<=3&&
+  Array.isArray(screen.options)&&screen.options.every(row=>
+   typeof row?.id==='string'&&!!row.id.trim()&&typeof row.size==='string'&&!!row.size.trim()&&
+   Number.isSafeInteger(row.hz)&&row.hz>1)&&screen.options.some(row=>row.id===screen.current)
+}
 type Setting={size:string;hz:number}
 type Lease={who:string;key:string;angle:number;base:string;last:string}
 const empty=():Setting=>({size:'',hz:0})
@@ -38,12 +47,12 @@ function clearGame(exe:string){
 function hasSavedChoice(exe:string){
  return Object.keys(localStorage).some(k=>k.startsWith(keyFor(exe)))
 }
-let readRetry:ReturnType<typeof setTimeout>|undefined
+let readRetry:{timer:ReturnType<typeof setTimeout>;exitCurrent?:()=>boolean}|undefined
 function cancelReadRetry(){
- if(readRetry!==undefined)clearTimeout(readRetry)
+ if(readRetry)clearTimeout(readRetry.timer)
  readRetry=undefined
 }
-function schedule(change?:Setting,deleted=false,admit?:()=>boolean,read:'initial'|'retry'|'topology'='initial'){
+function schedule(change?:Setting,deleted=false,admit?:()=>boolean,read:'initial'|'topology'|{owner:string;operation:string}='initial'){
  cancelReadRetry()
  const ticket=++epoch
  menuBusy.value=true
@@ -54,21 +63,27 @@ function schedule(change?:Setting,deleted=false,admit?:()=>boolean,read:'initial
   const game=getPolicyGame()
   const exe=game?gamePolicyKey(game):''
   const owner=identity()
-  const current=()=>epoch===ticket&&power.current()&&isPolicyGameCurrent()&&identity()===owner
+  if(typeof read==='object'&&(read.owner!==owner||read.operation!==power.operationKey))return
+  const ownsTarget=()=>epoch===ticket&&isPolicyGameCurrent()&&identity()===owner
+  const current=()=>power.current()&&ownsTarget()
+  // A new publication can retire a read without a game or AC/DC event.
+  // Only the automatic re-read may capture a fresh permit for this operation.
+  const canReadAgain=()=>ownsTarget()&&captureSharedPowerPublicationPermit()?.operationKey===power.operationKey
   // The profile and panel share one retry. Never replay an edit, deletion
   // or write; recheck the live panel against the lease on the fresh read.
   const readFailed=(error:unknown):never=>{
-   if(!change&&read==='initial'&&current()&&(open||active||hasSavedChoice(exe))){
-    readRetry=setTimeout(()=>{
+   if(!change&&read==='initial'&&canReadAgain()&&(open||active||hasSavedChoice(exe))){
+    const timer=setTimeout(()=>{
      if(ticket!==epoch)return
      readRetry=undefined
-     if(current())void schedule(undefined,false,undefined,'retry')
+     if(canReadAgain())void schedule(undefined,false,undefined,{owner,operation:power.operationKey})
     },1000)
+    readRetry={timer,exitCurrent:!game&&active&&active.base!==active.last?canReadAgain:undefined}
    }
    throw error
   }
   const entry=exe?(await loadGameCustomConfig('read-only',{requireReady:true,displayCurrent:current}).catch(readFailed)).entries[exe]:undefined
-  if(!current())return
+  if(!current())return readFailed(Error())
   lastProfile=profileState(entry)
   const own=!!entry&&entry.enabled!==false&&!!game?.pid&&!!game.processCreated
   const who=own?JSON.stringify([exe,game?.pid,game?.processCreated]):''
@@ -76,8 +91,7 @@ function schedule(change?:Setting,deleted=false,admit?:()=>boolean,read:'initial
   const scope=own?exe:''
   if(!open&&!active&&!change&&!hasSavedChoice(scope))return
   const screen=await invoke<Screen>('game.menuDisplay',power.wire).catch(readFailed)
-  if(!current())return
-  if(!screen?.options?.length)readFailed(Error())
+  if(!current()||!validScreen(screen))readFailed(Error())
   const id=keyFor(scope)+JSON.stringify([screen.key,screen.angle])
   const view=JSON.stringify([owner,power.operationKey,id])
   if(change&&view!==displayed)throw Error()
@@ -88,7 +102,7 @@ function schedule(change?:Setting,deleted=false,admit?:()=>boolean,read:'initial
    if(target===screen.current)return
    if(!current()||!screen.options.some(o=>o.id===target))throw Error()
    const result=await invoke<{ok:boolean}>('game.menuDisplay',{...power.wire,key:screen.key,expected:screen.current,target,expires:Date.now()+3000})
-   if(!result?.ok)throw Error()
+   if(result?.ok!==true)throw Error()
    screen.current=target
   }
   // The screen key and rotation do not change when another app switches
@@ -168,7 +182,12 @@ export function displayFields(){
 export function refreshOpenDisplay(){
  if(!open)return
  const ticket=epoch
- void chain.then(()=>{if(open&&ticket===epoch)void schedule(undefined,false,undefined,'topology')})
+ void chain.then(()=>{
+  // A pending exit read already refreshes the list and rechecks the panel
+  // before restoring. A topology-only read would cancel it and drop the lease.
+  if(!open||ticket!==epoch||readRetry?.exitCurrent?.())return
+  void schedule(undefined,false,undefined,'topology')
+ })
 }
 export function displayRevision(){return epoch}
 export function startDisplay(){

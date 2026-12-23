@@ -291,6 +291,8 @@ await check('relay coalesces source invalidations and does not poll',async()=>{c
 await check('relay rejects unknown and mutation commands in read-only provider',async()=>{const f=relayFixture();f.relay.connected(peer);for(const command of ['shell.run','performance.setControls'])await f.relay.request({...peer,request:{command,runId,id:command,clientId:'c',sequence:1,args:command==='performance.setControls'?{patch:{tdp:20}}:{}}});assert.equal(f.reads(),0);assert(f.replies.every(x=>x.message.ok===false));f.relay.dispose();});
 async function hostFixture(){const f=await createMirrorHostFixture();f.ready();const read=async()=>{const before=f.replies.length;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return f.replies.slice(before).filter(x=>x.message.type==='snapshot').at(-1)?.message.snapshot;};return {f,read};}
 await check('host read is side-effect free and exposes only continuous performance controls',async()=>{const {f,read}=await hostFixture();const s=await read();assert.equal(s.ready,true);assert(s.performance);assert(!Object.hasOwn(s.game.fields,'acMode'));assert(!Object.hasOwn(s.game.fields,'dcMode'));assert(!Object.hasOwn(s.game.fields,'corePolicyMode'));assert(!Object.hasOwn(s.game.fields,'hyperThreadPolicy'));assert.equal(f.counts.saves,0);f.stop();
+ const {withMonitorModelOutput}=await import('./fixtures/hwinfo_fixture_output.mjs');
+ await withMonitorModelOutput(null,'decky-readonly',async()=>{
  // Real schedule + frame service + host, with only native/storage ports in memory.
  const {createPerformanceMemoryFixture,evaluatePerformanceModule}=await import('./fixtures/performance_memory_fixture.mjs');
  const {createRequire}=await import('node:module');const require=createRequire(path.join(process.cwd(),'package.json'));
@@ -1039,6 +1041,7 @@ await check('host read is side-effect free and exposes only continuous performan
  }
  console.log(JSON.stringify({actualFrameOwnerMeasurements:measurements,sharedOwnerMeasurements,storage:'memory ports',defaultParent:false}));
 
+ });
 });
 await check('host rejects old Decky game mode/core commands',async()=>{const {f,read}=await hostFixture();const s=await read();let n=0;for(const [field,value] of [['acMode','performance'],['dcMode','eco'],['corePolicyMode','only-small'],['hyperThreadPolicy','off']]){n++;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'game.setField',runId,id:'old:'+n,clientId:'old',sequence:n,generation:s.generation,revision:s.revision,identity:s.game.identity,args:{field,value}}});await flush();const r=f.replies.findLast(x=>x.message.id==='old:'+n)?.message;assert.equal(r.ok,false);}assert.equal(f.counts.saves,0);f.stop();});
 await check('host stop removes subscriptions and late source changes are inert',async()=>{const {f,read}=await hostFixture();await read();f.stop();assert.equal(f.observerStats().watchers,0);f.scheduleChanged();await flush();assert.equal(f.counts.saves,0);});

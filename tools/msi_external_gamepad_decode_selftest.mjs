@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import {calibrationFixtureChildEnvironment,makeFreshCalibrationFixtureOutput,reclaimOwnedFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {withControllerSignalOutput,calibrationFixtureChildEnvironment,makeFreshCalibrationFixtureOutput,reclaimOwnedFixtureScratch} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 // No recursion to the raw/witness runners. Only the fake-boundary binary runs;
 // real Windows/HidP declarations are checked by compilation, never execution.
@@ -38,25 +38,30 @@ const sdkLib = ['ucrt', 'um'].map(p => path.join(sdkRoot, 'Lib', sdkVersion, p, 
 const retainOutput = Boolean(process.env.YMCC_MSI_DECODE_OUT);
 const workspace = path.resolve(root, '../../..');
 assert.equal(path.relative('G:/YeManCC-Work', workspace), '', 'Run this fixture from the G workspace mainline');
-const slot = path.join(workspace, 'Temp', 'msi-gamepad-decode-scratch');
-const requested = retainOutput ? process.env.YMCC_MSI_DECODE_OUT : slot;
-const out = path.resolve(requested);
-const contains = (base, target) => {
-  const rel = path.relative(base, target);
-  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
-};
-if (retainOutput) {
-  assert(!/[:"%<>|?*\x00-\x1f]/.test(requested.replace(/^[a-z]:[\\/]/i, '')) &&
-    !requested.split(/[\\/]/).some(part => part !== '.' && part !== '..' && /[ .]$/.test(part)),
-    'Unsupported fixture output path spelling');
-  assert(!contains(out, slot) && !contains(slot, out), 'Explicit output cannot overlap the reserved scratch slot');
-}
 const quote = text => {
   assert(!/["\r\n%]/.test(text), 'Path must be safe for cmd batch quoting');
   return `"${text}"`;
 };
-quote(sdkInclude); quote(sdkLib); quote(vcvars); quote(out);
-makeFreshCalibrationFixtureOutput(workspace, out);
+quote(sdkInclude); quote(sdkLib); quote(vcvars);
+
+const requested=process.env.YMCC_MSI_DECODE_OUT;
+if(retainOutput){
+  assert(!path.resolve(requested).split(path.sep).some(x=>x.toLowerCase()==='msi-gamepad-decode-scratch'),
+    'Explicit output cannot overlap reserved scratch');
+  assert(!/[%"&|<>^!]/.test(requested),'Unsafe decoder output path');
+  await withControllerSignalOutput(root,requested,out=>execute(out));
+}else{
+  const {fixtureScratchParent}=await import('./boot_modes_fixture/harness.mjs');
+  const {withStandaloneOutputWriter,checkContents}=await import('./fixtures/hwinfo_fixture_output.mjs');
+  await withStandaloneOutputWriter(limits=>{
+    const slot=path.join(fixtureScratchParent(),'msi-gamepad-decode-scratch');
+    quote(slot);
+    makeFreshCalibrationFixtureOutput(workspace,slot);
+    execute(slot,()=>checkContents(slot,limits));
+  },{nativeScratch:true});
+}
+
+function execute(out,measure){
 const owned = retainOutput ? null : fs.lstatSync(out, {bigint:true});
 let childTerminal = true;
 const cpp = path.join(root, sources[1]);
@@ -67,7 +72,7 @@ const run = (command, args, logName) => {
   const p = spawnSync(command, args, { env, cwd: out, encoding: 'utf8', timeout: 120000, windowsHide: true });
   childTerminal = Number.isInteger(p.status) && !p.signal && !p.error;
   const text = (p.stdout || '') + (p.stderr || '');
-  fs.writeFileSync(path.join(out, logName), text);
+  if(retainOutput)fs.writeFileSync(path.join(out,logName),text,{flag:'wx'});
   assert.ifError(p.error);
   if (p.status !== 0) process.stdout.write(text);
   assert.equal(p.status, 0, `${path.basename(command)} succeeds`);
@@ -92,6 +97,7 @@ try {
       continue;
     }
     const text = run(exe, [], `${name}-result.txt`);
+    assert.match(text,/^checks=187 failures=0 productionHelperExercised=true /m);
     assert(text.includes('realRawInputCalls=0 realHidCalls=0 RESULT=PASS'), 'Actual helper passes all fake boundaries');
     console.log(`${name}: ${text.trim()}`);
     results.push({ name, compileOnly, passed: true, result: text.trim() });
@@ -99,12 +105,15 @@ try {
   assert(source.every(p => hash(p.path) === p.sha256), 'Sources unchanged during verification');
   const receipt = { source, productionHelperExercised: true, realRawInputCalls: 0, realHidCalls: 0,
     physicalDeviceVerified: false, samplerIntegrationTested: false, sdkVersion, results };
-  fs.writeFileSync(path.join(out, 'source-binding.json'), JSON.stringify(receipt, null, 2) + '\n');
+  if(retainOutput)fs.writeFileSync(path.join(out, 'source-binding.json'), JSON.stringify(receipt, null, 2) + '\n');
   console.log(JSON.stringify(receipt));
   if (retainOutput) console.log(`evidenceDirectory=${out}`);
 } finally {
   if (!retainOutput) {
-    if (childTerminal) console.log('MSI decode scratch reclaimed ' + JSON.stringify(reclaimOwnedFixtureScratch(workspace, slot, owned)));
-    else console.error('MSI decode scratch retained (subprocess termination unproven): ' + slot);
+    if (childTerminal) {
+      try { measure(); }
+      finally { console.log('MSI decode scratch reclaimed ' + JSON.stringify(reclaimOwnedFixtureScratch(workspace,out,owned))); }
+    } else console.error('MSI decode scratch retained (subprocess termination unproven): ' + out);
   }
+}
 }

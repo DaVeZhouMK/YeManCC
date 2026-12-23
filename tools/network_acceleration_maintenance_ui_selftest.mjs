@@ -52,7 +52,7 @@ async function scenario(name,test){
     const bridge=load('src/bridge/networkAccelerationStartup.ts',{
         './powerLifecycleState':power,'./ipc':ipc,'./yeman':{createTask(){assert.fail('must not create an unrelated task');}},
         './settingsRepository':{getSettingsGeneration:()=>1,assertSettingsGeneration:g=>assert.equal(g,1),
-            loadSettings:async()=>({startupDesired:{networkAccelerationOnBoot:true}}),getSettingsRecoveryState:()=>({status:'ready'}),
+            loadSettings:async()=>({startupDesired:{networkAccelerationOnBoot:true}}),getSettingsRecoveryState:()=>({status:'ready',persisted:true}),
             updateSettings(){assert.fail('maintenance must not persist a toggle setting');}},
     });
     const publish=next=>{fact=next;power.beginSharedPowerLifecycleReadback()(fact);};
@@ -151,8 +151,9 @@ await scenario('terminal receipt must use a Native status reachable for its oper
         }
     }
 });
-await scenario('default startup and presentation read do not submit maintenance',async({bridge,sent})=>{
+await scenario('default startup and presentation read do not submit maintenance',async({bridge,sent,commands})=>{
     await bridge.ensureNetworkAccelerationStartupDefault(new AbortController().signal);
+    assert.equal(commands.filter(cmd=>cmd==='updateAccel.bootTask').length,1,'confirmed ON must inspect its task once');
     assert.equal(await bridge.readNetworkAccelerationStartup(),true);
     assert.equal(sent.length,0);
 });

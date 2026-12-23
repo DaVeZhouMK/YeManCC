@@ -5132,6 +5132,16 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
         del report['neptuneMotionProjectionVersion']
         self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
 
+    def test_neptune_packed_evictions_keep_slots_separate_from_extra_copies(self):
+        notice = dict(kind='sample-queue-drop',writerPid=37,writerProcessCreation100ns=self.BIRTH,
+                      reason='diagnostic-writer-backlog',dropped=2,t=120)
+        detail = 'input-capture.jsonl'
+        rows = [notice] + [dict(notice,neptuneExtraCopiesDroppedV1=n) for n in (0,17,30,31,-1,True,None)]
+        common = self.audit([(detail,rows)],common=True)
+        counts = common['inputCaptureQueueNoticesV1']['members'][detail]
+        self.assertEqual(counts,dict(validRows=8,invalidRows=0,reportedEvictions=16,
+                                     extraCopyRows=3,extraCopiesDropped=47,invalidExtraCopyRows=4))
+
     def test_shared_queue_notice_survives_without_motion_rows(self):
         notice = dict(kind='sample-queue-drop',writerPid=37,writerProcessCreation100ns=self.BIRTH,
                       reason='diagnostic-writer-backlog',dropped=3,t=120)
@@ -5280,10 +5290,259 @@ class GyroSampleLaneComparisonTests(unittest.TestCase):
                     for _ in range(count):
                         z.writestr('controller-motion-evidence.json',json.dumps(
                             dict(row,exportOperation=snapshot) if snapshot else row))
-                view = audit_zip(path,{'baseEvents':[]})['commonEvidence']['neptuneMotionSnapshotV1']
+                from verify_log_decision_summary import verify_neptune_streams
+                archive = audit_zip(path,{'baseEvents':[]})
+                view = archive['commonEvidence']['neptuneMotionSnapshotV1']
                 self.assertEqual(view.get('operationBindingV1',view['state']),expected)
+                report = dict(archives=[archive],neptuneStreamReplayVersion=2)
+                self.assertEqual(verify_neptune_streams(report,[path])['state'],'verified')
+                view['operationBindingV1']='changed'
+                self.assertEqual(verify_neptune_streams(report,[path])['state'],'incomplete-or-mismatch')
                 self.assertNotIn('exportOperation',view)
                 self.assertFalse(view.get('writerIdentityVerified'))
+
+    def test_monitor_writer_summary_preserves_receipt_scope_and_rejects_edits(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_report_lane_counts
+        op = json.loads(self.manifest().split('exportOperation=')[1])
+        fields = dict(requestedBytes=65536,hintAccepted=1,hintDeclined=0,boundaryFlushOk=2,
+                      boundaryFlushFailed=0,counterLimit=(1<<53)-1)
+        data = b'{"broken":'
+        digest = dict(length=len(data),sha256=hashlib.sha256(data).hexdigest())
+        separator = dict(schemaVersion=1,accepted=1,last=dict(tick=10,offsetBytes=len(data),precedingBytes=digest))
+        with fixture_directory() as folder:
+            path = Path(folder)/'buffer-summary.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('monitor-detail.log.1',data+b'\n{}\n')
+                z.writestr('monitor-detail.log',b'x'*len(data)+b'\n{}\n')
+                detail = dict(bufferEvidenceV1=fields,tailSeparatorEvidence=separator)
+                z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=op,monitorDetail=detail)))
+            ar = audit_zip(path,{'baseEvents':[]})
+            from verify_log_decision_summary import verify_monitor_writer
+            raw_report = dict(archives=[ar],monitorWriterReplayVersion=1)
+            def replay():
+                return verify_monitor_writer(raw_report,[path])['state']
+            self.assertEqual(replay(),'verified')
+            common = ar['commonEvidence']
+            buffer = common['monitorBufferEvidenceV1']['reported']
+            separator_view = common['monitorTailSeparatorEvidence']
+            for container,key,bogus in ((buffer,'hintAccepted',True),(buffer,'boundaryFlushOk',3),
+                    (separator_view['precedingBytesComparison'],'matchingCandidates',2),
+                    (separator_view['offsetMatches'][0],'line',22)):
+                original = container[key]
+                container[key] = bogus
+                self.assertEqual(replay(),'incomplete-or-mismatch')
+                container[key] = original
+            del common['monitorTailSeparatorEvidence']
+            self.assertEqual(replay(),'incomplete-or-mismatch')
+            common['monitorTailSeparatorEvidence'] = separator_view
+            self.assertEqual(verify_monitor_writer(raw_report,[])['state'],'incomplete-or-mismatch')
+            del raw_report['monitorWriterReplayVersion']
+            self.assertEqual(replay(),'not-versioned')
+        counts = audit_input_counts([ar])
+        summary = lane_audit_decision_summary([ar],counts)
+        report = dict(archives=[ar],auditInputCounts=counts,laneAuditDecisionSummary=summary,
+                      monitorWriterProjectionVersion=1)
+        entry = summary['inputs'][0]
+        view = entry['monitorWriterV1']
+        self.assertEqual(view['buffer']['reported'],fields)
+        self.assertEqual(view['separator']['offsetMatchState'],'multiple-candidate-matches')
+        self.assertEqual(view['separator']['suffixMatchState'],'one-candidate-match')
+        self.assertFalse(view['separator']['fileIdentityProven'])
+        self.assertNotIn('sha256',json.dumps(view))
+        self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+        view['buffer']['reported']['hintAccepted']=True
+        self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+        del entry['monitorWriterV1']
+        self.assertNotEqual(verify_report_lane_counts(report)['state'],'verified')
+        del report['monitorWriterProjectionVersion']
+        self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+
+    def test_monitor_staging_counts_do_not_equate_receipt_and_retained_rows(self):
+        from verify_log_decision_summary import verify_monitor_writer
+        from log_lane_audit import monitor_writer_summary
+        op = json.loads(self.manifest().split('exportOperation=')[1])
+        fields = dict(requestedBytes=65536,hintAccepted=1,hintDeclined=0,boundaryFlushOk=0,
+                      boundaryFlushFailed=0,counterLimit=(1<<53)-1)
+        key = dict(session=1,generation=2,relayEpoch=3,seq=4,collectedAt=100)
+        detail = dict(bufferEvidenceV1=fields,written=2,preSummaryLastAppendSampleV1=key)
+        row = dict(event='monitor-data-snapshot',lane='high-frequency',writerPid=37,
+                   writerProcessCreation100ns=self.BIRTH,snapshot=key,diagnosticCounters=dict(written=0))
+        rows = [dict(row,writerProcessCreation100ns='123'),row]
+        rows.extend(dict(row,snapshot=dict(key,seq=n),diagnosticCounters=dict(written=v))
+                    for n,v in ((5,1),(6,2),(7,True),(8,4)))
+        with fixture_directory() as folder:
+            path = Path(folder)/'monitor-count.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=op,monitorDetail=detail)))
+                z.writestr('monitor-detail.log','\n'.join(map(json.dumps,rows)))
+                z.writestr('monitor-detail.log.1',json.dumps(row))
+                z.writestr('MONITOR-DETAIL.LOG.1','{}')
+            ar = audit_zip(path,{'baseEvents':[]})
+            view = monitor_writer_summary(ar)['staging']
+            self.assertEqual(view['availabilityWritten'],2)
+            self.assertEqual(view['ambiguousMembersExcluded'],1)
+            self.assertEqual(view['members'],{'monitor-detail.log':dict(exportWriterRows=5,
+                below=2,atOrAbove=2,unknown=1,earlyAppendKeyMatches=1)})
+            report=dict(archives=[ar],monitorWriterReplayVersion=2)
+            self.assertEqual(verify_monitor_writer(report,[path])['state'],'verified')
+            ar['commonEvidence']['monitorStagingV1']['members']['monitor-detail.log']['below']=5
+            self.assertEqual(verify_monitor_writer(report,[path])['state'],'incomplete-or-mismatch')
+
+    def test_monitor_buffer_receipt_requires_operation_and_integer_counts(self):
+        op = json.loads(self.manifest().split('exportOperation=')[1])
+        fields = dict(requestedBytes=65536,hintAccepted=1,hintDeclined=0,boundaryFlushOk=2,
+                      boundaryFlushFailed=0,counterLimit=(1<<53)-1)
+        def read(values,operation=op,collision=False):
+            with fixture_directory() as folder:
+                path = Path(folder)/'buffer.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                    detail = {} if values is None else dict(bufferEvidenceV1=values)
+                    z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=operation,monitorDetail=detail)))
+                    if collision:
+                        z.writestr('LOG-EXPORT-AVAILABILITY.JSON','{}')
+                return audit_zip(path,{'baseEvents':[]})['commonEvidence'].get('monitorBufferEvidenceV1')
+        self.assertIsNone(read(None))
+        self.assertEqual(read(fields)['reported'],fields)
+        self.assertFalse(read(fields)['durableDeliveryProven'])
+        self.assertTrue(read(dict(fields,boundaryFlushFailed=(1<<53)-1))['counterLimitReached'])
+        self.assertEqual(read(fields,collision=True)['state'],'export-operation-unverified')
+        self.assertEqual(read(fields,dict(op,id='37-400-2',ordinal='2'))['state'],'export-operation-unverified')
+        self.assertEqual(read(dict(fields,hintAccepted=0))['state'],'capacity-flush-without-accepted-hint')
+        self.assertEqual(read(dict(fields,hintAccepted=0,hintDeclined=1,boundaryFlushOk=0))['state'],'reported')
+        for invalid in (True,None,-1,1.0,1<<53):
+            self.assertEqual(read(dict(fields,hintDeclined=invalid))['state'],'invalid-fields')
+
+    def test_neptune_queue_cannot_bind_to_case_colliding_availability(self):
+        from verify_log_decision_summary import verify_neptune_streams
+        manifest = self.manifest()
+        operation = json.loads(manifest.split('exportOperation=')[1])
+        status = self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,sampleTickMs=100,
+                          neptuneReceiptV1=dict(sequence=0,revision=4,powerGeneration=1,
+                                                 rawGeneration=2,capturedTickMs=80,ageMs=20))
+        with fixture_directory() as folder:
+            path = Path(folder)/'case-queue.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',manifest)
+                z.writestr('log-export-availability.json',json.dumps(dict(exportOperation=operation)))
+                z.writestr('LOG-EXPORT-AVAILABILITY.JSON','{}')
+                z.writestr(self.SAMPLE,json.dumps(status))
+            ar = audit_zip(path,{'baseEvents':[]})
+            report = dict(archives=[ar],neptuneStreamReplayVersion=2)
+            queue = ar['commonEvidence']['neptuneReportLinksV1']['captureQueueSnapshotV1']
+            self.assertEqual(queue,{'state':'operation-unverified'})
+            self.assertEqual(verify_neptune_streams(report,[path])['state'],'verified')
+            queue['state']='queue-unverified'
+            self.assertEqual(verify_neptune_streams(report,[path])['state'],'incomplete-or-mismatch')
+
+    def test_neptune_zip_replay_rejects_consistent_report_and_summary_edits(self):
+        from log_lane_audit import lane_audit_decision_summary, audit_input_counts
+        from verify_log_decision_summary import verify_neptune_streams, verify_report_lane_counts
+        capture = dict(kind='controller-family-imu', family='neptune-hid', writerPid=37,
+                       writerProcessCreation100ns=self.BIRTH, powerGeneration=1, rawGeneration=2,
+                       capturedAt=80, t=100, sampleAgeMs=19, neptuneRevSeqV1=[4,0], neptuneCopiesV1=16)
+        receipt = dict(sequence=0,revision=4,powerGeneration=1,rawGeneration=2,capturedTickMs=80,ageMs=20)
+        row = self.row(sourceFamily='neptune-hid',neptuneSampleCurrent=True,sampleTickMs=100,
+                       neptuneReceiptV1=receipt,neptuneSelectionV1='current')
+        with fixture_directory() as folder:
+            path = Path(folder)/'streams.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('YeManCC-export-manifest.txt',self.manifest())
+                z.writestr('input-capture.jsonl.prev',json.dumps(capture))
+                z.writestr('nested/input-capture.jsonl',json.dumps(capture))
+                z.writestr(self.SAMPLE,json.dumps(row))
+            ar = audit_zip(path,{'baseEvents':[]})
+            counts = audit_input_counts([ar])
+            report = dict(archives=[ar],auditInputCounts=counts,neptuneStreamReplayVersion=2)
+            def check():
+                report['laneAuditDecisionSummary'] = lane_audit_decision_summary([ar],counts)
+                self.assertEqual(verify_report_lane_counts(report)['state'],'verified')
+                return verify_neptune_streams(report,[path])['state']
+            self.assertEqual(check(),'verified')
+            self.assertEqual(verify_neptune_streams(report,[])['state'],'incomplete-or-mismatch')
+            common = ar['commonEvidence']
+            for target,key in [(common['neptuneExportTimingV1']['captureOffers'],'before'),
+                               (common['neptuneReportLinksV1'],'matchedKeys'),
+                               (common['neptuneReportLinksV1']['adjacentCaptureBytesV1']['members']
+                                ['input-capture.jsonl.prev'],'additionalCopies')]:
+                value=target.pop(key)
+                self.assertEqual(check(),'incomplete-or-mismatch')
+                target[key]=value
+            common['neptuneReportLinksV1']['captureQueueSnapshotV1']['state']='observed'
+            self.assertEqual(check(),'incomplete-or-mismatch')
+            report['neptuneStreamReplayVersion']=1
+            self.assertEqual(check(),'verified')
+            del report['neptuneStreamReplayVersion']
+            self.assertEqual(verify_neptune_streams(report,[path])['state'],'not-versioned')
+
+    def test_neptune_export_start_is_not_a_staging_cutoff(self):
+        from log_lane_audit import neptune_decision_summary
+        capture = dict(kind='controller-family-imu', family='neptune-hid', writerPid=37,
+                       writerProcessCreation100ns=self.BIRTH, powerGeneration=1, rawGeneration=2,
+                       capturedAt=380, t=399, sampleAgeMs=19, neptuneRevSeqV1=[4, 0])
+        legacy = dict(capture, t=401)
+        del legacy['neptuneRevSeqV1']
+        status = self.row(sourceFamily='neptune-hid', neptuneSampleCurrent=False)
+        detail = 'input-capture.jsonl'
+        members = [(detail, [capture, dict(capture,t=400), dict(capture,t=401,neptuneCopiesV1=16),
+                             legacy, dict(legacy,neptuneCopiesV1=3), dict(capture,t=402,writerPid=38)]),
+                   (self.SAMPLE, [status,dict(status,sampleTickMs=400),dict(status,sampleTickMs=401),
+                                  dict(status,sampleTickMs=399,writerPid=38)]),
+                   ('nested/'+detail,[capture])]
+        common = self.audit(members,common=True)
+        view = neptune_decision_summary(dict(commonEvidence=common))
+        timing = view['exportTimingV1']
+        self.assertEqual(timing['captureRows'],dict(before=1,atStart=1,after=2))
+        self.assertEqual(timing['captureOffers'],dict(before=1,atStart=1,after=17))
+        self.assertEqual(timing['statusRows'],dict(unknown=1,atStart=1,after=1))
+        self.assertEqual(view['reports']['captureKeys'],1)
+        self.assertEqual(view['reports']['retainedRowsV1']['capture']['rows'],3)
+        self.assertNotIn('neptuneExportTimingV1',self.audit(members,manifests=[],common=True))
+        duplicate = self.audit(members+[(detail.upper(),[capture])],common=True)
+        self.assertEqual(duplicate['neptuneExportTimingV1']['captureRows'],{})
+
+    def test_neptune_packed_rows_do_not_multiply_matches(self):
+        capture = dict(kind='controller-family-imu', family='neptune-hid', writerPid=37,
+                       writerProcessCreation100ns=self.BIRTH, powerGeneration=1, rawGeneration=2,
+                       capturedAt=80, t=100, sampleAgeMs=19, neptuneRevSeqV1=[4, 0])
+        receipt = dict(sequence=0, revision=4, powerGeneration=1, rawGeneration=2, capturedTickMs=80, ageMs=20)
+        status = self.row(sourceFamily='neptune-hid', neptuneSampleCurrent=True, sampleTickMs=100,
+                          neptuneReceiptV1=receipt)
+        def links(values):
+            rows = [dict(capture, neptuneCopiesV1=n) for n in values]
+            return self.audit([('input-capture.jsonl', rows), (self.SAMPLE, [status])], neptune=True)
+        self.assertEqual(links([None, True, 1, 0, 2.0, 17, '2'])['matchedKeys'], 0)
+        view = links([16, 2])
+        self.assertEqual((view['matchedKeys'], view['statusRowsWithCapture']), (1, 1))
+        counts = view['adjacentCaptureBytesV1']['members']['input-capture.jsonl']
+        self.assertEqual((counts['rows'], counts['packedRows'], counts['additionalCopies']), (2, 2, 16))
+
+    def test_neptune_adjacent_bytes_are_not_report_key_reuse(self):
+        from log_lane_audit import neptune_decision_summary
+        capture = dict(kind='controller-family-imu', family='neptune-hid', writerPid=37,
+                       writerProcessCreation100ns=self.BIRTH, powerGeneration=1, rawGeneration=2,
+                       capturedAt=80, t=100, sampleAgeMs=19, neptuneRevSeqV1=[4, 0])
+        line = json.dumps(capture).encode() + b'\n'
+        later = json.dumps(dict(capture, t=101)).encode() + b'\n'
+        other = json.dumps(dict(capture, writerPid=38)).encode() + b'\n'
+        data = line*3 + b'bad\n' + line + later + other*2 + later + later[:-1] + b'\r\n' + later[:-1]
+        with fixture_directory() as folder:
+            path = Path(folder)/'runs.zip'
+            with zipfile.ZipFile(path, 'x') as z:
+                z.writestr('YeManCC-export-manifest.txt', self.manifest())
+                z.writestr('input-capture.jsonl.prev', line)
+                z.writestr('input-capture.jsonl', data)
+            archive = audit_zip(path, {'baseEvents': []})
+        reports = neptune_decision_summary(archive)['reports']
+        self.assertEqual(reports['retainedRowsV1']['capture']['repeatedRows'], 8)
+        runs = reports['adjacentCaptureBytesV1']['members']
+        self.assertEqual(runs['input-capture.jsonl.prev']['identicalAdjacentRows'], 0)
+        self.assertEqual(runs['input-capture.jsonl'], dict(rows=8, identicalAdjacentRows=2,
+                         identicalAdjacentBytes=2*len(line), longestRunRows=3,
+                         sameKeyDifferentBytes=3, sameKeyDifferentTick=1))
 
     def test_neptune_link_case_collision_excludes_only_ambiguous_stream(self):
         from log_lane_audit import neptune_decision_summary
@@ -18052,6 +18311,13 @@ class AuditTests(unittest.TestCase):
             return input_capture_queue_evidence(dict(inputCaptureQueueEvidence=dict(fields,**changes)),
                 dict(status='selected',selectedOccurrence=0),'37',('37','1234'))
         active = view()
+        self.assertNotIn('neptuneExtraCopiesDroppedV1',active['reported'])
+        self.assertEqual(view(neptuneExtraCopiesDroppedV1=True)['wrapperState'],'invalid-fields')
+        self.assertIn('packed-copies-exceed-evicted-slot-bound',
+                      view(neptuneExtraCopiesDroppedV1=1)['consistencyProblems'])
+        valid = view(evictionsSinceLastDrainOrReset=2,neptuneExtraCopiesDroppedV1=30)
+        self.assertEqual(valid['reported']['neptuneExtraCopiesDroppedV1'],30)
+        self.assertFalse(valid['consistencyProblems'])
         self.assertEqual(active['drainObservationStatus'],'active-batches-observed')
         self.assertEqual(active['queueObservationStatus'],'no-queued-rows-observed')
         self.assertEqual(active['exportWriterRelation'],'export-writer')
@@ -24700,6 +24966,23 @@ class AuditTests(unittest.TestCase):
                 self.assertEqual(view['offsetMatches'], [dict(file=name, archiveEntryOccurrence=0, line=2,
                     rawLineSha256=hashlib.sha256(partial).hexdigest()) for name in files])
 
+    def test_monitor_separator_suffix_disambiguates_same_offset_without_proving_identity(self):
+        active, rotated = 'monitor-detail.log', 'monitor-detail.log.1'
+        prefix = b'prefix'+b'x'*256
+        suffix = dict(length=256,sha256='85e62acd750c4eb56b7b6a1d66dca5bfaac5f062608a1a893410d0288936c09a')
+        last = dict(tick=4000,offsetBytes=len(prefix),precedingBytes=suffix)
+        receipt = dict(schemaVersion=1,accepted=1,last=last)
+        for other, expected in [(b'y'*262,'one-candidate-match'),(b'other!'+prefix[6:],'multiple-candidate-matches')]:
+            with self.subTest(expected=expected), fixture_directory() as folder:
+                path = Path(folder)/'monitor-suffix.zip'
+                metadata = dict(monitorDetail=dict(tailSeparatorEvidence=receipt))
+                self.receipt_selection_write(path,[(active,other+b'\n{}\n'),(rotated,prefix+b'\n{}\n'),
+                    ('log-export-availability.json',json.dumps(metadata))])
+                evidence = audit_zip(path,{'baseEvents':[]})['commonEvidence']['monitorTailSeparatorEvidence']
+                self.assertEqual(evidence['offsetMatchState'],'multiple-candidate-matches')
+                self.assertEqual(evidence['precedingBytesComparison']['matchState'],expected)
+                self.assertFalse(evidence['fileIdentityProven'])
+
     def test_monitor_tail_separator_matches_invalid_utf8_and_duplicate_members(self):
         from log_lane_audit import monitor_tail_separator_evidence
         active = 'monitor-detail.log'
@@ -26974,6 +27257,40 @@ class TdpHelperStartContextTests(unittest.TestCase):
                         del details[key]
                     else:
                         details[key] = previous
+
+    def test_warning_adjacent_writer_comparison_never_attributes_invalid_line(self):
+        from log_lane_audit import audit_input_counts, lane_audit_decision_summary
+        from verify_log_decision_summary import verify_warning_locations
+        def line(pid, birth):
+            return json.dumps(dict(writerPid=pid,writerProcessCreation100ns=birth)).encode()+b'\r\n'
+        a,b,c = line(7,'100'),line(7,'101'),line(8,'102')
+        bad = b'{"x":"bad\n'
+        data = (b'\xef\xbb\xbf'+a+bad+a+bad+b+bad+c+bad+line(True,'102')+bad+c+bad+
+                line(8,102)+bad+c+bad+b'\n'+c+bad+b' '*65536+c+bad+c+bad+c.rstrip())
+        with fixture_directory() as folder:
+            path = Path(folder)/'neighbors.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                z.writestr('monitor-detail.log.1',data)
+            ar = audit_zip(path,{'baseEvents':[]})
+            report = dict(archives=[ar])
+            summary = dict(laneAuditDecisionSummary=lane_audit_decision_summary([ar],audit_input_counts([ar])))
+            def verify():
+                return verify_warning_locations(summary,report,[path],check_unlisted=True)
+            warning, = ar['coverageWarnings']
+            evidence = warning['invalidLineByteEvidence']
+            rows = evidence['observations']
+            self.assertEqual([r.get('adjacentWriterRelationV1') for r in rows[:3]],
+                             ['same-pid-and-birth','same-pid-different-birth','different-pid-and-birth'])
+            self.assertTrue(all('adjacentWriterRelationV1' not in r for r in rows[3:]))
+            self.assertFalse(evidence['malformedLineWriterInferred'])
+            self.assertEqual(verify()['state'],'verified')
+            rows[0]['adjacentWriterRelationV1']='same-pid-different-birth'
+            self.assertEqual(verify()['countsByState']['warning-adjacent-writer-mismatch'],1)
+            for row in rows:
+                row.pop('adjacentWriterRelationV1',None)
+            self.assertEqual(verify()['countsByState']['warning-adjacent-writer-mismatch'],1)
+            del evidence['adjacentWriterProbeBytes']
+            self.assertEqual(verify()['state'],'verified')
 
     def test_warning_string_shape_is_not_boundary_or_repaired_object(self):
         from log_lane_audit import audit_input_counts, lane_audit_decision_summary
@@ -31737,6 +32054,116 @@ class AiReaderTests(unittest.TestCase):
                 dict(record='bundle_end',indexComplete=True,indexedFiles=1)]
         return data,frames,'\n'.join(json.dumps(row) for row in frames)
 
+
+    def test_index_cadence_counts_physical_writer_rows_not_offers(self):
+        from ai_log_reader import iter_ai_records
+        op = dict(schema=1,id='37-400-1',writerPid=37,writerProcessCreation100ns='123',
+                  ordinal='1',startedTickMs='400',scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        manifest = 'processId=37\nexportOperation='+json.dumps(op)+'\n'
+        name = 'input-capture.jsonl.prev'
+        row = dict(kind='controller-family-imu',family='neptune-hid',writerPid=37,
+                   writerProcessCreation100ns='123',neptuneCopiesV1=16)
+        data = '\n'.join(map(json.dumps,[row,dict(row,writerPid=8),dict(row,writerProcessCreation100ns='456'),
+                                       dict(row,writerPid=True),[]]))+'\nbad\n'
+        def read(extra=(),only=False,bad_digest=False):
+            entries=[('YeManCC-export-manifest.txt',manifest),(name,data),*extra]
+            frames=list(map(json.loads,self.mismatch_rescue_index(entries).splitlines()))
+            frames[3]['cadenceV1']='frame-detail-and-events'
+            if bad_digest:
+                entries[1]=(name,data+'{}\n')
+            with fixture_directory() as folder:
+                path=Path(folder)/'writers.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    for entry,content in entries:
+                        z.writestr(entry,content)
+                    z.writestr('ai-log-index.jsonl','\n'.join(map(json.dumps,frames)))
+                return next(r for r in iter_ai_records(path,index_only=only,retain_index_mismatches=True)
+                            if r['record']=='file_end' and r['entry']==name)
+        view=read()['cadenceWriterRowsV1']
+        self.assertEqual(view['byRelation'],{'export-writer':1,'same-pid-other-birth':1,
+                         'other-writer':1,'writer-unresolved':1})
+        self.assertEqual(view['parsedObjectRows'],4)
+        self.assertNotIn('cadenceWriterRowsV1',read(only=True))
+        self.assertNotIn('cadenceWriterRowsV1',read(bad_digest=True))
+        for alias in ('YEMANCC-EXPORT-MANIFEST.TXT',name.upper()):
+            view=read([(alias,manifest)])['cadenceWriterRowsV1']
+            self.assertNotIn('export-writer',view['byRelation'])
+            self.assertEqual(view['byRelation']['export-writer-unresolved'],3)
+
+    def test_cadence_physical_classes_separate_mixed_rows_without_expanding_copies(self):
+        from ai_log_reader import iter_ai_records
+        op=dict(schema=1,id='37-400-1',writerPid=37,writerProcessCreation100ns='123',
+                ordinal='1',startedTickMs='400',scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        def row(**fields):
+            return dict(dict(writerPid=37,writerProcessCreation100ns='123'),**fields)
+        def payload(*rows):
+            return '\n'.join(map(json.dumps,rows))
+        entries=[('YeManCC-export-manifest.txt','processId=37\nexportOperation='+json.dumps(op)+'\n'),
+                 ('input-capture.jsonl',payload(row(kind='sample'),row(kind='controller-sleep'),
+                     row(kind='sample-queue-drop'),row(kind='controller-family-imu',neptuneCopiesV1=16),
+                     row(kind=['sample']),row(kind='sample',writerPid=38))),
+                 ('gyro-motion.log.1',payload(row(event='gyro-status-second'),row(event='gyro-power-start'))),
+                 ('monitor-detail.log',payload(row(event='monitor-data-snapshot',lane='high-frequency'),
+                     row(event='monitor-data-snapshot'),row(event='unknown')))]
+        frames=list(map(json.loads,self.mismatch_rescue_index(entries).splitlines()))
+        for i,label in enumerate(('frame-detail-and-events','events-or-legacy-mixed','gated-monitor-snapshots')):
+            frames[3+2*i]['cadenceV1']=label
+        with fixture_directory() as folder:
+            path=Path(folder)/'mixed.zip'
+            with zipfile.ZipFile(path,'x') as z:
+                for name,data in entries:
+                    z.writestr(name,data)
+                z.writestr('ai-log-index.jsonl','\n'.join(map(json.dumps,frames)))
+            views=[r['cadenceWriterRowsV1'] for r in iter_ai_records(path) if 'cadenceWriterRowsV1' in r]
+        self.assertEqual(len(views),3)
+        for v in views:
+            self.assertEqual({k:sum(counts.values()) for k,counts in v['classesByRelation'].items()},v['byRelation'])
+        self.assertEqual(views[0]['classesByRelation']['export-writer'],{'sample':1,'controller-family-imu':1,
+                         'sample-queue-drop':1,'other':1,'unclassified':1})
+        self.assertEqual(views[0]['classesByRelation']['other-writer'],{'sample':1})
+        self.assertEqual(views[1]['classesByRelation']['export-writer'],{'gyro-status-second':1,'other':1})
+        self.assertEqual(views[2]['classesByRelation']['export-writer'],{'monitor-data-snapshot':1,'other':1,'unclassified':1})
+
+    def test_index_cadence_requires_matching_member_and_role(self):
+        from ai_log_reader import iter_ai_records
+        def read(name, label, *, corrupt=False, omit=False, stream=None):
+            data,frames,_ = self.metadata_fixture()
+            for frame in frames[1:3]:
+                frame['entry']=name
+            frames[0]['schema']=frames[-1]['schema']='ymcc-ai-log-index/1'
+            if not omit:
+                frames[1]['cadenceV1']=label
+            if stream is not None:
+                frames[1]['stream']=stream
+            with fixture_directory() as folder:
+                path=Path(folder)/'cadence.zip'
+                with zipfile.ZipFile(path,'x') as z:
+                    z.writestr(name,data+b' ' if corrupt else data)
+                    z.writestr('ai-log-index.jsonl','\n'.join(map(json.dumps,frames)))
+                for index_only in (True,False):
+                    records=list(iter_ai_records(path,index_only=index_only,retain_index_mismatches=True))
+                    begin,=[r for r in records if r['record']=='file_begin' and r['entry']==name]
+                    self.assertEqual(begin['indexMatched'],not corrupt)
+                    yield begin
+        for name,label in [('input-capture.jsonl.prev','frame-detail-and-events'),
+                           ('gyro-motion-samples.log.1','periodic-status'),
+                           ('monitor-detail.1.log','gated-monitor-snapshots'),
+                           ('gyro-motion.log','events-or-legacy-mixed'),
+                           ('controller-motion-evidence.json','export-snapshot')]:
+            for begin in read(name,label):
+                self.assertEqual(begin.get('indexDeclaredCadenceV1'),label)
+            for begin in read(name,label,omit=True):
+                self.assertNotIn('indexDeclaredCadenceV1',begin)
+                self.assertNotIn('indexCadenceIssueV1',begin)
+        for name,label,opts in [('monitor-detail.log','periodic-status',{}),
+                ('steam/logs/monitor-detail.log','gated-monitor-snapshots',{}),
+                ('x!monitor-detail.log','gated-monitor-snapshots',{}),
+                ('monitor-detail.log','gated-monitor-snapshots',dict(corrupt=True)),
+                ('monitor-detail.log','gated-monitor-snapshots',dict(stream='gyro-motion.log')),
+                ('gyro-motion.log',[],{}),('input-capture.jsonl',None,{})]:
+            for begin in read(name,label,**opts):
+                self.assertNotIn('indexDeclaredCadenceV1',begin)
+                self.assertIn('indexCadenceIssueV1',begin)
 
     def test_index_schema_declarations_reject_unknown_or_unpaired_versions(self):
         import copy

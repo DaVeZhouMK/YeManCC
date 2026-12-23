@@ -399,7 +399,7 @@ function Copy-WithBackup([string]$Source, [string]$Destination, [string]$BackupR
     $backupPath = Join-Path $BackupRoot $rel
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $backupPath) | Out-Null
     Copy-Item -LiteralPath $Destination -Destination $backupPath -Force
-    # The source already passed the asset lock. Only skip an identical DLL
+    # For a pinned runtime DLL or logon worker, skip an identical image only
     # after checking both the backup and the still-installed file.
     if ($MappedDllHash -and (Get-Sha256 $backupPath) -eq $MappedDllHash -and
         (Get-Sha256 $Destination) -eq $MappedDllHash) { return }
@@ -465,11 +465,11 @@ function Assert-ExportIsFresh([string]$ProjectRoot, [string]$WorkspaceRoot) {
   if ($nativeLatest -gt $nativeProduct.Add($tolerance)) {
     $stale += "native 源码 ($($nativeLatest.ToString('o')) UTC) 晚于 YeManCC.exe 产物 ($($nativeProduct.ToString('o')) UTC) —— 产物未包含最新源码"
   }
-  foreach ($name in @('YMCCRtssProfileHelper.exe','YMCCOverlayBridge.dll')) {
+  foreach ($name in @('YMCCNetworkLogonWorker.exe','YMCCRtssProfileHelper.exe','YMCCOverlayBridge.dll')) {
     $binary = Join-Path $WorkspaceRoot ('Build\App\Native\' + $name)
-    if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "RTSS build dependency missing: $binary" }
+    if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Native build dependency missing: $binary" }
     if ($nativeLatest -gt (Get-Item -LiteralPath $binary).LastWriteTimeUtc.Add($tolerance)) {
-      $stale += "RTSS build dependency is older than native sources: $binary"
+      $stale += "Native build dependency is older than native sources: $binary"
     }
   }
   if ($inputHostLatest -gt $inputHostProduct.Add($tolerance)) {
@@ -501,6 +501,7 @@ if($SteamGuardSuccessorReceipt){
 $DeckyBuild = Join-Path $WorkspaceRoot 'Build\App\Decky\plugins\ymcc-sidebar'
 $NativeExe = Join-Path $WorkspaceRoot 'Build\App\Native\YeManCC.exe'
 $RecoveryService = Join-Path $WorkspaceRoot 'Build\App\Native\YeManRecoveryService.exe'
+$NetworkLogonWorker = Join-Path $WorkspaceRoot 'Build\App\Native\YMCCNetworkLogonWorker.exe'
 $ControllerVisibilityProbe = Join-Path $WorkspaceRoot 'Build\App\Native\YeManControllerVisibilityProbe.exe'
 $RtssProfileHelper = Join-Path $WorkspaceRoot 'Build\App\Native\YMCCRtssProfileHelper.exe'
 $RtssOverlayBridge = Join-Path $WorkspaceRoot 'Build\App\Native\YMCCOverlayBridge.dll'
@@ -555,7 +556,7 @@ if ($IsolatedRoot) {
 } elseif ($InstallRoot -ne $ExpectedInstall) {
   throw "Unexpected install target: $InstallRoot. Pass -IsolatedRoot to target an isolated copy."
 }
-foreach ($required in @($WebBuild, (Join-Path $WebBuild 'index.html'), (Join-Path $WebBuild 'hud-output.html'), (Join-Path $WebBuild 'assets'), $NativeExe, $RecoveryService, $ControllerVisibilityProbe, $RtssProfileHelper, $RtssOverlayBridge)) {
+foreach ($required in @($WebBuild, (Join-Path $WebBuild 'index.html'), (Join-Path $WebBuild 'hud-output.html'), (Join-Path $WebBuild 'assets'), $NativeExe, $RecoveryService, $NetworkLogonWorker, $ControllerVisibilityProbe, $RtssProfileHelper, $RtssOverlayBridge)) {
   if (-not (Test-Path -LiteralPath $required)) { throw "Build output is incomplete: $required" }
 }
 # Freshness gate: never export an artifact older than its source (see
@@ -902,6 +903,8 @@ $null=Get-YmccNativeBuildIdentity $NativeExe $nativeBuildReceipt
 Copy-WithBackup $nativeBuildReceipt (Join-Path $InstallRoot 'native-build-identity.json') $BackupRoot
 Copy-WithBackup $NativeExe (Join-Path $InstallRoot 'YeManCC.exe') $BackupRoot
 Copy-WithBackup $RecoveryService (Join-Path $InstallRoot 'YeManRecoveryService.exe') $BackupRoot
+# An unchanged login worker may still be waiting for its own CLI child.
+Copy-WithBackup $NetworkLogonWorker (Join-Path $InstallRoot 'YMCCNetworkLogonWorker.exe') $BackupRoot -MappedDllHash (Get-Sha256 $NetworkLogonWorker)
 Copy-WithBackup $ControllerVisibilityProbe (Join-Path $InstallRoot 'YeManControllerVisibilityProbe.exe') $BackupRoot
 Copy-WithBackup $RtssProfileHelper (Join-Path $InstallRoot 'YMCCRtssProfileHelper.exe') $BackupRoot
 Copy-WithBackup $RtssOverlayBridge (Join-Path $InstallRoot 'YMCCOverlayBridge.dll') $BackupRoot

@@ -14,7 +14,7 @@ auto GetTickCount64(){return tick;}
 int currentPowerGeneration(){return 1;}
 enum class PowerLifecycle{Ready};
 std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
-std::atomic<int> g_inputHostVirtualIntentRevision{1};
+struct InputHostVirtualIntentMutation { inline static std::atomic<int> lightRevision{1}; };
 std::atomic<bool> g_focusIsolationGameOpen{},g_exitRequested{},g_controllerFrontendIsolationEnabled{true},g_focusIsolationPrepared{true};
 struct FocusLightIsolationTicket{int intent=1,power=1,sharedPower=1,logSerial=1;};
 std::atomic<std::shared_ptr<const FocusLightIsolationTicket>> g_focusLightIsolationTicket;
@@ -22,14 +22,15 @@ bool focusLightNoGameQualified(ULONGLONG,const int*){return !g_focusIsolationGam
 bool focusLightIsolationCurrent(){return !g_focusIsolationGameOpen;}
 bool radialHasInputOwner(){return false;}bool customSteamLibraryInputSuppressed(){return false;}
 bool demand=true; std::string mode; bool gamepadUiOutputIsolationEligible(){return demand;}bool steamLightGamepadUiProbeCanIdle(){return true;}
-std::string inputHostConfiguredPersona(){return "disabled";}
+std::string persona="disabled";
+std::string inputHostConfiguredPersona(){return persona;}
 int g_hwnd=0,WM_LIGHT_ISOLATION_RECHECK=0;
 json lastReceipt;
 void PostMessageW(int,int,int,int){}
 void appendNativeLifecycleLog(const char* name,json row){
  if(std::string_view(name)=="summon-light-gamepad")lastReceipt=std::move(row);
 }
-double sgNowEpoch(){return 0;}
+double sgNowEpoch(){return double(tick)/1000.0;}
 namespace ymcc::deckymirror{std::string randomHex(int){return "test";}}
 bool available=false,deck=true;int calls=0;
 struct Session{int pid=0,created=1,account=1;std::wstring root=L"x";bool operator==(const Session&)const=default;};
@@ -46,6 +47,24 @@ json steamLiveRequest(int,json j,std::function<bool()> current){
  if(mode=="a8-replay"&&calls==3)return {{"ok",false},{"reason","live-action-cancelled"}};
  if(mode=="superseded")g_focusLightIsolationTicket.store(std::make_shared<FocusLightIsolationTicket>());
  if(mode=="bad-on")j["serial"]=999;
+ if(mode.starts_with("wire-")&&j.at("enabled").get<bool>()){
+   // Match the page's 3 s wall-clock bound and performance.now() receipt.
+   // A failed renewal may report the previous lease, never a fresh ACK.
+   const auto wallDelta=calls==1?2:mode=="wire-skew"?-15:mode=="wire-expired"?3100:0;
+   const auto ms=j.at("expiresAt").get<long long>()-static_cast<long long>(tick)-wallDelta;
+   if(ms<=0||ms>3000)return {{"ok",false},{"enabled",true},{"reason","gamepad-lease-expired-or-too-long"},
+     {"scope","steam-gamepad-navigation"},{"remainingMs",1445},{"serial",calls-1}};
+   json value=ms;
+   if(calls>1){
+     if(mode=="wire-fraction")value=ms-0.125;
+     if(mode=="wire-short")value=0.99;
+     if(mode=="wire-long")value=3000.01;
+     if(mode=="wire-string")value="2999.9";
+     if(mode=="wire-wrong")j["serial"]=1;
+     if(mode=="wire-partial")value=1176.875;
+   }
+   return {{"ok",true},{"enabled",true},{"scope","steam-gamepad-navigation"},{"remainingMs",value},{"serial",j.at("serial")}};
+ }
  if(!j.at("enabled").get<bool>())return {{"ok",true},{"enabled",false},{"releasing",mode=="drain"},
    {"pendingReleaseCount",mode=="pending"||mode=="drain"?1:0},
    {"scope",mode=="scope"?"other":"steam-gamepad-navigation"},{"serial",mode=="wrong"?999ULL:j.at("serial").get<unsigned long long>()}};
@@ -53,10 +72,34 @@ json steamLiveRequest(int,json j,std::function<bool()> current){
 }
 #include "steam_light_gamepad_runtime.h"
 int main(int argc,char** argv){
- if(argc!=2)return 2;
+ if(argc!=2&&argc!=3)return 2;
+ if(argc==3)persona=argv[2];
  mode=argv[1];deck=mode!="other";
  g_focusLightIsolationTicket.store(std::make_shared<FocusLightIsolationTicket>());
  auto ui=steamLightGamepadUiChanged;
+ if(mode.starts_with("wire-")){
+   available=true;deck=false;ui();run();
+   auto lease=g_steamLightGamepadLeaseState.load();
+   const auto first=lease->acknowledgedDeadline.load();
+   if(first<=tick||first>tick+3000)return 30;
+   tick+=1553;ui();run();
+   auto renewed=lease->acknowledgedDeadline.load();
+   const bool valid=mode=="wire-skew"||mode=="wire-fraction"||mode=="wire-partial";
+   if(valid){
+     if((mode!="wire-partial"&&renewed<=first)||renewed>tick+3000||!lastReceipt.value("acknowledged",false))return 31;
+     if(mode=="wire-partial"){
+       if(renewed!=tick+1176)return 32;
+     }else{
+       tick+=1500;ui();if(job)run();
+       if(steamLightGamepadFallbackRequired()||lease->acknowledgedDeadline<=tick||calls!=3)return 33;
+     }
+   }else{
+     if(renewed!=first||lastReceipt.value("acknowledged",true))return 34;
+     tick+=1500;
+     if(!steamLightGamepadFallbackRequired())return 35;
+   }
+   std::cout<<mode<<" "<<persona<<" PASS\n";return 0;
+ }
  if(mode=="a8-replay"){
    deck=false;available=true;ui();run();
    tick+=1322;g_focusLightIsolationTicket.store({});ui();run();

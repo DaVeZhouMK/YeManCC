@@ -242,6 +242,46 @@ run('unmatched-media-records-stay-distinct-and-cleared-id-stays-cleared',()=>{
  assert.equal(mergeContext.gameDisplayName({directoryName:'The Legend of Zelda Tears of the kingdom',primaryExecutable:'D:/GAME/Zelda/totk_xlate.exe',primaryProductName:'totk_xlate'}),'The Legend of Zelda Tears of the kingdom');
  assert.equal(mergeContext.gameDisplayName({directoryName:'Collection 12345',primaryExecutable:'D:/GAME/Collection 12345/Sifu.exe',primaryProductName:'Sifu'}),'Sifu','A valid PE title was replaced by an unrelated directory name');
 });
+run('native-card-manifest-title-search-editor-and-offline-retention',()=>{
+ const begin=source.indexOf('function librarySidebarMatches('),end=source.indexOf('function librarySidebarIcon(',begin);
+ assert(begin>=0&&end>begin);
+ const ctx=vm.createContext({...mergeContext});
+ vm.runInContext(source.slice(begin,end),ctx);
+ vm.runInContext(source.split(/\r?\n/).find(line=>line.startsWith('function editorIdentityName(')),ctx);
+ for(const [id,product,title,directory] of [
+  [2507950,'DeltaForce','Delta Force','Delta Force'],
+  [2358720,'b1','Black Myth: Wukong','BlackMythWukong'],
+  [2288340,'ACE COMBAT 8 : WINGS OF THEVE','ACE COMBAT 8: WINGS OF THEVE','ACE COMBAT 8'],
+  [4128400,'eBaseball: PRO SPIRIT','eBaseball™: PRO SPIRIT','eBaseball PRO SPIRIT']
+ ]){
+  const row={steamNative:true,nativeSteamAppId:id,nativeSteam:{appId:id,manifestName:title},
+    gameDirectory:'D:/Steam/steamapps/common/'+directory,directoryName:directory,primaryProductName:product,
+    primaryExecutable:'D:/Steam/steamapps/common/'+directory+'/'+product+'.exe',steam:{nativeSteamAppId:id}};
+  const saved=JSON.stringify(row);
+  assert.equal(ctx.gameDisplayName(row),title);
+  assert.equal(ctx.editorIdentityName(row),title);
+  assert.equal(ctx.confirmedMediaAppId(row),String(id));
+  for(const term of [title,product,directory]){
+    ctx.librarySidebarState=()=>({query:term.toLocaleLowerCase()});
+    assert(ctx.librarySidebarMatches(row),term);
+  }
+  assert.equal(ctx.gameDisplayName({...row,override:{name:'Custom'}}),'Custom');
+  assert.equal(ctx.gameDisplayName({...row,steam:{formalName:'Official'}}),'Official');
+  assert.equal(ctx.gameDisplayName({...row,nativeSteam:{appId:id+1,manifestName:'Other'}}),product);
+  assert.equal(ctx.gameDisplayName({...row,steam:{nativeSteamAppId:id+1}}),product);
+  assert.equal(ctx.gameDisplayName({...row,nativeSteam:{appId:id,manifestName:'setup.exe'}}),product);
+  assert.equal(ctx.gameDisplayName({...row,steamNative:false}),product);
+  const previous=mergeContext.snapshot;
+  try{
+   mergeContext.snapshot={library:{nativeSteamInstallationUnavailable:true,unscannedGames:[{...row,nativeSteamScanUnconfirmed:true}]}};
+   const [held]=ctx.retainedNativeSteamCards([]);
+   assert.equal(held.directoryName,title);
+   assert.equal(held.nativeScanUnconfirmed,true);
+   assert(!held.primaryExecutable&&!held.nativeSteamAppId);
+  }finally{mergeContext.snapshot=previous;}
+  assert.equal(JSON.stringify(row),saved);
+ }
+});
 run('legacy-local-title-repair-preserves-the-saved-override',()=>{
  const dirty='Pok\u00C3\u00A9mon Pokopia PC&#x20;',clean='Pok\u00E9mon Pokopia PC';
  const game={override:{name:dirty},steam:{formalName:'Pok\u00E9mon Pokopia'}};

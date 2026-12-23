@@ -320,14 +320,15 @@ const result=JSON.parse(ran.stdout.trim().split(/\r?\n/).at(-1));
 if(quickAppList&&(result.status!=='PASS'||result.scope!=='quick-app-list'||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_QUICK_APP_LIST_SCOPE_MISMATCH');
 if(fanPreset&&(result.status!=='PASS'||result.scope!=='fan-preset'||result.fanHandlerCases!==5||result.fanRealIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_FAN_PRESET_SCOPE_MISMATCH');
 if(controllerLighting&&(result.status!=='PASS'||result.scope!=='controller-lighting'||result.handlerCases!==15||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_CONTROLLER_LIGHTING_SCOPE_MISMATCH');
-if(monitorUnderlay&&(result.status!=='PASS'||result.scope!=='monitor-underlay'||result.handlerCases!==32||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_UNDERLAY_SCOPE_MISMATCH');
+if(monitorUnderlay&&(result.status!=='PASS'||result.scope!=='monitor-underlay'||result.handlerCases!==38||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_UNDERLAY_SCOPE_MISMATCH');
 if(monitorEditor){
  const requiredCases=['passive gamepad disabled before commit','passive gamepad locked before commit',
   'passive gamepad full position preimage changed','passive gamepad position preserves unrelated appearance',
+  'passive gamepad inherits bank lock through timing mirror','passive gamepad explicit mirror unlock',
   'timing repair after a live change','timing repair after a mode change',
   'timing repair with unrelated change','timing-only boot repair'];
  if(result.status!=='PASS'||result.scope!=='monitor-editor'||result.oldHandlerCrossedTemplate!==true||
-    result.cases?.length!==31||new Set(result.cases).size!==31||requiredCases.some(name=>!result.cases.includes(name))||
+    result.cases?.length!==33||new Set(result.cases).size!==33||requiredCases.some(name=>!result.cases.includes(name))||
     result.installedSettingsWritten!==false)throw Error('NATIVE_MONITOR_EDITOR_SCOPE_MISMATCH');
  const {isDeepStrictEqual:equal}=await import('node:util');
  const initial=JSON.parse(fs.readFileSync(nativeArgs[0],'utf8'));
@@ -517,7 +518,36 @@ async function runSelected(){
  const tools=process.env.YMCC_BASELINE_ENV_CMD?null:await workspaceTools();
  return runBaseline(evidence,tools);
 }
-if(evidence){
+if(process.argv.includes('--baseline-scratch')){
+ if(process.argv.length!==3||evidence!==undefined||keepExe||process.env.YMCC_BASELINE_ENV_CMD)
+  throw Error('baseline-scratch requires the original default cases, workspace tools and no retained output');
+ await withHwinfoFixtureOutput(null,'native-scratch',async(directory,_env,measure)=>{
+  const out=path.join(directory,'baseline');
+  fs.mkdirSync(out);
+  process.env.YMCC_BASELINE_EVIDENCE=out;
+  try{
+   await runBaseline(out,await workspaceTools());
+   const result=JSON.parse(fs.readFileSync(path.join(out,'result.json'),'utf8'));
+   const lines=fs.readFileSync(path.join(out,'result.log'),'utf8').split(/\r?\n/);
+   const resets=lines.filter(line=>/^PASS (full reset fences|explicit full reset archives)/.test(line));
+   const linked=JSON.parse(fs.readFileSync(path.join(out,'linked-artifacts.json'),'utf8'));
+   const retired=(receipt,pin,ext)=>{
+    const file=path.join(out,'settings-baseline-native.'+ext);
+    return receipt?.path===file&&pin?.path===file&&Number.isSafeInteger(pin.bytes)&&pin.bytes>0&&
+      receipt.bytes===pin.bytes&&receipt.sha256===pin.sha256&&/^[0-9a-f]{64}$/.test(pin.sha256)&&
+      !fs.lstatSync(file,{throwIfNoEntry:false});
+   };
+   if(linked.stage!=='linked'||!retired(result.removedObject,linked.object,'obj')||
+      !retired(result.executable,linked.executable,'exe'))throw Error('Unconfirmed linked baseline artifact retirement');
+   if(result.status!=='PASS'||result.installedSettingsWritten!==false||result.executable?.retained!==false||
+      !result.ioChecks||resets.length!==2)throw Error('Unconfirmed isolated baseline reset or cleanup');
+   console.log(JSON.stringify({cases:result.cases,ioChecks:result.ioChecks,resets,retiredObjectBytes:linked.object.bytes,retiredExecutableBytes:linked.executable.bytes}));
+  }finally{
+   delete process.env.YMCC_BASELINE_EVIDENCE;
+   measure(out);
+  }
+ });
+}else if(evidence){
  const out=fixtureOutputDirectory(evidence);
  if((monitorEditor||monitorUnderlay)&&fs.lstatSync(out,{throwIfNoEntry:false}))throw Error('Monitor editor evidence directory must be new');
  await withHwinfoFixtureOutput(out,'baseline-native',runSelected);

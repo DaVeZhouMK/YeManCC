@@ -174,7 +174,7 @@ export function deckySidebarDescription(state: DeckySidebarState | null): string
     'resource-receipt-conflict': 'Decky 安装回执冲突，已停止加载并保留文件；请通过 YMCC 完整更新修复',
     'resource-receipt-migration-failed': 'Decky 旧安装回执迁移失败，已停止加载并保留文件；请通过 YMCC 完整更新修复',
     'resource-unsafe-path': 'Decky 资源路径异常，已停止加载并保留现有内容',
-    'resource-worker-deadline': 'Decky 资源自检超时，已停止本次启动；下次恢复时重新检查',
+    'resource-worker-deadline': 'Decky 资源自检超时，启动条件满足时会有限自动重试；若持续未连接，请修复连接',
     'resource-worker-cleanup-incomplete': 'Decky 修复进程尚未确认回收，已停止本次启动',
     'resource-worker-read-failed': 'Decky 资源自检连接中断，已停止本次启动',
     'resource-worker-unavailable': 'Decky 资源自检进程不可用，请检查 YMCC 日志',

@@ -12,8 +12,9 @@
 namespace ymcc::sleepexport {
 
 using KernelHistoryJson = nlohmann::json;
-// A delayed export after a long screen-off session can need both prior days.
-inline constexpr unsigned kernelHistoryLookbackMs = 72 * 60 * 60 * 1000;
+// Steam Deck S3 can wake at 96 h with 107 stamped near entry. Retain
+// another day for export without raising the event, byte or time caps.
+inline constexpr unsigned kernelHistoryLookbackMs = 120 * 60 * 60 * 1000;
 // Win5 reached 64 records while using less than half of the XML budget.
 // Leave the byte and checkpoint limits unchanged while retaining more history.
 inline constexpr unsigned kernelHistoryMaxEvents = 128;

@@ -33,7 +33,8 @@ const featurePath=path.join(root,'src/bridge/fanFeature.ts');
 const override=process.env.YMCC_FAN_FEATURE_SOURCE_OVERRIDE,curveOverride=process.env.YMCC_FAN_CURVE_SOURCE_OVERRIDE;let curveOverrideLoads=0,featureOverrideLoads=0;
 const mocks={
  './topmon':"import {ref} from 'vue';export const topMonitorData=ref({tempC:55});",
- './settingsRepository':`export async function readSettingsSection(){const f=globalThis.__fanFeatureFixture;f.reads++;if(f.readError)throw Error('SETTINGS_READ_FAILED');return f.saved;}
+ './settingsRepository':`export const fanStartupCurveKey=(source=globalThis.__fanFeatureFixture.saved)=>JSON.stringify([source.preset,source.nodes,source.presetCurves]);export const getSettingsGeneration=()=>globalThis.__fanFeatureFixture.generation??1;
+ export async function readSettingsSection(key,options){const f=globalThis.__fanFeatureFixture;f.reads++;if(f.readError)throw Error('SETTINGS_READ_FAILED');if(f.fallback){if(options?.requireReady)throw Error('SETTINGS_NOT_CONFIRMED');return {};}if(f.holdRead){const value=structuredClone(f.saved);await f.holdRead;return value;}return f.saved;}
  export async function saveSettingsSection(section,value){const f=globalThis.__fanFeatureFixture;f.saves.push({section,value});if(f.saveError)throw Error('SETTINGS_WRITE_FAILED');}
  export async function updateSettings(){throw Error('Unexpected settings transaction outside this fixture scope');}
  export class FanPresetChanged extends Error {}
@@ -100,7 +101,60 @@ await check('reading one preset does not clone unrelated device identity',async(
 await check('reading one valid preset does not clone the whole three-preset factory table',async()=>{const {module:m}=await fresh();await m.initializeFanFeature();const original=globalThis.structuredClone;let wholeTableClones=0;globalThis.structuredClone=(value,...args)=>{if(value&&Array.isArray(value.soft)&&Array.isArray(value.balanced)&&Array.isArray(value.aggressive))wholeTableClones++;return original(value,...args);};try{assert.deepEqual(m.getFanPresetCurve('balanced'),nodes(10));assert.equal(wholeTableClones,0);}finally{globalThis.structuredClone=original;}return {wholeTableClones};});
 await check('returned preset arrays and nodes are independent across calls',async()=>{const {module:m}=await fresh();await m.initializeFanFeature();const a=m.getFanPresetCurve('balanced'),b=m.getFanPresetCurve('balanced');assert.notEqual(a,b);assert.notEqual(a[0],b[0]);a[0].dutyPercent=99;assert.deepEqual(b,nodes(10));assert.deepEqual(m.getFanPresetCurve('balanced'),nodes(10));});
 await check('initialization and read queries neither save settings nor grant remembered-device handshake',async()=>{const {module:m,f}=await fresh();await m.initializeFanFeature();for(const p of ['soft','balanced','aggressive'])m.getFanPresetCurve(p);m.getFanFeatureSettings();assert.equal(f.saves.length,0);assert.equal(m.fanFeatureEnabled.value,false);await m.recordFanHandshake(true);assert.equal(m.fanFeatureEnabled.value,true);});
-await check('read failure returns detached defaults and does not persist defaults',async()=>{const {module:m,f}=await fresh({readError:true});const a=await m.initializeFanFeature(),b=await m.initializeFanFeature();assert.equal(m.isReactive(a.nodes),false);assert.notEqual(a,b);assert.deepEqual(a.nodes,m.DEFAULT_FAN_PRESET_CURVES.balanced);assert.equal(f.reads,1);assert.equal(f.saves.length,0);assert.equal(m.fanFeatureEnabled.value,false);});
+async function verifyStartupCurveRecovery(){
+ const {module:m,f}=await fresh({fallback:true});
+ f.saved.preset='aggressive';f.saved.nodes=nodes(25);
+ const preview=await m.initializeFanFeature();
+ assert.equal(preview.preset,'balanced');
+ assert.equal(m.isFanFeatureRequested(),false,'temporary factory curve granted automatic startup');
+ assert.equal(await m.confirmFanStartupCurve(()=>true),false);
+ f.fallback=false;
+ assert.equal(await m.confirmFanStartupCurve(()=>false),false);
+ assert.equal(m.isFanFeatureRequested(),false);
+ assert.equal(await m.confirmFanStartupCurve(()=>true),true);
+ assert.equal(m.getFanSelectedPreset(),'aggressive');
+ assert.deepEqual(m.getFanPresetCurve('aggressive'),nodes(25));
+ const reads=f.reads;
+ assert.equal(await m.confirmFanStartupCurve(()=>true),true);
+ assert.equal(f.reads,reads);assert.equal(f.saves.length,0);
+ f.generation=2;
+ assert.equal(m.isFanFeatureRequested(),false,'old directory still authorizes automatic fan startup');
+ f.saved.preset='soft';f.saved.nodes=nodes(5);
+ f.fallback=true;
+ assert.equal(await m.confirmFanStartupCurve(()=>true),false);
+ f.fallback=false;
+ assert.equal(await m.confirmFanStartupCurve(()=>true),true);
+ assert.equal(m.getFanSelectedPreset(),'soft');
+ assert.deepEqual(m.getFanPresetCurve('soft'),nodes(5));
+ for(const op of ['select','edit']){
+  const {module:owner,f:io}=await fresh();
+  await owner.initializeFanFeature();
+  io.nativeBeforeReceipt=()=>{io.generation=2;};
+  await assert.rejects(op==='select'?owner.saveFanPresetSelection('aggressive'):
+   owner.saveFanCurve(nodes(40),'aggressive',owner.getFanPresetCurve('aggressive')),error=>error.constructor.name==='FanPresetChanged');
+  assert.equal(io.saves.length,1);
+  assert.equal(owner.getFanSelectedPreset(),'balanced');
+  assert.equal(owner.isFanFeatureRequested(),false);
+ }
+ for(const edge of ['manual','retired','directory']){
+  const {module:owner,f:io}=await fresh({fallback:true});
+  await owner.initializeFanFeature();
+  io.fallback=false;
+  let current=true,release;
+  io.holdRead=new Promise(resolve=>{release=resolve;});
+  const pending=owner.confirmFanStartupCurve(()=>current);
+  if(edge==='manual')await owner.saveFanPresetSelection('soft');
+  else if(edge==='directory')io.generation=2;
+  else current=false;
+  release();
+  assert.equal(await pending,edge==='manual');
+  assert.equal(owner.isFanFeatureRequested(),edge==='manual');
+  assert.equal(owner.getFanSelectedPreset(),edge==='manual'?'soft':'balanced');
+  assert.equal(io.saves.length,edge==='manual'?1:0);
+ }
+}
+await check('read failure returns detached defaults and does not persist defaults',async()=>{
+ await verifyStartupCurveRecovery();const {module:m,f}=await fresh({readError:true});const a=await m.initializeFanFeature(),b=await m.initializeFanFeature();assert.equal(m.isReactive(a.nodes),false);assert.notEqual(a,b);assert.deepEqual(a.nodes,m.DEFAULT_FAN_PRESET_CURVES.balanced);assert.equal(f.reads,1);assert.equal(f.saves.length,0);assert.equal(m.fanFeatureEnabled.value,false);});
 await check('storage rejection stays a rejection and leaves other presets and manual handshake reachable',async()=>{const {module:m,f}=await fresh();await m.initializeFanFeature();f.saveError=true;await assert.rejects(m.saveFanCurve(nodes(45),'aggressive',m.getFanPresetCurve('aggressive')),/SETTINGS_WRITE_FAILED/);assert.deepEqual(m.getFanPresetCurve('soft'),nodes(5));assert.deepEqual(m.getFanPresetCurve('balanced'),nodes(10));f.saveError=false;await m.recordFanHandshake(true);assert.equal(m.fanFeatureEnabled.value,true);});
 await check('selection uses latest stored curve and does not replace the table',async()=>{
  const {module:m,f}=await fresh();await m.initializeFanFeature();

@@ -188,9 +188,24 @@ internal static class WindowsFacts
         using var bios=Wmi.First("root\\CIMV2","Win32_BIOS");
         static string S(ManagementBaseObject o,string k)=>Convert.ToString(o[k])?.Trim()??"";
         static int N(ManagementBaseObject o,string k)=>o[k] is null?255:Convert.ToInt32(o[k]);
-        return CaptureIdentity(Convert.ToString(board["Manufacturer"])??"",Convert.ToString(board["Product"])??"",
+        var identity=CaptureIdentity(Convert.ToString(board["Manufacturer"])??"",Convert.ToString(board["Product"])??"",
             S(system,"Model"),S(cpu,"Name"),S(bios,"SMBIOSBIOSVersion"),N(bios,"EmbeddedControllerMajorVersion"),N(bios,"EmbeddedControllerMinorVersion"));
+        if(!Policy.LegionInvalidCandidate(identity))return identity;
+        // Cross-check WMI Model against the independent SMBIOS registry mirror
+        // already used by Native. Missing/conflicting facts leave it unbound.
+        try
+        {
+            using var key=Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS");
+            return WithLegionEvidence(identity,key?.GetValue("SystemProductName") as string,key?.GetValue("SystemVersion") as string);
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            TraceLog.Error("legion-alias-read-unavailable",e);return identity;
+        }
     }
+    internal static Identity WithLegionEvidence(Identity identity,string? model,string? version)=>
+        identity with {LegionSystemVersion=string.Equals(model?.Trim(),"INVALID",StringComparison.OrdinalIgnoreCase)
+            && string.Equals(version?.Trim(),"LEGION GO 8APU1",StringComparison.OrdinalIgnoreCase)? "LEGION GO 8APU1":null};
     // Preserve the original normalized storage key while passing exact board
     // observations to the sole catalog's source-bound ordinal predicate.
     internal static Identity CaptureIdentity(string manufacturer,string boardProduct,string systemProduct,string processor,string bios,int ecMajor,int ecMinor)=>

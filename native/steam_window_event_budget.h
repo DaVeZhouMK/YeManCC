@@ -3,6 +3,7 @@
 #include <windows.h>
 #include "steam_startup_capture_diagnostic.h"
 #include <algorithm>
+#include <array>
 #include <map>
 #include <string>
 #include <utility>
@@ -32,7 +33,7 @@ class WindowProcessCache {
     friend class Observer;
     struct Entry {
         HANDLE process = nullptr;
-        ULONGLONG until = 0, order = 0;
+        ULONGLONG until = 0;
         unsigned kind = 0;
         bool historicalCreateAttempted=false;
         unsigned desktopGameOffers=0;
@@ -44,10 +45,36 @@ class WindowProcessCache {
         ~Entry() { if (process) CloseHandle(process); }
     };
     std::map<DWORD, Entry> entries_;
-    ULONGLONG serial_ = 0;
 public:
     static constexpr size_t capacity = 256;
-    void clear() { entries_.clear(); serial_ = 0; }
+private:
+    // The prefix of length entries_.size() is insertion order. Keep integer
+    // keys, not iterators or handles. No second allocation on a cold hint.
+    std::array<DWORD, capacity> order_{};
+    void eraseEntry(std::map<DWORD, Entry>::iterator it) {
+        const auto end = order_.begin() + entries_.size();
+        const auto pos = std::find(order_.begin(), end, it->first);
+        if (pos != end) std::move(pos + 1, end, pos);
+        entries_.erase(it);
+    }
+    DWORD lastOtherPid_ = 0;
+    // One zero-time probe on a cache miss only. Preserve FIFO order and
+    // the borrowed image; a retired slot is never a negative-cache hit.
+    void retireExitedHint() noexcept {
+        const DWORD pid = std::exchange(lastOtherPid_, 0);
+        if (!pid) return;
+        const auto it = entries_.find(pid);
+        if (it == entries_.end() || it->second.kind || !it->second.process) return;
+        auto& entry = it->second;
+        const DWORD saved = GetLastError();
+        if (WaitForSingleObject(entry.process, 0) == WAIT_OBJECT_0 && CloseHandle(entry.process)) {
+            entry.process = nullptr;
+            entry.until = 0;
+        }
+        SetLastError(saved);
+    }
+public:
+    void clear() { entries_.clear(); lastOtherPid_ = 0; }
     template<class Offer> bool offerDesktopGameCreate(DWORD pid,ULONGLONG now,Offer&& offer) {
         const auto found=entries_.find(pid);
         if(found==entries_.end())return false;
@@ -83,16 +110,14 @@ private:
         if (auto it = entries_.find(pid); it != entries_.end()) {
             if (it->second.process ? WaitForSingleObject(it->second.process, 0) == WAIT_TIMEOUT : now < it->second.until)
                 return it->second.kind;
-            entries_.erase(it);
+            eraseEntry(it);
         }
-        if (entries_.size() >= capacity) {
-            const auto oldest = std::min_element(entries_.begin(), entries_.end(), [](const auto& a, const auto& b) {
-                return a.second.order < b.second.order;
-            });
-            entries_.erase(oldest); // Evict one entry, not every known PID.
-        }
+        retireExitedHint();
+        if (entries_.size() >= capacity) eraseEntry(entries_.find(order_.front()));
+        const auto next = entries_.size();
         auto& entry = entries_.try_emplace(pid).first->second;
-        entry.until = now + 1000; entry.order = ++serial_;
+        order_[next] = pid;
+        entry.until = now + 1000;
         entry.process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
         if (!entry.process) return 0;
         wchar_t image[32768]; DWORD length = static_cast<DWORD>(std::size(image));
@@ -104,9 +129,10 @@ private:
             entry.kind = classifyPath(entry.observedImage, entry.process);
         } catch (...) {
             // Do not pin a failed classification to this entire process lifetime.
-            entries_.erase(pid);
+            if (auto failed = entries_.find(pid); failed != entries_.end()) eraseEntry(failed);
             throw;
         }
+        if (!entry.kind) lastOtherPid_ = pid;
         return entry.kind;
     }
 };

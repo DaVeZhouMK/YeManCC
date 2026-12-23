@@ -46,7 +46,7 @@ body .game-quick-menu.integrated-game-menu{gap:10px;font-size:14px;line-height:1
 #ymcc-game-dock .game-quick-target svg{display:none}
 body .integrated-game-menu .game-quick-header{gap:9px;padding:0 0 10px;border-bottom:1px solid var(--console-line)}
 body .integrated-game-menu .game-quick-target{font-size:14px;font-weight:600;gap:7px;min-width:0}
-body .integrated-game-menu .quick-game-controls{gap:8px;grid-template-columns:repeat(4,minmax(0,1fr))}
+body .integrated-game-menu .quick-game-controls{gap:6px;grid-template-columns:repeat(5,minmax(0,1fr))}
 body .integrated-game-menu .quick-game-controls button{display:flex;flex-direction:column;justify-content:center;gap:4px;min-height:68px;padding:7px 4px;white-space:normal;text-align:center;overflow-wrap:anywhere;font-size:12px;line-height:1.25;border:1px solid var(--console-line);border-radius:8px;background:var(--console-surface-alt)}
 body .integrated-game-menu .quick-game-controls button svg{width:17px;height:17px}
 body .integrated-game-menu .quick-control-state{font-size:11px;color:var(--text-dim)}

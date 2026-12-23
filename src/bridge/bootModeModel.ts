@@ -6,6 +6,7 @@ import { screenTouchpadDefaults, normalizeScreenTouchpadSummon } from './screenT
 import { readInputApplicationProof, readInputApplicationRequest, sameInputApplication, type InputApplicationProof } from './inputApplicationReceipt';
 import { equalSettingsDocuments } from './settingsBaseline';
 import { CPU_ALERT_TEMPERATURES, HUD_POSITIONS, readMonitorHudVisibility } from './monitorHudModel';
+import { restoredHudMirror } from './monitorHudVisibility';
 import { CONTROL_POWER_SCHEMES, normalizeContinuousBank } from './performanceControls';
 import { frameRateSetting, type FrameRateSide } from './frameRateModel';
 import { bootPowerSchemeIntent, legacyBootTierControls, selectedLegacyBootTier } from './bootModePerformance';
@@ -82,6 +83,13 @@ export interface BootModePreparation {
     status: 'preparing' | 'prepared' | 'partial';
     steps: Record<BootPreparationStep, BootPreparationStepReceipt>;
 }
+// Check before publication as well as on load: a contradictory readback
+// must leave a retryable step, not invalidate the whole mode document.
+export function confirmedSteamStartupFile(file: unknown, enabled: boolean): boolean {
+    if (!object(file) || file.known !== true || file.exists !== enabled || !Number.isSafeInteger(file.bytes)) return false;
+    return enabled ? file.canonical === true && Number(file.bytes) > 0 && file.encoding === 'utf-8'
+        : file.bytes === 0 && file.canonical === false;
+}
 export function normalizeBootPreparation(raw: unknown, revision: number): BootModePreparation | undefined {
     if (!object(raw) || raw.schema !== 1 || !isBootModeId(raw.mode) || typeof raw.enabled !== 'boolean' ||
         !Number.isSafeInteger(raw.revision) || Number(raw.revision) < 0 || Number(raw.revision) > revision ||
@@ -114,9 +122,7 @@ export function normalizeBootPreparation(raw: unknown, revision: number): BootMo
                     ['known', 'installed', 'automatic', 'running'].some(key => typeof service[key] !== 'boolean') ||
                     (service.filesPresent !== undefined && (typeof service.filesPresent !== 'boolean' || enabled && !service.filesPresent)) ||
                     enabled && !['known', 'installed', 'automatic', 'running'].every(key => service[key] === true) ||
-                    !object(file) || file.known !== true || typeof file.exists !== 'boolean' || file.exists !== enabled ||
-                    !Number.isSafeInteger(file.bytes) || Number(file.bytes) < 0 ||
-                    (enabled ? file.canonical !== true || Number(file.bytes) === 0 || file.encoding !== 'utf-8' : file.bytes !== 0 || file.canonical !== false)) return;
+                    !confirmedSteamStartupFile(file, enabled)) return;
             }
             if (id === 'audioStartup' && (observed.enabled !== false || observed.verification !== 'startup-shortcut-readback')) return;
             if (id === 'frameStartup' && !(observed.verification === 'common-startup-readback' && typeof observed.enabled === 'boolean') &&
@@ -146,7 +152,8 @@ export interface BootStartupResult {
 /** A saved result is evidence only for the boot actually observed by native. */
 export function normalizeBootStartupResult(raw: unknown, observedBoot: unknown): BootStartupResult | undefined {
     if (!object(raw) || raw.schema !== 1 || typeof observedBoot !== 'string' || !observedBoot ||
-        raw.boot !== observedBoot || !isBootModeId(raw.mode) || !['applied', 'partial', 'failed'].includes(String(raw.status)) ||
+        raw.boot !== observedBoot || !isBootModeId(raw.mode) ||
+        (raw.status !== 'applied' && raw.status !== 'partial' && raw.status !== 'failed') ||
         !Number.isSafeInteger(raw.sourceRevision) || Number(raw.sourceRevision) < 0 ||
         !Number.isSafeInteger(raw.revision) || Number(raw.revision) < Number(raw.sourceRevision)) return;
     const lists = ['applied', 'skipped', 'pending'] as const;
@@ -180,7 +187,7 @@ export function normalizeBootStartupResult(raw: unknown, observedBoot: unknown):
     return {
         schema: 1, boot: observedBoot, mode: raw.mode,
         sourceRevision: Number(raw.sourceRevision), revision: Number(raw.revision),
-        status: raw.status === 'failed' ? 'failed' : unprovedInput.length ? 'partial' : raw.status as BootStartupResult['status'],
+        status: raw.status === 'failed' ? 'failed' : unprovedInput.length ? 'partial' : raw.status,
         ...(modules ? { modules } : {}),
         ...Object.fromEntries(lists.map(key => {
             const values = (raw[key] as string[]).filter(value => value !== '系统 S4 休眠：本机未确认支持' &&
@@ -639,7 +646,7 @@ export function startupBootMode(document: BootModeDocument): BootModeId {
 }
 // Selecting a fixed position intentionally omits both drag coordinates.
 // A scale-only patch, however, must keep the inherited placement.
-function reconcileHudPlacement(merged: unknown, patch: unknown, prior: unknown) {
+function reconcileHudCoordinates(merged: unknown, patch: unknown, prior: unknown) {
     if (!object(merged) || !object(patch)) return;
     const fixed = HUD_POSITIONS.some(item => item.value === patch.position);
     if (typeof patch.dragX === 'number' && typeof patch.dragY === 'number') return;
@@ -653,13 +660,33 @@ function reconcileHudPlacement(merged: unknown, patch: unknown, prior: unknown) 
     }
 }
 
+function reconcileHudPlacement(merged: unknown, patch: unknown, prior: unknown) {
+    if (!object(merged) || !object(patch)) return;
+    reconcileHudCoordinates(merged, patch, prior);
+    // Inactive styles can trade slots when the user switches layouts.
+    // Never merge the coordinates or lock from a different style.
+    for (const key of ['alternateStyle', 'thirdStyle'] as const) {
+        const edit = patch[key];
+        if (!object(edit)) continue;
+        let base = object(prior) ? prior[key] : undefined;
+        if (typeof edit.layout === 'string' && object(base) && base.layout !== edit.layout) {
+            const other = object(prior) ? prior[key === 'alternateStyle' ? 'thirdStyle' : 'alternateStyle'] : undefined;
+            base = object(other) && other.layout === edit.layout ? other : undefined;
+            merged[key] = mergeBootConfig((base ?? {}) as BootConfig, edit as BootConfig);
+        }
+        reconcileHudCoordinates(merged[key], edit, base);
+    }
+}
+
 // Resolve legacy aliases within each layer first. Otherwise an inherited
 // top-level control masks a scene's explicit schedule.controls at startup.
 function mergeBootModule(module: BootModeModule, base: BootConfig, override: BootConfig): BootConfig {
     if (module === 'monitor' && object(base.preferences) && object(override.preferences)) {
         // Merge shared settings and banks first. The flat mirror belongs to
         // one bank only and must never overlay a different selection.
-        const { ymcc: previous, ...shared } = base.preferences;
+        const { ymcc: mirror, ...shared } = base.preferences;
+        const restored = restoredHudMirror(base.preferences);
+        const previous = restored ?? mirror;
         const { ymcc: flat, ...changes } = override.preferences;
         const merged = mergeBootConfig({ ...base, preferences: shared }, { ...override, preferences: changes });
         const prefs = merged.preferences as BootConfig;
@@ -678,18 +705,17 @@ function mergeBootModule(module: BootModeModule, base: BootConfig, override: Boo
         const from = shared.ymccTemplate === 'A' ? 'A' : 'B';
         const to = prefs.ymccTemplate === 'A' ? 'A' : 'B';
         let selected = banks[to];
-        if (from !== to && object(previous) && !object(banks[from])) {
-            // Preserve a legacy flat-only appearance when switching back.
-            const old = cloneBootValue(previous) as BootConfig;
-            delete old.visibility;
-            prefs.ymccTemplates = { ...banks, [from]: old };
-        } else if (from === to && object(previous)) {
-            // Apply a partial scene bank over the global mirror before the
-            // scene's own flat fields. A scale-only edit preserves placement.
-            selected = previous;
-            if (object(patches[to])) {
-                selected = mergeBootConfig(previous as BootConfig, patches[to] as BootConfig);
-                reconcileHudPlacement(selected, patches[to], previous);
+        if (object(previous) && (from === to || restored || !object(original[from]))) {
+            // On a switch, only rebuild a missing bank or a controls-only
+            // mirror. Never replace a saved bank with a partial appearance.
+            const patch = patches[from];
+            const old = object(patch) ? mergeBootConfig(previous as BootConfig, patch as BootConfig)
+                : cloneBootValue(previous) as BootConfig;
+            reconcileHudPlacement(old, patch, previous);
+            if (from === to) selected = old;
+            else {
+                delete old.visibility;
+                prefs.ymccTemplates = { ...banks, [from]: old };
             }
         }
         if (object(flat)) {

@@ -281,6 +281,10 @@ public:
     std::uint64_t windowBudget()const{return 4500;}
     std::uint64_t totalBudget()const{return 11000;}
     void pause()const{Sleep(100);}
+    bool waitForGameReturn()const{
+        return request_.refreshWindow&&request_.reapply&&request_.game.pid&&request_.game.created;
+    }
+    void pauseForGameReturn()const{Sleep(300);}
     bool foregroundMatches(){
         const auto h=GetForegroundWindow();if(!h||(target_&&h!=target_))return false;
         DWORD pid=0;GetWindowThreadProcessId(h,&pid);if(!pid||(request_.game.pid&&pid!=request_.game.pid)||(targetPid_&&pid!=targetPid_))return false;

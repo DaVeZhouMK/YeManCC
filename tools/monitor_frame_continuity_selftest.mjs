@@ -283,7 +283,7 @@ try {
 
 function runNativeContinuity(out,env){
   const sourceRoot=root.replaceAll('\\','/');
-  const sources=['native/monitor_frame_output.h','tools/monitor_frame_continuity_selftest.cpp'];
+  const sources=['native/monitor_frame_output.h','native/monitor_presented_target.h','native/monitor_hw_text.h','tools/monitor_frame_continuity_selftest.cpp'];
   const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   const before=sources.map(file=>hash(path.join(root,file)));
   const vc='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';

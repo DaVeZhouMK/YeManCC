@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
 import { bootLaunchDelay, isBootFrontendPath, isBuiltinBootApp, type BootConfig, type BootModeSnapshot } from '@/bridge/bootModeModel';
-import { duplicateStartupPaths, quickAppPathKey as key } from '@/bridge/quickAppDefaults';
+import { duplicateStartupPaths, reservedStartupId, quickAppPathKey as key } from '@/bridge/quickAppDefaults';
 import { STEAM_ADDONS, type SteamAddonKey } from '@/bridge/yeman';
 import type { SteamLinkedConfig, SteamLinkedCustomRow } from '@/bridge/steamLinkedConfig';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
@@ -14,7 +14,7 @@ import Slider from './Slider.vue';
 type Source = SteamAddonKey | SteamLinkedCustomRow;
 type Row = {
   module:string; name:string; path:string; enabled:boolean; visible:boolean;
-  source?:Source; missing?:boolean; unknown?:boolean; duplicate?:boolean;
+  source?:Source; missing?:boolean; unknown?:boolean; duplicate?:boolean; reservedId?:boolean;
 };
 const props = defineProps<{
   apps:{name:string;path:string}[]; snapshot:BootModeSnapshot; blocked:boolean; linkedReady:boolean; added?:string; unresolved?:readonly string[];
@@ -93,7 +93,8 @@ const rows = computed<Row[]>(()=>{
   for (const row of props.custom) {
     const id=key(row.exe);
     reserved.add(id);
-    list.push({module:'custom',name:row.name,path:row.exe,enabled:row.enabled,visible:true,source:row,unknown:!row.token,duplicate:duplicates.has(id)});
+    list.push({module:'custom',name:row.name,path:row.exe,enabled:row.enabled,visible:true,source:row,unknown:!row.token,duplicate:duplicates.has(id),
+      reservedId:!!props.config && reservedStartupId(props.config.fixed,row.id)});
   }
   const selected = new Set(strings(launch.value.paths).map(key));
   const listed = new Set([...selected,...strings(launch.value.listed).map(key)]);
@@ -208,8 +209,9 @@ async function commitDelay(value:number) {
       <img v-if="row.module==='frameGeneration'" src="@/assets/apps/lossless-scaling.png" alt="">
       <AppIcon v-else :name="row.module==='audioOptimization'?'speaker':row.module==='steamcheat'?'gamepad':'startup'"/>
       <strong :title="row.path||row.name">{{row.name}}</strong>
-      <template v-if="row.duplicate">
-        <span>路径重复，已跳过（{{row.unknown?'未确认':row.enabled?'原为启动':'原为不启动'}}）</span>
+      <template v-if="row.duplicate || row.reservedId">
+        <span v-if="row.reservedId">编号冲突，已跳过</span>
+        <span v-else>路径重复，已跳过（{{row.unknown?'未确认':row.enabled?'原为启动':'原为不启动'}}）</span>
         <button v-if="!row.unknown" type="button" class="remove" :aria-label="'移除'+row.name+(row.enabled?'启动项':'不启动项')" :disabled="disabled" data-key-feedback-own-cue @click="press($event,row,false,true)"><AppIcon name="trash"/></button>
       </template>
       <template v-else-if="row.unknown"><span>配置未确认</span></template>

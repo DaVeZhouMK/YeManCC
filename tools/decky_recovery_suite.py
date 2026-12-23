@@ -406,7 +406,8 @@ def main():
             files.update(Path('native').glob('steam_compatibility*.h'))
             files.update(Path('native').glob('steam_reference*.h'))
         if compact:
-            files.add(FIX/'pack_wake.py')
+            files.update((FIX/'pack_wake.py',FIX/'pack_wake.mjs',Path('tools/fixtures/hwinfo_fixture_output.mjs'),
+                          Path('tools/ymcc_sim/optimization/fixture-storage.ps1')))
         if 'wake' in selected:
             files.update(map(Path,['native/main.cpp','native/sleep_resume_classification_native.inc',
                 'native/steam_menu_game_runtime.h','native/shortcut_steam_buttons.h','native/decky_sidebar_runtime.h',

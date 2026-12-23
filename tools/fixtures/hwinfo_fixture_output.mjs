@@ -64,7 +64,7 @@ function standaloneLimits(temp,profile) {
     const query = childProcess.spawnSync(powershell, [
         '-NoLogo','-NoProfile','-NonInteractive','-Command',
         "$ErrorActionPreference='Stop'\n. ./tools/ymcc_sim/optimization/fixture-storage.ps1\nGet-FixtureStorageStatus -CheckWriters"+
-        (['committed-delivery','boot','browser','monitor-native','monitor-report','hud-module','standalone-output','native-scratch'].includes(profile)?' -ScratchProfile '+profile:'')+
+        (['committed-delivery','boot','browser','monitor-native','monitor-report','hud-module','standalone-output','native-scratch','snapshot'].includes(profile)?' -ScratchProfile '+profile:'')+
         ' | ConvertTo-Json -Compress -Depth 4',
     ], {
         cwd: mainline, windowsHide: true, timeout: 15000, maxBuffer: 65536, encoding: 'utf8',
@@ -92,6 +92,10 @@ export function withStandaloneOutputWriter(action,{nativeScratch=false}={}) {
         return action();
     }
     return reserveStandaloneWriter(action,nativeScratch?'native-scratch':'standalone-output');
+}
+export function withRetentionSnapshotWriter(action) {
+    if(process.env.YMCC_SIM_MANAGED_RUN) throw Error('Standalone retention check only');
+    return reserveStandaloneWriter(action,'snapshot');
 }
 export function withBrowserScratchWriter(action) {
     return reserveStandaloneWriter(action,'browser');
@@ -140,6 +144,32 @@ export function resolveHwinfoOutput(explicit) {
     return output;
 }
 
+export function fixtureBrowserExecutable(override) {
+    if (override) {
+        if (!path.isAbsolute(override)) throw Error('Expected absolute browser path');
+        displayOwnerDirectory(path.dirname(override));
+        return resolveHwinfoInput(override);
+    }
+    const files = ['headless_shell.exe','icudtl.dat','headless_command_resources.pak','headless_lib_data.pak',
+        'headless_lib_strings.pak','v8_context_snapshot.bin','libEGL.dll','libGLESv2.dll',
+        'vk_swiftshader.dll','vk_swiftshader_icd.json','vulkan-1.dll',
+        'resources/inspector_overlay/inspector_overlay_resources.grd','resources/inspector_overlay/main.js'];
+    const errors = [];
+    for (const folder of ['monitor-historical-browser-20261213-intake/browsers','WakePasswordPw-20261207']) {
+        const base = path.join(workspace,'Temp',folder,'chromium_headless_shell-1194/chrome-win');
+        try {
+            checkDirectory(base);
+            checkDirectory(path.join(base,'resources/inspector_overlay'));
+            for (const leaf of files) {
+                const file = path.join(base,leaf);
+                if (!checkEntry(file,false).size) throw Error('Empty browser file: '+file);
+            }
+            return path.join(base,files[0]);
+        } catch (error) { errors.push(error); }
+    }
+    throw new AggregateError(errors,'No complete local fixture browser');
+}
+
 export function resolveHwinfoInput(source) {
     const baseline = path.resolve(source);
     if (!isChild(workspace, baseline)) throw new Error('Historical HWiNFO input must be inside the workspace');
@@ -183,7 +213,9 @@ export function resolveHwinfoBaseline(source, expectedSha256) {
 }
 
 function archiveBootFailure(scratch,owner,budget) {
-    return archiveScratchFailure(scratch,owner,budget,false);
+    // A fixed ZIP timestamp alone would conflate different invocations.
+    const key=crypto.createHash('sha256').update(JSON.stringify(['boot',process.argv.slice(1)])).digest('hex');
+    return archiveScratchFailure(scratch,owner,budget,false,key);
 }
 
 export function archiveBrowserFailure(scratch,owner,budget,failure) {
@@ -191,6 +223,20 @@ export function archiveBrowserFailure(scratch,owner,budget,failure) {
         !/^boot-file-ui-[a-z0-9]{6}$/i.test(path.basename(owner))) throw Error('Invalid browser scratch');
     const key=crypto.createHash('sha256').update(JSON.stringify([process.argv.slice(1),failure?.code,failure?.message])).digest('hex');
     return archiveScratchFailure(scratch,owner,budget,true,key);
+}
+
+// Call under the standalone writer reservation. Never rewrite prior evidence.
+export function matchingBootArchive(owner,data) {
+    const parent=path.dirname(owner);
+    checkDirectory(parent);
+    for(const name of fs.readdirSync(parent)){
+        if(!/^hwinfo-boot-[a-z0-9]{6}$/i.test(name)||name===path.basename(owner))continue;
+        const dir=path.join(parent,name),candidate=path.join(dir,'failure.zip');
+        checkDirectory(dir);
+        if(!fs.lstatSync(candidate,{throwIfNoEntry:false}))continue;
+        if(checkEntry(candidate,false).size===data.length&&fs.readFileSync(candidate).equals(data))return candidate;
+    }
+    return null;
 }
 
 function archiveScratchFailure(scratch,owner,{writeFailureArchive,archivePowerShell,archiveEnvironment},browser,key) {
@@ -237,6 +283,8 @@ function archiveScratchFailure(scratch,owner,{writeFailureArchive,archivePowerSh
             dest=fixed;
         }
     }
+    if(!browser&&key&&!process.env.YMCC_SIM_MANAGED_RUN)
+        dest=matchingBootArchive(owner,data)??dest;
     if(path.dirname(dest)===owner)writeFailureArchive(dest,data);
     const identity=file=>{
         const stat=fs.lstatSync(file,{bigint:true});
@@ -282,7 +330,7 @@ export function withBootFixtureOutput(args,run,{ephemeral=false}={}) {
     let retain=false;
     return withHwinfoFixtureOutput(requested,'boot',async (dir,_env,_measure,writer) => {
         const owner=requested??path.resolve(dir);
-        let scratch,budget;
+        let scratch,budget,reused=false;
         if(ephemeral){
             budget=await import('./fixture_failure_budget.mjs');
             budget.checkScratchBudget(owner,'boot');
@@ -296,9 +344,11 @@ export function withBootFixtureOutput(args,run,{ephemeral=false}={}) {
             for(const key of keys) process.env[key]=output;
             const result=await run(output,writer,ephemeral?()=>{
                 _measure(output);
-                return archiveBootFailure(scratch,owner,budget);
+                const saved=archiveBootFailure(scratch,owner,budget);
+                reused=path.dirname(saved)!==owner;
+                return saved;
             }:undefined);
-            retain=ephemeral&&result!==true;
+            retain=ephemeral&&result!==true&&!(reused&&fs.readdirSync(owner).length===0);
             return result;
         } finally {
             keys.forEach((key,i)=>{
@@ -371,6 +421,43 @@ export function monitorMemoryTemp() {
     return process.env.YMCC_SIM_MANAGED_RUN ? fixtureScratchParent() : displayOwnerDirectory(storage);
 }
 
+// Shared text-only cache. Never cache a VM, its dependencies or exports.
+// Account for the loader, JSX mode and exact input, including fault variants.
+const compiledText=new Map();
+const maxTextUnits=4*1024*1024;
+let textUnits=0;
+export function compileFixtureText(transform,text,loader,jsx){
+    const dir=monitorMemoryTemp();
+    if(typeof loader!=='string'||typeof jsx!=='boolean')throw TypeError('Invalid fixture compiler options');
+    const prefix=JSON.stringify([loader,jsx])+':';
+    const key=typeof text==='string' && text.length+prefix.length<=maxTextUnits ? prefix+text : null;
+    if(key && compiledText.get(key)?.transform===transform)return compiledText.get(key).code;
+    const keys=['TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'];
+    const saved=keys.map(k=>process.env[k]);
+    let code;
+    try {
+        for(const k of keys)process.env[k]=dir;
+        code=transform(text,{loader,format:'cjs',...(jsx?{jsxFactory:'SP_REACT.createElement',jsxFragment:'SP_REACT.Fragment'}:{})}).code;
+    } finally {
+        keys.forEach((k,i)=>{if(saved[i]===undefined)delete process.env[k];else process.env[k]=saved[i];});
+    }
+    if(typeof code!=='string')throw TypeError('Invalid fixture compiler output');
+    if(!key || key.length+code.length>maxTextUnits)return code;
+    const retire=k=>{
+        textUnits-=k.length+compiledText.get(k).code.length;
+        compiledText.delete(k);
+    };
+    if(compiledText.has(key))retire(key);
+    while(compiledText.size>=128 || textUnits+key.length+code.length>maxTextUnits)
+        retire(compiledText.keys().next().value);
+    // A slice can retain an entire source file. Copy only on insertion;
+    // UTF-16 preserves even unpaired surrogates in negative fixtures.
+    const detach=value=>Buffer.from(value,'utf16le').toString('utf16le');
+    compiledText.set(detach(key),{transform,code:detach(code)});
+    textUnits+=key.length+code.length;
+    return code;
+}
+
 const compactMonitorNative=new Set(['top-string','top-payload','detail-backpressure','parse-reuse-after','parse-reuse-before','amd-csv-after','amd-csv-before','amd-d3d-used','text-routing-bounds','gpu-active-copy','gpu-active-slots','fold-length','fold-search','sensor-classification','gpu-family-routing','cpu-unit-gates']);
 
 export function retireMonitorScratch(scratch,measure){
@@ -393,7 +480,7 @@ export function withHwinfoFixtureOutput(explicit, prefix, run, { logCleanup = co
     // lock or let a deferred callback reuse an already released reservation.
     const owner = standaloneScope.getStore();
     const scratch = (limits,writer) => runFixture(null,prefix,run,logCleanup,limits,writer,retainScratch);
-    const profile=compactMonitorNative.has(prefix)||['game-lifetime','hud-continuity-native','fps1-bound','fps1-proof','fps-publisher','session-cleanup','detail-bounds','process-exclusions','snapshot-envelope','sleep-api'].includes(prefix)?'monitor-native':prefix;
+    const profile=compactMonitorNative.has(prefix)||['voltage','gpu','memory','gpu-memory-evidence','game-lifetime','hud-continuity-native','fps1-bound','fps1-proof','fps-publisher','session-cleanup','detail-bounds','process-exclusions','snapshot-envelope','sleep-api'].includes(prefix)?'monitor-native':prefix;
     return owner?.active ? scratch(owner.limits) : reserveStandaloneWriter(scratch,profile);
 }
 
@@ -490,7 +577,15 @@ function runFixture(explicit,prefix,run,logCleanup,limits,writer,retainScratch) 
         if (!/^[a-z0-9_.-]+$/i.test(prefix)) throw new Error('Invalid HWiNFO scratch prefix');
         tempRoot = fixtureScratchParent();
         checkDirectory(tempRoot);
-        output = fs.mkdtempSync(path.join(tempRoot, `hwinfo-${prefix}-`));
+        const stem=`hwinfo-${prefix}-`;
+        // A stopped publisher may still have a compiler or consumer using
+        // its files. Under the writer lock, refuse another slot of that kind.
+        if (retainScratch||['gpu','memory','voltage','detail-bounds'].includes(prefix)) {
+            const prior=fs.readdirSync(tempRoot).find(name=>name.toLowerCase().startsWith(stem) &&
+                /^[a-z0-9]{6}$/i.test(name.slice(stem.length)));
+            if(prior)throw Error('FIXTURE_STORAGE_PENDING_SCRATCH: '+path.join(tempRoot,prior));
+        }
+        output = fs.mkdtempSync(path.join(tempRoot, stem));
     }
     const created = fs.lstatSync(output, {bigint:true});
     const childEnv = { ...process.env, TEMP: output, TMP: output, TMPDIR: output };

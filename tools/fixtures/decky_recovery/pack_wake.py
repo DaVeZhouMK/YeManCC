@@ -1,6 +1,7 @@
 """Pack one completed Decky wake scratch tree, with original paths and byte readback."""
 from pathlib import Path
 import hashlib
+import io
 import json
 import os
 import re
@@ -38,6 +39,34 @@ def sha(file):
         return hashlib.file_digest(stream,'sha256').hexdigest()
 
 
+PACK_INPUTS = tuple(Path(p) for p in (
+    'tools/decky_recovery_suite.py',
+    'tools/fixtures/decky_recovery/pack_wake.py',
+    'tools/fixtures/decky_recovery/pack_wake.mjs',
+    'tools/fixtures/hwinfo_fixture_output.mjs',
+    'tools/ymcc_sim/optimization/fixture-storage.ps1',
+))
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, 'duplicate receipt field')
+        result[key] = value
+    return result
+
+
+def confirm_pack_inputs(report):
+    # Only inspect the fixed mainline files; receipt text cannot select paths.
+    repo = ROOT/'Mainline/YeManCC-source/YeManCC'
+    inputs = report.get('inputs')
+    require(isinstance(inputs, dict), 'missing pack inputs')
+    for relative in PACK_INPUTS:
+        file = repo/relative
+        require(ordinary(file).st_size <= 4*1024**2 and
+                sha(file) == inputs.get(str(relative)), 'pack input missing or changed: '+str(relative))
+
+
 def completed(key):
     require(re.fullmatch(r'D4-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}',key), 'bad run id')
     source = SIM/'Temp'/key
@@ -45,11 +74,12 @@ def completed(key):
     result = owner/'result.json'
     require(ordinary(result).st_size <= 8*1024**2, 'oversized receipt')
     raw = result.read_bytes()
-    report = json.loads(raw)
-    require(report.get('packWakeOnSuccess', True) is True, 'preserve unpacked wake copies')
+    report = json.loads(raw, object_pairs_hook=unique_fields)
+    require(report.get('packWakeOnSuccess') is True, 'preserve unpacked wake copies')
     require(report['id']=='plugins.decky-reconnect' and report['status']=='PASS'
             and report['profile'] in ('wake','full') and Path(report['evidence'])==owner
             and len(report['steps'])==report['passed'], 'incomplete Decky run')
+    confirm_pack_inputs(report)
     completed_steps = set()
     for step in report['steps']:
         name = step['name']
@@ -90,6 +120,29 @@ def catalog(source, archive=None):
     return files,dirs
 
 
+MAX_PACKED = 16 * 1024**2
+
+class SnapshotBuffer(io.BytesIO):
+    def __init__(self, limit):
+        super().__init__()
+        self.limit = limit
+
+    def write(self, data):
+        require(self.tell() + len(data) <= self.limit, 'wake snapshot exceeds combined 16 MiB budget')
+        return super().write(data)
+
+
+def publish(target, buffer):
+    with buffer.getbuffer() as data, target.open('xb') as stream:
+        require(stream.write(data) == len(data), 'short archive write')
+        stream.flush()
+        os.fsync(stream.fileno())
+        expected = hashlib.sha256(data).hexdigest()
+    saved = ordinary(target)
+    require(sha(target) == expected, 'archive changed after publishing')
+    return saved, expected
+
+
 def pack_compilers(result,raw):
     owner=result.parent
     report=json.loads(raw)
@@ -106,50 +159,55 @@ def pack_compilers(result,raw):
             inputs[file]=(info.st_ino,info.st_size,info.st_mtime_ns,sha(file))
     require(inputs,'no compiler artifacts')
     target=owner/'compiler-artifacts.zip'
-    with target.open('xb') as stream:
-        with zipfile.ZipFile(stream,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=4) as archive:
-            for file in inputs:
-                archive.write(file,file.relative_to(owner).as_posix())
-        stream.flush()
-        os.fsync(stream.fileno())
-    saved=ordinary(target)
-    digest=sha(target)
-    with zipfile.ZipFile(target) as archive:
-        require(len(archive.infolist())==len(inputs),'compiler member count')
-        for file,info in inputs.items():
-            with archive.open(file.relative_to(owner).as_posix()) as member:
-                require(hashlib.file_digest(member,'sha256').hexdigest()==info[-1],'compiler archive readback')
+    require(not os.path.lexists(target),'compiler archive already exists')
+    buffer = SnapshotBuffer(MAX_PACKED)
+    with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=4) as archive:
+        for file in inputs:
+            archive.write(file,file.relative_to(owner).as_posix())
+    def commit():
+        nonlocal saved, digest
+        saved, digest = publish(target,buffer)
+        with zipfile.ZipFile(target) as archive:
+            require(len(archive.infolist())==len(inputs),'compiler member count')
+            for file,info in inputs.items():
+                with archive.open(file.relative_to(owner).as_posix()) as member:
+                    require(hashlib.file_digest(member,'sha256').hexdigest()==info[-1],'compiler archive readback')
+    saved = digest = None
     def unchanged(file):
         current=ordinary(file)
         return inputs[file]==(current.st_ino,current.st_size,current.st_mtime_ns,sha(file))
-    require(all(unchanged(file) for file in inputs) and result.read_bytes()==raw,'compiler output changed')
-    require(os.path.samestat(saved,ordinary(target)) and sha(target)==digest,'compiler archive changed')
-    for file in inputs:
-        require(unchanged(file),'compiler artifact changed')
-        file.unlink()
-    return dict(archive=str(target),sha256=digest,originalBytes=sum(i[1] for i in inputs.values()),
-                bytes=saved.st_size,files=len(inputs))
+    def retire():
+        # Neither set of loose inputs may be retired until both archives
+        # have closed and passed independent readback.
+        require(all(unchanged(file) for file in inputs) and result.read_bytes()==raw,'compiler output changed')
+        require(os.path.samestat(saved,ordinary(target)) and sha(target)==digest,'compiler archive changed')
+        for file in inputs:
+            require(unchanged(file),'compiler artifact changed')
+            file.unlink()
+        return dict(archive=str(target),sha256=digest,originalBytes=sum(i[1] for i in inputs.values()),
+                    bytes=saved.st_size,files=len(inputs))
+    return buffer.getbuffer().nbytes, commit, retire
 
 
 def pack(key):
     source, result, raw = completed(key)
     require(shutil.disk_usage(ROOT).free > 21*1024**3,'scratch space')
     files,dirs = catalog(source)
-    compiler = pack_compilers(result,raw)
+    compiler_bytes, commit_compilers, retire_compilers = pack_compilers(result,raw)
     paths = {p.relative_to(source).as_posix():p for p in files}
     for p in dirs:
         if p!=source:
             paths[p.relative_to(source).as_posix()+'/'] = p
     target = source/'native-cases.zip'
-    with target.open('xb') as handle:
-        with zipfile.ZipFile(handle,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=4) as archive:
-            for name, path in sorted(paths.items()):
-                ordinary(path,name.endswith('/'))
-                archive.write(path,name)
-        handle.flush()
-        os.fsync(handle.fileno())
-    saved = ordinary(target)
-    digest = sha(target)
+    # Both ZIP central directories must fit before either file is created.
+    buffer = SnapshotBuffer(MAX_PACKED - compiler_bytes)
+    with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=4) as archive:
+        for name, path in sorted(paths.items()):
+            ordinary(path,name.endswith('/'))
+            archive.write(path,name)
+    require(completed(key)==(source,result,raw),'completion receipt changed')
+    saved, digest = publish(target,buffer)
+    commit_compilers()
     with zipfile.ZipFile(target) as archive:
         require(archive.namelist()==sorted(paths),'archive members changed')
         for name, path in paths.items():
@@ -158,6 +216,9 @@ def pack(key):
                     require(hashlib.file_digest(stream,'sha256').hexdigest()==files[path][-1], 'archive readback failed')
     require(catalog(source,target)==(files,dirs) and result.read_bytes()==raw,'run changed during packing')
     require(os.path.samestat(saved,ordinary(target)) and sha(target)==digest, 'archive replaced')
+    require(completed(key)==(source,result,raw),'completion receipt changed')
+    compiler = retire_compilers()
+    require(os.path.samestat(saved,ordinary(target)) and sha(target)==digest, 'archive changed during compiler retirement')
     for path, snapshot in files.items():
         info = ordinary(path)
         require((info.st_ino,info.st_size,info.st_mtime_ns,sha(path))==snapshot, 'changed file')

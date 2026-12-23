@@ -3,7 +3,7 @@
 // 设计要点：
 //  - 复用原配置业务，原生入口仅负责精确实例复用与不激活启动。
 //  - 游戏识别统一走 `bridge/gamedetect`（原 quickapp 内的逻辑已迁出，RTSS 等共用）。
-//  - 启动 LS：优先 C:\SOFT\Lossless.Scaling\LosslessScaling.exe；缺失时自动回退 Steam 库。
+//  - 启动 LS：复用运行实例；自动模式比较安装版本，不复制安装文件。
 
 import { app, fs, shell, paths, steamInformation, proc, optiClient, losslessRuntime, type LosslessActivation } from './api';
 import { syncOptiClientGame, flushOptiClientGames } from './optiscalerClientSync';
@@ -81,10 +81,10 @@ async function parseLibraryFolders(steamPath: string, check: () => void): Promis
   check();
   if (exists) {
     try {
-      const text = await fs.readTextFile(vdf);
+      const text = await fs.readTextFile(vdf,1024*1024,{bounded:true});
       const re = /"path"\s+"([^"]+)"/g;
       let m: RegExpExecArray | null;
-      while ((m = re.exec(text))) {
+      while (roots.length<128 && (m = re.exec(text))) {
         if (m[1] && !roots.includes(m[1])) roots.push(m[1]);
       }
     } catch {
@@ -116,7 +116,9 @@ async function findSteamLs(steamPath: string, check: () => void): Promise<string
 export interface LsResolve {
   exe: string;
   source: 'primary' | 'steam' | 'runtime' | 'none';
+  version?: number[];
   activation?: LosslessActivation;
+  usedLocalFallback?: boolean;
   alreadyHadProfile?: boolean; // 已有此 exe 的启用配置，允许原位升级 LSFG3
 }
 
@@ -199,10 +201,10 @@ async function initializeLsSettings(file: string, check: LosslessCheckpoint, exe
   if (saved !== xml) throw new Error('小黄鸭配置回读不一致');
 }
 
-async function initialSteamLsExe(file: string, check: LosslessCheckpoint): Promise<string> {
+async function initialLsExe(file: string, check: LosslessCheckpoint): Promise<string> {
   if (await waitForLosslessRead(check, () => fs.exists(file + '.ymccbak'))) return '';
-  const ls = await waitForLosslessRead(check, () => resolveLs(check));
-  return ls.source === 'steam' ? ls.exe : '';
+  const ls = await waitForLosslessRead(check, () => resolveLs(check,'observe'));
+  return ls.source==='steam'||ls.source==='primary'?ls.exe:'';
 }
 
 export function launchStandaloneLossless(original: LosslessCheckpoint): Promise<string> {
@@ -219,31 +221,115 @@ export function launchStandaloneLossless(original: LosslessCheckpoint): Promise<
     const file = await waitForLosslessRead(check, getLsSettingsPath);
     const seed = !await waitForLosslessRead(check, () => fs.exists(file));
     if (seed) await initializeLsSettings(file, check, exe);
+    else await ensureLsCompatibility(exe,check);
     check();
     if (!await shell.open('steam://run/' + LS_APPID, check.permit)) throw new Error('Steam 启动请求失败');
     return (seed ? '已初始化内置配置' : '已保留本地配置') + '，已请求 Steam 启动小黄鸭';
   });
 }
 
-export async function resolveLs(check: () => void = () => {}): Promise<LsResolve> {
+// One installation policy across games and both settings surfaces. Never part
+// of Settings.xml: disabling a game or deleting its profile must not reset it.
+export const lsFileChoices = [
+  {value:'auto',label:'自动'}, {value:'ymcc',label:'YMCC'}, {value:'steam',label:'Steam'}
+] as const;
+type LsFileChoice = typeof lsFileChoices[number]['value'];
+const lsFileKey='ymcc.lossless.fileChoice.v1';
+export function captureLsFileChoice() {
+  const read=()=>localStorage.getItem(lsFileKey) ??
+    (localStorage.getItem('ymcc.lossless.autoUpgrade.v1')==='0'?'ymcc':'auto');
+  let original:string;
+  try { original=read(); }
+  catch { return {value:'auto' as const,current:()=>false,save:()=>{throw new Error('小黄鸭设置不可用')}}; }
+  const value=lsFileChoices.find(item=>item.value===original)?.value??'auto';
+  return {value,current:()=>read()===original,save(next:LsFileChoice) {
+    if(read()!==original || !lsFileChoices.some(item=>item.value===next))
+      throw new Error('小黄鸭设置已变化，请重新打开设置');
+    if(next!==original){
+      localStorage.setItem(lsFileKey,next);
+      notifyLosslessScalingChanged();
+    }
+  }};
+}
+async function lsVersion(exe:string,check:()=>void) {
+  if(!exe)return null;
+  let parts;
+  try { parts=await losslessRuntime.fileVersion(exe); }
+  catch { check();return null; }
+  check();
+  return Array.isArray(parts)&&parts.length===4&&parts.every(n=>Number.isInteger(n)&&n>=0&&n<=65535)&&parts[0]>0 ? parts : null;
+}
+function newerLs(a:number[],b:number[]){
+  const index=a.findIndex((n,i)=>n!==b[i]);
+  return index>=0&&a[index]>b[index];
+}
+async function selectSteamLs(check:()=>void,legacyFallback:boolean,observe:boolean):Promise<LsResolve|undefined>{
+  const roots=await steamInformation.installationRoots();check();
+  if(!roots)throw new Error('Steam 安装信息尚未确认');
+  const seen=new Set<string>();
+  let best:LsResolve|undefined,legacy:LsResolve|undefined;
+  for(const root of roots){
+    if(!/^[a-z]:[\\/]/i.test(root))continue;
+    const libraries=await parseLibraryFolders(root,check).catch(()=>[root]);
+    check();
+    for(const lib of libraries){
+      const base=lib.replace(/[\\/]+/g,'\\').replace(/\\$/,'');
+      if(!/^[a-z]:\\/i.test(base)||base.split('\\').some(part=>/[. ]$/.test(part)))continue;
+      const key=base.toLowerCase();
+      if(seen.has(key))continue;
+      seen.add(key);
+      const exe=joinPath(base,'steamapps','common','Lossless Scaling','LosslessScaling.exe');
+      const manifest=joinPath(base,'steamapps','appmanifest_'+LS_APPID+'.acf');
+      try {
+        const exists=await fs.exists(exe);check();
+        if(!exists)continue;
+        const installed=await fs.exists(manifest);check();
+        if(!installed){
+          // Preserve the original Steam-only route on older installations.
+          if(legacyFallback)legacy??={exe,source:'steam'};
+          continue;
+        }
+        const acf=await fs.readTextFile(manifest,256*1024,{bounded:true});check();
+        if(!/"appid"\s+"993090"/i.test(acf)||!/"StateFlags"\s+"4"/i.test(acf)||
+           !/"installdir"\s+"Lossless Scaling"/i.test(acf))continue;
+      } catch { check();continue; }
+      if(observe)return {exe,source:'steam'};
+      const version=await lsVersion(exe,check);
+      if(!best || (version&&(!best.version||newerLs(version,best.version))))
+        best={exe,source:'steam',version:version??undefined};
+    }
+  }
+  return best??legacy;
+}
+export async function losslessVersionLabel(check:()=>void,choice=captureLsFileChoice().value) {
+  const selected=await resolveLs(check,'settings',choice);
+  if(!selected.exe)return '启动版本 · 未找到';
+  const version=selected.version??await lsVersion(selected.exe,check);
+  check();
+  const prefix=selected.source==='runtime'?'运行版本':'启动版本';
+  const origin=selected.source==='steam'?'Steam':normalizeLsPath(selected.exe)===normalizeLsPath(LS_PRIMARY)?'YMCC':'';
+  return prefix+' · '+(origin?origin+' ':'')+(version?version.join('.'):'未识别');
+}
+
+export async function resolveLs(check: () => void = () => {},mode:'launch'|'settings'|'observe'='launch',
+  choice:LsFileChoice=captureLsFileChoice().value): Promise<LsResolve> {
   check();
   const runtime=await readLosslessRuntime();
   check();
   if(!runtime.known)throw new Error('小黄鸭运行实例未确认：'+runtime.reason);
   if(runtime.running)return {exe:runtime.path,source:'runtime'};
-  const primaryExists = await fs.exists(LS_PRIMARY);
+  const none:LsResolve={exe:'',source:'none'};
+  const primary=choice!=='steam'&&await fs.exists(LS_PRIMARY);
   check();
-  if (primaryExists) {
-    return { exe: LS_PRIMARY, source: 'primary' };
-  }
-  const steamPath = await getSteamPath();
+  if(choice==='ymcc'&&!primary)return none;
+  if(!primary)return await selectSteamLs(check,choice==='auto',mode==='observe')??none;
+  const local:LsResolve={exe:LS_PRIMARY,source:'primary'};
+  if(choice==='ymcc'||mode==='observe')return local;
+  const version=await lsVersion(LS_PRIMARY,check);
+  if(!version)return local;
+  const steam=await selectSteamLs(check,false,false).catch(()=>undefined);
   check();
-  if (steamPath) {
-    const steamExe = await findSteamLs(steamPath, check);
-    check();
-    if (steamExe) return { exe: steamExe, source: 'steam' };
-  }
-  return { exe: '', source: 'none' };
+  return steam?.version&&newerLs(steam.version,version)?steam:{...local,version};
 }
 
 // ───────────────────────── Settings.xml 写入 ─────────────────────────
@@ -298,7 +384,7 @@ interface LsSettingsXmlNode {
   name: string; start: number; end: number; text: string;
   attributes: string[]; children: LsSettingsXmlNode[];
 }
-function validateLsSettingsText(xml: string): LsProfile[] {
+function validateLsSettingsText(xml: string, legacyEdits?: number[]): LsProfile[] {
   const invalid = () => { throw new Error('小黄鸭 Settings.xml 格式或字段身份不明确，已保留原文件和备份'); };
   if (typeof xml !== 'string') invalid();
   let bytes = 0;
@@ -384,6 +470,16 @@ function validateLsSettingsText(xml: string): LsProfile[] {
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i]; if (node.text.trim()) invalid();
     if (node.start !== profiles[i].start || node.end !== profiles[i].end) invalid();
+    if(legacyEdits){
+      const frames=node.children.filter(field=>field.name==='FrameGeneration');
+      if(frames.length>1)invalid();
+      const frame=frames[0];
+      if(frame?.text.trim()==='LSFG4'){
+        const raw=xml.slice(frame.start,frame.end);
+        if(!/^<FrameGeneration>\s*LSFG4\s*<\/FrameGeneration>$/.test(raw))invalid();
+        legacyEdits.push(frame.start+raw.indexOf('LSFG4')+4);
+      }
+    }
     for (const name of ['Title','Path','AutoScale']) {
       const fields = node.children.filter(field => field.name === name);
       if (fields.length > 1 || (name === 'AutoScale' && fields.length !== 1) || fields.some(field => field.children.length || field.attributes.length || xml.slice(field.start, field.end).includes('<![CDATA['))) invalid();
@@ -466,7 +562,7 @@ async function writeLsSettingsFile(file:string,content:string,checkpoint:Lossles
   }
   checkpoint();
 }
-async function writeLsSettingsTransaction(file: string, original: string, next: string, checkpoint: LosslessCheckpoint): Promise<void> {
+async function writeLsSettingsTransaction(file: string, original: string, next: string, checkpoint: LosslessCheckpoint, beforeReplace?:()=>Promise<void>): Promise<void> {
   validateLsSettingsText(next);
   const backup = file + '.ymccbak';
   if (await waitForLosslessRead(checkpoint, () => fs.exists(backup))) {
@@ -476,8 +572,57 @@ async function writeLsSettingsTransaction(file: string, original: string, next: 
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(backup)) !== original) throw new Error('小黄鸭配置备份回读不一致，未覆盖原文件');
   checkpoint();
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(file)) !== original) throw new Error('小黄鸭配置已变化，未覆盖；请重试');
+  if(beforeReplace){
+    await beforeReplace();
+    if(await waitForLosslessRead(checkpoint,()=>readLsSettingsText(file))!==original)
+      throw new Error('小黄鸭配置已变化，未覆盖；请重试');
+  }
   await writeLsSettingsFile(file,next,checkpoint);
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(file)) !== next) throw new Error('小黄鸭配置写入后的回读不一致，未宣称保存成功');
+}
+
+// Settings.xml is shared by every installation. Even one disabled profile
+// with an unknown enum prevents the older XmlSerializer from loading any game.
+async function ensureLsCompatibility(exe:string,check:LosslessCheckpoint){
+  check();
+  const version=await lsVersion(exe,check);
+  if(version&&(version[0]>3||version[0]===3&&version[1]>=3))return;
+  const file=await waitForLosslessRead(check,getLsSettingsPath);
+  if(!await waitForLosslessRead(check,()=>fs.exists(file)))return;
+  const xml=await waitForLosslessRead(check,()=>fs.readTextFile(file,lsSettingsMaxBytes,{bounded:true}));
+  check();
+  if(!xml.includes('LSFG4'))return;
+  const edits:number[]=[];
+  validateLsSettingsText(xml,edits);
+  if(!edits.length)return;
+  if(!version||version[0]!==3)
+    throw new Error('小黄鸭版本未确认，配置包含 LSFG4，已保留配置并暂停启动');
+  const verify=async()=>{
+    check();
+    const live=await lsVersion(exe,check);
+    if(!live||live.some((n,i)=>n!==version[i]))throw new Error('小黄鸭版本已变化，未修改配置');
+    invalidateLosslessRuntime();
+    const state=await waitForLosslessRead(check,readLosslessRuntime);
+    check();
+    if(!state.known||state.running)throw new Error('小黄鸭未确认退出，未修改配置');
+  };
+  await prepareLsSettingsAccess(check);
+  await verify();
+  // Replace only the final digit of exact, direct Profile fields. Preserve
+  // whitespace, comments, HDR, queue values and every unrelated user setting.
+  const parts:string[]=[];
+  let start=0;
+  for(const offset of edits){
+    parts.push(xml.slice(start,offset),'3');
+    start=offset+1;
+  }
+  parts.push(xml.slice(start));
+  await writeLsSettingsTransaction(file,xml,parts.join(''),check,verify);
+  notifyLosslessScalingChanged();
+}
+
+export function prepareLosslessLaunch(exe:string,check:LosslessCheckpoint){
+  return withLsSettingsLock(()=>ensureLsCompatibility(exe,check));
 }
 
 // 用户提供的 LS 优质模板（LSFG3 或 LSFG4 / 1.5x / FIXED 等），精确缩进对齐 LS 原生 Settings.xml
@@ -538,6 +683,9 @@ function buildProfileXml(title: string, path: string, hdr: boolean, generation: 
 // 确保 Settings.xml 中存在该游戏的 Profile（字符串插入，保留原始格式/命名空间/缩进）
 let lsSettingsQueue: Promise<void> = Promise.resolve();
 export async function ensureLsProfile(gamePath: string, original: LosslessCheckpoint = () => {}, target?: LosslessReturnTarget): Promise<void> {
+  await prepareLsProfile(gamePath,original,target);
+}
+async function prepareLsProfile(gamePath:string,original:LosslessCheckpoint,target?:LosslessReturnTarget):Promise<LsResolve|undefined>{
   const checkpoint = bindLosslessCheckpoint(original);
   return withLsSettingsLock(async () => {
     await prepareLsSettingsAccess(checkpoint);
@@ -545,18 +693,21 @@ export async function ensureLsProfile(gamePath: string, original: LosslessCheckp
     // Validate first; a malformed document is never a reason to close LS.
     const file = await waitForLosslessRead(checkpoint, getLsSettingsPath);
     if (!await waitForLosslessRead(checkpoint, () => fs.exists(file))) {
-      const steamExe = await initialSteamLsExe(file, checkpoint);
-      if (steamExe) {
-        await initializeLsSettings(file, checkpoint, steamExe, gamePath, target);
+      if(await waitForLosslessRead(checkpoint,()=>fs.exists(file+'.ymccbak')))
+        throw new Error('未找到小黄鸭配置，发现备份，请先确认原配置');
+      const ls=await waitForLosslessRead(checkpoint,()=>resolveLs(checkpoint));
+      if (ls.source==='primary'||ls.source==='steam') {
+        await initializeLsSettings(file, checkpoint, ls.exe, gamePath, target);
         notifyLosslessScalingChanged();
-        return;
+        return ls;
       }
-      throw new Error('未找到 Lossless Scaling 配置文件，请先手动启动一次小黄鸭');
+      throw new Error('未找到所选小黄鸭程序或配置不可用');
     }
     const before = await waitForLosslessRead(checkpoint, () => readLsSettingsDocument(file));
     if (matchLsProfile(before.profiles, gamePath)?.enabled) return;
     const ls = await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint));
-    const running = ls.source !== 'none' ? await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe)) : {found:false,pid:0}; checkpoint();
+    if(!ls.exe)throw new Error('未找到所选小黄鸭程序，请检查文件选择');
+    const running = await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe)); checkpoint();
     // LS retains Settings.xml in memory (and may hold the file). Close it
     // normally before taking the fresh document, so its later save cannot
     // discard an import or make atomic replacement fail.
@@ -567,11 +718,15 @@ export async function ensureLsProfile(gamePath: string, original: LosslessCheckp
         closedByUs = true;
       }
       await ensureLsProfileUnlocked(gamePath, ls.exe, 0, checkpoint, target);
+      return ls;
     }
     finally {
       try {
         if (closedByUs && !checkpoint.signal?.aborted &&
-            !(await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe))).found) await launchOriginalLossless(ls.exe, checkpoint);
+            !(await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe))).found) {
+          await ensureLsCompatibility(ls.exe,checkpoint);
+          await launchOriginalLossless(ls.exe, checkpoint);
+        }
       } finally { notifyLosslessScalingChanged(); }
     }
   });
@@ -659,19 +814,29 @@ export async function oneClickFrameGen(
   checkpoint: LosslessCheckpoint = () => {},
   gameTarget?: LosslessReturnTarget,
 ): Promise<LsResolve> {
+  const choice=captureLsFileChoice().value;
   const deadline=Date.now()+40000;
-  const check=bindLosslessCheckpoint(Object.assign(()=>{checkpoint();if(Date.now()>=deadline)throw new Error('小黄鸭自愈总预算已到，未追加重试');},
+  const check=bindLosslessCheckpoint(Object.assign(()=>{
+    checkpoint();
+    if(captureLsFileChoice().value!==choice)throw new Error('文件选择已变化，请重新启用');
+    if(Date.now()>=deadline)throw new Error('小黄鸭自愈总预算已到，未追加重试');
+  },
     {signal:checkpoint.signal,permit:checkpoint.permit,yOptions:checkpoint.yOptions}));
   let result=await oneClickFrameGenAttempt(gamePath,check,gameTarget,0);check();
   // Exactly one recovery retry, only after exit of the failed exact instance.
   if(result.activation?.ok!==true&&result.activation?.scalingTimedOut===true&&result.activation.failureResetClosed){
-    result=await oneClickFrameGenAttempt(gamePath,check,gameTarget,1);check();
+    invalidateLosslessRuntime();
+    const failedSteam=result.source==='steam'||result.usedLocalFallback;
+    const preferLocal=choice==='auto'&&!!failedSteam&&
+      await waitForLosslessRead(check,()=>fs.exists(LS_PRIMARY));
+    result=await oneClickFrameGenAttempt(gamePath,check,gameTarget,1,preferLocal);check();
+    if(preferLocal&&result.source==='primary')result.usedLocalFallback=true;
     if(result.activation)result.activation.retryCount=1;
   }
   return result;
 }
 async function oneClickFrameGenAttempt(
-  gamePath:string,checkpoint:LosslessCheckpoint & {permit:LosslessPermit},gameTarget:LosslessReturnTarget|undefined,retryAttempt:number,
+  gamePath:string,checkpoint:LosslessCheckpoint & {permit:LosslessPermit},gameTarget:LosslessReturnTarget|undefined,retryAttempt:number,preferLocal=false,
 ):Promise<LsResolve> {
   checkpoint();
   await prepareLsSettingsAccess(checkpoint);
@@ -681,6 +846,7 @@ async function oneClickFrameGenAttempt(
     ? matchLsProfile((await waitForLosslessRead(checkpoint, () => readLsSettingsDocument(file))).profiles, gamePath)
     : null;
   const already = existing?.enabled === true;
+  let prepared:LsResolve|undefined;
   if (!already) {
     const runtime=await waitForLosslessRead(checkpoint, readLosslessRuntime);checkpoint();
     if(!runtime.known)throw new Error('小黄鸭运行实例未确认，未写配置');
@@ -696,30 +862,35 @@ async function oneClickFrameGenAttempt(
         if(current.enabled!==true)throw new Error('小黄鸭正在处理另一 EXE 或倒计时未归属，未关闭其它游戏');
       }
     }
-    await ensureLsProfile(gamePath, checkpoint, gameTarget);
+    prepared=await prepareLsProfile(gamePath, checkpoint, gameTarget);
   }
 
-  // 2. 解析 LS 路径（主路径 → Steam 回退）
-  const ls = await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint)); checkpoint();
-  if (ls.source === 'none') {
-    const settingsPath = joinPath(
-      await getLocalAppData(),
-      'Lossless Scaling',
-      'Settings.xml'
-    );
-    throw new Error(
-      '未找到 Lossless Scaling：请确认 ' +
-        LS_PRIMARY +
-        ' 已存在，或在 Steam 中安装 Lossless Scaling（appid ' +
-        LS_APPID +
-        '）。\n插件已写入 ' +
-        settingsPath +
-        '，可手动启动 LS 后生效。'
-    );
+  // Never scan twice and launch a different executable than the one used to seed this profile.
+  let ls = prepared??await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint,'launch',
+    preferLocal?'ymcc':captureLsFileChoice().value)); checkpoint();
+  if(prepared){
+    const live=await waitForLosslessRead(checkpoint,readLosslessRuntime);
+    if(!live.known||(live.running&&normalizeLsPath(live.path)!==normalizeLsPath(ls.exe)))
+      throw new Error('小黄鸭运行实例已变化，请重新启用');
   }
+  if(!ls.exe)throw new Error('未找到所选小黄鸭程序，请检查文件选择');
 
-  // 3. Reuse or quietly start once. An unknown runtime never repeats launch.
-  const launchReceipt=await launchOriginalLossless(ls.exe, checkpoint);
+  // Only an explicit no-create receipt permits a different executable.
+  // Timeout, conflicting instance or lost identity is NOT proof of absence.
+  let launchReceipt;
+  try {
+    if(ls.source!=='runtime')await prepareLosslessLaunch(ls.exe,checkpoint);
+    launchReceipt=await launchOriginalLossless(ls.exe,checkpoint);
+  } catch(error) {
+    checkpoint();
+    if(!(error instanceof LosslessNotStarted)||ls.source!=='steam'||captureLsFileChoice().value!=='auto')throw error;
+    invalidateLosslessRuntime();
+    const fallback=await waitForLosslessRead(checkpoint,()=>resolveLs(checkpoint,'launch','ymcc'));
+    if(fallback.source!=='primary')throw error;
+    ls={...fallback,usedLocalFallback:true};
+    await prepareLosslessLaunch(ls.exe,checkpoint);
+    launchReceipt=await launchOriginalLossless(ls.exe,checkpoint);
+  }
   let found = await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe)); checkpoint();
   if (!found.found) {
     const waitScript = `$ErrorActionPreference='Stop'
@@ -777,7 +948,7 @@ throw '小黄鸭进程尚未就绪，原开启动作不重发'`;
     }
   }
   notifyLosslessScalingChanged();
-  return { exe: ls.exe, source: ls.source, alreadyHadProfile: already, activation };
+  return { exe: ls.exe, source: ls.source, usedLocalFallback:ls.usedLocalFallback, alreadyHadProfile: already, activation };
 }
 
 // ───────────────────────── OptiScaler 一键安装/卸载 ─────────────────────────
@@ -1165,13 +1336,20 @@ function encodeLosslessScript(script: string): string {
   for (let i = 0; i < script.length; i++) { const code = script.charCodeAt(i); bytes[2*i] = code & 255; bytes[2*i+1] = code >> 8; }
   return btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
 }
+class LosslessNotStarted extends Error {}
 async function launchOriginalLossless(executable: string, checkpoint: LosslessCheckpoint & {permit:LosslessPermit}): Promise<{started:boolean;pid:number;processCreated:string}> {
   checkpoint();
   // The original game Profile/AutoScale remains responsible for scaling.
   // Fixed native arguments replace the old unhandled -path/-auto CLI request.
   const result = await losslessRuntime.ensureRunning(executable,checkpoint.permit.wire); checkpoint();
-  if (!result.ok) throw new Error('YMCC 小黄鸭启动请求失败：' + result.reason +
-    (result.win32Error ? '（Windows ' + result.win32Error + '）' : '') + '；未自动重发');
+  if (!result.ok) {
+    const message='YMCC 小黄鸭启动请求失败：'+result.reason+
+      (result.win32Error?'（Windows '+result.win32Error+'）':'')+'；未自动重发';
+    if(result.started===false&&result.reused===false&&result.pid===0&&
+       (result.reason==='invalid-executable'||result.reason==='create-process-failed'))
+      throw new LosslessNotStarted(message);
+    throw new Error(message);
+  }
   return result;
 }
 async function closeOriginalLossless(executable: string, pid: number, original: LosslessCheckpoint): Promise<void> {
@@ -1195,7 +1373,7 @@ public static class YmccLosslessClose {
  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool QueryFullProcessImageName(IntPtr handle,uint flags,StringBuilder image,ref uint size);
  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr handle,out long created,out long exited,out long kernel,out long user);
- [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle,uint timeout);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle,uint timeout);
  [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
  [DllImport("kernel32.dll",SetLastError=true)] static extern bool ProcessIdToSessionId(uint pid,out uint session);
  [DllImport("user32.dll",SetLastError=true)] static extern bool EnumWindows(WindowVisitor visitor,IntPtr state);
@@ -1227,7 +1405,10 @@ public static class YmccLosslessClose {
    if(WaitForSingleObject(handle,0)==0)return;
    if(!IsMain(main,pid))throw new InvalidOperationException("小黄鸭窗口已变化，未关闭");
    if(!PostMessage(main,0x0010,IntPtr.Zero,IntPtr.Zero))throw new Win32Exception(Marshal.GetLastWin32Error(),"小黄鸭关闭请求被拒绝");
-   if(WaitForSingleObject(handle,3000)!=0)throw new InvalidOperationException("小黄鸭仍在运行（可能关闭到托盘或窗口无响应）；未强杀、未写配置、未自动重试");
+   // Wait on the original instance, including its final settings save.
+   uint wait=WaitForSingleObject(handle,8000);
+   if(wait==258)throw new TimeoutException("等待小黄鸭退出超时，请检查是否已缩到托盘。未强制结束进程，未写入配置。");
+   if(wait!=0)throw new Win32Exception(Marshal.GetLastWin32Error(),"无法确认小黄鸭退出，未写入配置");
   } finally {CloseHandle(handle);}
  }
 }
@@ -1237,12 +1418,12 @@ public static class YmccLosslessClose {
   const { powerScope: [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence],
     powerPublicationRevision: expectedPowerPublicationRevision } = checkpoint.permit.wire;
   checkpoint();
-  const result = await shell.run('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodeLosslessScript(script)], 5000, undefined, {
+  const result = await shell.run('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodeLosslessScript(script)], 12000, undefined, {
     expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence, expectedPowerPublicationRevision,
   }); checkpoint();
   if (result.exitCode !== 0) throw new Error((result.stderr || result.stdout || '小黄鸭正常退出失败').trim().slice(0, 600));
-  const remaining = await waitForLosslessRead(checkpoint, () => proc.identity(pid)); checkpoint();
-  if (remaining.valid && remaining.processCreated === identity.processCreated) throw new Error('小黄鸭进程未退出，未写配置');
+  // A signaled process handle proves exit. Its PID and creation time can
+  // remain queryable while another observer still holds the process object.
 }
 // Explicit ownership of a command sent by this YMCC process, bound to the
 // exact LS process. It is never restored from a saved preference or a timeout.
@@ -1300,9 +1481,9 @@ async function readLosslessGameState(gamePath: string, waitForEnabled: boolean |
   const exists = await fs.exists(settingsPath);
   check();
   if (!exists) {
-    const available = !!await initialSteamLsExe(settingsPath, check);
+    const available = !!await initialLsExe(settingsPath, check);
     return {settingsPath,xml:'',profile:null,enabled:false,running:false,configuredEnabled:false,
-      controlAvailable:available,reason:available?'':'未找到小黄鸭 Settings.xml；请先手动启动一次'};
+      controlAvailable:available,reason:available?'':'所选小黄鸭程序或配置不可用'};
   }
   const {xml, profiles} = await readLsSettingsDocument(settingsPath);
   check();
@@ -1313,9 +1494,9 @@ async function readLosslessGameState(gamePath: string, waitForEnabled: boolean |
   const base={settingsPath,xml,profile,configuredEnabled,controlAvailable:true};
   if(!runtime.known)return {...base,controlAvailable:false,enabled:null,running:runtime.running,reason:'小黄鸭运行实例未确认：'+runtime.reason};
   if(!runtime.running){
-    const ls = await resolveLs(check);
+    const ls = await resolveLs(check,'observe');
     check();
-    return {...base,controlAvailable:ls.source!=='none',enabled:false,running:false,reason:ls.source==='none'?'未找到小黄鸭程序':''};
+    return {...base,controlAvailable:ls.source!=='none',enabled:false,running:false,reason:ls.source==='none'?'未找到所选小黄鸭程序，请检查文件选择':''};
   }
   if(!profile)return {...base,enabled:null,running:true,reason:'当前游戏未配置小黄鸭插帧'};
   // The native reader locates the exact WPF main window, including hidden
@@ -1360,7 +1541,7 @@ async function changeLosslessGameProfile(gamePath:string,remove:boolean,checkpoi
     if(!remove&&state.profile?.enabled===false&&state.enabled!==true&&!hasOwnedIntent)return;
     if (!state.profile && (!state.running || !hasOwnedIntent)) return;
     if (state.running) {
-      const ls = await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint)); checkpoint();
+      const ls = await waitForLosslessRead(checkpoint, () => resolveLs(checkpoint,'observe')); checkpoint();
       const found = await waitForLosslessRead(checkpoint, () => proc.findExact(ls.exe)); checkpoint();
       if (found.found) {
         const identity = await waitForLosslessRead(checkpoint, () => proc.identity(found.pid)); checkpoint();
@@ -1448,7 +1629,7 @@ async function applyLosslessScalingEnabled(gamePath: string, enabled: boolean,
   notifyLosslessScalingChanged();
   const activationReason=launched?.activation?.reason||'';
   const reasons:Record<string,string>={
-    'target-not-foreground':'游戏尚未回到前台；切回游戏后由 EXE 自动规则接续',
+    'target-not-foreground':'游戏未回到前台，请切回游戏后再确认插帧状态',
     'scaling-state-unavailable':'程序已运行，本次缩放未确认；可切换回游戏一次后再试',
     'no-focus-automation-unavailable':'程序已运行，但后台控制通道不可用',
     'scaling-paused':'状态含暂停提示，实际缩放仍待确认；保留小黄鸭运行',
@@ -1480,5 +1661,6 @@ async function applyLosslessScalingEnabled(gamePath: string, enabled: boolean,
     : !state.running ? '当前游戏小黄鸭插帧已关闭，游戏参数已保留' : '当前游戏自动缩放已关闭，游戏参数已保留');
   const retryNotice=reset?.retryCount===1?'（已自动重试 1 次）':'';
   const preservedNotice=enabled&&!confirmed&&state.running&&!reset?.scalingTimedOut?'；已保留小黄鸭运行，本次不自动重试':'';
-  return {confirmed,runtimeConfirmed,notice:notice+retryNotice+preservedNotice,pending:false};
+  const fallbackNotice=launched?.usedLocalFallback?'；本次已改用 YMCC 版':'';
+  return {confirmed,runtimeConfirmed,notice:notice+retryNotice+preservedNotice+fallbackNotice,pending:false};
 }

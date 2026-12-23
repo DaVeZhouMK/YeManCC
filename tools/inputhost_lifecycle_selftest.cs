@@ -314,6 +314,63 @@ internal static partial class Program
         Console.WriteLine(JsonSerializer.Serialize(new{group="close-refresh-lifecycle",passed=ok,cases=rows,hardwareIo=false,sdkLoaded=false,realBeginTaskShutdown=true,parentRealProcessLoss="UNKNOWN"}));return ok?0:1;
     }
 #endif
+#if YMCC_OBSERVATION_PS_GRAPH
+    // Only this lifecycle group gets a two-node simulation; no OS PnP calls.
+    internal static string? OfflinePsInstance;
+    private const string PsRoot = @"SWD\HIDMAESTRO_VID_054C_PID_0DF2&IG_00\OFFLINE_RELEASE";
+    private const string PsChild = @"HID\HIDMAESTRO_VID_054C_PID_0DF2&IG_00\OFFLINE_RELEASE";
+    private sealed class PsOwnershipCmReader : YeManInputHost.Diagnostics.PsEndpointOwnership.ICmReader
+    {
+        internal static readonly PsOwnershipCmReader Instance = new();
+        public int Locate(string id,out uint node) { node=1;return id==PsRoot && id==OfflinePsInstance?0:13; }
+        public int GetChild(uint node,out uint child) { child=2;return node==1?0:13; }
+        public int GetSibling(uint node,out uint sibling) { sibling=0;return 13; }
+        public int GetDeviceId(uint node,out string id) { id=node==1?PsRoot:node==2?PsChild:"";return id.Length>0?0:13; }
+        public int GetStatus(uint node,out uint status,out uint problem) { status=8;problem=0;return node==1||node==2?0:13; }
+    }
+    private sealed class OfflinePsScope : IDisposable
+    {
+        public void Dispose() => OfflinePsInstance=null;
+        internal void VerifyRefusals()
+        {
+            foreach(var remaining in new[]{ "", PsRoot, PsChild })
+            {
+                Fixture.Reset();
+                Fixture.OutputStops=true;
+                OfflinePsInstance=remaining==""?null:PsRoot;
+                var s=HostSession.CreateOfflineProtocolSelfTest("fake-nonce");
+                JsonElement Command(string cmd,ulong seq){
+                    var message=Message(cmd,seq);
+                    message["persona"]=message["profileIdentity"]="dualsense-edge";
+                    return Send(s,message,out _);
+                }
+                Fixture.OnObserve=()=>Fixture.Creates==0?Empty():Fixture.Sweeps==0?
+                    new VirtualEndpointObservation(true,1,0,1,0,0,true,"offline-arrival"):
+                    Empty() with {PresentInstanceIds=remaining==""?Array.Empty<string>():new[]{remaining.ToLowerInvariant()}};
+                Accept(Command("HELLO",1));
+                var prepared=Command("PREPARE_TARGET",2);Accept(prepared);
+                var pin=prepared.GetProperty("psEndpointOwnership");
+                Check(pin.GetProperty("complete").GetBoolean()==(remaining!=""),pin.ToString());
+                if(remaining!=""){
+                    Check(pin.GetProperty("sdkRootInstanceId").GetString()==PsRoot);
+                    Check(pin.GetProperty("hidInstanceIds").GetArrayLength()==1&&
+                          pin.GetProperty("hidInstanceIds")[0].GetString()==PsChild);
+                }
+                Accept(Command("SUBMIT_NEUTRAL",3));Accept(Command("QUIESCE",4));
+                Fixture.OutputStops=false;
+                Reject(Command("RELEASE_TARGET",5),"release-local-dispose-failed");
+                Check(s.HasController&&s.HasContext);
+                Fixture.OutputStops=true;
+                var retry=Command("RELEASE_TARGET",6);
+                Reject(retry,"release-local-dispose-failed");
+                Check(retry.GetProperty("detail").GetString()!.Contains("ps-ordered-release-absence-unconfirmed"),retry.ToString());
+            }
+            Fixture.Reset();
+            Fixture.OutputStops=true;
+            OfflinePsInstance=PsRoot;
+        }
+    }
+#endif
     private static Dictionary<string,object> Group(string name,Action test)
     {
         Fixture.Reset();Fixture.OutputStops=Fixture.IdleStops=true;Fixture.FrameFails=false;Fixture.IdleCaptureFails=Fixture.IdleCtsDisposeFails=false;
@@ -355,6 +412,10 @@ internal static partial class Program
         foreach(var pair in new[]{("dualsense-edge","dualsense-edge"),("elite","xbox-elite-v2")})
             rows.Add(Group(pair.Item1+" current target lifecycle and barrier retry",()=>{
                 var s=new HostSession("fake-nonce");
+#if YMCC_OBSERVATION_PS_GRAPH
+                using var psScope=new OfflinePsScope();
+                if(pair.Item1=="dualsense-edge")psScope.VerifyRefusals();
+#endif
                 JsonElement SendPersona(string cmd,ulong seq){var m=Message(cmd,seq);m["persona"]=pair.Item1;m["profileIdentity"]=pair.Item2;return Send(s,m,out _);}
                 Fixture.OnObserve=()=>Fixture.Creates==0||Fixture.Sweeps>0?Empty():new VirtualEndpointObservation(true,1,0,1,0,0,true,"current-persona-arrival");
                 Accept(SendPersona("HELLO",1));Accept(SendPersona("PREPARE_TARGET",2));Accept(SendPersona("SUBMIT_NEUTRAL",3));Accept(SendPersona("QUIESCE",4));

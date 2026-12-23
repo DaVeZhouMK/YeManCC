@@ -204,6 +204,7 @@ const displayBody=sectionCacheOnly?'':slice('static void reg_display() {','stati
 const displayRegistration=!displayBody.includes('ipc_on_queued_power(')?displayBody:
   'namespace displayQueueFixture { using IpcFn=std::function<json(const json&)>;\n'+policyScope+'\n'+
   'namespace gameMenuDisplay { inline json request(const json&) { throw std::runtime_error("unexpected game.menuDisplay in settings fixture"); } }\n'+
+  'namespace gameMenuTools { inline json request(const json&) { throw std::runtime_error("unexpected game.menuTools in settings fixture"); } }\n'+
   slice('using QueuedPowerRequest =','static void ipc_on(const')+
   extractMainMember(main,'ipc_on_queued_power').code+'\n'+displayBody+'\n}\nusing displayQueueFixture::reg_display;\n';
 const displayOwnerCheck=!sectionCacheOnly&&displayRegistration.includes('mouseModeBootOwnerCheck(')?extractMainMember(main,'mouseModeBootOwnerCheck').code:'';

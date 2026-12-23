@@ -1,5 +1,7 @@
 # YMCC AI 任务入口
 
+**UI / 动画预览唯一入口**：标准工作区用 [YMCC演示/STUDIO.md](../../../../YMCC演示/STUDIO.md)，机器入口为同目录的 PROJECT.json、Preview.ps1 -List。基于当前主线构建，禁止用旧演示快照或 Scratch 复制另起项目；模拟不等于真机验收。
+
 这里是项目任务的导航，不是权限、Skill 或验收结果。单个任务只走相关域。首先用 `git rev-parse --show-toplevel` 确认产品仓，记录 HEAD 及是否有未提交改动；有其他正在做的工作时不要覆盖、清理、暂存或替其结案。
 
 1. **先读目标目录的约束。** 涉及 `installer/` 或 `tools/ymcc_sim/` 时，显式读取各自的 `AGENTS.md`；其他有独立约束的目标目录同理。根文件的自动前置片段不能代替这些约束。

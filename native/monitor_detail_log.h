@@ -5,6 +5,10 @@
 // UI-thread disk I/O, or low-frequency log mirroring.
 #include "../deps/json/json.hpp"
 #include <atomic>
+#include <array>
+#include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib,"bcrypt.lib")
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -88,7 +92,10 @@ class StrictFile {
     Limits limits_;
     std::ofstream stream_;
     std::filesystem::path active_;
-    std::size_t bytes_=0;
+    // Leave room for an entire 32 KiB record plus a possible reopen separator.
+    static constexpr std::size_t batchBytes_=64*1024;
+    std::size_t bytes_=0,bufferedBytes_=0;
+    bool bufferReady_=false;
     std::uint64_t lastFlush_=0,retryAt_=0;
     unsigned pending_=0;
     bool tailNeedsNewline_=false;
@@ -101,13 +108,40 @@ class StrictFile {
             stream_.close();
             if(healthyAfterFlush&&!stream_)rememberFailure(std::nullopt,"stream-close");
         }
-        stream_.clear();pending_=0;
+        stream_.clear();pending_=0;bufferedBytes_=0;bufferReady_=false;
     }
     struct Failure { std::optional<std::uint64_t> tick; const char* stage="not-observed"; int code=0; };
     mutable std::mutex evidenceMx_;
     Failure firstFailure_, lastFailure_;
+    // Process totals only. Never count an accepted buffer hint as a proven capacity.
+    static constexpr std::uint64_t evidenceLimit_=9007199254740991ULL;
+    std::uint64_t acceptedHints_=0,declinedHints_=0,boundaryFlushOk_=0,boundaryFlushFailed_=0;
+    void countEvidence(std::uint64_t& counter) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(evidenceMx_);
+            if(counter<evidenceLimit_)++counter;
+        } catch(...) {}
+    }
     bool failureKnown_=false;
-    struct TailSeparator {std::uint64_t tick;std::size_t offset;};
+    struct TailSeparator {
+        std::uint64_t tick;
+        std::size_t offset;
+        std::array<unsigned char,32> digest{};
+        std::size_t length=0;
+    };
+    // Optional evidence on a non-LF reopen only. Never gate the original
+    // separator on a successful reread or hash, or retain the source bytes.
+    static void observeSuffix(std::ifstream& in,TailSeparator& observed) noexcept {
+        try {
+            std::array<unsigned char,256> bytes{};
+            const auto n=observed.offset<bytes.size()?observed.offset:bytes.size();
+            in.seekg(static_cast<std::streamoff>(observed.offset-n),std::ios::beg);
+            if(in.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(n)) &&
+               BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,bytes.data(),static_cast<ULONG>(n),
+                          observed.digest.data(),static_cast<ULONG>(observed.digest.size()))>=0)
+                observed.length=n;
+        } catch(...) {}
+    }
     std::optional<TailSeparator> lastTailSeparator_;
     std::uint64_t tailSeparators_=0;
     void rememberFailure(std::optional<std::uint64_t> tick,const char* stage,int code=0) noexcept {
@@ -115,8 +149,8 @@ class StrictFile {
             if(!failureKnown_){firstFailure_=lastFailure_;failureKnown_=true;}}catch(...){}
         failures_.fetch_add(1);
     }
-    void rememberTailSeparator(std::uint64_t tick,std::size_t offset) noexcept {
-        try {std::lock_guard<std::mutex> lock(evidenceMx_);lastTailSeparator_=TailSeparator{tick,offset};
+    void rememberTailSeparator(const TailSeparator& observed) noexcept {
+        try {std::lock_guard<std::mutex> lock(evidenceMx_);lastTailSeparator_=observed;
             ++tailSeparators_;}catch(...){}
     }
     bool failed(std::uint64_t now,const char* stage,int code=0){
@@ -130,8 +164,15 @@ class StrictFile {
         std::error_code ec;const bool exists=std::filesystem::exists(active_,ec);
         if(ec)return failed(now,"file-status",ec.value());
         bytes_=0;tailNeedsNewline_=false;
+        TailSeparator observed{now,0};
         if(exists){const auto size=std::filesystem::file_size(active_,ec);if(ec||size>limits_.fileBytes)return failed(now,ec?"file-size":"existing-file-over-budget",ec.value());bytes_=static_cast<std::size_t>(size);
-            if(bytes_){std::ifstream in(active_,std::ios::binary);in.seekg(-1,std::ios::end);char last=0;if(!in.get(last))return failed(now,"tail-read");tailNeedsNewline_=last!='\n';}}
+            if(bytes_){std::ifstream in(active_,std::ios::binary);in.seekg(-1,std::ios::end);char last=0;if(!in.get(last))return failed(now,"tail-read");tailNeedsNewline_=last!='\n';
+                if(tailNeedsNewline_ && nextBytes<limits_.fileBytes-bytes_){
+                    observed.offset=bytes_;
+                    observeSuffix(in,observed);
+                }
+            }
+        }
         if(nextBytes>limits_.fileBytes-bytes_||(tailNeedsNewline_&&nextBytes==limits_.fileBytes-bytes_)){
             closeImpl();auto backup=active_;backup+=L".1";
             // Replace only when the active rename succeeds. A sharing refusal
@@ -140,11 +181,15 @@ class StrictFile {
             bytes_=0;tailNeedsNewline_=false;
         }
         stream_.open(active_,std::ios::binary|std::ios::app);if(!stream_)return failed(now,"stream-write-or-open");
+        // MSVC filebuf accepts a CRT-owned buffer after open, before any writes.
+        // If unavailable, flush at the end of each row rather than losing it.
+        bufferReady_=stream_.rdbuf()->pubsetbuf(nullptr,static_cast<std::streamsize>(batchBytes_))!=nullptr;
+        countEvidence(bufferReady_?acceptedHints_:declinedHints_);
         if(tailNeedsNewline_){
             stream_.put('\n');
             if(!stream_)return failed(now,"tail-separator-write");
-            rememberTailSeparator(now,bytes_);
-            ++bytes_;tailNeedsNewline_=false;
+            rememberTailSeparator(observed);
+            ++bytes_;++bufferedBytes_;tailNeedsNewline_=false;
         }
         return stream_.good();
     }
@@ -154,24 +199,52 @@ public:
         if(line.empty()||line.size()+1>limits_.recordBytes||line.size()+1>limits_.fileBytes)return false;
         if(!stream_.is_open()){if(!open(line.size()+1,now))return false;}
         else if(line.size()+1>limits_.fileBytes-bytes_){closeImpl();if(!open(line.size()+1,now))return false;}
+        // A CRT spill can expose half of the next JSON row until the next
+        // explicit flush. Finish the previous batch before crossing its limit.
+        if(pending_ && line.size()+1>=batchBytes_-bufferedBytes_){
+            const bool ok=flush(false);
+            countEvidence(ok?boundaryFlushOk_:boundaryFlushFailed_);
+            if(!ok)return failed(now,"stream-flush");
+        }
         stream_.write(line.data(),static_cast<std::streamsize>(line.size()));stream_.put('\n');
         if(!stream_)return failed(now,"stream-write-or-open");
-        bytes_+=line.size()+1;++pending_;
-        if(pending_>=limits_.flushRows||(now>=lastFlush_&&now-lastFlush_>=limits_.flushMs)){if(!flush(false))return failed(now,"stream-flush");lastFlush_=now;}
+        bytes_+=line.size()+1;bufferedBytes_+=line.size()+1;++pending_;
+        if(!bufferReady_||bufferedBytes_>=batchBytes_||pending_>=limits_.flushRows||(now>=lastFlush_&&now-lastFlush_>=limits_.flushMs)){if(!flush(false))return failed(now,"stream-flush");lastFlush_=now;}
         return true;
     }
     bool flush(bool recordFailure=true){
         if(stream_.is_open()&&pending_){
-            stream_.flush();flushes_.fetch_add(1);pending_=0;
+            stream_.flush();flushes_.fetch_add(1);pending_=0;bufferedBytes_=0;
             if(!stream_&&recordFailure)rememberFailure(std::nullopt,"stream-flush");
         }
         return !stream_.is_open()||stream_.good();
     }
     void close(){closeImpl();}
+    json bufferEvidence()const{
+        std::uint64_t accepted,declined,ok,failed;
+        {
+            std::lock_guard<std::mutex> lock(evidenceMx_);
+            accepted=acceptedHints_;declined=declinedHints_;
+            ok=boundaryFlushOk_;failed=boundaryFlushFailed_;
+        }
+        return {{"requestedBytes",batchBytes_},{"hintAccepted",accepted},{"hintDeclined",declined},
+            {"boundaryFlushOk",ok},{"boundaryFlushFailed",failed},{"counterLimit",evidenceLimit_}};
+    }
     json tailSeparatorEvidence()const{
         std::lock_guard<std::mutex> lock(evidenceMx_);
-        return {{"schemaVersion",1},{"accepted",tailSeparators_},
-            {"last",lastTailSeparator_?json{{"tick",lastTailSeparator_->tick},{"offsetBytes",lastTailSeparator_->offset}}:json(nullptr)}};
+        json last=nullptr;
+        if(lastTailSeparator_){
+            const auto& observed=*lastTailSeparator_;
+            last={{"tick",observed.tick},{"offsetBytes",observed.offset}};
+            if(observed.length){
+                constexpr char hex[]="0123456789abcdef";
+                std::string digest;
+                digest.reserve(64);
+                for(auto byte:observed.digest){digest.push_back(hex[byte>>4]);digest.push_back(hex[byte&15]);}
+                last["precedingBytes"]={{"length",observed.length},{"sha256",std::move(digest)}};
+            }
+        }
+        return {{"schemaVersion",1},{"accepted",tailSeparators_},{"last",std::move(last)}};
     }
     json failureEvidence()const{
         std::lock_guard<std::mutex> lock(evidenceMx_);

@@ -2,6 +2,13 @@ using System.Text.Json;
 internal static partial class Program
 {
     private static string wireDirectory="";
+    private static readonly HashSet<string> WireNames=new(StringComparer.OrdinalIgnoreCase);
+    private static void RecordMotorWire(string name,string text)
+    {
+        using var parsed=JsonDocument.Parse(text);
+        Check(parsed.RootElement.ValueKind==JsonValueKind.Object && WireNames.Add(name),"INVALID_MOTOR_WIRE");
+        if(wireDirectory!=":memory:")File.WriteAllText(Path.Combine(wireDirectory,name),text);
+    }
     private static byte[] MotorPacket(byte left,byte right,bool v2=false)
     {var b=new byte[63];b[0]=v2?(byte)2:(byte)3;b[2]=right;b[3]=left;if(v2)b[38]=4;return b;}
     private static Dictionary<string,object?> PersonaMessage(string command,ulong sequence,string persona="dualsense-edge",string profile="dualsense-edge")
@@ -35,17 +42,17 @@ internal static partial class Program
     }
     private static int MotorMain(string dir)
     {
-        wireDirectory=dir;Directory.CreateDirectory(dir);var cases=new List<Dictionary<string,object>>();
+        wireDirectory=dir;if(dir!=":memory:")Directory.CreateDirectory(dir);var cases=new List<Dictionary<string,object>>();
         cases.Add(Group("actual Sony callback decodes distinct motors into accepted frame response",()=>{
             var (s,p)=MotorReady();s.ObservedController!.Emit(0,2,MotorPacket(128,64),41);var frame=MotorFrame(s,4);MotorEquals(frame,128,64,1,41);
-            File.WriteAllText(Path.Combine(wireDirectory,"motor-frame.json"),frame.GetRawText());
+            RecordMotorWire("motor-frame.json",frame.GetRawText());
             s.ObservedController.Emit(0,2,MotorPacket(0,0),42);var zero=MotorFrame(s,5);MotorEquals(zero,0,0,2,42);
-            File.WriteAllText(Path.Combine(wireDirectory,"motor-zero.json"),zero.GetRawText());
+            RecordMotorWire("motor-zero.json",zero.GetRawText());
         }));
         cases.Add(Group("successful prepare binds exact motor generation and protocol",()=>{
             var (s,p)=MotorReady();Check(p.TryGetProperty("gameFeedbackBindingGeneration",out var g),"MOTOR_BINDING_HEADER_MISSING");
             Check(g.GetUInt64()==1&&p.GetProperty("gameFeedbackProtocol").GetInt32()==1);
-            File.WriteAllText(Path.Combine(wireDirectory,"motor-prepare.json"),p.GetRawText());
+            RecordMotorWire("motor-prepare.json",p.GetRawText());
             Check(!PersonaSend(s,"TUPLE_SUBMIT_STATS",4).TryGetProperty("gameFeedbackBindingGeneration",out _));
         }));
         cases.Add(Group("compatibility2 and one-sided motor preserve independent values",()=>{
@@ -71,7 +78,7 @@ internal static partial class Program
             var (s,p)=MotorReady(pair.Persona,pair.Profile);
             Check(p.TryGetProperty("gameFeedbackBindingGeneration",out var generation)&&generation.GetUInt64()==1,"MOTOR_BINDING_HEADER_MISSING");
             Check(p.GetProperty("gameFeedbackProtocol").GetInt32()==pair.Protocol,"MOTOR_PROFILE_PROTOCOL");
-            File.WriteAllText(Path.Combine(wireDirectory,pair.Persona+"-motor-prepare.json"),p.GetRawText());
+            RecordMotorWire(pair.Persona+"-motor-prepare.json",p.GetRawText());
             s.ObservedController!.Emit(0,2,MotorPacket(255,255),1);
             Check(!HasMotor(MotorFrame(s,4,pair.Persona,pair.Profile)),"WRONG_PROFILE_MOTOR_DECODE");
             byte source=pair.Persona=="steamdeck"?(byte)1:(byte)2,report=pair.Persona=="steamdeck"?(byte)235:(byte)0;
@@ -82,11 +89,11 @@ internal static partial class Program
             }else packet=new byte[]{123,6,0x12,0xA5,2};
             s.ObservedController.Emit(source,report,packet,2);
             var frame=MotorFrame(s,5,pair.Persona,pair.Profile);MotorEquals(frame,0x12,0xA5,1,2,pair.Compatibility);
-            File.WriteAllText(Path.Combine(wireDirectory,pair.Persona+"-motor-frame.json"),frame.GetRawText());
+            RecordMotorWire(pair.Persona+"-motor-frame.json",frame.GetRawText());
             byte[] zero=pair.Persona=="steamdeck"?new byte[63]:new byte[]{123,6,0,0,2};
             s.ObservedController.Emit(source,report,zero,3);
             var stop=MotorFrame(s,6,pair.Persona,pair.Profile);MotorEquals(stop,0,0,2,3,pair.Compatibility);
-            File.WriteAllText(Path.Combine(wireDirectory,pair.Persona+"-motor-zero.json"),stop.GetRawText());
+            RecordMotorWire(pair.Persona+"-motor-zero.json",stop.GetRawText());
             Check(!HasMotor(MotorFrame(s,7,pair.Persona,pair.Profile)),"DUPLICATE_MOTOR_DELIVERY");
         }));
         foreach(var pair in new[]{("unknown","dualsense-edge"),("dualshock4","dualshock-4-v2"),("xbox360","xbox-360-wired")})
@@ -96,7 +103,7 @@ internal static partial class Program
             var rejected=Send(s,message,out _);Reject(rejected,"protocol-error");
             Check(!rejected.TryGetProperty("gameFeedbackBindingGeneration",out _)&&!rejected.TryGetProperty("gameFeedbackProtocol",out _)&&!HasMotor(rejected),"UNADMITTED_PERSONA_MOTOR_BINDING");
             Check(!s.HasController&&!s.HasContext&&s.ObservedController is null&&Fixture.Creates==0,"UNADMITTED_PERSONA_CREATED_TARGET");
-            File.WriteAllText(Path.Combine(wireDirectory,pair.Item1+"-prepare-rejected.json"),rejected.GetRawText());
+            RecordMotorWire(pair.Item1+"-prepare-rejected.json",rejected.GetRawText());
         }));
         foreach(var test in new[]{("feature-write",(byte)1,(byte)2,63,(byte)3,(byte)0),("feature-read",(byte)3,(byte)2,63,(byte)3,(byte)0),("wrong-report",(byte)0,(byte)49,63,(byte)3,(byte)0),("short",(byte)0,(byte)2,62,(byte)3,(byte)0),("long",(byte)0,(byte)2,64,(byte)3,(byte)0),("invalid-flags",(byte)0,(byte)2,63,(byte)0,(byte)0),("audio-haptics",(byte)0,(byte)2,63,(byte)1,(byte)0)})
         cases.Add(Group(test.Item1+" is not a classic motor update",()=>{
@@ -114,10 +121,15 @@ internal static partial class Program
             Check(!HasMotor(MotorFrame(s,6)),"OLD_TARGET_MOTOR_REPLAY");s.ObservedController!.Emit(0,2,MotorPacket(7,9),3);MotorEquals(MotorFrame(s,7),7,9,1,3,generation:2);
         }));
         cases.Add(Group("failed release revokes motor callback before output barrier retry",()=>{
+#if YMCC_OBSERVATION_PS_GRAPH
+            // The retry requires disappearance of this exact simulated endpoint.
+            using var psScope=new OfflinePsScope();
+            OfflinePsInstance=PsRoot;
+#endif
             var (s,_)=MotorReady();var c=s.ObservedController!;var callback=c.SnapshotCallback()!;c.Emit(0,2,MotorPacket(255,255),1);Fixture.OutputStops=false;
             Reject(PersonaSend(s,"RELEASE_TARGET",4),"release-local-dispose-failed");callback(c,new(HMOutputSource.Output,2,MotorPacket(255,255),2));
             var r=MotorFrame(s,5);Check(!r.GetProperty("ok").GetBoolean()&&!HasMotor(r));Fixture.OutputStops=true;Accept(PersonaSend(s,"RELEASE_TARGET",6));
         }));
-        var passed=cases.All(c=>(bool)c["pass"]);Console.WriteLine(JsonSerializer.Serialize(new{status=passed?"PASS":"FAIL",cases,hostStarted=false,sdkConstructed=false,physicalAcceptance=false,gameFeedbackForwardingProven=false,wireDirectory}));return passed?0:1;
+        var passed=cases.All(c=>(bool)c["pass"]);Console.WriteLine(JsonSerializer.Serialize(new{status=passed?"PASS":"FAIL",cases,hostStarted=false,sdkConstructed=false,physicalAcceptance=false,gameFeedbackForwardingProven=false,wireDirectory,wireCount=WireNames.Count}));return passed?0:1;
     }
 }

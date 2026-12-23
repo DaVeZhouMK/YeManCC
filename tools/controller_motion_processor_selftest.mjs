@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import {motionCompiler} from './fixtures/baseline_build_storage.mjs';
 
 const runner = fileURLToPath(import.meta.url);
 const repo = path.resolve(path.dirname(runner), '..');
@@ -21,8 +21,8 @@ for (let i = 0; i < args.length; ++i) {
   if (['--out', '--vcvars'].includes(args[i]) && args[i + 1]) options[args[i].slice(2)] = args[++i];
   else throw Error(`Unknown/incomplete option: ${args[i]}`);
 }
-import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
-await withMotionOutput(workspace,options.out,async (out,retained)=>{
+import {withTrackedMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+await withTrackedMotionOutput(workspace,options.out,async (out,retained,spawnSync)=>{
 if (fs.existsSync(path.join(out, 'source-bindings.json'))) throw Error('Choose a fresh directory; previous evidence is preserved');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const receipt = { schemaVersion: 1, status: 'running', startedAt: new Date().toISOString(),
@@ -44,18 +44,7 @@ function success(result, label) {
   if (result.status !== 0) throw Error(`${label}: exit ${result.status} ${((result.stdout||"")+(result.stderr||"")).slice(-1200)}`);
   return result.stdout;
 }
-async function compile(argv, log, cwd, env) {
-  const result = await new Promise((resolve, reject) => {
-    const child = spawn('cl.exe', argv, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '', stderr = '';
-    const timer = setTimeout(() => { child.kill(); reject(Error(`${log}: compiler timeout`)); }, 180000);
-    child.stdout.on('data', value => { stdout += value; });
-    child.stderr.on('data', value => { stderr += value; });
-    child.on('error', error => { clearTimeout(timer); reject(error); });
-    child.on('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
-  });
-  success(logged(log, result), log);
-}
+const {compile,finish,verify}=motionCompiler({spawnSync,retained,logged,success});
 function replaceOnce(source, from, to) {
   if (source.split(from).length !== 2) throw Error(`Mutation anchor is not unique: ${from}`);
   return source.replace(from, to);
@@ -110,17 +99,18 @@ try {
     const dir = path.join(out, name); fs.mkdirSync(dir);
     const executable = path.join(dir, 'controller_motion_processor.exe');
     const argv = compileArguments(dir, path.join(sourceDir, 'harness.cpp'), executable, flags);
-    await compile(argv, `${name}/compile.log`, dir, env);
+    const build=compile(argv, `${name}/compile.log`, dir, env, executable);
     const output = success(run(executable, [], `${name}/run.log`, dir, env), `${name} harness`);
     const summary = output.match(/^SUMMARY cases=(\d+) checks=(\d+)$/m);
     const caseNames = [...output.matchAll(/^PASS ([\w-]+) checks=\d+$/gm)].map(match => match[1]);
     if (!summary || caseNames.length !== Number(summary[1])) throw Error(`${name}: incomplete semantic output`);
     const standaloneDir = path.join(dir, 'standalone'); fs.mkdirSync(standaloneDir);
     const standalone = path.join(standaloneDir, 'standalone.exe');
-    await compile(compileArguments(standaloneDir, path.join(sourceDir, 'standalone.cpp'), standalone, flags), `${name}/standalone/compile.log`, standaloneDir, env);
+    const single=compile(compileArguments(standaloneDir, path.join(sourceDir, 'standalone.cpp'), standalone, flags), `${name}/standalone/compile.log`, standaloneDir, env, standalone);
     success(run(standalone, [], `${name}/standalone/run.log`, standaloneDir, env), `${name} standalone`);
     receipt.configurations.push({ name, status: 'pass', cases: Number(summary[1]), checks: Number(summary[2]), caseNames,
       compileArguments: argv, executableSha256: sha(fs.readFileSync(executable)), standaloneHeader: 'compiled-and-ran' }); save();
+    finish(single);finish(build);
     console.log(`${name}: PASS (${summary[1]} cases, ${summary[2]} checks; standalone header compiled and ran)`);
   }
 
@@ -164,16 +154,18 @@ try {
       const dir = path.join(mutantRoot, name); fs.mkdirSync(dir);
       const executable = path.join(dir, 'mutant.exe'), base = `mutations/${control.name}/${name}`;
       const argv = compileArguments(dir, path.join(mutantRoot, 'harness.cpp'), executable, flags);
-      await compile(argv, `${base}/compile.log`, dir, env);
+      const build=compile(argv, `${base}/compile.log`, dir, env, executable);
       const result = run(executable, ['--case', control.case], `${base}/run.log`, dir, env);
       const expectedLine = `FAIL ${control.case}: ${control.expected}`;
       if (result.status !== 1 || !result.stderr.includes(expectedLine)) throw Error(`${control.name}/${name}: missing specified semantic rejection`);
       mutation.configurations.push({ name, compiled: true, status: 'detected', exitCode: result.status, failure: expectedLine,
         compileArguments: argv, executableSha256: sha(fs.readFileSync(executable)) }); save();
+      finish(build);
     }
     mutation.status = 'detected'; save(); console.log(`Mutant: ${control.name} detected in Release + Checked`);
   }
   for (const input of receipt.inputs) if (sha(fs.readFileSync(input.path)) !== input.sha256) throw Error(`Owned input changed during validation: ${input.path}`);
+  verify(configurations.length*(2+controls.length));
   receipt.status = 'pass'; receipt.finishedAt = new Date().toISOString(); save();
   console.log(`PASS: ${controls.length} semantic mutants, both configurations. ${retained?'Evidence: '+out:'Temporary run'}`);
 } catch (error) {

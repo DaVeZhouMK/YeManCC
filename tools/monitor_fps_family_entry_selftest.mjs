@@ -120,6 +120,27 @@ run('same process returns after two diverted polls without another three-second 
   h.gate.dispose();
  }
 });
+run('ROG 23:26:36: last hardware-only delivery cannot erase or extend a returning boundary poll',()=>{
+ for(const variant of ['queued','direct','late-poll','late-delivery','session','birth','expired','silent']){
+  const h=harness(),identity={hardwareSession:9,fpsTarget:'9|2664|134422538768453849'};
+  for(const dt of [0,3000]){
+   h.set(start+dt);h.gate.accept(data(h.now,{...identity,freshUntil:{fps:h.now+6000}}));
+  }
+  assert(h.gate.ready());h.advance(start+9000);assert(!h.gate.ready());
+  const empty=(dt,end)=>{
+   h.set(start+dt);h.gate.accept({source:'ymcc-uniform',hardwareSession:9,stale:false,values:{fps:null},freshUntil:{hardware:start+end}});
+   assert(!h.gate.ready());
+  };
+  if(variant!=='silent')empty(14155,18000);
+  if(variant!=='direct')empty(15161,variant==='expired'?15161:20000);
+  h.set(start+(variant==='late-delivery'?18000:16183));
+  const at=start+(variant==='late-poll'?15001:15000);
+  h.gate.accept(data(at,{...identity,hardwareSession:variant==='session'?10:9,
+    fpsTarget:variant==='birth'?'9|2664|134422538768453850':identity.fpsTarget,freshUntil:{fps:at+6000}}));
+  assert.equal(h.gate.ready(),variant==='direct'||variant==='queued',variant);
+  h.gate.dispose();
+ }
+});
 run('pending entrance still requires continuous positive observations for the same target',()=>{
  for(const reason of ['gap','new-game','zero','reset','stale-repeat','foreign-null','rtss']){
   const h=harness();
@@ -186,7 +207,7 @@ import {admitDesktopHudFrame} from './src/bridge/desktopHudProtocol.ts';
 window.__time=1700000000000;Date.now=()=>window.__time;
 let prefs=normalizeMonitorOutput(),current=hudFromUniformSnapshot(null),renderer=null,app=null,inlineAge=null,sizes=0;
 const inlinePrefs=shallowRef(prefs),inlineData=shallowRef(current);
-window.__layouts=HUD_LAYOUTS.map(v=>v.value);
+window.__layouts=[...HUD_LAYOUTS.map(v=>v.value),'steamOs'];
 window.__reset=async(layout,hide,showFPS)=>{renderer?.dispose();app?.unmount();inlineAge?.dispose();window.__time=1700000000000;sizes=0;
  prefs=normalizeMonitorOutput({ymcc:{layout,scale:1.4,hideUnavailable:hide,underlayPreset:'tifa',fields:Object.fromEntries(HUD_METRICS.map(m=>[m.id,['fps','fpsLimit','fps1','frametime','frametimeGraph','cpuPower'].includes(m.id)&&!(m.id==='fps'&&!showFPS)]))}});
  current=hudFromUniformSnapshot(null);inlinePrefs.value=prefs;inlineData.value=current;
@@ -229,6 +250,30 @@ try{session=await launchBootBrowser(workspaceChromium,{executablePath:process.en
  const shape=async()=>{await page.clock.runFor(60);return page.evaluate(()=>window.__shape())};
  const empty=shapes=>{for(const s of shapes){assert.deepEqual(s.family,s.fpsSelected?['fps']:[],JSON.stringify(s));if(s.fpsSelected)assert.equal(s.fpsText,'FPS');assert(s.cpu)}};
  for(const layout of layouts)for(const hide of [true,false])for(const showFPS of [true,false]){
+   // Fixed SVG layouts keep their slots, not the custom HTML readout.
+   if(layout==='rtssClassic'||layout==='steamOs'){
+     await page.evaluate(args=>window.__reset(...args),[layout,hide,showFPS]);
+     const verify=async(expected)=>{
+       await page.clock.runFor(60);
+       for(const id of ['output','inline']){
+         const panel=page.locator('#'+id+' [data-hud-layout="'+layout+'"]');
+         const fps=panel.locator('[data-hud-metric="fps"]');
+         assert.equal(await fps.getAttribute('data-fps-state'),expected?'live':'unknown');
+         assert.equal(await fps.locator(':scope > text').nth(1).textContent(),expected||'—');
+         assert.equal(await panel.locator('[data-hud-metric="frametimeGraph"] polyline').count()>0,!!expected);
+         if(layout==='rtssClassic')assert.equal(await fps.locator('[data-hud-metric="fps1"] text').last().textContent(),expected?'82':'');
+       }
+     };
+     for(const dt of [0,1000,2000,3999,4000]){
+       await page.evaluate(dt=>window.__feed(dt,dt,2077,dt?120:null),dt);
+       await verify(dt===4000?'120':null);
+     }
+     await page.evaluate(()=>window.__feed(9000,4000));await verify(null);
+     await page.evaluate(()=>window.__feed(14100,14100,2077,null));await verify(null);
+     await page.evaluate(()=>window.__feed(16183,15000,2077,58));await verify('58');
+     await page.evaluate(()=>window.__feed(17000,17000,99));await verify(null);
+     scenarios.push({layout,hide,showFPS});continue;
+   }
    await page.evaluate(args=>window.__reset(...args),[layout,hide,showFPS]);await page.evaluate(()=>window.__feed(0,0,2077,null));let baseline=await shape();empty(baseline);
    for(const dt of [1000,2000,3000,3999]){await page.evaluate(dt=>window.__feed(dt),dt);const s=await shape();empty(s);for(let i=0;i<s.length;i++){assert(Math.abs(s[i].width-baseline[i].width)<.1);assert(Math.abs(s[i].height-baseline[i].height)<.1,JSON.stringify({layout,hide,showFPS,dt,baseline,actual:s}))}}
    await page.evaluate(()=>window.__feed(4000));let admitted=await shape();for(const s of admitted){assert(s.family.includes('fps1'));assert(s.family.includes('frametimeGraph'));assert.equal(s.family.includes('fps'),showFPS);assert.equal(s.images,layout==='transparent'?0:1);if(showFPS){if(layout==='singleRow')assert(s.curveRect.left>=s.readoutRect.right-.5,JSON.stringify({layout,...s}));else{assert(s.curveRect.top>=s.readoutRect.bottom-.5,JSON.stringify({layout,...s}));assert(Math.abs(s.curveRect.left-s.readoutRect.left)<1,JSON.stringify({layout,...s}));assert(Math.abs(s.curveRect.width-s.readoutRect.width)<1,JSON.stringify({layout,...s}))}}}
@@ -250,6 +295,16 @@ try{session=await launchBootBrowser(workspaceChromium,{executablePath:process.en
    await page.evaluate(()=>window.__feed(20000,20000,99));empty(await shape());
    scenarios.push({layout,hide,showFPS});
  }
+ await page.evaluate(()=>window.__reset('capsule',true,true));
+ for(const dt of [0,3000])await page.evaluate(t=>window.__feed(t,t),dt);
+ for(const s of await shape())assert.equal(s.fpsText,'120');
+ for(const dt of [8100,11000,13000,14100]){
+  await page.evaluate(t=>window.__feed(t,t,2077,null),dt);
+  empty(await shape());
+ }
+ await page.evaluate(()=>window.__feed(15183,14000,2077,58));
+ for(const s of await shape())assert.equal(s.fpsText,'58');
+ checks.push('same process boundary poll returns at once after empty deliveries, without retaining the old value');
  await page.evaluate(()=>window.__reset('capsule',true,true));for(const dt of [0,1000,2000,3000])await page.evaluate(dt=>window.__feed(dt),dt);for(const s of await shape())assert(s.family.includes('fps1'));
  await page.evaluate(()=>{window.__time=1700000008000});await page.clock.runFor(5001);empty(await page.evaluate(()=>window.__shape()));checks.push('silent producer deadline removes family in output and inline preview');
  await page.evaluate(()=>window.__reset('capsule',true,true));

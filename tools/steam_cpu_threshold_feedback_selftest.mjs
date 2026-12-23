@@ -1,7 +1,7 @@
 // Production SteamView, Dropdown, settings repository and gamepad engine; only IPC is in memory.
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
-import {withHwinfoFixtureOutput,withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
+import {fixtureBrowserExecutable,withHwinfoFixtureOutput,withFreshFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import {displayOwnerDirectory} from './boot_modes_fixture/harness.mjs';
 import {createServer} from 'node:http';
 import {createRequire} from 'node:module';
@@ -37,9 +37,7 @@ const load=createRequire(path.join(runtime,'_section-feedback.cjs'));
 const driver=fs.realpathSync.native(load.resolve('playwright'));
 displayOwnerDirectory(path.dirname(driver));
 const {chromium}=load(driver);
-const defaults=['monitor-historical-browser-20261213-intake/browsers','WakePasswordPw-20261207']
- .map(folder=>path.join(workspace,'Temp',folder,'chromium_headless_shell-1194/chrome-win/headless_shell.exe'));
-const executablePath=process.env.YMCC_UI_BROWSER_EXE||defaults.find(file=>fs.existsSync(file));
+const executablePath=fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE);
 assert(executablePath&&path.isAbsolute(executablePath),'Missing local headless browser');
 displayOwnerDirectory(path.dirname(executablePath));
 assert(fs.lstatSync(executablePath).isFile()&&!path.relative(executablePath,fs.realpathSync.native(executablePath)));

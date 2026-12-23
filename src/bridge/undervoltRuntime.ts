@@ -28,10 +28,20 @@ function retireTrialRead(){
  read?.controller.abort();confirmation?.();presentation?.controller.abort();
 }
 function notice(text:string){if(noticeTimer)clearTimeout(noticeTimer);state.notice=text;noticeTimer=setTimeout(()=>{state.notice='';noticeTimer=undefined;},4000);}
+// Mirror the persisted v1 shape before a snapshot can populate the controls.
+// The device-specific range and identity are checked after probing.
+function validPreference(value:UndervoltPreference):boolean{
+ return value?.schema===1&&typeof value.enabled==='boolean'&&Number.isSafeInteger(value.value)&&
+  value.value>=-32768&&value.value<=0&&!!value.identity&&value.identity.vendor===value.vendor&&
+  ((value.vendor==='amd'&&value.unit==='co_step')||(value.vendor==='intel'&&value.unit==='mv'));
+}
 function accept(snapshot:NativeTrial):boolean{
  if(closed||!snapshot||snapshot.ok!==true||typeof snapshot.pending!=='boolean'||typeof snapshot.excluded!=='boolean'||
   !Number.isSafeInteger(snapshot.token)||snapshot.token<0||!Number.isSafeInteger(snapshot.remaining)||snapshot.remaining<0||snapshot.remaining>30||
-  typeof snapshot.stage!=='string'||snapshot.pending!==(snapshot.stage==='pending'))return false;
+  !['idle','applying','pending','saved','failed','cancelled','suspended','interrupted','exit'].includes(snapshot.stage)||
+  snapshot.pending!==(snapshot.stage==='pending')||(!snapshot.pending&&snapshot.remaining!==0)||
+  (snapshot.saved!=null&&!validPreference(snapshot.saved))||
+  (snapshot.pending&&snapshot.candidate!=null&&!validPreference(snapshot.candidate)))return false;
  if(nativeTrial){
   if(snapshot.token<nativeTrial.token)return false;
   if(snapshot.token===nativeTrial.token){
@@ -98,7 +108,8 @@ async function refreshCapability(confirmationRetry=false){
 function validOffset(value:number,p:UvProbe){return Number.isSafeInteger(value)&&value<=0&&value>=p.offset.min&&value<=Math.min(0,p.offset.max)&&p.offset.step>0&&Math.abs((value-p.offset.min)/p.offset.step-Math.round((value-p.offset.min)/p.offset.step))<1e-7;}
 function sameDevice(saved:UndervoltPreference,p:UvProbe){
  const a=saved.identity,b=p.identity;
- return saved.vendor===p.vendor&&saved.unit===p.unit&&!!a&&!!b&&a.vendor===b.vendor&&a.family===b.family&&a.familyTag===b.familyTag&&
+ return validPreference(saved)&&saved.vendor===p.vendor&&saved.unit===p.unit&&
+  !!a&&!!b&&a.vendor===b.vendor&&a.family===b.family&&a.familyTag===b.familyTag&&
   a.cpuid?.family===b.cpuid?.family&&a.cpuid?.model===b.cpuid?.model&&validOffset(saved.value,p);
 }
 export function startUndervoltRuntime():Promise<void>{
@@ -287,7 +298,18 @@ export function startUndervoltRuntime():Promise<void>{
     }
     return;
    }
-   if(current.stage==='applying'||current.token!==snapshot.token||current.stage!==snapshot.stage)return;
+   // Native can finish the 30-second trial while the capability probe is
+   // pending. Rejoin only that exact saved candidate, without a second write.
+   if(snapshot.pending){
+    const candidate=snapshot.candidate;
+    if(current.token===snapshot.token&&current.stage==='saved'&&current.remaining===0&&
+       candidate&&saved&&undervoltAvailable.value&&sameDevice(candidate,p)&&sameDevice(saved,p)&&
+       candidate.enabled===saved.enabled&&candidate.value===saved.value){
+     state.enabled=saved.enabled;state.value=saved.value;
+    }
+    return;
+   }
+   if(current.stage==='applying'||current.stage==='exit'||current.token!==snapshot.token||current.stage!==snapshot.stage)return;
    if(saved&&undervoltAvailable.value&&sameDevice(saved,p)){
     const permit = captureSharedPowerPublicationPermit();
     const powerCurrent=()=>!!startupKey&&sharedPowerPublicationKey(getSharedPowerLifecycle())===startupKey;
@@ -342,10 +364,14 @@ async function apply(enabled:boolean,value:number,restoreTrial?:number){
  const epoch=++operation,begin=trialBegin=new AbortController();let trialToken=nativeTrial?.token;state.busy=true;state.error='';state.receipt=null;
  try{
   // Retire the previous save before starting another potentially slow hardware write.
-  const begun=await invoke<NativeTrial>('cpu.undervolt.begin',permit.wire,{signal:begin.signal,timeoutMs:5000});
+  const args=restoreTrial===undefined?permit.wire:{...permit.wire,restoreTrialToken:restoreTrial};
+  const begun=await invoke<NativeTrial>('cpu.undervolt.begin',args,{signal:begin.signal,timeoutMs:5000});
   if(trialBegin===begin)trialBegin=undefined;
   if(closed||epoch!==operation||!powerCurrent())return;
-  if(!accept(begun)||begun.stage!=='applying'){notice('降压试用已被更新，本次不提交。');return;}trialToken=begun.token;
+  if((restoreTrial!==undefined&&begun?.token!==restoreTrial+1)||!accept(begun)||begun.stage!=='applying'){
+   notice('降压试用已被更新，本次不提交。');return;
+  }
+  trialToken=begun.token;
   if(!powerCurrent())return;
   // The begin reply owns the current disk baseline, not the saved value last shown by the UI.
   if(restoreTrial!==undefined){

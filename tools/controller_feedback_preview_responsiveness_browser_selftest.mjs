@@ -1,5 +1,5 @@
 // Actual feedback/Slider and GamepadVisualizer consumers. All IPC/settings stay in memory.
-// Usage: node tools/controller_feedback_preview_responsiveness_browser_selftest.mjs <fresh-evidence-dir> [--baseline] [--case preview-power|feedback-persistence|settings-key-feedback --receipt-only]
+// Usage: node tools/controller_feedback_preview_responsiveness_browser_selftest.mjs [fresh-evidence-dir] [--baseline] [--case preview-power|feedback-persistence|settings-key-feedback --receipt-only]
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,8 +8,12 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-assert(process.argv[2], 'Pass a fresh evidence directory');
-const out = path.resolve(process.argv[2]), baseline = process.argv.includes('--baseline');
+import {withBrowserFixtureOutput} from './fixtures/browser_fixture_output.mjs';
+import {fixtureBrowserExecutable} from './fixtures/hwinfo_fixture_output.mjs';
+import {displayOwnerDirectory,launchBootBrowser,captureBootFixturePng,writeBootFixtureFile} from './boot_modes_fixture/harness.mjs';
+const requested=process.argv[2]?.startsWith('--')?null:process.argv[2]??null;
+assert(requested===null||requested.trim());
+const baseline = process.argv.includes('--baseline');
 const selectedIndex=process.argv.indexOf('--case'),persistenceSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='feedback-persistence',previewPowerSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='preview-power',keyFeedbackSelected=process.argv[selectedIndex+1]==='settings-key-feedback'&&selectedIndex>=0,ayaVibrationSelected=selectedIndex>=0&&!persistenceSelected&&!previewPowerSelected&&!keyFeedbackSelected;
 const manualVibrationSelected=ayaVibrationSelected&&process.argv[selectedIndex+1]==='manual-vibration';
 if(selectedIndex>=0)assert(['aya-vibration','manual-vibration','feedback-persistence','preview-power','settings-key-feedback'].includes(process.argv[selectedIndex+1])&&!baseline,'Unknown or baseline-only selected feedback case');
@@ -20,13 +24,13 @@ for (const [option, relative] of [['--card-source', 'src/components/ControllerFe
   const index = process.argv.indexOf(option);
   if (index >= 0) { assert(process.argv[index + 1], option + ' needs a path'); sourceOverrides.set(path.join(repo, relative), path.resolve(process.argv[index + 1])); }
 }
-assert(!fs.existsSync(out), 'Retain prior results; use a fresh directory');
-assert(!out.startsWith(repo + path.sep), 'Keep evidence outside source');
-if (!receiptOnly) fs.mkdirSync(out, { recursive: true });
+const keep=requested!==null&&!receiptOnly;
+if(requested)assert(!fs.existsSync(requested),'Fresh output required');
+await withBrowserFixtureOutput(keep?requested:null,async out=>{
 const req = createRequire(path.join(repo, 'package.json'));
 const { build, stop } = req('esbuild');
 const { parse, compileScript, compileStyle } = req('vue/compiler-sfc');
-const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+const runtime=displayOwnerDirectory(process.env.YMCC_UI_BROWSER_MODULE_DIR||path.resolve(repo,'../../../Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
 const { chromium } = createRequire(path.join(runtime, '_feedback-preview.cjs'))('playwright');
 const styles = [], errors = [], checks = [], measurements = [], sources = new Map();
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -123,15 +127,15 @@ export const responsivenessAudit={command:(action:NativeUiAction)=>dispatchNativ
     return {contents,loader:a.path.endsWith('.json')?'json':'ts',resolveDir:path.dirname(a.path)};
   });
 } };
-let browser, server, failure;
+let session, server, failure;
 function check(value, name, detail) { checks.push({ name, pass: Boolean(value), detail }); }
 try {
   const bundle = await build({ stdin: { contents: entry, resolveDir: repo, loader: 'ts' }, bundle: true, write: false, platform: 'browser', format: 'iife', loader: { '.png': 'dataurl', '.svg': 'dataurl' }, alias: { '@': path.join(repo, 'src') }, define: { 'process.env.NODE_ENV': '"production"' }, plugins: [plugin] });
   const tokenCss = source(path.join(repo, 'src/styles/tokens.css'));
   const html = '<!doctype html><meta charset="utf-8"><style>' + tokenCss + styles.join('\n') + 'body{background:#101823;color:#e8edf3;font:14px system-ui;margin:24px}#app{max-width:900px;margin:auto}.card{background:#172333;border:1px solid #435163;padding:20px;border-radius:12px}</style><main id="app"></main><script src="/fixture.js"></script>';
-  if (!receiptOnly) {
-    fs.writeFileSync(path.join(out, 'fixture.js'), bundle.outputFiles[0].contents);
-    fs.writeFileSync(path.join(out, 'index.html'), html);
+  if (keep) {
+    if(keep)writeBootFixtureFile(out, 'fixture.js', bundle.outputFiles[0].contents);
+    if(keep)writeBootFixtureFile(out, 'index.html', html);
   }
   server = createServer((request, response) => {
     response.setHeader('Content-Type', request.url === '/fixture.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8');
@@ -141,10 +145,12 @@ try {
     try { await new Promise((resolve, reject) => { server.once('error', reject); server.listen(crypto.randomInt(49152, 65536), '127.0.0.1', resolve); }); break; }
     catch (error) { if (attempt >= 31 || !['EADDRINUSE', 'EACCES'].includes(error.code)) throw error; }
   }
-  browser = await chromium.launch({ headless: true, executablePath: process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, hasTouch: keyFeedbackSelected });
+  session=await launchBootBrowser(()=>chromium,{executablePath:fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE)});
+  const page = await session.browser.newPage({serviceWorkers:"block", viewport: { width: 1280, height: 720 }, hasTouch: keyFeedbackSelected });
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto('http://127.0.0.1:' + server.address().port);
+  const origin='http://127.0.0.1:'+server.address().port;
+  await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+  await page.goto(origin);
   async function mount(mode, persona, keepAlive) {
     await page.evaluate(async args => window.mount(...args), [mode, persona, keepAlive]);
     if (mode === 'card') await page.getByRole('slider', { name: '震动强度', exact: true }).waitFor({ state: 'visible' });
@@ -480,7 +486,7 @@ try {
     check(await page.evaluate(() => window.f.vibrations.length) === 0, 'keyboard, pointer strength edits and cancellation never request test vibration @' + height);
     await page.getByRole('button', { name: '立即震动', exact: true }).click(); await page.waitForTimeout(180);
     check(JSON.stringify(await page.evaluate(() => window.f.vibrations)) === '[90,90]', 'explicit test retains both pulses at final strength @' + height);
-    await page.screenshot({ path: path.join(out, 'rumble-' + height + '.png') });
+    if(keep)await captureBootFixturePng(page,out,'rumble-' + height + '.png');
     await mount('card');
     const gamepadSlider = page.getByRole('slider', { name: '震动强度', exact: true });
     await gamepadSlider.focus();
@@ -516,8 +522,17 @@ try {
     await page.evaluate(async () => { window.__engine.reset(); window.__engine.command('confirm'); window.__engine.command('slider-increase'); await window.__tick(); await window.unmount(); });
     check(await page.evaluate(() => !window.__engine.editing() && window.f.saved.length === 0 && window.f.calls.filter(c => c.cmd === 'gamepad.slider-edit').at(-1)?.args.active === false), 'unmount releases engine ownership without committing @' + height);
   }
+  // A detached listener cannot reuse an old publication. Model a new owner
+  // publication for each independent live-input run, not for stale-frame tests.
+  async function mountLivePreview(persona){
+    const revision=await page.evaluate(()=>++window.__power.publicationRevision);
+    await mount('preview',persona);
+    const power=await page.evaluate(()=>window.previewPowerSnapshot());
+    assert.equal(power?.publicationRevision,revision);
+    assert(!power.publicationAdmissionReused);
+  }
   for (const persona of ['steamdeck', 'dualsense-edge', 'elite']) {
-    await mount('preview', persona);
+    await mountLivePreview(persona);
     const result = await page.evaluate(async persona => {
       const inputs = [], frames = 120;
       const packet = axes => ({ connected: true, name: 'memory physical source', buttons: Array(18).fill(false), axes });
@@ -554,11 +569,14 @@ try {
     check((await fillState('a')).some(n => n.active === 'true' && n.live === 'false') && (await fillState('leftThumb')).every(n => n.active === null), persona + ' pulse expiry restores mapping and clears live stick fill');
     await page.evaluate(() => window.highlight([]));
     check((await fillState('a')).every(n => n.active === null), persona + ' clearing mapping removes cached fill');
-    if (nodes.some(n => n.availabilityFor === 'L4')) {
+    if(persona==='steamdeck')assert(nodes.some(n=>n.availabilityFor==='L5'),'Deck primary rear artwork missing');
+    const primaryRear=persona==='steamdeck'?'L5':'L4';
+    if (nodes.some(n => n.availabilityFor === primaryRear)) {
       await page.evaluate(() => window.catalog({ supported: true, keys: [{ keyId: 'rearLeft', label: 'Rear left', backIndex: 1, captureImplemented: true }] }));
-      check(await page.locator('[data-rear-control="L4"][data-available="true"]').count() > 0, persona + ' rear availability updates cached artwork');
+      check(await page.locator('[data-rear-control="'+primaryRear+'"][data-available="true"]').count() > 0, persona + ' rear availability updates cached artwork');
+      if(persona==='steamdeck')assert(await page.locator('[data-rear-control="L4"][data-available="false"]').count()>0,'Primary rear must not activate secondary L4');
       await page.evaluate(() => window.catalog({ supported: false, keys: [] }));
-      check(await page.locator('[data-rear-control="L4"][data-available="false"]').count() > 0, persona + ' removing rear availability restores dimming');
+      check(await page.locator('[data-rear-control="'+primaryRear+'"][data-available="false"]').count() > 0, persona + ' removing rear availability restores dimming');
     }
     const paused = await page.evaluate(async () => {
       const packet = axes => ({ connected: true, buttons: Array(18).fill(false), axes });
@@ -597,7 +615,22 @@ try {
     }
     result.coveredPresentation = paused;
     const cdp = await page.context().newCDPSession(page), trace = [];
-    cdp.on('Tracing.dataCollected', event => trace.push(...event.value));
+    let paintEvents=0,paintDurationMs=0,traceEvents=0,overflow=false;
+    const prefix='{"traceEvents":[',suffix=']}';
+    let traceBytes=Buffer.byteLength(prefix+suffix);
+    const maxTraceBytes=16*1024*1024;
+    cdp.on('Tracing.dataCollected',({value})=>{
+      for(const e of value){
+        traceEvents++;
+        if(keep&&!overflow){
+          const json=JSON.stringify(e);
+          traceBytes+=Buffer.byteLength(json)+(trace.length?1:0);
+          if(traceBytes>maxTraceBytes){overflow=true;trace.length=0;}
+          else trace.push(json);
+        }
+        if(e.ph==='X'&&e.name==='Paint'){paintEvents++;paintDurationMs+=(e.dur||0)/1000;}
+      }
+    });
     await cdp.send('Tracing.start', { categories: 'devtools.timeline', transferMode: 'ReportEvents' });
     const paced = await page.evaluate(async () => {
       const intervals = []; let previous;
@@ -610,10 +643,26 @@ try {
     });
     const completed = new Promise(resolve => cdp.once('Tracing.tracingComplete', resolve));
     await cdp.send('Tracing.end'); await completed;
-    fs.writeFileSync(path.join(out, persona + '-render-trace.json'), JSON.stringify({ traceEvents: trace }));
-    const tasks = trace.filter(e => e.ph === 'X' && e.name === 'Paint');
-    result.pacedRendering = { ...paced, paintEvents: tasks.length, paintDurationMs: tasks.reduce((n, e) => n + (e.dur || 0) / 1000, 0) };
     await cdp.detach();
+    // Composited transforms need not yield Paint events. Verify SVG state
+    // outside the timed loop; neither signal proves physical scan-out.
+    const endpoints=await page.evaluate(()=>[...document.querySelectorAll('[data-stick]')].map(n=>{
+      const matrix=n.transform.baseVal.consolidate()?.matrix;
+      return {stick:Number(n.dataset.stick),x:matrix?.e,y:matrix?.f};
+    }));
+    const last=(paced.frames-1)*.1;
+    check([0,1].every(stick=>{
+      const travel=nodes.find(n=>n.stick===stick)?.travel;
+      const point=endpoints.find(p=>p.stick===stick),sign=stick===0?1:-1;
+      return travel&&point&&Math.abs(point.x-sign*Math.sin(last)*travel[0])<1e-6&&
+        Math.abs(point.y+sign*Math.cos(last)*travel[1])<1e-6;
+    }),persona+' paced sequence reaches both final stick positions');
+    result.pacedRendering={...paced,traceEvents,paintEvents,paintDurationMs:paintEvents?paintDurationMs:null,
+      paintObserved:paintEvents>0,physicalPresentationProven:false};
+    if(keep){
+      assert(!overflow,'FIXTURE_STORAGE_FILE_BYTES: '+persona+' trace exceeded 16 MiB; no partial trace published');
+      writeBootFixtureFile(out,persona+'-render-trace.json',prefix+trace.join(',')+suffix);
+    }
     for (const point of result.drawn) {
       const node = nodes.find(n => n.stick === point.stick);
       check(Math.abs(point.x - result.axes[point.stick * 2] * node.travel[0]) < 1e-6 && Math.abs(point.y + result.axes[point.stick * 2 + 1] * node.travel[1]) < 1e-6, persona + ' preserves precise axis endpoints, travel and Y inversion for stick ' + point.stick);
@@ -621,13 +670,13 @@ try {
     check(JSON.stringify(result.drawn) === JSON.stringify(result.hidden), persona + ' hidden view freezes display');
     check(result.resumed.every(p => Math.sign(p.x) === (p.stick === 0 ? 1 : -1) && Math.sign(p.y) === (p.stick === 0 ? -1 : 1)), persona + ' resumes the latest snapshot');
     check(await page.evaluate(() => window.f.saved.length === 0 && window.f.calls.length === 0), persona + ' preview does not issue settings or hardware writes');
-    await page.screenshot({ path: path.join(out, persona + '-preview.png') });
+    if(keep)await captureBootFixturePng(page,out,persona + '-preview.png');
     await page.evaluate(() => window.unmount());
     check(await page.evaluate(() => window.__listenerCount()) === 0, persona + ' releases IPC subscriptions on unmount');
   }
   // Real field sequence: all OneX key edges finish between neutral snapshots.
   // The same Vue component must show three physical special keys plus two rears.
-  await mount('preview', 'steamdeck');
+  await mountLivePreview('steamdeck');
   const oneXCatalog = nativeCatalogs?.['HandheldCompanion.Devices.OneXPlayerApex'] || {
     supported: true, familyId: 'onexplayer', deviceClass: 'HandheldCompanion.Devices.OneXPlayerApex',
     keys: [
@@ -637,8 +686,8 @@ try {
     ].map(([keyId,label,backIndex,physicalKeyIds])=>({keyId,label,backIndex,physicalKeyIds,captureImplemented:true,triggerCapability:'full'})),
   };
   await page.evaluate(catalog => window.catalog(catalog), oneXCatalog);
-  check(JSON.stringify(await page.locator('.oem-special-exterior [data-oem-key]').evaluateAll(nodes=>nodes.map(n=>n.dataset.oemKey)))===JSON.stringify(['turbo','keyboard','orange']), 'OneX gestures do not create extra physical special-key capsules');
-  check(await page.locator('[data-rear-control="L4"][data-available="true"]').count()>0&&await page.locator('[data-rear-control="R4"][data-available="true"]').count()>0,'OneX two rear keys remain separate from three special keys');
+  check(JSON.stringify(await page.locator('.oem-special-exterior [data-oem-key]').evaluateAll(nodes=>nodes.map(n=>n.dataset.oemKey)))===JSON.stringify(['orange','keyboard','turbo']), 'OneX gestures do not create extra physical special-key capsules');
+  check(await page.locator('[data-rear-control="L5"][data-available="true"]').count()>0&&await page.locator('[data-rear-control="R5"][data-available="true"]').count()>0,'OneX two rear keys remain separate from three special keys');
   const receipt=keys=>({schemaVersion:1,familyId:oneXCatalog.familyId,deviceClass:oneXCatalog.deviceClass,observedKeys:keys});
   const sendOneX=async value=>page.evaluate(async value=>{
     window.__emit('gamepad.state',{connected:true,buttons:Array(18).fill(false),axes:[0,0,0,0],oemPressedKeys:[]});
@@ -650,7 +699,7 @@ try {
     await sendOneX(receipt([key]));
     check(await page.locator('[data-oem-key="'+key+'"].live').count()===1,'OneX '+key+' edge lights actual capsule despite neutral sampled frames');
   }
-  await page.screenshot({path:path.join(out,'onex-three-physical-keys.png')});
+  if(keep)await captureBootFixturePng(page,out,'onex-three-physical-keys.png');
   await page.waitForTimeout(210);
   check(await page.locator('.oem-capsule.live').count()===0,'OneX short-edge feedback expires without inventing held input');
   for(const invalid of [{...receipt(['turbo']),deviceClass:'HandheldCompanion.Devices.OneXPlayer3'},{...receipt(['keyboard']),familyId:'asus-rog-ally'},{...receipt(['orange']),schemaVersion:2},receipt(['unknown'])]){
@@ -676,7 +725,7 @@ try {
   ];
   const familyCases=nativeCatalogs?Object.entries(nativeCatalogs).filter(([,v])=>v.familyId==='onexplayer').map(([cls,v])=>[cls.replace('HandheldCompanion.Devices.',''),v.keys.filter(key=>!key.backIndex).map(key=>key.keyId)]):fallbackOneXCases;
   for(const [model,keys] of familyCases){
-    await mount('preview','steamdeck');
+    await mountLivePreview('steamdeck');
     const deviceClass='HandheldCompanion.Devices.'+model;
     const catalog=nativeCatalogs?.[deviceClass]||{supported:true,familyId:'onexplayer',deviceClass,keys:keys.map(keyId=>({keyId,label:keyId,backIndex:null,captureImplemented:true,triggerCapability:'full'}))};
     await page.evaluate(catalog=>window.catalog(catalog),catalog);
@@ -722,7 +771,7 @@ try {
         }
       }
       check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'persistence feedback fits the handheld width '+label);
-      if(!receiptOnly && model[0]==='onexplayer')await page.screenshot({path:path.join(out,model[1]+'-save-unconfirmed-'+height+'.png')});
+      if(!receiptOnly && model[0]==='onexplayer')if(keep)await captureBootFixturePng(page,out,model[1]+'-save-unconfirmed-'+height+'.png');
     }
     await mountSave(models[0]);await page.evaluate(()=>window.f.saveReplies=[{deferred:true}]);await commitStrength(40);
     await commitStrength(60);await page.evaluate(()=>window.f.pendingSaves.shift().reject(Error('RETIRED_SAVE_FAILURE')));await page.waitForTimeout(30);
@@ -793,7 +842,7 @@ try {
       check(await page.evaluate(()=>window.f.vibrations.length)===1&&/未就绪/.test(await receiptText()),'Manual first refusal is visible and suppresses second pulse '+model+' @'+height);
       check(await page.locator('.vibration-test-receipt.failed').count()===1,'Manual refusal stays failed '+model+' @'+height);
       check((await page.locator('.rumble-bubble .availability-chip').textContent()).includes('未完成')&&(await page.locator('.state-chip').textContent()).includes('接口可用'),'Manual refusal does not retain a misleading ready/test-success badge '+model+' @'+height);
-      await page.screenshot({path:path.join(out,model.split('.').at(-1)+'-refused-'+height+'.png')});
+      if(keep)await captureBootFixturePng(page,out,model.split('.').at(-1)+'-refused-'+height+'.png');
       await mountAya(model,height);await configure([ok,ok]);await click();await page.waitForTimeout(300);
       check(JSON.stringify(await page.evaluate(()=>window.f.vibrations))==='[30,30]'&&/实际震感仍需手动确认/.test(await receiptText()),'Manual accepted requests retain two pulses without claiming motor success '+model+' @'+height);
       check(await page.locator('.vibration-test-receipt.failed').count()===0&&!(await page.locator('.vibrate-button').isDisabled()),'Manual accepted test releases busy owner '+model+' @'+height);
@@ -829,16 +878,16 @@ try {
       const refusal=record.receipts.find(r=>r.ok===false&&r.reason==='no-xinput-physical-source');await configure([refusal,refusal]);await click();await page.waitForTimeout(300);
       check(await page.evaluate(()=>window.f.vibrations.length)===1&&await page.locator('.vibration-test-receipt.failed').count()===1,'other-family refusal is visible and stops the second pulse '+other);
     }
-    await mountAya(model);await configure([ok,ok]);await click();await page.waitForTimeout(300);await page.screenshot({path:path.join(out,'aya-accepted-unverified.png')});
+    await mountAya(model);await configure([ok,ok]);await click();await page.waitForTimeout(300);if(keep)await captureBootFixturePng(page,out,'aya-accepted-unverified.png');
     await page.evaluate(()=>window.unmount());check(await page.evaluate(()=>window.__listenerCount())===0,'Manual feedback unmount retains no IPC subscriptions');
   }
 
   check(errors.length === 0, 'no browser errors', errors);
 } catch (error) { failure = error.stack || String(error); }
 finally {
-  await browser?.close();
+  try{await session?.close();}finally{
   if (server?.listening) await new Promise(resolve => server.close(resolve));
-  stop();
+  stop();}
   const bindings = [...sources].map(([file, hash]) => ({ path: path.relative(repo, file).replaceAll('\\', '/'), sha256: hash, unchanged: fs.existsSync(file) && sha(fs.readFileSync(file)) === hash }));
   const inputsUnchanged = bindings.every(item => item.unchanged);
   const pass = !failure && errors.length === 0 && inputsUnchanged && checks.every(item => item.pass);
@@ -846,9 +895,11 @@ finally {
   if (receiptOnly) {
     console.log(JSON.stringify({ ...result, bindings }, null, 2));
   } else {
-    fs.writeFileSync(path.join(out, 'source-bindings.json'), JSON.stringify(bindings, null, 2));
-    fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify(result, null, 2));
-    console.log(JSON.stringify({ pass, baseline, inputsUnchanged, checks: checks.length, failures: checks.filter(c => !c.pass).map(c => c.name), measurements, failure, out }, null, 2));
+    if(keep)writeBootFixtureFile(out, 'source-bindings.json', JSON.stringify(bindings, null, 2));
+    if(keep)writeBootFixtureFile(out, 'results.json', JSON.stringify(result, null, 2));
+    console.log(JSON.stringify({ pass, baseline, inputsUnchanged, checks: checks.length, failures: checks.filter(c => !c.pass).map(c => c.name), measurements, failure, out:keep?out:null }, null, 2));
   }
   if (failure || !inputsUnchanged || (!baseline && !pass)) process.exitCode = 1;
 }
+
+});

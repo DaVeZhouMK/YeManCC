@@ -1,12 +1,12 @@
 // Native policy/source-consumer validation only. The similarly named runner is frontend-owned.
-import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {spawnSync} from 'node:child_process';import {fileURLToPath} from 'node:url';
+import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import crypto from 'node:crypto';import {fileURLToPath} from 'node:url';
 import {pinPolicyBuild} from './fixtures/desktop_mouse_fixture_output.mjs';
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {readVirtualControllerSource,snapshotVirtualControllerSource} from './virtual_controller_runtime_source.mjs';
 const runner=fileURLToPath(import.meta.url),repo=path.resolve(path.dirname(runner),'..'),workspace=path.resolve(repo,'../../..');
-import {withMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {withTrackedMotionOutput,calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 assert(process.argv.length===2||(process.argv.length===4&&process.argv[2]==='--out'),'Use [--out NEW_DIRECTORY]');
-await withMotionOutput(workspace,process.argv[3],async (out,retained)=>{
+await withTrackedMotionOutput(workspace,process.argv[3],async (out,retained,spawnSync)=>{
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex'),write=(rel,bytes)=>{const p=path.join(out,rel);fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,bytes);};
 const receipt={schema:1,status:'running',out,runner:'tools/virtual_target_policy_native_selftest.mjs',realDevice:false,normalAppStarted:false,deployed:false,retiredBuildBytes:0,inputs:[],configurations:[],mutations:[]};const save=()=>write('summary.json',JSON.stringify(receipt,null,2)+'\n');save();
 const once=(s,a,b)=>{assert.equal(s.split(a).length,2,'Ambiguous/missing anchor: '+a);return s.replace(a,b);};

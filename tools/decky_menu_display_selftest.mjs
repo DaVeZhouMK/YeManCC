@@ -7,10 +7,11 @@ const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),contents:`
  export {normalizeMonitorOutput,applyMonitorHudChoice} from './src/bridge/monitorHudModel'
  export {ySettings,saveYSettings} from './src/components/yLosslessOptions'
  export * from './src/bridge/deckyMenuControls'`},bundle:true,write:false,format:'cjs',plugins:[{name:'ports',setup(b){
- b.onResolve({filter:/^(vue|\.\/(music|bootModes|bootModeModel|fxSound|ipc|powerLifecycleState|settingsRepository|menuBrightness|api|steamLinkedConfig|gameproc|deckyGameActions|yeman|monitorOutput|deckyMirrorExtensions|performanceSchedule|gamePolicyTarget))$/},a=>({path:a.path,external:true}))
+ b.onResolve({filter:/^(vue|\.\/(quickapp|music|bootModes|bootModeModel|fxSound|ipc|powerLifecycleState|settingsRepository|menuBrightness|api|steamLinkedConfig|gameproc|deckyGameActions|yeman|monitorOutput|deckyMirrorExtensions|performanceSchedule|gamePolicyTarget))$/},a=>({path:a.path,external:true}))
  b.onResolve({filter:/^@\/bridge\/(steamLinkedConfig|losslessProfiles)$/},a=>({path:a.path,external:true}))
 }}]})
 let game=null,enabled=true,notify,config,extension,ready
+let volumeReply
 const replies=[],writes=[],levels=[],wireless=[],topologies=[]
 let multi=false,acceptTopology=true,topologyGate
 let apps=[],appGate,appLaunches=[],appReads=0,appVerifyGate,refuseApp=false
@@ -28,7 +29,11 @@ let bootDoc={revision:7,global:{audioOptimization:{enabled:false,removed:true},s
 let bass={known:true,installed:true,enabled:false},bootReads=0,failFx=false,trainerBoot=false
 const playing=vue.ref(false),musicCalls=[]
 let feedbackAvailable=true,feedbackStrength=70,feedbackReads=0,feedbackWrites=0
+let fileSelection='auto'
 const ports={
+ losslessVersionLabel:async()=> '启动版本 · 3.3.0.0',
+ lsFileChoices:['auto','ymcc','steam'].map((value,i)=>({value,label:['自动','YMCC','Steam'][i]})),
+ captureLsFileChoice:()=>{const value=fileSelection;return {value,current:()=>fileSelection===value,save:v=>fileSelection=v}},
  display:{async setTopology(value){
   topologies.push(value)
   if(topologyGate)await topologyGate
@@ -126,7 +131,7 @@ const ports={
  commitBrightness:async(value)=>{lightWrites.push(value);lightEpoch++;light.value={...light.value,value:value===63?64:value};return value!==62},
  invoke:async(name,args)=>{
   if(name==='deckySidebar.mirrorReply'){replies.push(structuredClone(args.message));return true}
-  if(name==='game.menuLevel'){levels.push(args);return {ok:true,value:35,source:'device'}}
+  if(name==='game.menuLevel'){levels.push(args);return volumeReply?volumeReply(args):{ok:true,value:35,source:'device'}}
   if(name==='game.menuTools'){wireless.push(args);return {ok:true,recording:false,enabled:true,items:[]}}
   if(name==='monitor.hwinfo.manage'){hwReads++;return {linked:true,preset:'medium',sensorSaving:false,sensorSavingAvailable:true,globalMs:1000,runtimePeriodMs:1000}}
   assert.equal(name,'game.menuDisplay')
@@ -174,6 +179,34 @@ assert.equal(mode,'C');assert.deepEqual(v.sizes.map(o=>o.value),['','1280×720']
 assert.equal(api.menuChoice.value.hz,120)
 const openNative=api.showDisplay();await tick()
 const gear={clientId:'gear',kind:undefined,lightUpdates:true}
+for(const edge of ['read-device','read-volume','write-device','bad-ok','valid']){
+ let written=false
+ volumeReply=a=>{
+  if('value' in a){
+   assert.deepEqual([a.expected,a.source,a.value],[35,'device',0])
+   written=true
+   return {ok:edge==='bad-ok'?'false':true,source:edge==='write-device'?'headphones':'device',value:0}
+  }
+  return {ok:true,source:written&&edge==='read-device'?'headphones':'device',value:written?(edge==='read-volume'?60:0):35}
+ }
+ await request('open',gear)
+ const result=await request('level',{...gear,kind:'volume',expected:35,value:0})
+ assert.equal(written,true)
+ assert.equal(result.ok,edge==='valid',edge)
+ if(result.ok)assert.equal(result.volume,0)
+}
+for(const bad of [{ok:'false'},{source:' '},{source:1},{value:105},{value:2.5}]){
+ volumeReply=()=>({ok:true,source:'device',value:35,...bad})
+ const info=await request('open',gear)
+ assert.equal(info.brightness,52)
+ assert.equal(info.volume,null,'malformed volume must not arm an edit')
+ const count=levels.length
+ const refused=await request('level',{...gear,kind:'volume',expected:35,value:0})
+ assert.equal(refused.ok,false)
+ assert.equal(levels.length,count)
+}
+volumeReply=undefined
+console.log('PASS volume endpoints, readback conflicts, invalid receipts and zero level')
 const info=await request('open',gear)
 assert.deepEqual([info.volume,info.brightness],[35,52])
 for(const kind of ['bt','wifi'])await request('list',{...gear,kind})
@@ -246,7 +279,7 @@ const qa=(field,value)=>request('choose',{...q,revision:replies.at(-1).revision,
 const pane=name=>request('pane',{...q,revision:replies.at(-1).revision,pane:name})
 const rows=msg=>msg.rows.map(row=>row.id)
 const initialQuick=await request('open',q)
-assert.deepEqual(rows(initialQuick),['switch','desktop','close','topology','auto','appsStatus'])
+assert.deepEqual(rows(initialQuick),['switch','desktop','download','close','topology','auto','appsStatus'])
 assert.equal(initialQuick.rows.at(-1).label,'暂无快捷应用')
 assert.equal(appReads,1)
 const topology=initialQuick.rows.find(r=>r.id==='topology')
@@ -351,15 +384,32 @@ apps=[];await request('open',q)
 console.log('PASS quick apps from host settings only, local icons, read-only list, stale, changed and interrupted activation')
 const ls=await pane('lossless')
 assert.equal(JSON.stringify(ls).includes('private-token'),false)
-assert.deepEqual(rows(ls),['frame','multiplier','flow','scaling','hdr','captureApi','boot','saveLossless'])
+assert.deepEqual(rows(ls),['frame','multiplier','flow','scaling','hdr','captureApi','boot','fileChoice','launchVersion','saveLossless'])
 await qa('saveLossless',{...ls.defaults,flow:0})
 assert.equal(api.ySettings(game.path),undefined)
-await qa('saveLossless',{...ls.defaults,boot:true,multiplier:3})
+assert.equal(ls.rows.find(r=>r.id==='fileChoice').value,'auto')
+assert.equal(ls.rows.find(r=>r.id==='fileChoice').label,'文件选择')
+assert.equal(ls.rows.find(r=>r.id==='fileChoice').options.map(o=>o.label).join(','),'自动,YMCC,Steam')
+assert.equal(ls.rows.find(r=>r.id==='launchVersion').label,'启动版本 · 3.3.0.0')
+await qa('saveLossless',{...ls.defaults,boot:true,multiplier:3,fileChoice:'steam'})
+assert.equal(fileSelection,'steam')
 assert.equal(api.ySettings(game.path).multiplier,3);assert.deepEqual(actions.pop(),['boot',true])
 const common=api.ySettings(game.path)
 api.saveYSettings('',common)
 api.saveYSettings(game.path,null)
+for(const enabled of [false,true]){
+ duckBoot={enabled,token:'boot-only-token'}
+ const opening=await pane('lossless')
+ await qa('saveLossless',{...opening.defaults,...common,boot:!enabled,fileChoice:fileSelection})
+ assert.deepEqual(actions.pop(),['boot',!enabled])
+ api.saveYSettings('',{...common,multiplier:2})
+ assert.equal(api.ySettings(game.path).multiplier,2,'changing only startup must not pin the inherited game preset')
+ api.saveYSettings('',common)
+}
+duckBoot={enabled:false,token:'private-token'}
+console.log('PASS Decky boot-only ON and OFF preserve inherited Lossless presets')
 const inherited=await pane('lossless')
+assert.equal(inherited.rows.find(r=>r.id==='fileChoice').value,'steam')
 api.saveYSettings(game.path,common)
 const beforeEdit=actions.length
 await qa('saveLossless',{...inherited.defaults,boot:true,multiplier:4})
@@ -411,6 +461,9 @@ assert.equal((await qa('record')).close,true)
 assert.equal(wireless.at(-1).expectedRecording,false);assert.equal(wireless.at(-1).pid,2077)
 assert.equal(wireless.at(-1).peer.connectionRevision,peer.connectionRevision)
 const sent=wireless.length;await qa('record');assert.equal(wireless.length,sent)
+await request('open',q)
+assert.equal((await qa('download')).close,true)
+assert.deepEqual(appLaunches.splice(0),[String.raw`C:\SOFT\YeMan\PowerControl\关闭屏幕切为节能.vbs`])
 for(const [key,expected] of [['switch','task'],['desktop','desktop'],['close',['close',2077]]]){
  await request('open',q);assert.equal((await qa(key)).close,true);assert.deepEqual(actions.pop(),expected)
 }
@@ -464,15 +517,28 @@ assert.equal(prefs.ymcc.layout,'steamOs')
 assert.equal(prefs.output,'ymcc')
 assert.equal(prefs.ymcc.position,5)
 assert.equal(prefs.ymcc.scale,1)
-assert.equal(steamBar.rows.find(r=>r.id==='drag').disabled,true)
+assert.ok(!steamBar.rows.find(r=>r.id==='drag').disabled)
 assert.equal(steamBar.rows.find(r=>r.id==='drag').value,true)
-const beforeUnlock=actions.length
-await ma('drag',false);assert.equal(actions.length,beforeUnlock)
+await ma('drag',false);assert.equal(prefs.ymcc.dragLocked,false)
 await ma('scale',85);assert.equal(prefs.ymcc.scale,.85)
 await ma('style','desktop');assert.equal(prefs.ymcc.dragLocked,false)
-await ma('style','steamOs');assert.equal(prefs.ymcc.scale,.85)
+await ma('style','steamOs');assert.equal(prefs.ymcc.scale,.85);assert.equal(prefs.ymcc.dragLocked,false)
+await ma('drag',true);assert.equal(prefs.ymcc.dragLocked,true)
 await ma('style','retro');assert.equal(prefs.ymcc.scale,.75)
 await ma('visibility','game-focused');assert.equal(prefs.ymccVisibility,'game-focused')
+for(const delayed of ['always','off']){
+ const before=actions.length
+ // A second window saves a new timing without changing template or sending a local event.
+ prefs=api.normalizeMonitorOutput({...prefs,ymccVisibility:'game-running'})
+ await ma('visibility',delayed)
+ assert.equal(actions.length,before,'stale timing must not save or switch output')
+ assert.equal(prefs.ymccVisibility,'game-running')
+ assert.equal(prefs.enabled,true)
+ monitorWatch();await tick()
+ await ma('visibility','game-focused')
+ assert.equal(prefs.ymccVisibility,'game-focused')
+}
+console.log('PASS Decky stale timing and OFF cannot replace a newer shared visibility')
 await ma('popup',false);await ma('temperature',90)
 assert.ok(prefs.popupEnabled&&prefs.cpuTemperatureAlert&&prefs.cpuTemperatureLimit===90)
 const beforeStale=actions.length

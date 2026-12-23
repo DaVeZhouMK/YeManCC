@@ -14,7 +14,41 @@ int main(){
     feedback.observe("gamepad-vibrate-request",{{"ok",false},{"reason","power-transition"}},110);
     feedback.observe("gamepad-setLed",{{"ok",true},{"mode","solid"},{"requestedColor","#123456"},{"reason","C:/private"}},120);
     feedback.observe("gamepad.feedbackCaps",{{"ledAvailable",false},{"vibrationAvailable",true}},130);
+    feedback.observe("gamepad-setLed",{{"ok",false},{"brightnessApplied",false},{"effectApplied",true},
+        {"backendNote","Access to the path 'COM3' is denied."},{"auraReceipt",{{"win32Error",5},{"path","private"}}}},140);
     const J observed=feedback.snapshot().at("observations");
+    assert(observed["lighting"]["failed"]["failureClass"]=="serial-access-denied");
+    assert(observed["lighting"]["failed"]["aura"]["win32Error"]==5);
+    assert(observed["lighting"]["failed"]["effectApplied"]==true&&observed.dump().find("COM3")==std::string::npos);
+    {
+        namespace fs=std::filesystem;
+        const auto root=fs::temp_directory_path()/("ymcc-adapt-"+std::to_string(GetCurrentProcessId()));
+        assert(fs::create_directory(root));
+        const J writer={{"writerPid",17},{"writerProcessCreation100ns","219"}};
+        J row={{"event","request-result"},{"pid",17},{"writerProcessCreation100ns","219"},
+            {"detail",{{"operation","set"},{"ok",false},{"currentLimit",nullptr},{"reason","private"}}}};
+        const auto charge=root/"battery-charge-client.log";
+        std::ofstream(root/"battery-charge-client.log.1")<<row.dump()<<'\n';
+        std::ofstream log(charge);
+        log<<std::string(70000,' ')<<'\n'<<"bad\n";
+        row["detail"]={{"operation","get"},{"ok",true},{"currentLimit",80}};
+        log<<row.dump()<<'\n';
+        row["writerProcessCreation100ns"]="221";log<<row.dump()<<'\n';
+        row.erase("writerProcessCreation100ns");log<<row.dump()<<'\n';
+        row["writerProcessCreation100ns"]="219";row["pid"]=18;log<<row.dump()<<'\n';
+        row["pid"]=17;row["detail"]["currentLimit"]=90;log<<row.dump();log.close();
+        auto gyro=writer;gyro["event"]="gyro-motion-config-changed";gyro["motionEnabled"]=true;
+        std::ofstream(root/"gyro-motion.log")<<gyro.dump()<<'\n';
+        auto sample=ymcc::adaptlog::exportDomainReceipts(root,writer);
+        const auto& b=sample.at("streams").at("battery-charge-client.log");
+        assert(b.at("matchedRows")==2&&b.at("unboundOrOtherWriter")==3&&b.at("malformedOrOversize")==1);
+        assert(b.at("last").at("set").at("failed").at("currentLimit").is_null());
+        assert(b.at("last").at("request-result").at("ok").at("currentLimit")==80);
+        assert(sample["streams"]["gyro-motion.log"]["matchedRows"]==1);
+        assert(sample["streams"]["fan-api.log"]["matchedRows"]==0&&sample.dump().find("private")==std::string::npos);
+        assert(ymcc::adaptlog::exportDomainReceipts(root,J::object()).at("status")=="writer-identity-unavailable");
+        fs::remove(charge);fs::remove(root/"battery-charge-client.log.1");fs::remove(root/"gyro-motion.log");fs::remove(root);
+    }
     assert(observed["vibration"]["accepted"]["requestedStrength"]==70);
     assert(observed["vibration"]["failed"]["reason"]=="power-transition");
     assert(observed["lighting"]["accepted"]["physicalEffectVerified"]==false);

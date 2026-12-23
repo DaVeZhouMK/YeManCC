@@ -116,7 +116,7 @@ async function readRefresh(){
  const revision=++refreshRevision,fanRevision=fanBootSettingRevision,desktopRevision=desktopBootSettingRevision,networkRevision=networkBootSettingRevision,overlayRevision=steamOverlayBootRevision,gameBarRevision=gameBarControllerRevision;
  const power=scheduledTaskPresentationPower();
  const taskRead=<T,>(read:(origin:NonNullable<typeof power>)=>Promise<T>)=>power?read(power):Promise.reject(Error('开机任务状态未确认'));
- const results=await Promise.allSettled([taskRead(p=>taskExists('节能-能源之星',p)),taskRead(p=>taskExists('内存-开机自动内存清理并关闭',p)),taskRead(readNetworkAccelerationStartup),taskRead(readBootMirrorState),taskRead(readBootRtssState),readSettingsSection<{fanControl?:boolean;steamOverlayOnBoot?:boolean}>('startupDesired'),taskRead(readHardwareGpuSchedule),taskRead(p=>taskExists(DESKTOP_MODE_BOOT_TASK,p)),taskRead(readGameBarControllerEnabled)]);
+ const results=await Promise.allSettled([taskRead(p=>taskExists('节能-能源之星',p)),taskRead(p=>taskExists('内存-开机自动内存清理并关闭',p)),taskRead(readNetworkAccelerationStartup),taskRead(readBootMirrorState),taskRead(readBootRtssState),readSettingsSection<{fanControl?:boolean;steamOverlayOnBoot?:boolean}>('startupDesired',{requireReady:true}),taskRead(readHardwareGpuSchedule),taskRead(p=>taskExists(DESKTOP_MODE_BOOT_TASK,p)),taskRead(readGameBarControllerEnabled)]);
  if(revision!==refreshRevision||!canRefresh()||busy.value)return;
  const [energy,memory,community,boot,rtss,fan,gpu,desktop,gameBar]=results;
  const taskCurrent=power?.current()===true;

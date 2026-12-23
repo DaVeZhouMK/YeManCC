@@ -9,6 +9,9 @@ const props = defineProps<{
   physicalBackButtons?: number | null;
   physicalBackButtonsCaptured?: number | null;
   usage?: OemInputUsage | null; virtualEnabled?: boolean; persona?: string;
+  header?: HTMLElement | null;
+  linkEnabled?: boolean;
+  toggleLink?: (event: MouseEvent) => void;
   observedKeys?: readonly string[];
 }>();
 const emit = defineEmits<{ 'inspect-keys': [] }>();
@@ -17,7 +20,7 @@ function selectFeature(id: string): void {
   selected.value = selected.value === id ? null : id;
   if (selected.value && (id === 'back' || id === 'dedicated')) emit('inspect-keys');
 }
-const virtualLabel = computed(() => props.status.text.replace(/^虚拟手柄[-－·\s]*/, '').replace('状态待确认', '待确认').replace('成功开启', '已开启').replace('Steam未开启实际无效', 'Steam未运行'));
+const virtualLabel = computed(() => props.status.tone === 'on' ? '已开启' : props.status.text === '虚拟手柄-未开启' ? '已关闭' : props.status.text.replace(/^虚拟手柄[-－·\s]*/, '').replace('状态待确认', '待确认').replace('成功开启', '已开启').replace('Steam未开启实际无效', 'Steam未运行'));
 const lights = computed(() => controllerFeatureStatuses({usage: props.usage, virtualEnabled: props.virtualEnabled === true,
   persona: props.persona || 'disabled', gyroSupported: props.gyroSupported, gyroEnabled: props.gyroEnabled,
   deckMotionCurrent: props.deckMotionCurrent, physicalGyroSupported: props.physicalGyroSupported, observedKeys: props.observedKeys}));
@@ -26,16 +29,25 @@ const detail = computed(() => lights.value.find(light => light.id === selected.v
 <template>
   <aside class="controller-feature-status" aria-label="手柄功能状态">
     <slot/>
+    <Teleport :to="header || 'body'" :disabled="!header">
     <div class="controller-output-status" :data-tone="status.tone" role="status" :title="status.detail" :aria-label="'虚拟输出：' + virtualLabel">
       <i class="channel-led"/><span>虚拟输出</span><strong>{{ virtualLabel }}</strong>
     </div>
-    <div class="controller-channel-list">
-      <button v-for="light in lights" :key="light.id" type="button" class="controller-channel" :data-feature="light.id" :data-tone="light.tone"
+    </Teleport>
+    <div class="controller-channel-list" :class="{linked:!!toggleLink}">
+      <template v-for="light in lights" :key="light.id">
+        <button v-if="light.id==='gyro' && toggleLink" type="button" class="controller-channel" data-feature="gyro"
+          data-controller-ownership="virtualPadLink" data-key-feedback-own-cue
+          :aria-pressed="linkEnabled" :data-tone="linkEnabled?'on':'off'" @click="toggleLink($event)">
+          <i class="channel-led"/><span class="channel-name">{{linkEnabled?'陀螺仪联动开启':'陀螺仪联动关闭'}}</span>
+        </button>
+      <button v-else type="button" class="controller-channel" :data-feature="light.id" :data-tone="light.tone"
         :title="light.value + ' · ' + light.hint" :aria-label="light.name + '：' + light.value + '，' + light.hint" :aria-expanded="selected === light.id"
         @click="selectFeature(light.id)">
         <i class="channel-led"/><span class="channel-name">{{ light.name }}</span>
         <strong v-if="light.id !== 'gyro'" class="channel-count">{{ light.keyCount ?? '—' }}</strong>
       </button>
+      </template>
     </div>
     <div v-if="detail" class="controller-channel-detail" role="status">
       <strong>{{ detail.name }} · {{ detail.value }}</strong>
@@ -71,4 +83,5 @@ const detail = computed(() => lights.value.find(light => light.id === selected.v
 .controller-output-status[data-tone=warning]{color:#f6bd65}
 .controller-channel-detail{grid-column:1/-1;border-top:1px solid var(--console-line);padding:8px 2px 0;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
 .controller-channel-detail p{margin:3px 0 0;color:var(--text-dim)}
+.controller-channel-list.linked{grid-template-columns:1fr 1fr 1.3fr}
 </style>

@@ -25,7 +25,7 @@ export function createHudFpsVisibilityGate(deps: {
     // PresentMon can briefly select another app before the second game poll.
     // Retain entry progress only; the next game proof must still overlap.
     const retainLineage = () => firstObservation > 0 &&
-      Number.isFinite(now) && now >= startedAt && now < lastDeadline + 6000;
+      Number.isFinite(now) && now >= startedAt && (now < lastDeadline + 6000 || now < recoveryUntil);
     if (!valid || !Number.isFinite(now)) {
       // A missing/aged projection is not evidence of a producer gap. Keep only
       // the qualification history, never an expired value. A later fresh proof
@@ -35,9 +35,12 @@ export function createHudFpsVisibilityGate(deps: {
       if (missing && (!latest.fpsTarget || latest.fpsTarget === target) && retainLineage()) {
         // A live hardware-only update can preserve admission, never the FPS value.
         const until = latest.freshUntil?.hardware ?? 0;
+        // A queued empty update at the boundary may preserve, not extend,
+        // the last live hardware window while the next poll is in transit.
+        const limit = now < lastDeadline + 6000 ? until : Math.min(until,recoveryUntil);
         recoveryUntil = qualified && !latest.stale && now >= lastDeadline && until > now &&
           until <= now + 6000 && target.startsWith(latest.hardwareSession + '|') &&
-          /^[1-9]\d*\|[1-9]\d*\|[1-9]\d*$/.test(target) ? Math.min(until,lastDeadline+6000) : 0;
+          /^[1-9]\d*\|[1-9]\d*\|[1-9]\d*$/.test(target) ? limit : 0;
         withdraw();
       } else reset();
       return;
@@ -62,8 +65,13 @@ export function createHudFpsVisibilityGate(deps: {
     // background renderer delivers it after the earlier deadline.
     const lossless = isLosslessFpsSource(provider);
     const previousObservation = lossless ? losslessObservation : provider === 'hwinfo-presented' ? hardwareObservation : displayedObservation;
+    // Compare the gap on the producer clock. At a 3s cadence the returning
+    // poll can land exactly 6s after expiry and arrive a collector tick later.
+    // The intervening hardware receipt must still be live at delivery.
+    const recovered = now < recoveryUntil && at <= lastDeadline + 6000 &&
+      target.startsWith(latest.hardwareSession + '|');
     if (target !== nextTarget || at < previousObservation || now < startedAt ||
-        (lastDeadline > 0 && at > lastDeadline && now >= recoveryUntil)) {
+        (lastDeadline > 0 && at > lastDeadline && !recovered)) {
       reset();
       // Notifications may synchronously release/reset the gate or accept a
       // newer game. The interrupted refresh must not overwrite that state.

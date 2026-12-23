@@ -290,6 +290,21 @@ if(!filterSpecified&&process.platform==='win32'&&!process.env.YMCC_SIM_CORE_ROOT
    $limits.maxBytes=1MB
    $store=[IO.Directory]::CreateDirectory((Join-Path $temp 'browser-failures'))
    [IO.File]::WriteAllBytes((Join-Path $store.FullName (('A'*64)+'.zip')),[byte[]]::new(17))
+   $probe=Join-Path $store.FullName (('B'*64)+'.zip')
+   [IO.File]::WriteAllBytes($probe,[byte[]]::new(0))
+   Need ((Get-FixtureStorageStatus -Details).usage.browserRetention.blockedBy -eq 'BROWSER_FAILURE_INVALID_FILE') 'empty browser archive'
+   [IO.File]::Delete($probe)
+   foreach($family in 'browser','boot'){
+    $prefix=if($family -eq 'browser'){'boot-file-ui-'}else{'hwinfo-boot-'}
+    $dir=[IO.Directory]::CreateDirectory((Join-Path $temp ($prefix+'ABC123')))
+    $legacy=Join-Path $dir.FullName 'FAILURE.ZIP'
+    [IO.File]::WriteAllBytes($legacy,[byte[]]::new(0))
+    $snapshot=Get-FixtureStorageStatus -Details
+    Need ($snapshot.capacity.smallRuns[$family].blockedBy -eq ($family.ToUpperInvariant()+'_FAILURE_INVALID_FILE')) 'empty legacy archive'
+    Need (!$snapshot.capacity.smallRuns.'monitor-native'.blockedBy) 'legacy archive affected native'
+    [IO.File]::Delete($legacy)
+    [IO.Directory]::Delete($dir.FullName,$false)
+   }
    foreach($i in 1..62){[void][IO.Directory]::CreateDirectory((Join-Path $temp ('boot-file-ui-'+$i.ToString('D6'))))}
    $snapshot=Get-FixtureStorageStatus -Details
    Need ($snapshot.usage.browserRetention.bytes -eq 17 -and $snapshot.usage.browserRetention.archives -eq 1) 'browser archive accounting'

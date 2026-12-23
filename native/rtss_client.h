@@ -1,5 +1,6 @@
 // Included by main.cpp after the existing process/path/file helpers.
 #include "rtss/app_guard.h"
+#include "rtss/osd_off.h"
 #ifdef YMCC_RTSS_LEGACY_BRIDGE_FIXTURE
 #include "rtss_profile_text.h"
 #include "rtss/overlay_power_wire.h"
@@ -533,6 +534,34 @@ static json nativeRtssPrepareExclusions(const std::wstring& dir,const std::funct
     }
     return allowed()?reply(""):expired();
 }
+// One startup pass independent of the retired OSD coordinator. A separate
+// helper owns the SDK lifetime. Neither a failed mute nor an offline host
+// may cause a launch, restart or profile reload.
+static json nativeRtssStartupOsdOff(const fspath::path& root,const std::function<bool()>& current,
+        const ymcc::sleeppower::RevocationMirrors::Registration* original){
+    const auto image=(root/L"RTSS.exe").wstring(),dll=(root/L"RTSSHooks64.dll").wstring();
+    if(!root.is_absolute()||!file_exists(image)||!file_exists(dll)||!current())
+        return {{"ok",false},{"errorCode","HOST_UNAVAILABLE"}};
+    std::lock_guard<std::mutex> lock(g_rtssBridgeMx);
+    const auto before=nativeRtssStartupCensus(image);
+    if(!before.known||!current())return {{"ok",false},{"errorCode","HOST_UNCONFIRMED"}};
+    const auto disk=ymcc::rtss::disableOsdSettings(root,current);
+    json reply={{"ok",disk.visibility&&disk.support},{"visibilityOff",disk.visibility},
+        {"supportOff",disk.support},{"hostPid",before.matched.pid}};
+    if(!before.matched.pid)return reply;
+    const auto sameHost=[&]{
+        if(!current())return false;
+        const auto after=nativeRtssStartupCensus(image);
+        return after.known&&after.matched.pid==before.matched.pid&&
+            after.matched.birth100ns==before.matched.birth100ns&&current();
+    };
+    DWORD code=ERROR_CANCELLED;
+    const bool hidden=original&&sameHost()&&sgRunExeSync(exe_dir()+L"\\YMCCRtssProfileHelper.exe",
+        L"\""+dll+L"\" --hide-osd",4000,current,&code,original)&&sameHost();
+    reply["liveOff"]=hidden;
+    if(!hidden){reply["ok"]=false;reply["helperExit"]=code;}
+    return reply;
+}
 // Browser recovery has no ownership of game profiles. Try both targets independently.
 static json nativeRtssProtectBrowser(const std::wstring& dir,const std::function<bool()>& current,bool startup,
         const ymcc::sleeppower::RevocationMirrors::Registration* original){
@@ -610,13 +639,16 @@ static json nativeRtssStart(const std::wstring& dir,const std::function<bool()>&
     if(!before.known)return denied("RTSS_START_HOST_UNCONFIRMED");
     if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
     if(before.matched.pid)return {{"ok",true},{"alreadyRunning",true},{"pid",before.matched.pid},{"processCreated",std::to_string(before.matched.birth100ns)}};
-    // Logon and manual launches only need the frame limiter. Neither owns the OSD.
+    // Logon and manual launches only need the frame limiter.
     if(beforeLogonDispatch){
         bool enabled=false;
         try {enabled=beforeLogonDispatch();}catch(...){}
         if(!allowed())return denied("RTSS_OVERLAY_POWER_EXPIRED");
         if(!enabled)return denied("RTSS_LOGON_TASK_RETIRED");
     }
+    // Also cover RTSS starting after the app (and first logon). Never block
+    // the limiter just because a profile is missing or the write was refused.
+    (void)ymcc::rtss::disableOsdSettings(dir,allowed);
     if(!nativeRtssRetireLegacyPlugin(dir,allowed))
         return denied(allowed()?"RTSS_LEGACY_PLUGIN_DISABLE_FAILED":"RTSS_OVERLAY_POWER_EXPIRED");
     (void)ymcc::rtssguard::protect(true);

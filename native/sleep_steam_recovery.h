@@ -429,7 +429,7 @@ static bool nativePrimaryAllowsOriginal(const Session& client,const Game& game,s
     const auto observed=held?nativeSteamOriginalProcessGroup({client.pid,client.created,client.root},held,admit):std::nullopt;
     const auto source=held?(observed?observed->gameSource():nullptr):nativeSteamLogSource({client.pid,client.created,client.root},
         ymcc::steamgamefacts::SteamLogKind::GameProcess,ymcc::steamgamefacts::SteamLogReadPolicy::CompleteOnly,admit);
-    if(!source||!source->complete||source->diagnosticOnly||!flag(source->meta(),"available")||flag(source->meta(),"truncated"))return false;
+    if(!source||!source->completeGameProcess())return false;
     const auto binding=source->binding(game.pid,W2U(game.path),localSecond(game.created>20000000ULL?game.created-20000000ULL:0),localSecond(game.created<=ULLONG_MAX-30000000ULL?game.created+30000000ULL:game.created));
     // A second actual two-source observation is the original final freshness check.
     // Do not recycle the first primary or reset the caller's cumulative budget.
@@ -501,7 +501,7 @@ static TargetSelection selectPreSleepSteamTarget(const Session& client,ULONGLONG
     result.evidence["trackerLog"]=logSource?logSource->meta():json{{"available",false},{"reason","steam-log-source-unknown"}};
     if(expired("tracker-read")){result.evidence["reason"]=captureFailure;return result;}
     if(!logSource){result.evidence["reason"]="steam-capture-tracker-source-unknown";return result;}
-    if(!logSource->complete||logSource->diagnosticOnly||!flag(logSource->meta(),"available")||flag(logSource->meta(),"truncated")){result.evidence["reason"]="steam-capture-tracker-not-complete";return result;}
+    if(!logSource->completeGameProcess()){result.evidence["reason"]="steam-capture-tracker-not-complete";return result;}
     const auto& lines=logSource->lines;
     const auto& inventory=logSource->runningInventory;
     if(expired("tracker-parse")){result.evidence["reason"]=captureFailure;return result;}

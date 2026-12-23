@@ -1046,6 +1046,36 @@ internal static class Program
             var r=new Rig();Check(!Policy.FirmwareAllowed(r.Route,r.Id with {EcMinor=255}));Check(!Policy.FirmwareAllowed(r.Route,r.Id with {EcMinor=2}));
             var g=new Rig("gpd-win-mini-2025");Check(Policy.FirmwareAllowed(g.Route,g.Id with {EcMinor=7}));Check(!Policy.FirmwareAllowed(g.Route,g.Id with {EcMinor=8}));Check(!Policy.FirmwareAllowed(g.Route,g.Id with {Bios="12.10",EcMinor=7}));Check(g.Route.Choices[0]==60);
         });
+        Test("Legion Go 8APU1 INVALID identity reuses only the reviewed 83E1 conservation route",()=>{
+            var field=WindowsFacts.CaptureIdentity("LENOVO","LNVNB161216","INVALID","AMD Ryzen Z1 Extreme   ","N3CN39WW",1,39);
+            var id=WindowsFacts.WithLegionEvidence(field,"Invalid","Legion Go 8APU1");
+            var route=Policy.Resolve(id)!;
+            Check(id.Key==field.Key&&id.SystemProduct=="INVALID"&&route==Policy.Resolve(field with {SystemProduct="83E1"}));
+            Check(route.RouteId=="lenovo-go-conservation"&&route.Identity.DeviceClass=="LegionGoTablet"&&route.Choices.SequenceEqual(new[]{80,100}));
+            Check(Policy.Resolve(id with {Bios="N3CN42WW"})==route);
+            var device=new Fake(route){Raw=0};var store=new MemoryStore();
+            var c=new Controller(id,store,_=>device,()=> (true,true,74));
+            var initial=c.Read();Check(initial.CurrentLimit==100&&initial.CapabilityId=="hc.device.LegionGoTablet"&&device.Writes==0);
+            Check(!c.Apply(initial.Fence,75).Ok&&device.Writes==0);
+            var applied=c.ApplyFromSettings(initial.Fence,80,null);
+            Check(applied.Ok&&applied.CurrentLimit==80&&applied.Verification=="readback"&&device.Writes==1);
+            device.IgnoreWrite=true;var failed=c.ApplyFromSettings(applied.Fence,100,null);
+            Check(!failed.Ok&&failed.Verification=="unconfirmed"&&device.Writes==2&&store.Data.ContainsKey(Controller.RecoveryFile));
+        });
+        Test("Legion Go board, conflicting SKU, CPU or BIOS cannot trigger the INVALID alias",()=>{
+            var field=WindowsFacts.CaptureIdentity("LENOVO","LNVNB161216","INVALID","AMD Ryzen Z1 Extreme","N3CN39WW",1,39);
+            var id=WindowsFacts.WithLegionEvidence(field,"INVALID","LEGION GO 8APU1");
+            int opens=0;
+            foreach(var denied in new[]{field,id with {BoardManufacturerRaw="NOT LENOVO"},id with {BoardProductRaw="LNVNB161216X"},
+                id with {Processor="AMD Ryzen Z1"},id with {Bios="N3CN39WWX"},id with {Bios="OTHER39WW"},id with {SystemProduct="83E10"},
+                WindowsFacts.WithLegionEvidence(field,"83N0","LEGION GO 8APU1"),WindowsFacts.WithLegionEvidence(field,"INVALID","LEGION GO S 8APU1")})
+            {
+                var c=new Controller(denied,new MemoryStore(),r=>{opens++;return new Fake(r);},()=> (true,true,70));
+                Check(!c.Read().Supported&&!c.Apply("stale",80).Ok&&opens==0);
+            }
+            Check(Policy.Resolve(id with {SystemProduct="83N0"})?.Identity.DeviceClass=="LegionGoTablet2");
+            Check(Policy.Resolve(id with {SystemProduct="83N6"})?.Identity.DeviceClass=="LegionGoSZ1");
+        });
         Test("read and unknown devices never write or open providers",()=>{
             var r=new Rig();r.Controller.Read();Check(r.Device.Writes==0);r.Present=false;Check(!r.Controller.Read().Supported);var before=r.Opens;r.Apply(80);Check(r.Opens==before);
             var called=false;var unknown=new Controller(r.Id with {BoardProduct="unknown"},r.Store,_=>{called=true;return r.Device;},()=> (true,true,70));unknown.Read();Check(!called);Check(r.Device.Writes==0);

@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import { serializeBrightness, validBrightness as percent, restoreBrightness, saveRestoreBrightness, clearRestoreBrightness, hasRestoreBrightness } from './brightnessRestore'
+import { serializeBrightness, validBrightness as percent, restoreBrightness, saveRestoreBrightness, clearRestoreBrightness, finishBrightnessCleanup, brightnessRecoveryPresence } from './brightnessRestore'
 import { invoke } from './ipc'
 import { captureSharedPowerPublicationPermit } from './powerLifecycleState'
 import { onPowerSourceNotification } from './powerSource'
@@ -42,39 +42,55 @@ function brightnessIdentity(game = target()) {
 // The plan is the global setting. Journal its original value before the first
 // override, including across direct game switches and renderer restarts.
 type BrightnessRetry = { source: Level['source']; prior: number; target: number; base: number; override: number | undefined }
-function reconcile(edit?: { view: View; value: number }, retrying?: BrightnessRetry | 'restore') {
+type QueuedRetry = { request: BrightnessRetry | 'restore'; ownsContext: () => boolean }
+function reconcile(edit?: { view: View; value: number }, retrying?: QueuedRetry) {
   cancelRestoreRetry()
   const ticket = ++epoch
-  let canRetry: (() => boolean | undefined) | undefined
+  let canRetry: QueuedRetry['ownsContext'] | undefined
   let retryRequest: BrightnessRetry | 'restore' = 'restore'
   brightnessBusy.value = true
   return serializeBrightness(async () => {
     if (ticket !== epoch) return
+    // A boot write may have held the shared queue since the timer fired.
+    // Verify the original operation and target before acquiring a new permit.
+    if (retrying && !retrying.ownsContext()) return
     const power = captureSharedPowerPublicationPermit()
     const game = target()
     const identity = brightnessIdentity(game)
     // An automatic no-game read can still owe the plan its journaled value.
     // It has no profile edit to carry over and never saves a global preference.
     const restoringPlan = !game && !edit
-    const current = () => ticket === epoch && power?.current() && isPolicyGameCurrent() &&
+    const ownsTarget = () => isPolicyGameCurrent() &&
       (restoringPlan ? !target() : identity === brightnessIdentity())
+    const current = () => ticket === epoch && power?.current() && ownsTarget()
     if (!power || !current()) throw Error()
+    // A metadata-only publication retires this IPC, not the obligation to
+    // restore brightness. Only a fresh automatic read may use the new permit.
+    const retryCurrent = () => ownsTarget() &&
+      captureSharedPowerPublicationPermit()?.operationKey === power.operationKey
     let readable = true
     const entry = game?.exe && game.pid && game.processCreated
       ? await loadGameCustomConfig('read-only', { requireReady: true, displayCurrent: current })
           .then(config => config.entries[game.exe]).catch(() => { readable = false; return undefined })
       : undefined
-    if (!current()) throw Error()
+    if (!current()) {
+      if (!edit) canRetry = retryCurrent
+      throw Error()
+    }
     observedProfile = readable ? profileKey(entry) : ''
     const dedicated = entry?.enabled === true
     const profileValue = percent(entry?.menuBrightness) ? entry.menuBrightness : null
     const override = dedicated && profileValue !== null ? profileValue : undefined
+    // Game exit may be the last notification. Share the existing one-shot
+    // retry for pre-write journal reads only; never replay a slider edit.
+    const journalUnavailable = () => { if (!edit) canRetry = retryCurrent }
+    const recovery = brightnessRecoveryPresence(journalUnavailable)
     if (!edit && override === undefined) {
-      if (hasRestoreBrightness()) canRetry = current
+      if (recovery.ac || recovery.dc) canRetry = retryCurrent
       else if (!visible) {
         if (readable) return
         // No journal to restore. Retry only the profile read, not an old value.
-        canRetry = current
+        canRetry = retryCurrent
         throw Error()
       }
     }
@@ -83,19 +99,29 @@ function reconcile(edit?: { view: View; value: number }, retrying?: BrightnessRe
     }, { timeoutMs: 3000 })
     // The active plan can still be unavailable on the first read after wake.
     // Retry the read once, never replay a slider edit or use a malformed level.
-    if (!edit && override !== undefined) canRetry = current
+    if (!edit && override !== undefined) canRetry = retryCurrent
     const level = await request()
     if (!current() || level?.ok !== true) throw Error()
     canRetry = undefined
     if (!percent(level.value) || !['ac','dc'].includes(level.source)) throw Error()
-    const saved = restoreBrightness(level.source)
+    finishBrightnessCleanup(level.source)
+    const saved = restoreBrightness(level.source, journalUnavailable)
+    // A peer can finish restoring the plan while its old level is in flight.
+    // Never journal that temporary value, or consume a newly created override.
+    if (recovery[level.source] !== (saved !== undefined)) {
+      if (!edit && override !== undefined) canRetry = retryCurrent
+      throw Error()
+    }
     const base = saved ?? level.value
-    const retryOverride = retrying && retrying !== 'restore' ? retrying : undefined
+    const retryOverride = retrying?.request !== 'restore' ? retrying?.request : undefined
     if (retryOverride && (level.source !== retryOverride.source || saved !== retryOverride.base ||
         override !== retryOverride.override || (level.value !== retryOverride.prior && level.value !== retryOverride.target))) throw Error()
     const operation = power.operationKey
     if (edit) {
       const old = edit.view
+      // A global view is published only after restoration. A new same-side
+      // journal supersedes this slider even if the plan still reads the same.
+      if (!dedicated && saved !== undefined) throw Error()
       if (!readable || old.identity !== identity || old.operation !== operation || old.dedicated !== dedicated ||
           old.source !== level.source || old.value !== level.value || old.profileValue !== profileValue || !percent(edit.value)) throw Error()
       if (dedicated && game && entry?.menuBrightness !== edit.value) {
@@ -116,7 +142,7 @@ function reconcile(edit?: { view: View; value: number }, retrying?: BrightnessRe
       if (!current()) throw Error()
       // A failed restore has the same ownership constraints as an override.
       if (!edit && (override !== undefined || saved !== undefined)) {
-        canRetry = current
+        canRetry = retryCurrent
         retryRequest = { source: level.source, prior: level.value, target: value, base, override }
       }
       delete confirmedOverride[level.source]
@@ -125,19 +151,31 @@ function reconcile(edit?: { view: View; value: number }, retrying?: BrightnessRe
       const result = await request({ value, source: level.source, expected: level.value, expiresAt: Date.now()+2500,
         ...(rememberGlobalBrightness ? { rememberGlobalBrightness: true } : {}) })
       if (!current() || result?.ok !== true || result.source !== level.source || result.value !== value ||
-          (rememberGlobalBrightness && result.preferenceSaved !== true)) throw Error()
+          (rememberGlobalBrightness && (result.preferenceSaved !== true || restoreBrightness(level.source) !== undefined))) throw Error()
       canRetry = undefined
     }
     if (override !== undefined) confirmedOverride[level.source] = value
     else {
       delete confirmedOverride[level.source]
-      if (saved !== undefined) clearRestoreBrightness(level.source)
+      if (saved !== undefined) {
+        // Another renderer may have saved a new global value during IPC.
+        // Never consume its journal with the old ACK. The single retry
+        // remains bound to this supply, the new base and the observed plan.
+        const latest = clearRestoreBrightness(level.source, saved)
+        if (latest !== undefined) {
+          if (!edit) {
+            canRetry = retryCurrent
+            retryRequest = { source: level.source, prior: value, target: latest, base: latest, override: undefined }
+          }
+          throw Error()
+        }
+      }
     }
     if (!readable) {
       // Global fallback succeeded. A transient profile failure may be the only
       // event for this game, so allow one fresh read even with the menu closed.
       if (!edit) {
-        canRetry = current
+        canRetry = retryCurrent
         retryRequest = 'restore'
       }
       throw Error()
@@ -150,10 +188,10 @@ function reconcile(edit?: { view: View; value: number }, retrying?: BrightnessRe
     if (ticket !== epoch) return
     brightnessView.value = undefined
     // Re-read the profile and power plan on the single automatic retry.
-    const current = canRetry
-    if (!retrying && current?.()) {
+    const ownsContext = canRetry
+    if (!retrying && ownsContext?.()) {
       retry = setTimeout(() => {
-        if (current()) void reconcile(undefined, retryRequest)
+        if (ticket === epoch && ownsContext()) void reconcile(undefined, { request: retryRequest, ownsContext })
       }, 1000)
     }
   }).finally(() => {

@@ -144,6 +144,18 @@ inline bool mergeControllerLightingWrite(const Json& disk, const Json& baseline,
     next["gamepad"]["feedback"]["lighting"][field] = std::move(value);
     return true;
 }
+// Match restoredHudMirror: older flat records can hold only shared controls.
+// Adding an image to such a mirror would hide the rest of the selected bank.
+inline bool monitorUsesBankAppearance(const Json& flat, const Json& bank) {
+    if (flat.is_null()) return true;
+    if (!flat.is_object() || !bank.is_object()) return false;
+    const auto lock = flat.find("dragLocked");
+    if (!flat.contains("visibility") && (lock == flat.end() || !lock->is_boolean())) return false;
+    for (auto it = flat.cbegin(); it != flat.cend(); ++it)
+        if (it.key() != "visibility" && it.key() != "dragLocked") return false;
+    return true;
+}
+
 inline bool mergeMonitorUnderlayWrite(const Json& disk, const Json& baseline, Json& next) {
     const auto field = [](const Json& parent, const char* key) -> const Json& {
         static const Json missing;
@@ -155,7 +167,8 @@ inline bool mergeMonitorUnderlayWrite(const Json& disk, const Json& baseline, Js
     const auto bank = [&](const Json& output) { return field(output, "ymccTemplate") == "A" ? "A" : "B"; };
     const auto active = [&](const Json& output) -> const Json& {
         const auto& flat = field(output, "ymcc");
-        return flat.is_null() ? field(field(output, "ymccTemplates"), bank(output)) : flat;
+        const auto& selected = field(field(output, "ymccTemplates"), bank(output));
+        return monitorUsesBankAppearance(flat, selected) ? selected : flat;
     };
     const auto raster = [](const Json& image) {
         if (!image.is_string()) return false;
@@ -206,7 +219,7 @@ inline bool mergeMonitorUnderlayWrite(const Json& disk, const Json& baseline, Js
     // reads from the active bank; an absent bank reads from the flat appearance.
     next = disk;
     auto& target = next["rtss"]["monitorOutput"];
-    if (field(live, "ymcc").is_object()) apply(target["ymcc"]);
+    if (!monitorUsesBankAppearance(field(live, "ymcc"), liveBank)) apply(target["ymcc"]);
     if (liveBank.is_object()) apply(target["ymccTemplates"][selected]);
 
     // This scoped import bypasses the ordinary preference merge. Project only
@@ -240,10 +253,14 @@ inline bool mergeMonitorUnderlayWrite(const Json& disk, const Json& baseline, Js
         }
         return true;
     };
-    if (activeBank && global.contains("ymcc") &&
-        !updateImage(global["ymcc"], field(beforeGlobal, "ymcc"), prefs["ymcc"])) return false;
     const auto& banks = field(global, "ymccTemplates");
     const auto& beforeBanks = field(beforeGlobal, "ymccTemplates");
+    if (activeBank && global.contains("ymcc")) {
+        if (!global["ymcc"].is_object() || !field(beforeGlobal, "ymcc").is_object()) return false;
+        const bool fromBank = monitorUsesBankAppearance(global["ymcc"], field(banks, selected));
+        if (fromBank != monitorUsesBankAppearance(field(beforeGlobal, "ymcc"), field(beforeBanks, selected))) return false;
+        if (!fromBank && !updateImage(global["ymcc"], field(beforeGlobal, "ymcc"), prefs["ymcc"])) return false;
+    }
     if ((!banks.is_null() && !banks.is_object()) || (!beforeBanks.is_null() && !beforeBanks.is_object())) return false;
     if (banks.contains(selected) != beforeBanks.contains(selected)) return false;
     if (banks.contains(selected) &&
@@ -329,8 +346,10 @@ inline bool monitorEditorWriteMatches(const Json& disk, const Json& baseline, co
         const auto bankName = field(before, "ymccTemplate") == "A" ? "A" : "B";
         const auto locked = [&](const Json& preferences) {
             const auto& flat = field(preferences, "ymcc");
-            const auto& appearance = flat.is_null() ? field(field(preferences, "ymccTemplates"), bankName) : flat;
-            return field(appearance, "dragLocked") == true;
+            const auto& explicitLock = field(flat, "dragLocked");
+            if (explicitLock.is_boolean()) return explicitLock == true;
+            const auto& selected = field(field(preferences, "ymccTemplates"), bankName);
+            return monitorUsesBankAppearance(flat, selected) && field(selected, "dragLocked") == true;
         };
         if (field(before, "gamepadStatusEnabled") != true || field(live, "gamepadStatusEnabled") != true ||
             locked(before) || locked(live) ||
@@ -475,10 +494,15 @@ inline void deactivateRecoveredState(Json& next) {
     schedule["enabled"]=false;
     // A configured manual bank can restore with enabled=false.
     schedule["suspended"]=true;
+    // The global per-game SMT lease is independent of the suspended TDP/CPU bank.
+    if(schedule.contains("hyperThreadPolicy")&&schedule["hyperThreadPolicy"]=="off")
+        schedule["hyperThreadPolicy"]="default";
     auto& tdp=recoveryObject(next,"tdp");recoveryObject(tdp,"autoApply")={{"boot",false},{"wake",false}};
     auto& cpu=recoveryObject(next,"cpu");recoveryObject(cpu,"autoEnable")["mode"]="off";
     // Safe-stop recovery must disarm the current CCD startup preference too.
     cpu.erase("ccdMode");
+    // Even a disabled saved trial requests a zero offset. Safe-stop must issue no request.
+    cpu.erase("undervolt");
     auto& autostart=recoveryObject(cpu,"autostart");recoveryObject(autostart,"ccd")["enabled"]=false;recoveryObject(autostart,"uv")["enabled"]=false;
     auto& fan=recoveryObject(next,"fan");fan["featureEnabled"]=false;fan["motionEnabled"]=false;
     auto& sleep=recoveryObject(next,"sleep");for(const auto* key:{"autoWakeRecovery","staticWakeAutoScanEnabled","sleepPowerPlanOptimizationEnabled"})sleep[key]=false;

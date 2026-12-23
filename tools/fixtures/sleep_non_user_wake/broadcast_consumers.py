@@ -433,6 +433,66 @@ int main(int argc,char** argv){
       "new suspend after committed wake owns a fresh generation");
    }
    check(!g_sleepPowerDispatch.pendingSuspend()&&!g_sleepPowerDispatch.hasPending(),"no notification debt remains");
+   if(wakeBetween){
+    // MSI C8 writer 4556, receipts 37-40: 4,18,7,4 within 297ms.
+    // The interactive return was still in transit when the second 4 arrived.
+    const auto send=[&](ULONG type){
+     check(suspendResumeSubscriptionCallback(nullptr,type,nullptr)==ERROR_SUCCESS,"C8 callback ingress");
+     return type==PBT_APMSUSPEND?g_sleepPowerDispatch.latestActualSuspend():g_sleepPowerDispatch.latestResumeBoundary();
+    };
+    const auto consume=[&](const auto& r){broadcast(g_hwnd,kSleepPowerForwardMessage,r.type,static_cast<LPARAM>(r.sequence));};
+    at(nowTick+2000);
+    consume(send(PBT_APMRESUMECRITICAL));
+    const auto prior=currentPowerGeneration();
+    const auto fan=fixtureFanCount;
+    at(nowTick+2000);const auto firstC8=send(PBT_APMSUSPEND);consume(firstC8);
+    at(nowTick+79);consume(send(PBT_APMRESUMEAUTOMATIC));
+    const auto oldWake=send(PBT_APMRESUMESUSPEND);
+    at(nowTick+218);const auto secondC8=send(PBT_APMSUSPEND);
+    consume(oldWake);consume(secondC8);consume(oldWake);
+    check(currentPowerGeneration()==prior+2&&fixtureFanCount==fan+2&&
+          g_sgConfirmedSuspendReceiptSequence==secondC8.sequence&&
+          !g_sleepPowerDispatch.hasPending()&&!hardwareWriteAllowed(),
+          "C8: second callback suspend merged with first, stale resume remained eligible");
+    at(nowTick+114188);consume(send(PBT_APMRESUMEAUTOMATIC));consume(send(PBT_APMRESUMESUSPEND));
+    check(currentPowerGeneration()==prior+2&&g_powerLifecycle==PowerLifecycle::Ready,
+          "C8: own resume did not restore second suspension");
+    // Same callback source without a return between suspends is a repeat.
+    // A return after capture cannot change the second receipt's scope.
+    at(nowTick+2000);const auto next=send(PBT_APMSUSPEND);consume(next);
+    const auto same=currentPowerGeneration();const auto sameFan=fixtureFanCount;
+    at(nowTick+297);const auto repeated=send(PBT_APMSUSPEND);
+    at(nowTick+5);const auto following=send(PBT_APMRESUMESUSPEND);
+    consume(repeated);
+    check(currentPowerGeneration()==same&&fixtureFanCount==sameFan&&
+          g_sgConfirmedSuspendReceiptSequence==next.sequence&&!hardwareWriteAllowed(),
+          "C8: a following wake split duplicate callbacks");
+    consume(following);
+    check(g_powerLifecycle==PowerLifecycle::Ready&&!g_sleepPowerDispatch.hasPending(),
+          "C8: following wake was lost");
+    // A window duplicate of the callback suspend must not count as a new
+    // callback cycle, even with an intervening resume.
+    at(nowTick+2000);consume(send(PBT_APMSUSPEND));
+    const auto windowGen=currentPowerGeneration();const auto windowFan=fixtureFanCount;
+    at(nowTick+79);consume(send(PBT_APMRESUMEAUTOMATIC));
+    at(nowTick+218);broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMSUSPEND,0);
+    check(currentPowerGeneration()==windowGen&&fixtureFanCount==windowFan,
+          "C8: window echo created a new callback generation");
+    // Win5 4684, 10-13: both intervening returns were unclaimed while
+    // Windows continued the existing Modern Standby session.
+    at(nowTick+2000);consume(send(PBT_APMRESUMECRITICAL));
+    at(nowTick+2000);consume(send(PBT_APMSUSPEND));
+    const auto modernGen=currentPowerGeneration();const auto pauses=suspendQueued;
+    g_sgModernStandbyActive=true;g_sgModernStandbyGeneration=modernGen;
+    g_powerLifecycle=PowerLifecycle::Suspended;
+    at(nowTick+5831200);const auto heldAuto=send(PBT_APMRESUMEAUTOMATIC);
+    const auto heldButton=send(PBT_APMRESUMESUSPEND);
+    at(nowTick+175);const auto continued=send(PBT_APMSUSPEND);
+    consume(heldAuto);consume(heldButton);consume(continued);
+    check(currentPowerGeneration()==modernGen&&g_sgModernStandbyActive&&suspendQueued==pauses&&
+          g_sgConfirmedSuspendReceiptSequence==continued.sequence&&!hardwareWriteAllowed(),
+          "Win5 4684: unresolved S0 continuation created another game suspension");
+   }
   }else if(selected=="display-only-no-power-transition"){
    const auto originalGeneration=currentPowerGeneration();
    const auto originalSerial=g_sharedPowerSuspendSerial.load();

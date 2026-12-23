@@ -282,6 +282,7 @@ class Runtime {
  std::atomic<bool> stopping{false};std::atomic<Mode> selected{Mode::Off};std::atomic<std::uint64_t> revision{1};
  std::atomic<std::uint64_t> focusRevision{1};
  std::atomic<std::uint64_t> backendEpoch{1};
+ std::chrono::steady_clock::time_point desktopSettle=std::chrono::steady_clock::time_point::max(); // mx
  NoticePowerScope lastPublishedNoticePower{}; // Policy worker only.
  std::atomic<bool> forced{false};bool dirty=true,sample=false,desktopRetryAvailable=false;std::uint64_t settled=0,sequence=0,lastPublicationRevision=0;Json last=Json::object(),history=Json::array();std::size_t historyStart=0;
  static std::uint64_t wall(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();}
@@ -311,8 +312,12 @@ class Runtime {
    bool retryAvailable=false;
     const auto pendingDeadline=focusExpired?nextPeriodic:std::min(nextPeriodic,focusDue);
     const auto waitDeadline=deps.desktopDeadline?std::min(pendingDeadline,deps.desktopDeadline()):pendingDeadline;
-   {std::unique_lock lock(mx);cv.wait_until(lock,waitDeadline,[&]{return dirty||sample||stopping.load();});
+   {std::unique_lock lock(mx);cv.wait_until(lock,std::min(waitDeadline,desktopSettle),[&]{return dirty||sample||stopping.load();});
     const auto now=std::chrono::steady_clock::now();
+     if(now>=desktopSettle){
+      desktopSettle=std::chrono::steady_clock::time_point::max();
+      if(selected.load()==Mode::Auto)dirty=true;
+     }
      const bool desktopTimedOut=waitDeadline<pendingDeadline&&now>=waitDeadline;
      const bool focusTimedOut=!focusExpired&&now>=focusDue;
      sampleOnly=(sample||desktopTimedOut)&&!dirty&&!focusTimedOut&&now<nextPeriodic;sample=false;dirty=false;
@@ -675,6 +680,13 @@ public:
  void start(Deps value,Mode initial){if(worker.joinable())return;deps=std::move(value);selected.store(initial);stopping.store(false);worker=std::thread([this]{run();});}
  void wake(){revision.fetch_add(1);{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
  void desktopProviderAvailable(){{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
+ // Hide/Win+D can precede the shell foreground commit. Coalesce these
+ // edges into one follow-up on this worker, independent of sample traffic.
+ void desktopResumed(){
+  {std::lock_guard lock(mx);dirty=true;
+   desktopSettle=std::chrono::steady_clock::now()+std::chrono::milliseconds(160);}
+  cv.notify_all();
+ }
  void desktopInputRetryAvailable(){
   {std::lock_guard lock(mx);desktopRetryAvailable=true;dirty=true;}
   cv.notify_all();
@@ -761,7 +773,7 @@ public:
  Json records(){std::lock_guard lock(mx);auto out=history;if(historyStart){auto first=out.begin();std::rotate(first,first+static_cast<Json::difference_type>(historyStart),out.end());}return out;}
  Mode current()const{return selected.load();}
  void requestStop(){
-  {std::lock_guard lock(mx);stopping.store(true);}
+  {std::lock_guard lock(mx);stopping.store(true);desktopSettle=std::chrono::steady_clock::time_point::max();}
   cv.notify_all();
  }
  void stop(){requestStop();if(worker.joinable())worker.join();}

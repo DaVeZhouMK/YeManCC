@@ -227,7 +227,7 @@ function Fixture {
   Text (Join-Path $project 'native/sleep_recovery_auto.h') ('"'+$marker+'" "wakeReadiness"')
   Text (Join-Path $project 'native/sleep_steam_recovery.h') ('"'+$marker+'" "'+$policy+'" "steamSessionRetry"')
   foreach($name in @('index.html','hud-output.html','app.config.json','assets/current.js')) { Text (Join-Path $work ('Build/App/Web/'+$name)) 'web' }
-  foreach($name in @('YeManCC.exe','YeManRecoveryService.exe','YeManControllerVisibilityProbe.exe','YeManTaskViewHelper.exe','YMCCRtssProfileHelper.exe','YMCCOverlayBridge.dll')) { Text (Join-Path $work ('Build/App/Native/'+$name)) 'native' }
+  foreach($name in @('YeManCC.exe','YeManRecoveryService.exe','YMCCNetworkLogonWorker.exe','YeManControllerVisibilityProbe.exe','YeManTaskViewHelper.exe','YMCCRtssProfileHelper.exe','YMCCOverlayBridge.dll')) { Text (Join-Path $work ('Build/App/Native/'+$name)) 'native' }
   Text (Join-Path $work 'Build/App/Native/YeManCC.exe') ($marker+' '+$policy+' wakeReadiness steamSessionRetry')
   foreach($name in @('dist/index.js','plugin.json','package.json','LICENSE.decky-api','LICENSE.vue')) { Text (Join-Path $work ('Build/App/Decky/plugins/ymcc-sidebar/'+$name)) 'decky' }
   foreach($name in @('PluginLoader_noconsole.exe','LICENSE.decky-loader')) { Text (Join-Path $project ('PowerControl/decky/'+$name)) 'loader' }

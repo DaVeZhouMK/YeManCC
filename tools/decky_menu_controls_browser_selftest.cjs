@@ -178,7 +178,7 @@ const dropdown=esbuild.transformSync(fs.readFileSync('decky-plugin/src/AnchoredD
  y2.close();g.close()
  const slots={profile:'全局模式',display:el(menuModule.DisplaySettings,{ui,host,client,Dropdown}),trainer:'修改器',speed:'游戏变速',lossless:el('button',null,'启用小黄鸭')}
  const gear=await mount('MenuPage',{kind:'quick',identity:'2077',slots})
- const toolbar=[['switch','切换程序'],['desktop','返回桌面'],['pause','暂停游戏'],['close','关闭游戏']].map(([id,label])=>({id,label}))
+ const toolbar=[['switch','切换程序'],['desktop','返回桌面'],['pause','暂停游戏'],['download','关屏下载'],['close','关闭游戏']].map(([id,label])=>({id,label}))
  const openQuick=requests.findLast(r=>r.kind==='quick'&&r.op==='open')
  const levelsOpen=requests.findLast(r=>r.kind===undefined&&r.op==='open')
  const modesOpen=requests.findLast(r=>r.kind==='display'&&r.op==='open')
@@ -192,7 +192,8 @@ const dropdown=esbuild.transformSync(fs.readFileSync('decky-plugin/src/AnchoredD
  check('one quick lease and one shared controls lease for both levels and radios',openQuick.kind==='quick'&&openQuick.identity==='2077'&&demand.size===3&&demand.has('display')&&demand.has('controls')&&demand.has('quick'))
  const expected=['全局分辨率','刷新率','多显示器切换','全局亮度','音量','快捷软件','修改器','游戏变速','录像','启用小黄鸭','快捷应用',...apps,'蓝牙','Wi-Fi']
  check('legacy trainer startup hidden',!gear.root.textContent.includes('修改器合集开机启动'))
- const ordered=expected.map(label=>gear.root.innerText.indexOf(label))
+ // Toolbar and the saved app grid may both contain 关屏下载.
+ const ordered=expected.map(label=>gear.root.innerText.indexOf(label,apps.includes(label)?gear.root.innerText.indexOf('快捷应用'):0))
  check('real DOM order: display, levels, software with recording, Bluetooth and Wi-Fi',ordered.every((v,i)=>v>=0&&(!i||v>ordered[i-1])))
  const plain=gear.root.querySelector('[role=separator]')
  check('software and apps each have a title and radios follow one plain divider',[...gear.root.querySelectorAll('.gear-section-title')].map(el=>el.textContent).join('/')==='快捷软件/快捷应用'&&plain?.textContent===''&&plain.nextElementSibling?.textContent.includes('蓝牙'))
@@ -200,7 +201,7 @@ const dropdown=esbuild.transformSync(fs.readFileSync('decky-plugin/src/AnchoredD
  check('two per gamepad row and final odd app is not stretched',grid.map(r=>r.children.length).join()==='2,2,1'&&grid[0].children[0].offsetTop===grid[0].children[1].offsetTop&&grid[2].children[0].offsetWidth===grid[0].children[0].offsetWidth)
  check('only existing app entries with shared local glyphs',grid.flatMap(r=>[...r.querySelectorAll('button svg')]).filter(el=>el.querySelector('path')).length===5&&!/添加应用|恢复默认|删除|重命名/.test(gear.root.innerText))
  check('each slider and radio appears once',gear.root.querySelectorAll('.gear-group').length===2&&gear.root.innerText.split('全局亮度').length===2)
- check('legacy pause row is omitted and the three remaining buttons stay in navigation order',gear.root.querySelector('.gear-toolbar').textContent==='切换程序返回桌面关闭游戏'&&gear.root.querySelectorAll('.gear-toolbar button').length===3)
+ check('legacy pause omitted; download immediately before close',gear.root.querySelector('.gear-toolbar').textContent==='切换程序返回桌面关屏下载关闭游戏'&&gear.root.querySelectorAll('.gear-toolbar button').length===4)
  check('split duck uses independent activation and settings',gear.root.querySelectorAll('.gear-split button').length===2)
  const modes=choices[topologyLabel]
  check('handheld topology offers exactly four actions without claiming current state',modes.selectedLabel==='选择模式'&&modes.selectedOption===''&&modes.rgOptions.map(o=>o.label).join('/')==='仅显示本机/仅显示外接/同时显示/扩展模式')

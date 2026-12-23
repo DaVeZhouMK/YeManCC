@@ -2,12 +2,37 @@
 // Caller holds the existing input-capture writer mutex. No IO or allocation
 // while observing a failure;JSON is created only for an explicit log export.
 #include <array>
+#include <cmath>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string_view>
 #include "json.hpp"
 namespace ymcc::logging {
+struct NeptuneCapture {
+    std::uint64_t tick, power, raw, captured, age, revision;
+    std::uint32_t sequence;
+    std::array<double,6> axes;
+
+    bool same(const NeptuneCapture& b) const noexcept {
+        if (tick!=b.tick || sequence!=b.sequence || revision!=b.revision || captured!=b.captured ||
+            power!=b.power || raw!=b.raw || age!=b.age) return false;
+        for (std::size_t i=0;i<axes.size();++i) {
+            if (!std::isfinite(axes[i]) || axes[i]!=b.axes[i] ||
+                std::signbit(axes[i])!=std::signbit(b.axes[i])) return false;
+        }
+        return true;
+    }
+    nlohmann::json record() const {
+        return {{"t",tick},{"kind","controller-family-imu"},{"family","neptune-hid"},
+            {"powerGeneration",power},{"rawGeneration",raw},{"capturedAt",captured},{"sampleAgeMs",age},
+            {"scope","selected-controller-report;complete-motion-admission-independent"},
+            {"dps",{{"x",axes[0]},{"y",axes[1]},{"z",axes[2]}}},
+            {"g",{{"x",axes[3]},{"y",axes[4]},{"z",axes[5]}}},
+            {"neptuneRevSeqV1",nlohmann::json::array({revision,sequence})}};
+    }
+};
+
 enum class CaptureLogFailureStage : unsigned { OpenOrTail,NotReady,Write,Flush,ExportFlush,ExportException,Count };
 inline constexpr std::array<const char*,6> captureLogFailureNames={
     "stream-open-or-tail","stream-not-ready","stream-write","stream-flush","export-flush","export-flush-exception"};
@@ -150,6 +175,7 @@ public:
     static constexpr std::uint64_t limit=9007199254740991ULL;
     struct Snapshot {
         std::uint64_t batches=0,rows=0,evictions=0,active=0;
+        std::uint64_t extraCopiesDropped=0;
         std::array<std::uint64_t,captureDrainNames.size()> failures{};
         std::uint64_t clears=0,queuedRemoved=0,evictionsRemoved=0,takenSkipped=0,noticesSkipped=0;
     };
@@ -193,15 +219,42 @@ public:
         std::uint64_t remaining_=0,generation_=0;
         bool appending_=false;
     };
+    // Only consult this key when the queue is nonempty. All pushes set or
+    // invalidate it under the same lock; clear/swap always leave an empty queue.
+    void setTail(const NeptuneCapture* key) noexcept {
+        tailCopies_=key?1u:0u;
+        if(key)tailKey_=*key;
+    }
+    bool foldTail(nlohmann::json& row,const NeptuneCapture& key) {
+        if(!tailCopies_ || tailCopies_>=16 || !tailKey_.same(key))return false;
+        row["neptuneCopiesV1"]=tailCopies_+1;
+        ++tailCopies_;
+        return true;
+    }
+    // Queue mutex only. The existing eviction count always counts physical slots.
+    void observeEvictedSlot(const nlohmann::json& row) {
+        const auto it=row.find("neptuneCopiesV1");
+        if(it!=row.end() && it->is_number_unsigned()){
+            const auto copies=it->get<std::uint64_t>();
+            if(copies>=2 && copies<=16)add(extraCopiesDropped_,copies-1);
+        }
+    }
+    std::uint64_t takeExtraCopiesDropped() noexcept {
+        const auto value=extraCopiesDropped_;
+        extraCopiesDropped_=0;
+        return value;
+    }
     bool canClear() const noexcept {return clears_<limit;}
     void clearQueued(std::uint64_t rows,std::uint64_t evictions) noexcept {
         ++clears_;
+        extraCopiesDropped_=0;
         add(queuedRemoved_,rows);
         add(evictionsRemoved_,evictions);
     }
     Snapshot snapshot() const noexcept {
         Snapshot view{batches_,rows_,evictions_,active_.load(std::memory_order_acquire)};
         for(std::size_t i=0;i<failures_.size();++i)view.failures[i]=failures_[i].load(std::memory_order_relaxed);
+        view.extraCopiesDropped=extraCopiesDropped_;
         view.clears=clears_;
         view.queuedRemoved=queuedRemoved_;
         view.evictionsRemoved=evictionsRemoved_;
@@ -223,7 +276,9 @@ private:
     static void add(std::uint64_t& total,std::uint64_t n) noexcept {
         total=n>=limit-total?limit:total+n;
     }
-    std::uint64_t batches_=0,rows_=0,evictions_=0;
+    NeptuneCapture tailKey_{};
+    unsigned tailCopies_=0;
+    std::uint64_t batches_=0,rows_=0,evictions_=0,extraCopiesDropped_=0;
     std::uint64_t clears_=0,queuedRemoved_=0,evictionsRemoved_=0;
     std::atomic<std::uint64_t> takenSkipped_{0},noticesSkipped_{0};
     std::atomic<std::uint64_t> active_{0};
@@ -253,6 +308,7 @@ inline nlohmann::json describeCaptureQueueExport(const CaptureQueueExportSnapsho
         {"drainCounterSaturated",d.batches==limit||d.rows==limit||d.evictions==limit},
         {"queuedRows",view.queuedRows},{"capacityRows",view.capacityRows},{"pendingSignal",view.pendingSignal},
         {"evictionsSinceLastDrainOrReset",view.evictionsSinceLastDrainOrReset},{"counterSaturationProtected",false},
+        {"neptuneExtraCopiesDroppedV1",d.extraCopiesDropped},
         {"evictionCounterIsLifetimeHistory",false},{"detachedRowsKnown",false},{"detachedRows",nullptr},
         {"queueDrainedByExport",false},{"atomicWithStreamFlushOrFileCopy",false},{"completeDeliveryProven",false},
         {"scope","current-Native-queue-and-drain-batches;not-row-completion-or-file-delivery"}};

@@ -26,7 +26,7 @@ const stubs = {
     export class FanPresetChanged extends Error {}
     export async function updateFanPresetWithReceipt() { throw Error('Unexpected Fan preset write in diagnostic initialization'); }
     export async function updateSettings() { throw Error('Unexpected settings transaction in diagnostic initialization'); }
-    export async function readSettingsSection(section) {
+    export const fanStartupCurveKey=(source=globalThis.__fanInitFixture.saved)=>JSON.stringify([source.preset,source.nodes,source.presetCurves]);export const getSettingsGeneration=()=>1;export async function readSettingsSection(section) {
       if (section !== 'fan') throw Error('Unexpected settings read');
       const f = globalThis.__fanInitFixture; f.reads++; return structuredClone(f.saved);
     }

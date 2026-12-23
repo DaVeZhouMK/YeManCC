@@ -4,8 +4,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-const repo=process.cwd(),args=process.argv.slice(2),outputArg=args.shift(),requestedColorCaseIds=[];
-assert(typeof outputArg==='string'&&outputArg.trim()&&!outputArg.startsWith('--'),'A fresh evidence directory is required');
+const repo=process.cwd(),args=process.argv.slice(2),outputArg=args[0]?.startsWith('--')||!args.length?null:args.shift(),requestedColorCaseIds=[];
+assert(outputArg===null||outputArg.trim(),'Empty evidence directory');
+assert(!path.relative(repo,'G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC'));
 let componentSource,ownershipOnly=false,busyOnly=false;
 for(let i=0;i<args.length;i++){
  const option=args[i];
@@ -28,9 +29,13 @@ for(const id of requestedColorCaseIds)assert(colorCaseIds.includes(id),'Unknown 
 const directedColorCases=requestedColorCaseIds.length>0;
 const expectedColorCaseIds=directedColorCases?colorCaseIds.filter(id=>requestedColorCaseIds.includes(id)):colorCaseIds;
 assert(expectedColorCaseIds.length>0,'Empty color-case selection');
-const out=path.resolve(outputArg);
-assert(!out.startsWith(repo+path.sep)&&!fs.existsSync(out),'Use a fresh evidence directory outside source');
-fs.mkdirSync(out,{recursive:true});
+const {makeFreshCalibrationFixtureOutput}=await import('./fixtures/hc_reviewed_calibration/toolchain.mjs');
+const {bootFixtureChildEnvironment}=await import('./boot_modes_fixture/harness.mjs');
+const {withBrowserFixtureOutput}=await import('./fixtures/browser_fixture_output.mjs');
+const temporary=outputArg===null;
+if(temporary)await withBrowserFixtureOutput(null,dir=>run(path.resolve(dir)));
+else run(makeFreshCalibrationFixtureOutput('G:/YeManCC-Work/Testing/YMCC/Evidence',path.resolve(outputArg)));
+function run(out){
 const component=componentSource===undefined?path.join(repo,'src/components/ControllerFeedbackCapabilitiesCard.vue'):path.resolve(componentSource);
 const sourceBefore=fs.readFileSync(component),hash=b=>crypto.createHash('sha256').update(b).digest('hex');
 const sourceClosure=['src/components/ControllerFeedbackCapabilitiesCard.vue','src/components/Dropdown.vue','src/components/Slider.vue','src/components/Toggle.vue','src/components/InlineIcon.vue','src/bridge/api.ts','src/gamepad/sliderRepeat.ts','src/gamepad/engine.ts','src/gamepad/focus.ts','src/gamepad/spatial.ts','src/gamepad/performanceNavigation.ts','src/styles/tokens.css','capabilities/hc-device-catalog.json','tools/controller_lighting_operations_browser_selftest.mjs','tools/controller_lighting_lifecycle_browser_selftest.mjs'];
@@ -137,7 +142,7 @@ const colorTests=String.raw`
     assert.equal(await page.evaluate(()=>window.f.applies.length),3,'Opening/cancelling a color menu must not write lighting');
     colorControls.push({id:row.name+'-production-navigation-'+height,status:'PASS',...navigation,hardwareIo:false});saveColorControls();
     const bounds=await page.locator('.light-bubble').boundingBox();assert(bounds&&bounds.x>=0&&bounds.x+bounds.width<=1280,'Both color controls remain inside the viewport');
-    if(row.name==='ClawA1M')await page.screenshot({path:path.join(out,'claw-a1m-two-colors-'+height+'.png'),fullPage:true});
+    if(keepLightingImages&&row.name==='ClawA1M')await page.screenshot({path:path.join(out,'claw-a1m-two-colors-'+height+'.png'),fullPage:true});
     colorControls.push({id:row.name+'-independent-colors-'+height,status:'PASS',left:leftEdited.color,right:leftEdited.color2,hardwareIo:false});saveColorControls();
    }
   }
@@ -162,7 +167,7 @@ const defaultTests=' const directedColorCases='+JSON.stringify(directedColorCase
   await page.evaluate(()=>{window.__holdLed=true;window.__releaseLed=null});
   await resetCase({busy:true});
   await page.waitForFunction(()=>!!window.__releaseLed);
-  for(const name of ['呼吸','常亮']){
+  for(const name of ['副灯呼吸','常亮']){
    await page.locator('.effect-field button').first().click();
    await page.getByRole('option',{name,exact:true}).click();
    await page.waitForTimeout(400);
@@ -349,16 +354,42 @@ if(directedColorCases||ownershipOnly||busyOnly){
  assert(start>=0&&end>start,'Baseline operation scenario boundary changed');
  script=script.slice(0,start)+script.slice(end);
  if(!busyOnly)replace('JSON.stringify({ok:true,cases,errors,browserPort:','JSON.stringify({ok:true,cases,errors,colorCaseSelection:{requestedCaseIds:requestedColorCaseIds,expectedCaseIds:expectedColorCaseIds,actualCaseIds:actualColorCaseIds},browserPort:');
- replace(",null,2));console.log('LIGHTING_OPERATIONS_BROWSER_OK",",null,2),{flag:'wx'});console.log('LIGHTING_OPERATIONS_BROWSER_OK");
 }
-replace(' assert.deepEqual(errors,[]);',tests+' assert.deepEqual(errors,[]);');
-replace('}finally{await browser?.close();await new Promise(r=>server.close(r));}',
- '}finally{await browser?.close();await new Promise(r=>server.close(r));stop();}');
+replace(' assert.deepEqual(errors,[]);',' const keepLightingImages='+JSON.stringify(!temporary)+';\n'+tests+' assert.deepEqual(errors,[]);');
+replace('await new Promise(r=>server.close(r));','await new Promise(r=>server.close(r));stop();');
+// The parent owns the writer lock. The generated child must not acquire it again.
+if(temporary){
+ replace('await withBrowserFixtureOutput(probe?null:requested,async scratch=>{',`
+ const {withBootBrowserScratch}=await helper('boot_modes_fixture/harness.mjs');
+ const {checkContents}=await helper('fixtures/hwinfo_fixture_output.mjs');
+ const initial=fs.lstatSync(requested,{bigint:true});
+ function verify(){
+  const now=fs.lstatSync(displayOwnerDirectory(requested),{bigint:true});
+  assert(initial.ino===now.ino&&initial.dev===now.dev&&initial.birthtimeNs===now.birthtimeNs);
+  const usage=checkContents(requested);
+  assert(usage.bytes<=64*1024*1024&&usage.entries<=512,'Lighting scratch budget exceeded');
+ }
+ await withBootBrowserScratch(requested,verify,async scratch=>{`);
+ script=script.replaceAll('if(requested)await captureBootFixturePng','if(!probe&&requested)await captureBootFixturePng');
+
+}
 const probe=path.join(out,'browser-probe.mjs');fs.writeFileSync(probe,script,{flag:'wx'});
-const child=spawnSync(process.execPath,[probe,out],{cwd:repo,encoding:'utf8',timeout:90000,windowsHide:true,maxBuffer:2<<20});
+const child=spawnSync(process.execPath,[probe,out],{cwd:repo,env:bootFixtureChildEnvironment(out),encoding:'utf8',timeout:90000,windowsHide:true,maxBuffer:2<<20});
 fs.writeFileSync(path.join(out,'stdout.log'),child.stdout??'',{flag:'wx'});fs.writeFileSync(path.join(out,'stderr.log'),child.stderr??'',{flag:'wx'});
+if(temporary&&busyOnly&&child.status===0){
+ const receipt=JSON.parse(fs.readFileSync(path.join(out,'lifecycle-cases.json'),'utf8'));
+ assert(receipt.status==='PASS'&&receipt.caseCount===10&&receipt.failedCount===0&&receipt.hardwareIo===false);
+ assert.equal(new Set(receipt.cases.map(c=>c.id)).size,10);
+ assert(receipt.cases.every(c=>c.status==='PASS'));
+ console.log('Busy lifecycle verified: 10; hardwareIo=false');
+}
+if(temporary&&child.status===0)assert(!fs.readdirSync(out).some(name=>/\.png$/i.test(name)));
 const colorReceiptPath=path.join(out,'catalog-color-controls.json'),colorCaseSelection=fs.existsSync(colorReceiptPath)?JSON.parse(fs.readFileSync(colorReceiptPath,'utf8')).selection:null;
 const stable=sourceClosure.every(p=>hash(fs.readFileSync(path.join(repo,p)))===sourceHashes[p])&&hash(fs.readFileSync(component))===hash(sourceBefore)&&hash(fs.readFileSync(apiPath))===hash(apiBefore)&&hash(fs.readFileSync(catalogPath))===hash(catalogBefore)&&navigationInputs.every(p=>hash(fs.readFileSync(path.join(repo,p)))===navigationBefore[p]);
 fs.writeFileSync(path.join(out,'summary.json'),JSON.stringify({allPassed:child.status===0&&stable,ownershipOnly,busyOnly,fullUiAccepted:false,sourceHashes,exit:child.status,signal:child.signal,error:child.error?.message,source:component,sourceSha256:hash(sourceBefore),apiSource:apiPath,apiSourceSha256:hash(apiBefore),sourceStable:stable,colorCaseSelection,fixtureBaselineSha256:hash(fs.readFileSync(path.join(repo,'tools/controller_lighting_operations_browser_selftest.mjs'))),hardwareIo:false,installedApplicationStarted:false,scope:'Real Vue/controls and production API wrappers at 1280x720 and 1280x800; only IPC/settings are in memory; no native/physical device acceptance'},null,2),{flag:'wx'});
-console.log('LIGHTING_LIFECYCLE',child.status===0&&stable?'PASS':'FAIL','evidence='+out);
-if(child.status!==0||!stable)process.exitCode=1;
+console.log('LIGHTING_LIFECYCLE',child.status===0&&stable?'PASS':'FAIL',temporary?'temporary':('evidence='+out));
+if(child.status!==0||!stable){
+ if(temporary)throw Error('Lighting lifecycle failed: '+String(child.error??child.stderr).slice(-1200));
+ process.exitCode=1;
+}
+}

@@ -1,12 +1,13 @@
 // Offline production recorder, file caps and export bounds. No app, games or hardware.
 import fs from 'node:fs';import path from 'node:path';import {spawnSync} from 'node:child_process';
-import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {monitorWorkspaceMsvc} from './fixtures/monitor_workspace_msvc.mjs';
+import {pinMonitorBuild} from './fixtures/baseline_build_storage.mjs';
 import {withHwinfoFixtureOutput} from './fixtures/hwinfo_fixture_output.mjs';
-import {bootFixtureChildEnvironment} from './boot_modes_fixture/harness.mjs';
+let uncertain=false;
 const root=process.cwd();
 await withHwinfoFixtureOutput(process.env.YMCC_MONITOR_DETAIL_OUT,'detail-bounds',(out)=>{
  if(fs.readdirSync(out).length||/[%"\r\n]/.test(out))throw Error('Fresh ordinary fixture output required');
- const env=bootFixtureChildEnvironment(out);
+ const {vc,env}=monitorWorkspaceMsvc(out);
 const native=String.raw`
 #include <windows.h>
 #include <future>
@@ -21,7 +22,44 @@ const native=String.raw`
 #include "steam_log_export.h"
 using namespace ymcc::monitordetail;
 using json=nlohmann::json;
-int main(int argc,char**argv){if(argc<2)return 3;const std::filesystem::path root=argv[1];std::filesystem::create_directories(root);int failures=0;json checks=json::array();auto check=[&](const char* name,bool ok){checks.push_back({{"name",name},{"ok",ok}});if(!ok){++failures;std::cerr<<"FAIL "<<name<<"\n";}};
+int main(int argc,char**argv){if(argc<2)return 3;
+ if(argc==3&&std::string_view(argv[1])=="--hold"){
+    HANDLE gate=OpenEventA(SYNCHRONIZE,FALSE,argv[2]);
+    if(!gate)return 12;
+    const DWORD status=WaitForSingleObject(gate,5000);CloseHandle(gate);
+    return status==WAIT_OBJECT_0?0:13;
+ }
+ const std::filesystem::path root=argv[1];std::filesystem::create_directories(root);int failures=0;json checks=json::array();auto check=[&](const char* name,bool ok){checks.push_back({{"name",name},{"ok",ok}});if(!ok){++failures;std::cerr<<"FAIL "<<name<<"\n";}};
+{
+ // Exit only this isolated writer, without unwinding its stream destructors.
+ const auto p=root/"exit-current.log",q=root/"exit-flushed.log",r=root/"exit-control.log";
+ const auto row=[](size_t n){return std::string("{\"s\":\"")+std::string(n-9,'x')+"\"}";};
+ const auto block=row(32768),first=block+"\n";
+ if(argc==3&&std::string_view(argv[2])=="--writer-exit"){
+    StrictFile current([&]{return p;}),published([&]{return q;});
+    for(auto* owner:{&current,&published}){
+       if(!owner->append(block,0)||!owner->append(block,0)||!owner->append("{}",0))return 7;
+       if(owner->bufferEvidence().at("boundaryFlushOk")!=1)return 8;
+    }
+    if(!published.flush())return 9;
+    std::ofstream control(r,std::ios::binary);
+    if(!control.rdbuf()->pubsetbuf(nullptr,4096))return 10;
+    for(unsigned n:{4611u,4631u,4631u})control<<row(n)<<'\n';
+    if(!control)return 11;
+    ExitProcess(73);
+ }
+ const auto read=[](const auto& file){std::ifstream in(file,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+ const auto cut=read(r);
+ check("writer exit retains flushed boundary, no partial next row",read(p)==first);
+ check("explicit stream flush before writer exit retains all rows",read(q)==first+first+"{}\n");
+ check("4K control exit leaves exact interrupted third row",cut==row(4611)+"\n"+row(4631)+"\n"+row(4631).substr(0,3046));
+ StrictFile clean([&]{return p;}),repair([&]{return r;});
+ const bool appended=clean.append("{}",1000)&&repair.append("{}",1000);
+ clean.close();repair.close();
+ check("successor appends directly after intact boundary",appended&&read(p)==first+"{}\n"&&clean.tailSeparatorEvidence().at("accepted")==0);
+ check("successor exposes one separator after interrupted control",appended&&read(r)==cut+"\n{}\n"&&
+       repair.tailSeparatorEvidence().at("accepted")==1&&repair.tailSeparatorEvidence().at("last").at("offsetBytes")==12288);
+}
 struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>>jobs;std::vector<std::string>written;int flushes=0,closes=0;Queue queue;Harness(Limits l={}):queue({[this]{return enabled;},[this](auto f){if(reject)return false;jobs.push_back(std::move(f));return true;},[this](auto line){written.emplace_back(line);return true;},[this]{++flushes;return true;},[this]{++closes;}},l){}void set(bool v){enabled=v;queue.gateChanged(v);}bool send(std::uint64_t now,std::string line="{}"){auto p=queue.permit(now);return p&&queue.offer(std::move(line),*p);}void run(){while(!jobs.empty()){auto f=std::move(jobs.front());jobs.erase(jobs.begin());f();}}};
 {
  Harness h;check("detail off grants no permit, queues no work and writes nothing",!h.send(0)&&h.jobs.empty()&&h.written.empty());h.queue.gateChanged(false);check("repeated default-off state schedules no close/file job",h.jobs.empty());h.set(true);check("first detailed sample accepted",h.send(0));bool throttled=true;for(int i=100;i<1000;i+=100)throttled=throttled&&!h.send(i);check("100ms curve updates cannot increase 1Hz diagnostic sampling",throttled);check("next second can sample",h.send(1000));check("one pending pool job drains multiple rows",h.jobs.size()==1);h.run();check("both admitted rows reach sink",h.written.size()==2);check("all queue memory released after drain",h.queue.stats()["pendingBytes"]==0&&h.queue.stats()["pendingRows"]==0);
@@ -137,6 +175,128 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
  StrictFile file([&]{return path;},l);bool refused=true;for(int n=0;n<10;++n)refused=refused&&!file.append("{\"sample\":1}",n*1000);file.close();check("failed backup replacement never permits unbounded appends",refused&&std::filesystem::file_size(path)==120&&file.failures()>0);auto failureFacts=file.failureEvidence();check("bounded first-last IO evidence retains real stage/code without paths",failureFacts["observed"]==true&&failureFacts["first"]["tick"]==0&&failureFacts["last"]["tick"]==9000&&failureFacts["first"]["stage"]=="active-rename"&&failureFacts["last"]["errorCodeObserved"]==true&&failureFacts["sourcePathsIncluded"]==false);
 }
 {
+ // Independent StrictFile owners sharing the active path: no artificial
+ // deny-delete handle. This models overlap, not the identity of a field owner.
+ const auto active=root/"writer-overlap.log",backup=root/"writer-overlap.log.1";
+ const auto read=[](const auto& p){std::ifstream in(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+ Limits limits;limits.fileBytes=128;limits.recordBytes=128;
+ StrictFile older([&]{return active;},limits),newer([&]{return active;},limits);
+ const std::string original=std::string(117,' ')+"{}",sample="{\"seq\":99}";
+ check("first writer flushes without releasing the active stream",older.append(original,0)&&older.flush()&&read(active)==original+"\n");
+ std::uint64_t tick=42698609;
+ Queue next({[]{return true;},[](auto){return true;},[&](std::string_view row){return newer.append(row,tick);},
+             [&]{return newer.flush();},[&]{newer.close();}},limits);
+ auto submit=[&]{
+    const auto permit=next.permit(tick);
+    if(!permit||!next.offer(sample,*permit))return false;
+    next.drain();return true;
+ };
+ bool admitted=true;
+ for(unsigned i=0;i<9;i++){
+    // Synthetic spacing with the same first/last ticks as the ROG receipt.
+    tick=42698609+8125*i/8;
+    admitted&=submit();
+ }
+ const auto evidence=newer.failureEvidence(),during=next.stats();
+ std::cout<<"active stream overlap failures="<<newer.failures()<<" droppedIo="<<during["droppedIo"]<<" "<<evidence.dump()<<"\n";
+ check("active stream overlap reports sharing violation at both ends",admitted&&newer.failures()==9&&
+       evidence["first"]["errorCode"]==ERROR_SHARING_VIOLATION&&evidence["last"]["errorCode"]==ERROR_SHARING_VIOLATION&&
+       evidence["first"]["stage"]=="active-rename"&&evidence["last"]["stage"]=="active-rename"&&
+       evidence["first"]["tick"]==42698609&&evidence["last"]["tick"]==42706734);
+ check("nine refused appends drain without overwriting the active log",during["accepted"]==9&&during["written"]==0&&
+       during["droppedIo"]==9&&during["pendingRows"]==0&&read(active)==original+"\n"&&!std::filesystem::exists(backup));
+ older.close();tick+=1000;
+ const bool retried=submit()&&newer.flush();newer.close();
+ const auto after=next.stats();
+ check("next sample rotates after old writer closes without replaying the nine dropped rows",retried&&
+       after["accepted"]==10&&after["written"]==1&&after["droppedIo"]==9&&newer.rotations()==1&&
+       newer.failures()==9&&read(active)==sample+"\n"&&read(backup)==original+"\n");
+}
+{
+ // Only launch this offline fixture. The child never opens either log;
+ // vary inheritance while holding the parent writer open through creation.
+ for(BOOL inherit:{FALSE,TRUE}){
+    const auto log=root/(inherit?"inherit-on.log":"inherit-off.log");
+    const auto name=std::string("Local\\YMCCMonitorGate-")+std::to_string(GetCurrentProcessId())+"-"+std::to_string(inherit);
+    const auto gate=CreateEventA(nullptr,TRUE,FALSE,name.c_str());
+    if(!gate||GetLastError()==ERROR_ALREADY_EXISTS)return 14;
+    Limits limits;limits.fileBytes=128;limits.recordBytes=128;
+    StrictFile owner([&]{return log;},limits);
+    const auto prior=std::string(117,' ')+"{}";
+    const bool seeded=owner.append(prior,0)&&owner.flush();
+    wchar_t image[MAX_PATH]={};
+    const auto length=GetModuleFileNameW(nullptr,image,MAX_PATH);
+    if(!length||length>=MAX_PATH)return 15;
+    std::wstring command=L"\""+std::wstring(image)+L"\" --hold "+std::wstring(name.begin(),name.end());
+    STARTUPINFOW si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
+    const bool started=CreateProcessW(image,command.data(),nullptr,nullptr,inherit,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)!=0;
+    if(!started)return 16;
+    CloseHandle(pi.hThread);
+    owner.close();
+    const bool rotated=owner.append("{\"next\":1}",1000);owner.close();
+    const bool live=WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT;
+    SetEvent(gate);
+    DWORD exitCode=0;
+    const bool retired=WaitForSingleObject(pi.hProcess,6500)==WAIT_OBJECT_0&&GetExitCodeProcess(pi.hProcess,&exitCode)&&exitCode==0;
+    CloseHandle(pi.hProcess);CloseHandle(gate);
+    const auto error=owner.failureEvidence();
+    std::cout<<"inheritance "<<inherit<<" rotated="<<rotated<<" last="<<error["last"].dump()<<"\n";
+    check(inherit?"inheriting child held through rename":"non-inheriting child held through rename",seeded&&live&&retired);
+    check(inherit?"inheritance control preserves original on sharing refusal":"no inheritance allows immediate rotation",
+       rotated?owner.rotations()==1&&owner.failures()==0:
+        inherit&&owner.rotations()==0&&error["last"]["stage"]=="active-rename"&&
+        error["last"]["errorCode"]==ERROR_SHARING_VIOLATION&&std::filesystem::file_size(log)==prior.size()+1);
+    const bool ok=rotated||owner.append("{\"next\":1}",2000);owner.close();
+    check(inherit?"writer recovers after inheriting child exits":"no-inherit control needs no retry",ok&&owner.rotations()==1);
+ }
+}
+{
+ // Probe the replacement destination, not just the active filename.
+ // Use the cancellation seam to schedule a real rotation after the backup
+ // handle is open. No artificial writer lock is supplied for the .1 copy.
+ using namespace ymcc::logexport;
+ const auto active=root/"backup-overlap.log",backup=root/"backup-overlap.log.1",copy=root/"backup-export.log";
+ const auto read=[](const auto& p){std::ifstream in(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+ const std::string original=std::string(117,' ')+"{}\n",prior="{\"old\":true}\n",row="{\"sample\":2}";
+ {std::ofstream out(active,std::ios::binary);out<<original;}
+ {std::ofstream out(backup,std::ios::binary);out<<prior;}
+ Limits limits;limits.recordBytes=64;limits.fileBytes=128;
+ StrictFile file([&]{return active;},limits);
+ const auto guard=CreateFileW(backup.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+ const bool denied=!file.append(row,1000);file.close();
+ if(guard!=INVALID_HANDLE_VALUE)CloseHandle(guard);
+ const auto refused=file.failureEvidence();
+ check("backup deny-delete preserves both log generations",guard!=INVALID_HANDLE_VALUE&&denied&&
+       read(active)==original&&read(backup)==prior&&file.rotations()==0&&refused.at("observed")==true);
+ std::cout<<"backup deny-delete evidence: "<<refused.dump()<<"\n";
+ SnapshotCopyEvidence evidence;DWORD error=0;
+ bool attempted=false,rotated=false;
+ const auto schedule=[&]{
+    if(!attempted&&evidence.sourceSizeKnown){
+       attempted=true;
+       rotated=file.append(row,3000);file.close();
+    }
+    return false;
+ };
+ const bool copied=snapshotSharedLog(backup,copy,error,0,&evidence,nullptr,"monitorWriterBoundary",schedule);
+ check("backup export reads original generation during replacement",attempted&&copied&&error==0&&read(copy)==prior);
+ std::cout<<"backup export overlap rotated="<<rotated<<" evidence="<<file.failureEvidence().dump()<<"\n";
+ check("backup export handle permits replacement",rotated&&file.rotations()==1&&read(backup)==original&&read(active)==row+"\n");
+ if(!rotated){
+    const auto errorAtRotation=file.failureEvidence().at("last");
+    const auto failures=file.failures();
+    check("refusal while exporting backup preserves both sources",file.rotations()==0&&
+       errorAtRotation.at("stage")=="active-rename"&&errorAtRotation.at("tick")==3000&&
+       errorAtRotation.at("errorCodeObserved")==true&&read(backup)==prior&&read(active)==original);
+    check("retry before deadline does not mutate files or inflate failure counter",
+       !file.append(row,3999)&&file.failures()==failures&&read(backup)==prior&&read(active)==original);
+    const bool recovered=file.append(row,4000);file.close();
+    const bool intact=recovered&&file.rotations()==1&&read(backup)==original&&read(active)==row+"\n"&&read(copy)==prior;
+    check("after backup export closes next eligible append rotates and keeps staged bytes",intact);
+    std::cout<<"backup retry at +1000ms intact="<<intact<<" failures="<<file.failures()<<"\n";
+ }
+}
+{
  // ACTIVE_RENAME_RETENTION_CONTROL_BEGIN
  Limits l;l.fileBytes=128;l.recordBytes=64;const auto path=root/"active-sharing-refusal.log";
  auto backup=path;backup+=L".1";const std::string activeBytes(120,'a'),backupBytes="{\"previous\":true}\n";
@@ -158,12 +318,52 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
  check("interrupted previous tail is separated from the new JSON record",file.append("{\"new\":1}",1000));file.close();
  check("tail repair preserves original bytes and remains capped",read(path)=="partial\n{\"new\":1}\n"&&std::filesystem::file_size(path)<=128);
  const auto observed=file.tailSeparatorEvidence();
- check("receipt locates the exact inserted LF in the original bytes",observed==json{{"schemaVersion",1},{"accepted",1},{"last",{{"tick",1000},{"offsetBytes",7}}}}&&read(path).at(7)=='\n');
+ check("receipt locates the exact inserted LF in the original bytes",observed==json{{"schemaVersion",1},{"accepted",1},{"last",{{"tick",1000},{"offsetBytes",7},{"precedingBytes",{{"length",7},{"sha256","9834a14ab9bcaa0f6a8da71073617eac8f004e596a3fa11d807b84631b825d9d"}}}}}}&&read(path).at(7)=='\n');
  check("reopening an already LF-terminated file does not report a separator",file.append("{}",2000)&&file.tailSeparatorEvidence()==observed);file.close();
  {std::ofstream out(path,std::ios::binary|std::ios::app);out<<"{";}
  const auto offset=std::filesystem::file_size(path);
  const bool appended=file.append("{}",3000);file.close();
- check("another non-LF tail advances the count and replaces the bounded last receipt",appended&&file.tailSeparatorEvidence()==json{{"schemaVersion",1},{"accepted",2},{"last",{{"tick",3000},{"offsetBytes",offset}}}}&&read(path).substr(static_cast<std::size_t>(offset)-1)=="{\n{}\n");
+ check("another non-LF tail advances the count and replaces the bounded last receipt",appended&&file.tailSeparatorEvidence()==json{{"schemaVersion",1},{"accepted",2},{"last",{{"tick",3000},{"offsetBytes",offset},{"precedingBytes",{{"length",22},{"sha256","aa406b32cc809149be8c22993b9f0d89eeb3a4cf98bbe14fa59df7fbf4b8afe5"}}}}}}&&read(path).substr(static_cast<std::size_t>(offset)-1)=="{\n{}\n");
+}
+{
+ const auto path=root/"long-tail.log";
+ {std::ofstream out(path,std::ios::binary);out<<"prefix"<<std::string(256,'x');}
+ StrictFile file([&]{return path;});const bool appended=file.append("{}",4000);file.close();
+ const auto last=file.tailSeparatorEvidence().at("last");
+ check("long interrupted tail hashes only the last 256 bytes",appended&&last.value("offsetBytes",0)==262&&
+     last.value("precedingBytes",json{})==json{{"length",256},{"sha256","85e62acd750c4eb56b7b6a1d66dca5bfaac5f062608a1a893410d0288936c09a"}});
+}
+{
+ // Two writer instances at the Win5 9244 offset, not a real process crash.
+ const auto path=root/"interrupted-handoff.log";
+ const std::string head="{\"writerPid\":1}\n",fragment="{\"payload\":\""+std::string(2703,'x');
+ const std::string next="{\"writerPid\":2}",fresh="{\"writerPid\":3}";
+ constexpr size_t offset=1495953;
+ Limits l;l.fileBytes=offset+1+next.size()+1;l.recordBytes=8192;
+ {
+  std::ofstream seed(path,std::ios::binary);
+  size_t remaining=offset-head.size()-fragment.size();
+  const std::string row=std::string(4093,' ')+"{}\n";
+  while(remaining>=row.size()+3){seed<<row;remaining-=row.size();}
+  seed<<std::string(remaining-3,' ')<<"{}\n"<<head<<fragment;
+ }
+ StrictFile writer([&]{return path;},l);
+ const bool added=writer.append(next,5000);writer.close();
+ const auto receipt=writer.tailSeparatorEvidence();
+ check("exact-fit reopen inserts one LF at field offset with bounded suffix",added&&
+       receipt.at("accepted")==1&&receipt.at("last").at("offsetBytes")==offset&&
+       receipt.at("last").at("precedingBytes").at("sha256")=="85e62acd750c4eb56b7b6a1d66dca5bfaac5f062608a1a893410d0288936c09a");
+ StrictFile successor([&]{return path;},l);
+ const bool rotated=successor.append(fresh,6000);successor.close();
+ auto backup=path;backup+=L".1";
+ std::ifstream old(backup,std::ios::binary),active(path,std::ios::binary);
+ old.seekg(static_cast<std::streamoff>(offset-head.size()-fragment.size()));
+ const std::string suffix(std::istreambuf_iterator<char>(old),{}),current(std::istreambuf_iterator<char>(active),{});
+ check("rotation preserves interrupted bytes and adjacent rows without repairing JSON",rotated&&
+       successor.rotations()==1&&suffix==head+fragment+"\n"+next+"\n"&&current==fresh+"\n"&&
+       json::parse(fragment,nullptr,false).is_discarded()&&std::filesystem::file_size(backup)==l.fileBytes);
+ check("new writer does not inherit prior separator count",successor.tailSeparatorEvidence().at("accepted")==0&&
+       writer.tailSeparatorEvidence()==receipt);
 }
 {
  Limits l;l.fileBytes=9;l.recordBytes=8;const auto path=root/"partial-tail-rotate.log";
@@ -171,6 +371,79 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
  StrictFile file([&]{return path;},l);const bool appended=file.append("{}",1000);file.close();
  auto backup=path;backup+=L".1";std::ifstream in(backup,std::ios::binary);const std::string old(std::istreambuf_iterator<char>(in),{});
  check("rotation with no room for the LF preserves the old tail without reporting insertion",appended&&file.rotations()==1&&old=="broken"&&file.tailSeparatorEvidence()["last"].is_null()&&file.tailSeparatorEvidence()["accepted"]==0);
+}
+{
+ // Four distinct Win5 malformed contexts. Sizes include LF for intact
+ // predecessors, but not the later separator after the observed fragment.
+ // Last complete row size is a synthetic stand-in, not a recovered payload.
+ struct Window {unsigned a,b,c,fragment;};
+ const Window windows[]={{0,4611,4631,3046},{6021,6011,6028,2420},
+                         {4533,4575,4561,2715},{0,4415,4379,3494}};
+ unsigned index=0,defaultMatches=0,controlMatches=0;
+ for(const auto& w:windows){
+    const auto tag=std::to_string(++index);
+    const auto active=root/("handoff-current-"+tag+".log");
+    const auto ordinary=root/("handoff-default-"+tag+".log");
+    const auto control=root/("handoff-4k-"+tag+".log");
+    const auto read=[](const auto& p){std::ifstream in(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+    StrictFile writer([&]{return active;});
+    std::ofstream plain(ordinary,std::ios::binary),buffered4k(control,std::ios::binary);
+    const bool hint=buffered4k.rdbuf()->pubsetbuf(nullptr,4096)!=nullptr;
+    const size_t cut=w.a+w.b+w.c+w.fragment;
+    std::string expected;
+    bool ok=true;
+    for(unsigned length:{w.a,w.b,w.c,w.c}){
+        if(!length)continue;
+        const auto row=std::string("{\"s\":\"")+std::string(length-9,'x')+"\"}";
+        for(auto* stream:{&plain,&buffered4k}){
+            stream->write(row.data(),static_cast<std::streamsize>(row.size()));
+            stream->put('\n');
+        }
+        ok&=writer.append(row,0);
+        expected+=row+"\n";
+        const auto visible=read(active);
+        ok&=visible==expected.substr(0,visible.size())&&(visible.empty()||visible.back()=='\n');
+    }
+    const auto torn=expected.substr(0,cut);
+    defaultMatches+=read(ordinary)==torn;
+    controlMatches+=read(control)==torn;
+    check(("field offset corresponds to a partial JSON prefix, window "+tag).c_str(),cut%4096==0&&cut<expected.size()&&
+          json::parse(torn.substr(cut-w.fragment),nullptr,false).is_discarded());
+    check(("current monitor never exposes partial row between appends, window "+tag).c_str(),ok);
+    writer.close();plain.close();buffered4k.close();
+    check(("all streams preserve completed records after close, window "+tag).c_str(),
+          hint&&plain&&buffered4k&&read(active)==expected&&read(ordinary)==expected&&read(control)==expected);
+ }
+ check("4 KiB control reproduces all four synthetic prefix cuts",controlMatches==4);
+ std::cout<<"Win5 synthetic cut matches default="<<defaultMatches<<"/4 explicit4K="<<controlMatches<<"/4\n";
+}
+{
+ // Observe the actual bytes visible between successful append calls, before
+ // explicit flush/close. Do not assume filebuf honors a requested capacity.
+ const auto path=root/"monitor-spill.log";
+ StrictFile file([&]{return path;});
+ const auto read=[&]{std::ifstream in(path,std::ios::binary);return std::string(std::istreambuf_iterator<char>(in),{});};
+ const auto idle=file.bufferEvidence();
+ check("no buffer hints before open",idle.at("hintAccepted")==0&&idle.at("hintDeclined")==0);
+ std::string expected;bool accepted=true,complete=true;unsigned partial=0;
+ for(unsigned n:{6020u,6010u,6027u,3172u,4358u,4353u,32767u,32767u,32767u}){
+    const auto row=std::string("{\"s\":\"")+std::string(n-8,'x')+"\"}";
+    accepted&=file.append(row,0);expected+=row+"\n";
+    const auto visible=read();
+    complete&=visible==expected.substr(0,visible.size());
+    if(!visible.empty()&&visible.back()!='\n')++partial;
+ }
+ std::cout<<"non-LF visible prefixes after append: "<<partial<<"/9\n";
+ check("buffer spill between monitor appends leaves only complete physical lines",accepted&&complete&&partial==0);
+ check("large batches roll over on a row boundary without per-sample flush",file.flushes()>0&&file.flushes()<5);
+ const auto buffered=file.bufferEvidence();
+ check("capacity flush counts exclude ordinary flushes",buffered==json{{"requestedBytes",65536},{"hintAccepted",1},
+     {"hintDeclined",0},{"boundaryFlushOk",2},{"boundaryFlushFailed",0},{"counterLimit",9007199254740991ULL}});
+ check("export flush does not change capacity counters",file.flush()&&file.bufferEvidence()==buffered);
+ file.close();check("close emits all accepted monitor rows in order",read()==expected);
+ check("reopen records a new hint and retains capacity counts",file.append("{}",6000)&&
+       file.bufferEvidence().at("hintAccepted")==2&&file.bufferEvidence().at("boundaryFlushOk")==2);
+ file.close();
 }
 {
  Limits l;l.flushRows=16;l.flushMs=5000;const auto path=root/"batched.log";StrictFile file([&]{return path;},l);for(int n=0;n<5;++n)file.append("{}",n*1000);check("1Hz detailed samples are buffered instead of flushing each row",file.flushes()==0);file.append("{}",5000);check("time batch flushes after five seconds",file.flushes()==1);file.close();
@@ -191,6 +464,33 @@ json result={{"ok",failures==0},{"cases",checks},{"failures",failures},{"hardwar
 }
 `;
 fs.writeFileSync(out+'/detail-bounds.cpp',native);
-const cmd=calibrationToolchainPreamble("C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat")+`cl /nologo /std:c++20 /utf-8 /EHsc /W4 "${out}/detail-bounds.cpp" /I"${root}/native" /I"${root}/deps/json" /Fo"${out}/detail-bounds.obj" /Fe"${out}/detail-bounds.exe"\r\nif errorlevel 1 exit /b 1\r\n"${out}/detail-bounds.exe" "${out}/fixtures"\r\nexit /b %errorlevel%\r\n`;fs.writeFileSync(out+'/build-detail-bounds.cmd',cmd);
-const run=spawnSync('cmd.exe',['/d','/c',out+'/build-detail-bounds.cmd'],{cwd:out,env,windowsHide:true,encoding:'utf8',timeout:45000,maxBuffer:3e6});fs.writeFileSync(out+'/DETAIL-BOUNDS-BUILD.log',(run.stdout||'')+(run.stderr||''));console.log(((run.stdout||'')+(run.stderr||'')).slice(-4000));if(run.status!==0){process.exitCode=2;}
-});
+// One wall budget across the direct compiler and both isolated launches.
+const deadline=performance.now()+45000;
+const log=path.join(out,'DETAIL-BOUNDS-BUILD.log');
+function execute(stage,program,args,expected){
+ const timeout=Math.floor(deadline-performance.now());
+ if(timeout<=0)throw Error('Detail bounds wall budget exhausted before '+stage);
+ uncertain=true;
+ const run=spawnSync(program,args,{cwd:out,env,windowsHide:true,encoding:'utf8',timeout,maxBuffer:3e6});
+ uncertain=!!run.error||!!run.signal||!Number.isInteger(run.status);
+ const text=(run.stdout||'')+(run.stderr||'');
+ fs.writeFileSync(log,stage+' exit='+run.status+'\n'+text,{flag:stage==='compile'?'wx':'a'});
+ if(text)console.log(text.slice(-4000));
+ if(uncertain||run.status!==expected)throw Error(stage+' failed: '+(run.error?.message||run.signal||run.status));
+}
+const exe=path.join(out,'detail-bounds.exe'),fixtures=path.join(out,'fixtures');
+execute('compile',vc,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/W4',path.join(out,'detail-bounds.cpp'),
+ '/I'+path.join(root,'native'),'/I'+path.join(root,'deps/json'),'/Fo'+path.join(out,'detail-bounds.obj'),'/Fe'+exe],0);
+const build=pinMonitorBuild(out,'detail-bounds');
+if(!process.env.YMCC_MONITOR_DETAIL_OUT)build.releaseObject();
+execute('interrupted writer',exe,[fixtures,'--writer-exit'],73);
+execute('reader',exe,[fixtures],0);
+const result=JSON.parse(fs.readFileSync(path.join(fixtures,'DETAIL-BOUNDS-RESULT.json'),'utf8'));
+if(result.ok!==true||result.failures!==0||result.hardwareReads!==false||result.installedFilesChanged!==false||
+   !Array.isArray(result.cases)||result.cases.length<105||result.cases.some(c=>c.ok!==true))
+ throw Error('Incomplete detail bounds receipt');
+if(!process.env.YMCC_MONITOR_DETAIL_OUT){
+ const retired=build.retire(false);
+ console.log('Detail bounds retired bytes:',retired.removedObject.bytes+retired.executable.bytes);
+}
+},{retainScratch:()=>uncertain});

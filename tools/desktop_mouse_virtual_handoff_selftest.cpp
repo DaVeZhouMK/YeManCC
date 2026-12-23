@@ -85,7 +85,7 @@ struct NativeDesktopMouseRequest {
     static constexpr unsigned kStartupProofTimeoutReturned=64;
     static constexpr unsigned kExternalGapReturned=128;
     static constexpr unsigned kEarlyTopologyReturned=256,kRootRebindReturned=512;
-    mutable std::atomic<std::uint64_t> rootReturnedAt{0};
+    mutable std::atomic<std::uint64_t> rootReturnedAt{0},desktopResumeAt{0};
     static constexpr unsigned kStartupRetryReturned=kRefreshVetoReturned|kStartupProofTimeoutReturned|kExternalGapReturned|kEarlyTopologyReturned|kRootRebindReturned;
     // Only the canonical sampler under the existing gamepad-read lock.
     // A miss may delay another multi-slot search, never authorize input.
@@ -388,7 +388,7 @@ static bool deckLightSteamSessionReady(){return false;}
 static bool steamLightGamepadUiProbeCanIdle(){return true;}
 static void steamLightGamepadQueue(){++lightSteamWork;}
 static double sgNowEpoch(){return GetTickCount64()/1000.0;}
-static std::atomic<std::uint64_t> g_inputHostVirtualIntentRevision{0};
+struct InputHostVirtualIntentMutation { inline static std::atomic<std::uint64_t> lightRevision{0}; };
 static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{0},g_inputHostEpochMirror{0},g_msiMainSourceRevision{0};
 static std::atomic<bool> g_controllerFrontendIsolationEnabled{true};
 enum class PowerLifecycle {Ready,Suspending};
@@ -1344,6 +1344,18 @@ static void testDesktopStartAfterStaleReturnedBinding(){
              g_nativeDesktopMouseCandidate.load()==selected,"only one wake across repeated external discoveries");
         need(bool(testStartCandidate(failed,2))==(variant==0) && !nativeDesktopMouseClaimOutput(),
             "only current external candidate may request fresh isolation");
+        if(variant==1){
+            focus->context.explorer=focus->context.desktop=true;
+            failed->rootReturnedAt=testTick;failed->desktopResumeAt=testTick;
+            read(3,true);
+            const auto offered=g_nativeDesktopMouseCandidate.load();
+            need(offered&&offered->slot==1&&testStartCandidate(failed,2)==offered,
+                "desktop return reoffers the exact external slot above the hidden built-in");
+            const auto before=desktopProofWakes;
+            for(unsigned frame=0;frame<4096;++frame)read(3);
+            need(!testStartCandidate(failed,2)&&desktopProofWakes==before,
+                "expired resume hint cannot poll or reoffer");
+        }
     }
     g_nativeDesktopMouseRequest={};g_nativeDesktopMouseRefreshed={};g_nativeDesktopMouseCandidate={};
     g_desktopMouseFocusIdentity={};
@@ -2131,6 +2143,20 @@ static void testMissingFirstExclusiveInput(){
     need(request->input==ExclusiveInputStopping,"a late first frame cannot reclaim a revoked request");
 
     need(!request->externalStartupGap,"ordinary startup loss cannot borrow external retry");
+    for(bool returns:{false,true}){
+        request=reset();request->mode=1;
+        request->externalLoan=std::make_shared<const ymcc::externalpad::DesktopMouseLoan>(
+            "ROOT","LOCATION",L"ROUTE",request->power,request->suspend);
+        read(901);read(1168);read(1400);
+        need(request->input==0&&!nativeDesktopMouseClaimOutput(),"Win5 Auto still waits after 267 ms without claiming input");
+        if(returns){
+            read(1450,1,1);
+            need(request->input==R::kFresh,"late original loan supplies the first fresh input");
+        }else{
+            read(1651);
+            need(request->input==ExclusiveInputStopping&&!nativeDesktopMouseClaimOutput(),"unproved external startup still expires");
+        }
+    }
     for(unsigned variant=0;variant<4;++variant){
         request=reset();
         request->mode=2;g_mousePolicyMode=2;
@@ -2607,7 +2633,7 @@ static void testLightChoice(){
             g_focusIsolationPrepared=boundary!=2;
             g_controllerFrontendIsolationEnabled=boundary!=3;
             fixturePersona=boundary==4?"xbox":"disabled";
-            g_inputHostVirtualIntentRevision=boundary==5?ticket->intent+1:ticket->intent;
+            InputHostVirtualIntentMutation::lightRevision=boundary==5?ticket->intent+1:ticket->intent;
             g_powerLifecycle=boundary==6?PowerLifecycle::Suspending:PowerLifecycle::Ready;
             g_focusIsolationGameOpen=boundary==7;
             g_steamLightGamepadLeaseState.store(lease);
@@ -2883,6 +2909,7 @@ static struct {
     Runtime* worker=nullptr;
     unsigned wakes=0;
     void desktopProviderAvailable(){++wakes;if(worker)worker->desktopProviderAvailable();}
+    void desktopResumed(){++wakes;if(worker)worker->desktopResumed();}
 } g_mousePolicy;
 #include "desktop_mouse_presentation_consumer.inc"
 

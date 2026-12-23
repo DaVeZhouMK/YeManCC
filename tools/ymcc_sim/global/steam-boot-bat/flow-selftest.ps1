@@ -32,9 +32,121 @@ function Assert($Ok,$Message){$script:checks++;if(-not $Ok){throw $Message}}if
         try{& $Run}catch{$errorText=$_.Exception.Message}
         $cases.Add([pscustomobject]@{name=$Name;pass= !$errorText;checks=$script:checks-$before;error=$errorText})
     }
-    Check-NetworkCase 'no scheduler or CLI bits retained by BAT' {
-        Assert ($body -notmatch '(?i)schtasks|Schedule\.Service|steamcommunity_302\.cli\.exe') 'BAT must not keep any legacy network task or process terminal'
+    Check-NetworkCase 'one early registered task only; no second scheduler or CLI terminal' {
+        $terminal=($definitions|Where-Object Name -eq 'Invoke-Early302').Extent.Text
+        $selector=($definitions|Where-Object Name -eq 'Get-Early302Task').Extent.Text
+        Assert ($body -notmatch '(?i)schtasks|RegisterTask|Set-ScheduledTask|Start-ScheduledTask') 'no scheduler tools or task edits'
+        Assert (($body.Split(@('Schedule.Service'),[StringSplitOptions]::None).Length -eq 2) -and $terminal.Contains('New-Object -ComObject Schedule.Service')) 'only one COM owner'
+        Assert (($body.Split(@('.RunEx('),[StringSplitOptions]::None).Length -eq 2) -and $terminal.Contains('$verify.Task.RunEx($null,4,$Context.Session,$null)')) 'only a verified task in caller session'
+        Assert ($body.Replace($selector,'') -notmatch '(?i)steamcommunity_302\.cli\.exe|--start-service') 'CLI name and args only for exact comparison'
         Assert (@($definitions|Where-Object Name -in @('Get-BootNetworkTask','Select-BootNetworkTask','Read-BootNetworkTask','Get-BootNetworkProcess','Invoke-BootNetworkAcceleration')).Count -eq 0) 'obsolete selector, process probe and submission functions are deleted'
+    }
+    Check-NetworkCase 'actual early pipeline, fixed dual tasks, pending, revocation and duplicate guards' {
+        $terminal=($definitions|Where-Object Name -eq 'Invoke-Early302').Extent.Text
+        $fakeService=@'
+$kind=$Context.Request.Kind
+$service=[pscustomobject]@{Calls=0}
+$service|Add-Member ScriptMethod Connect {}
+$service|Add-Member ScriptMethod GetFolder {param($n) if($n -ne '\'){throw 'folder'};return $this}
+$service|Add-Member ScriptMethod GetTask {
+    param($n)
+    $new=$n -ceq 'Steamcommunity302 V15'
+    if(!$new -and $n -cne 'Steamcommunity_302'){throw 'unexpected task'}
+    if($kind -eq 'denied' -and $new){throw [UnauthorizedAccessException]::new()}
+    if(($new -and $kind -in @('rog','bad-args','rog-import','rog-user','rog-name','rog-catchup','rog-wake','rog-context')) -or $kind -eq 'missing'){throw [IO.FileNotFoundException]::new()}
+    $this.Calls++
+    $cli=if($new -or $kind -eq 'bad-args'){'--start-service'}else{''}
+    $dir='C:\SOFT\steamcommunity';$image=$dir+'\steamcommunity_302.cli.exe'
+    if($kind -eq 'worker'){$image='C:\SOFT\YeMan\YeManCC\YMCCNetworkLogonWorker.exe'}
+    if($kind -eq 'changed' -and $this.Calls -gt 1){$image='C:\other.exe'}
+    $actions=[pscustomobject]@{Count=1;Context='author';Entry=@{Type=0;Path=('"'+$image+'"');Arguments=$cli;WorkingDirectory=$dir}}
+    $actions|Add-Member ScriptMethod Item {return $this.Entry}
+    $triggers=[pscustomobject]@{Count=1;Entry=@{Type=9;Enabled=$true;Delay=$(if($new){'PT5S'}else{''})}}
+    $triggers|Add-Member ScriptMethod Item {return $this.Entry}
+    $d=@{Actions=$actions;Triggers=$triggers;Settings=@{MultipleInstances=2;AllowDemandStart=$true;WakeToRun=$false;StartWhenAvailable=$false}
+        Principal=@{Id='author';GroupId='S-1-5-32-545';LogonType=4;RunLevel=1}}
+    # Execution accepts imported login metadata; migration remains stricter.
+    if($kind -in @('rog-import','v15-import')){$d.Principal.RunLevel=0}
+    if($kind -eq 'rog-context'){$d.Actions.Context='';$d.Principal.Id=''}
+    if($kind -eq 'rog-catchup'){$d.Settings.StartWhenAvailable=$true}
+    if($kind -eq 'rog-wake'){$d.Settings.WakeToRun=$true}
+    if($kind -in @('rog-user','rog-name','short-name','other-user','other-domain')){
+        $own=[Security.Principal.WindowsIdentity]::GetCurrent()
+        try{
+            $user=if($kind -eq 'rog-user'){$own.User.Value}elseif($kind -eq 'rog-name'){$own.Name}
+                elseif($kind -eq 'short-name'){$own.Name.Split('\')[-1]}
+                elseif($kind -eq 'other-domain'){'YMCC-FOREIGN-DOMAIN\'+$own.Name.Split('\')[-1]}else{'S-1-5-18'}
+            $d.Principal=@{LogonType=3;UserId=$user}
+        }finally{$own.Dispose()}
+    }
+    if($kind -eq 'foreign'){$d.Principal.GroupId='S-1-5-32-544';$d.Principal.RunLevel=0}
+    if($kind -eq 'service'){$d.Principal.LogonType=5}
+    if($kind -eq 'disabled-trigger'){$triggers.Entry.Enabled=$false}
+    if($kind -eq 'no-demand'){$d.Settings.AllowDemandStart=$false}
+    if($kind -eq 'multiple-actions'){$actions.Count=2}
+    if($kind -eq 'bad-cwd'){$actions.Entry.WorkingDirectory='C:\other'}
+    if($kind -eq 'wrong-slot'){$actions.Entry.Arguments=''}
+    if($kind -eq 'principal-raced' -and $this.Calls -gt 1){$d.Principal.LogonType=5}
+    if($kind -eq 'duplicate-policy'){$d.Settings.MultipleInstances=0}
+    if($kind -eq 'bad-trigger'){$triggers.Count=2}
+    $stamp=$Context.Started.ToLocalTime().AddSeconds(-2)
+    if($kind -eq 'pending'){$stamp=$stamp.AddDays(-1)}
+    if($kind -eq 'stale'){$stamp=$stamp.AddSeconds(-20)}
+    $obj=[pscustomobject]@{Path=('\'+$n);Enabled=($kind -ne 'disabled' -and !($new -and $kind -eq 'old-only'))
+        Definition=$d;LastRunTime=$stamp;State=$(if($kind -eq 'running'){4}else{3});LastTaskResult=$(if($kind -eq 'failed'){5}else{0})}
+    $obj|Add-Member ScriptMethod RunEx {
+        param($arg,$flags,$sid,$as)
+        if($null -ne $arg -or $flags -ne 4 -or $sid -ne 42 -or $null -ne $as){throw 'bad call'}
+        if($kind -eq 'access-denied'){throw [UnauthorizedAccessException]::new()}
+        $Context.Request.Runs++;$Context.Request.Path=$this.Path
+        if($kind -eq 'lost'){throw 'reply lost'}
+        return 'accepted'
+    }
+    return $obj
+}
+'@
+        $terminal=$terminal.Replace('$service=New-Object -ComObject Schedule.Service',$fakeService)
+        Assert ($terminal -notmatch 'Schedule.Service|New-Object -ComObject') 'must not bind the real service'
+        . ([scriptblock]::Create($terminal))
+        function Test-Early302Occupied {$Context.Request.Reads++;return $kind -eq 'cli' -or ($kind -eq 'caddy-raced' -and $Context.Request.Reads -gt 1)}
+        function Read-BootSteamAdmission($ExpectedRequest,[switch]$ObserveNetwork){return @{Allowed=($kind -ne 'revoked');Acceleration=$(if($kind -eq 'off'){'off'}else{'on'})}}
+        function Write-BootLog($E,$D){}
+        $init=($definitions|Where-Object Name -eq 'Start-Early302').Extent.Text
+        $init=$init.Replace('$bootMs=[Environment]::TickCount','$bootMs=15000')
+        $init=$init.Replace('BootMs=$bootMs','BootMs=$(if($script:bootSteamRequest.Kind -eq "hot"){100000}else{15000})')
+        $init=$init.Replace('Closed=$false','Closed=($script:bootSteamRequest.Kind -eq "closed")')
+        $init=$init.Replace('Started=[datetime]::UtcNow','Started=([datetime]::UtcNow.AddSeconds($(if($script:bootSteamRequest.Kind -eq "cpu-timeout"){-4}else{0})))')
+        . ([scriptblock]::Create($init))
+        $script:session=42
+        $imports=@('rog-import','v15-import','rog-user','rog-name','rog-catchup','rog-wake','rog-context')
+        $own=[Security.Principal.WindowsIdentity]::GetCurrent()
+        try{$local=$own.Name.StartsWith(([Environment]::MachineName+'\'),[StringComparison]::OrdinalIgnoreCase)}finally{$own.Dispose()}
+        $rejected=@{'other-domain'='principal-user';foreign='principal-group';service='principal-type';'other-user'='principal-user';'principal-raced'='principal-type'
+            'no-demand'='demand';'multiple-actions'='exec-action';'bad-cwd'='directory';'disabled-trigger'='logon-trigger'
+            'wrong-slot'='arguments';'bad-args'='arguments';'duplicate-policy'='instances';'bad-trigger'='logon-trigger';worker='image'
+            changed='image';denied='task-read'}
+        if(!$local){$rejected['short-name']='principal-user'}
+        foreach($kind in ($imports+@('short-name','other-domain','service','other-user','principal-raced','no-demand','multiple-actions','bad-cwd','disabled-trigger',
+            'wrong-slot','v15','rog','old-only','pending','denied','disabled','missing','bad-args','worker','changed',
+            'foreign','duplicate-policy','bad-trigger','stale','running','failed','cli','caddy-raced','revoked','off','access-denied','lost','hot','closed','cpu-timeout'))){
+            $script:bootSteamRequest=@{Kind=$kind;Runs=0;Reads=0;Path=''}
+            $script:early302Spent=$false
+            $script:early302=Start-Early302
+            $c=$script:early302.Context
+            Assert ($script:early302.Pending.AsyncWaitHandle.WaitOne(4000)) "bounded early run: $kind"
+            Close-Early302
+            $expected=($kind -eq 'short-name' -and $local) -or $kind -in $imports -or $kind -in @('v15','rog','old-only','pending','lost')
+            if($rejected.ContainsKey($kind)){
+                Assert ($c.Field -ceq $rejected[$kind] -and $c.CheckSlot -eq $(if($kind -eq 'bad-args'){'legacy'}else{'v15'})) "exact rejection: $kind $($c.CheckSlot) $($c.Field)"
+            }
+            Assert ($script:bootSteamRequest.Runs -eq [int]$expected -and $script:early302Spent -eq $expected -and $c.Accepted -eq ($expected -and $kind -ne 'lost')) "one claim: $kind $($c.Reason) $($c.ErrorCode)"
+            if($kind -eq 'access-denied'){Assert ($c.Attempted -and $c.Reason -eq 'access-denied') 'only a definitive denial can hand off'}
+            if($expected){
+                $target=if($kind -like 'rog-*' -or $kind -in @('rog','old-only')){'\Steamcommunity_302'}else{'\Steamcommunity302 V15'}
+                Assert ($script:bootSteamRequest.Path -ceq $target) "correct slot: $kind"
+            }
+        }
+        $script:early302Spent=$false
     }
     $key='1234567890abcdef1234567890abcdef';$prefix='Local\YeManCC.HomeNetwork.v1.'+$key
     $event=@{Open=@();Wait=@();Signals=0;Request=$null;Done=$null;Retired=$false;Ack=$true;Fault=$false}
@@ -57,33 +169,284 @@ function Assert($Ok,$Message){$script:checks++;if(-not $Ok){throw $Message}}if
         $event.Fault=$true
         Assert ((Invoke-HomeBootNetworkRendezvous $key $fake) -eq 'owner-unavailable' -and $event.Signals -eq 2 -and !$event.Request.CanRead) 'missing Done closes Request without signal'
     }
+    Check-NetworkCase 'network intent never authorizes or revokes Steam' {
+        $doc='{"extensions":{"bootModes":{"schema":1,"boot":"steam","bootEnabled":true}},"startupDesired":{"networkAccelerationOnBoot":true}}'|ConvertFrom-Json
+        $original=Get-BootSteamRequestKey $doc
+        Assert ((Get-BootNetworkMode $doc) -eq 'on') 'explicit saved opt-in'
+        $doc.startupDesired.networkAccelerationOnBoot=$false
+        Assert ((Get-BootNetworkMode $doc) -eq 'off' -and (Get-BootSteamRequestKey $doc) -ceq $original) 'independent opt-out'
+        foreach($bad in @('{"steamCommunity":true}','{"networkAccelerationOnBoot":"false"}','{"NetworkAccelerationOnBoot":true}','{"networkAccelerationOnBoot":1}')){
+            $doc.startupDesired=$bad|ConvertFrom-Json
+            Assert ((Get-BootNetworkMode $doc) -eq 'unknown') 'legacy, wrong case or non-Boolean is not opt-in'
+        }
+    }
+    Check-NetworkCase 'ordinary cold flow is optional, one-shot and refreshes after delay' {
+        foreach($scenario in @('on','off','unknown','hot','manual','fault')){
+            $sim=@{Ms=0;Checks=0;Capture=0;Cold=0;Show=0;Warm=0;Running=($scenario -eq 'hot')}
+            $ports=@{
+                Now={$sim.Ms};Wait={$sim.Ms+=500};Log={param($E,$D)}
+                StartupAdmission={@{Allowed=$true;Acceleration=$(if($scenario -in @('off','unknown')){$scenario}else{'on'})}}
+                Snapshot={@{SteamRunning=$sim.Running;SteamWindow=$sim.Running;Xbox=@()}}
+                CaptureNetwork={$sim.Capture++}
+                ColdNetwork={param($Mode)
+                    $sim.Checks++
+                    if($scenario -eq 'fault'){throw 'unavailable'}
+                    if($Mode -ne 'on'){return $false}
+                    $sim.Ms+=1050;if($scenario -eq 'manual'){$sim.Running=$true};return $true
+                }
+                StartSteam={$sim.Cold++;$sim.At=$sim.Ms;$sim.Running=$true}
+                ShowSteam={$sim.Show++};InputWarmup={$sim.Warm++};Affinity={}
+            }
+            $outcome=Invoke-BootFlow $ports
+            $existing=$scenario -in @('hot','manual')
+            Assert ($outcome -eq 0 -and $sim.Cold -eq [int](!$existing) -and $sim.Show -eq [int]$existing -and $sim.Warm -eq $sim.Cold) "one dispatch: $scenario"
+            Assert ($sim.Checks -eq [int]($scenario -ne 'hot') -and $sim.Capture -eq [int]($scenario -notin @('off','unknown'))) "no hot probe or replay: $scenario"
+            if(!$existing){Assert ($sim.At -eq $(if($scenario -eq 'on'){1050}else{0})) "soft wait only when requested: $scenario"}
+        }
+    }
+    Check-NetworkCase 'actual CM outcome is bounded to one Steam start, not API or window readiness' {
+        $date=[datetime]::new(2026,12,22,17,1,57,963)
+        $old="[2026-12-22 16:49:21] GetCMListForConnect -- got 0 Netfilter CMs and 108 WebSocket CMs"
+        $start=$old+[char]10+'[2026-12-22 17:01:58] Client version: 123'+[char]10+'[2026-12-22 17:01:58] CCMInterface::YieldingConnect -- calling ISteamDirectory/GetCMListForConnect/?ignored'+[char]10
+        $fail='[2026-12-22 17:03:44] GetCMListForConnect -- web API call failed (status = 0)'
+        $ok='[2026-12-22 17:02:00] GetCMListForConnect -- got 0 Netfilter CMs and 108 WebSocket CMs'
+        Assert ((Get-BootCmOutcome ($start+$fail) $date) -eq 'cm=failed cmSeconds=106 callAfterSeconds=1 cmStatus=0') 'Win5 106 second failure'
+        Assert ((Get-BootCmOutcome ($start+$ok) $date) -eq 'cm=received cmSeconds=2 callAfterSeconds=1') 'fast control'
+        Assert ((Get-BootCmOutcome $start $date) -eq 'cm=incomplete' -and (Get-BootCmOutcome $old $date) -eq 'cm=unknown') 'missing terminal never becomes success'
+        Assert ((Get-BootCmOutcome ($start+$start+$ok) $date) -eq 'cm=unknown') 'restarted Steam cannot close old evidence'
+    }
+    Check-NetworkCase 'same-session live process only; late FSE observations and complete CM lines' {
+        $script:session=42;$script:bootUserSid='fixture'
+        $entry=@{Name='Steamcommunity_302.cli.exe';Id=400}
+        $script:xboxInventory=@($entry)
+        $rowData=@{Session=42;User='fixture';Birth=[datetime]::UtcNow.ToFileTimeUtc();Readable=$true;Path=('C:\SOFT\steamcommunity\'+$entry.Name)}
+        $events=[Collections.Generic.List[string]]::new()
+        function Read-BootLiveProcess($Id){if($Id -ne 400){throw 'wrong id'};return $rowData}
+        function Write-BootLog($E,$D){$events.Add($E+' '+$D)}
+        function Get-BootInputContext {return @{state='test'}}
+        function Get-BootForeground {throw 'unexpected unrelated terminal'}
+        foreach($bad in @(@{Session=27},@{User='other'},@{User=''},@{Readable=$false},@{Path='D:\other.exe'},
+          @{Birth=[datetime]::UtcNow.AddSeconds(-32).ToFileTimeUtc()},@{Birth=[datetime]::UtcNow.AddSeconds(32).ToFileTimeUtc()})){
+            $field=@($bad.Keys)[0];$was=$rowData[$field];$rowData[$field]=$bad[$field]
+            Assert (!(Get-BootAcceleratorEvidence).Fresh) "invalid process cannot add wait: $field"
+            $rowData[$field]=$was
+        }
+        $entry.Name='steamcommunity_302.caddy';$rowData.Path='C:\SOFT\steamcommunity\steamcommunity_302.caddy'
+        $proxy=Get-BootAcceleratorEvidence
+        Assert ($proxy.Fresh -and !$proxy.Missing -and $proxy.Detail -match 'caddy=running:400:') 'V15 actual extensionless Caddy must suppress a retry'
+        $entry.Name='steamcommunity_302.caddy.bak'
+        Assert ((Get-BootAcceleratorEvidence).Missing) 'never accept an unrelated suffix'
+        $entry.Name='Steamcommunity_302.cli.exe';$rowData.Path='C:\SOFT\steamcommunity\'+$entry.Name
+        $rowData.User=''
+        Assert ((Get-BootAcceleratorEvidence).Detail -match 'cli=user-unknown:400:.*recent=False') 'unreadable elevated token is not an absent image or a wait permit'
+        $rowData.User='fixture'
+        $script:xboxInventory=@($entry)*5
+        Assert (!(Get-BootAcceleratorEvidence).Fresh) 'ambiguous process flood is bounded'
+        $script:xboxInventory=@(@{Name='XboxPcApp.exe';Id=33})
+        Assert ((Get-BootAcceleratorEvidence).Detail -match 'cli=not-seen') 'existing snapshot only'
+        $script:bootClock=@{ElapsedMilliseconds=0L}
+        $script:steamRoot=$Evidence;$script:coldNetworkMode='on';$script:cmLastFile=$null
+        $script:coldSteamSubmitted=[datetime]::new(2026,12,22,18,34,30)
+        $script:cmDue=5000;$script:routeAt=$null;$script:lateProcessAt=12000;$script:lateProcessSeen=$false
+        $script:lastInputSignature='test:::'
+        $log=Join-Path ([IO.Directory]::CreateDirectory((Join-Path $Evidence 'logs')).FullName) 'connection_log.txt'
+        $head="[2026-12-22 18:34:31] Client version: 123"+[char]10+'[2026-12-22 18:34:31] CCMInterface::YieldingConnect -- calling ISteamDirectory/GetCMListForConnect/'+[char]10
+        $terminal='[2026-12-22 18:34:52] GetCMListForConnect -- web API call failed'
+        foreach($at in 5000,10000,12000,15000,20000,25000,30000,45000,50000,90000){
+            $script:bootClock.ElapsedMilliseconds=$at;$script:lastInputLogAt=$at
+            if($at -eq 10000){[IO.File]::WriteAllText($log,$head)}
+            if($at -eq 12000){$script:xboxInventory=@($entry)}
+            if($at -eq 25000){[IO.File]::AppendAllText($log,$terminal)}
+            if($at -eq 30000){[IO.File]::AppendAllText($log,' (status = 0)'+[char]10)}
+            if($at -eq 45000){$script:xboxInventory=@(@{Name='Steam.exe';Id=45})}
+            Write-BootCheckpoint 'poll' @{}
+            if($at -lt 30000){Assert ($null -ne $script:coldSteamSubmitted) "no premature result: $at"}
+            if($at -eq 30000){Assert ($null -eq $script:cmDue) 'first complete line disarms CM read'}
+        }
+        Write-BootCmOutcome
+        Assert ($events.Count -eq 3 -and $events[0] -match 'steam-cold-process cli=running:400:' -and $events[2] -match 'steam-cold-process cli=not-seen') 'late process appeared and disappeared, just two observations'
+        Assert ($events[1] -match 'steam-cold-outcome desired=on cm=failed cmSeconds=21 callAfterSeconds=1 cmStatus=0 early=True') 'single actual early terminal, preserves status'
+        $script:coldSteamSubmitted=[datetime]::new(2026,12,22,18,34,30)
+        [IO.File]::WriteAllText($log,$head)
+        Write-BootCmOutcome -Early;Write-BootCmOutcome
+        Assert ($events.Count -eq 4 -and $events[3] -match 'cm=incomplete early=False') 'incomplete log retains final fallback'
+    }
+    Check-NetworkCase 'actual BAT reader, local grace, one anonymous route and absolute deadline' {
+        # Keep real C# deadlines, read-only mapping and cleanup; replace only
+        # network terminals and the namespace. No contact with a real service.
+        $code=($definitions|Where-Object Name -eq 'Initialize-WindowApi').Extent.Text
+        $prefix='Local\YMCC.Test.BootNet.'+[guid]::NewGuid().ToString('N')+'.'
+        $code=$code.Replace('Local\YeManCC.NetworkLogon.Boot.v1.',$prefix)
+        $code=$code.Replace('IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()','TestNetwork.Listeners()')
+        $code=$code.Replace('Dns.GetHostAddressesAsync("api.steampowered.com")','TestNetwork.Resolve()')
+        $code=$code.Replace('HttpWebRequest','TestRequest').Replace('HttpWebResponse','TestResponse')
+        $code=$code.Replace('WebRequest.Create("https://api.steampowered.com/ISteamWebAPIUtil/GetServerInfo/v1/")','TestNetwork.Create()')
+        if($code -match 'YeManCC.NetworkLogon|GetActiveTcpListeners|WebRequest|GetHostAddresses|https?://'){throw 'unbound network effect'}
+        $stub=@'
+public static class TestNetwork {
+ public static int Sample,Requests,Aborted,ListenAt,Observed;
+ public static EventWaitHandle Stage;
+ public static bool Stall;
+ public static IPEndPoint[] Listeners(){
+  int count=Interlocked.Increment(ref Sample);
+  if(Stage!=null&&Stage.WaitOne(0))Interlocked.Increment(ref Observed);
+  if(Scenario=="local-stall"){Thread.Sleep(1900);return new IPEndPoint[0];}
+  return count>=ListenAt?new[]{new IPEndPoint(IPAddress.Loopback,443)}:new IPEndPoint[0];
+ }
+ public static string Scenario;
+ public static Task<IPAddress[]> Resolve(){
+  var lookup=new TaskCompletionSource<IPAddress[]>();
+  if(Scenario=="dns-error")lookup.SetException(new System.Net.Sockets.SocketException());
+  else if(Scenario!="dns-stall")lookup.SetResult(new[]{IPAddress.Loopback});
+  return lookup.Task;
+ }
+ public static TestRequest Create(){Interlocked.Increment(ref Requests);return new TestRequest();}
+ [DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
+ [DllImport("kernel32.dll")] public static extern bool QueryUnbiasedInterruptTime(out ulong awake);
+}
+public class TestResponse:WebResponse {public int StatusCode=204;}
+public class TestRequest {
+ public bool AllowAutoRedirect=true,UseDefaultCredentials=true,KeepAlive=true;
+ public object Proxy=new object();
+ public int MaximumResponseHeadersLength,Timeout,ReadWriteTimeout;
+ ManualResetEventSlim stopped=new ManualResetEventSlim();
+ public void Abort(){Interlocked.Increment(ref TestNetwork.Aborted);stopped.Set();}
+ public TestResponse GetResponse(){
+  if(AllowAutoRedirect||UseDefaultCredentials||KeepAlive||Proxy!=null||Timeout<=0||Timeout>2000||
+     Timeout!=ReadWriteTimeout||MaximumResponseHeadersLength!=16)throw new Exception();
+  if(TestNetwork.Stall)stopped.Wait(4000);
+  return new TestResponse();
+ }
+}
+'@
+        . ([scriptblock]::Create($code.Replace('public sealed class YmBootNetwork',$stub+[char]10+'public sealed class YmBootNetwork')))
+        Initialize-WindowApi
+        function Write-BootLog($E,$D){}
+        function Start-Quiet {return @{Current=$true;Submitted=$script:didStart}}
+        $script:bootClock=[Diagnostics.Stopwatch]::StartNew()
+        $script:steamExe='inert-steam.exe'
+        $script:bootNetwork=$null;$script:coldV15Stage=$null
+        Assert (!(Start-BootNetworkCheck 'off') -and $null -eq $script:bootNetwork) 'disabled mode: zero probe setup or wait'
+        function Read-BootLiveProcess($Id){
+            $file=$script:xboxInventory[0].Name
+            $age=if($scenario -eq 'old-cli'){-41}else{-1}
+            return @{Readable=$true;Session=42;User='fixture';Birth=[datetime]::UtcNow.AddSeconds($age).ToFileTimeUtc();Path=('C:\SOFT\steamcommunity\'+$file)}
+        }
+        $script:session=42;$script:bootUserSid='fixture'
+        foreach($scenario in @('missing','stale','sleep','refused','ready','slow','late','local-stall','dns-error','dns-stall','timeout','direct-cli','direct-caddy','old-cli','cold-v15','cold-v15-cli','cold-v15-no-owner')){
+            $script:xboxInventory=@(@{Name='Steam.exe';Id=400})
+            if($scenario -like '*-cli'){$script:xboxInventory[0].Name='Steamcommunity_302.cli.exe'}
+            if($scenario -eq 'direct-caddy'){$script:xboxInventory[0].Name='Steamcommunity_302.caddy.exe'}
+            if($scenario -like 'cold-v15*'){$script:coldV15Stage=[Threading.ManualResetEvent]::new($false)}
+            $file=$view=$check=$null
+            try{
+                [TestNetwork]::Sample=0;[TestNetwork]::Requests=0;[TestNetwork]::Scenario=$scenario
+                [TestNetwork]::ListenAt=if($scenario -eq 'ready'){1}elseif($scenario -in @('slow','direct-cli','direct-caddy')){2}else{9}
+                [TestNetwork]::Stall=$scenario -eq 'timeout'
+                [TestNetwork]::Stage=$script:coldV15Stage;[TestNetwork]::Observed=0
+                if($scenario -eq 'cold-v15'){[TestNetwork]::ListenAt=2}
+                if($scenario -notin @('missing','dns-error','dns-stall','late','direct-cli','direct-caddy','old-cli','cold-v15-no-owner')){
+                    $slot=if($scenario -eq 'slow'){'Legacy'}elseif($scenario -like 'cold-v15*'){'ColdV15'}else{'V15'}
+                    $file=[IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew(($prefix+$slot),24)
+                    $view=$file.CreateViewAccessor()
+                    $awake=[uint64]0;[void][TestNetwork]::QueryUnbiasedInterruptTime([ref]$awake)
+                    $tick=[TestNetwork]::GetTickCount64()
+                    if($scenario -eq 'stale'){$tick=0}
+                    if($scenario -eq 'sleep'){$awake+=[uint64]50000000}
+                    $view.Write(0,[uint64]$tick);$view.Write(8,[uint64]$awake);$view.Write(16,[uint32]5)
+                    $view.Write(20,[int]$(if($scenario -eq 'refused'){3}elseif($scenario -eq 'slow' -or $scenario -like 'cold-v15*'){1}else{2}))
+                }
+                $check=[YmBootNetwork]::new()
+                if($file -and $scenario -notlike 'cold-v15*'){$view.Dispose();$file.Dispose()}
+                $clock=[Diagnostics.Stopwatch]::StartNew()
+                $script:bootNetwork=$check;$script:routeAt=$null
+                $refresh=Start-BootNetworkCheck 'on'
+                $spent=$clock.ElapsedMilliseconds
+                if($scenario -like 'cold-v15*'){
+                    Assert (!$script:coldV15Stage.WaitOne(0)) 'cold stage retired before Steam request'
+                    if($scenario -eq 'cold-v15'){
+                        Assert ($refresh -and [TestNetwork]::Observed -eq 2 -and $check.Recovery -eq 'pending' -and $check.Local -match 'legacy:unknown local443=listening') 'new native owner receives one shared bounded grace, not a worker claim'
+                    }else{Assert ([TestNetwork]::Observed -eq 0 -and $check.Recovery -eq 'not-observed') 'an actual CLI or a missing owner never arms recovery'}
+                }
+                $script:didStart=$false;Request-Steam $false
+                $script:didStart=$true;Request-Steam $true
+                Assert ($null -eq $script:routeAt -and [TestNetwork]::Requests -eq 0) 'denied or hot dispatch cannot start route'
+                Request-Steam $false
+                Assert ($script:routeAt -gt 0) 'actual cold submission arms existing checkpoint'
+                $check.StartRoute() # duplicate staging must not issue another request
+                $samples=if($scenario -eq 'timeout' -or $scenario -eq 'cold-v15-cli'){3}elseif($scenario -in @('slow','direct-cli','direct-caddy','cold-v15')){2}else{1}
+                if($scenario -like 'direct-*'){Assert ($check.Local -match 'worker=v15:unknown,legacy:unknown local443=listening') "no invented worker: $scenario"}
+                if($scenario -eq 'old-cli'){Assert ($spent -lt 300 -and !$refresh) 'old CLI not eligible for grace'}
+                Assert ($spent -lt 1550) "bounded local wait: $scenario $spent $($check.Local)"
+                if($scenario -eq 'late'){
+                    $file=[IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew(($prefix+'V15'),24)
+                    $view=$file.CreateViewAccessor()
+                    $awake=[uint64]0;[void][TestNetwork]::QueryUnbiasedInterruptTime([ref]$awake)
+                    $view.Write(0,[TestNetwork]::GetTickCount64());$view.Write(8,[uint64]$awake);$view.Write(20,[int]2)
+                    Assert ($check.Local -match 'v15:unknown') 'no invented initial receipt'
+                }
+                if($scenario -eq 'local-stall'){Assert ($refresh -and $spent -ge 1100 -and $check.Local -match 'local443=checking') 'slow listener cannot hold dispatch or force an additional scan'}
+                if($samples -gt 1){Assert ($refresh -and $spent -ge 300) "refresh after grace: $scenario"}
+                if($scenario -eq 'refused'){Assert ($check.Local -match 'not-submitted:5') 'failure survives quick worker exit'}
+                if($scenario -eq 'slow'){Assert ($check.Local -match 'legacy:pending local443=listening') 'legacy receipt and delayed listener'}
+                if($scenario -eq 'ready'){Assert ($check.Local -match 'v15:submitted.*local443=listening') 'submission plus listener, no delay'}
+                $until=$spent+2600
+                while($check.Route -match 'api=pending' -and $clock.ElapsedMilliseconds -lt $until){Start-Sleep -Milliseconds 30}
+                $detail=$check.Finish()
+                Assert ([TestNetwork]::Sample -eq $samples) "finite local samples: $scenario"
+                if($scenario -eq 'late'){Assert ($detail -match 'v15:submitted') 'late receipt recovered without another wait'}
+                if($scenario -in @('dns-error','dns-stall')){
+                    $expected=if($scenario -eq 'dns-error'){'api=dns-error'}else{'api=timeout'}
+                    Assert ([TestNetwork]::Requests -eq 0 -and $detail.Contains($expected)) "DNS failure or timeout never starts HTTP: $detail"
+                    continue
+                }
+                Assert ([TestNetwork]::Requests -eq 1 -and $check.Route -match 'dns=loopback') "one anonymous request: $scenario"
+                if($scenario -eq 'timeout'){
+                    Assert ($check.Route -match 'api=timeout' -and [TestNetwork]::Aborted -eq 1) 'deadline aborts stalled request, late success not accepted'
+                }else{Assert ($check.Route -match 'api=http-204') "unchanged HTTPS policy: $scenario"}
+            }finally{
+                $script:bootNetwork=$null;$script:routeAt=$null;$script:coldSteamSubmitted=$null;$script:coldNetworkMode=$null
+                if($check){$check.Dispose()};if($view){$view.Dispose()};if($file){$file.Dispose()}
+                if($script:coldV15Stage){$script:coldV15Stage.Dispose();$script:coldV15Stage=$null}
+            }
+        }
+    }
     $entry=@($definitions|Where-Object Name -eq 'Start-YeManBoot')
     if($entry.Count -ne 1){throw 'exact BAT entry required'}
     $source=$entry[0].Extent.Text
-    foreach($literal in @('Local\YeMan.SteamBoot.SingleBat.v1','([YmBootWindow]::GamingContext())')) {
+    foreach($literal in @('Local\YeMan.SteamBoot.SingleBat.v1','Local\YeManCC.NetworkLogon.ColdSteam.v1','([YmBootWindow]::GamingContext())')) {
         if(($source.Split(@($literal),[StringSplitOptions]::None).Length-1) -ne 1){throw "exact isolated BAT entry terminal: $literal"}
     }
     $source=$source.Replace('Local\YeMan.SteamBoot.SingleBat.v1',('Local\YMCC.Test.BootNetworkOwnership.'+$PID)).Replace('([YmBootWindow]::GamingContext())',"'stub-window'")
+    $source=$source.Replace('Local\YeManCC.NetworkLogon.ColdSteam.v1',('Local\YMCC.Test.ColdStage.'+$PID))
     . ([scriptblock]::Create($source))
-    $state=@{Reads=0;Flow=0;Ports=0;Legacy=0;Log=@();StageAtInit=0;DenyInitial=$false;DenyFinal=$false}
-    function Reset-NetworkEntry($Value){$script:homeNetworkRendezvous=$Value;$state.Reads=0;$state.Flow=0;$state.Ports=0;$state.Legacy=0;$state.Log=@();$state.StageAtInit=0;$state.DenyInitial=$false;$state.DenyFinal=$false}
+    $state=@{Reads=0;Flow=0;Ports=0;Legacy=0;Log=@();StageAtInit=0;DenyInitial=$false;DenyFinal=$false;Mode='on'}
+    function Start-Early302 {$state.Early++;$state.BeforeInit=(!$state.Initialized);return $null}
+    function Reset-NetworkEntry($Value){$state.Early=0;$state.Initialized=$false;$script:homeNetworkRendezvous=$Value;$state.Reads=0;$state.Flow=0;$state.Ports=0;$state.Legacy=0;$state.Log=@();$state.StageAtInit=0;$state.DenyInitial=$false;$state.DenyFinal=$false}
     function Invoke-BootNetworkAcceleration($ports){$state.Legacy++} # baseline trap; no real Scheduler call
     function Write-BootLog($name,$value){if($name -eq 'network-startup-owner'){$state.Log+=@($value)}}
     function Read-BootSteamAdmission([switch]$CaptureRequest,$ExpectedRequest){$state.Reads++
-        return @{Allowed=(!$state.DenyInitial -and ($CaptureRequest -or !$state.DenyFinal));Mode='steam';Reason='fixture';Request=4}}
-    function Find-SteamExe {}
-    function Initialize-WindowApi {$state.StageAtInit=$state.Log.Count}
+        return @{Allowed=(!$state.DenyInitial -and ($CaptureRequest -or !$state.DenyFinal));Mode='steam';Reason='fixture';Request=4;Acceleration=$state.Mode}}
+    function Find-SteamExe {return 'inert-steam.exe'}
+    function Initialize-WindowApi {$state.Initialized=$true;$state.StageAtInit=$state.Log.Count;$state.ColdStage=($null -ne $script:coldV15Stage -and !$script:coldV15Stage.WaitOne(0))}
     function Initialize-BootProcessApi {}
-    function Invoke-BootFlow($ports){$state.Flow++;if($ports.ContainsKey('NetworkAcceleration')){$state.Ports++;& $ports.NetworkAcceleration};return 0}
-    Check-NetworkCase 'ordinary BAT leaves network to its login owner' {
+    function Invoke-BootFlow($ports){$state.Flow++;$state.ColdPort=$ports.ContainsKey('ColdNetwork');if($ports.ContainsKey('NetworkAcceleration')){$state.Ports++;& $ports.NetworkAcceleration};return 0}
+    Check-NetworkCase 'ordinary BAT asks only the login owner before window setup' {
         Reset-NetworkEntry $null;$exit=Start-YeManBoot
         Assert ($exit -eq 0 -and $state.Reads -eq 1 -and $state.Flow -eq 1) 'regular Steam boot still follows original entry'
         Assert ($state.Ports -eq 0 -and $state.Legacy -eq 0 -and $state.Log.Count -eq 0) 'ordinary cold/standalone boot must not invoke an old network port or signal Home'
+        Assert ($state.ColdPort) 'ordinary mode receives an observation port only'
+        Assert ($state.Early -eq 1 -and $state.BeforeInit) 'asks once before window preparation'
+        Assert ($state.ColdStage -and $null -eq $script:coldV15Stage) 'ordinary opt-in: initially unsignalled, retired at entry exit'
+        Reset-NetworkEntry $null;$state.Mode='off';$exit=Start-YeManBoot;$state.Mode='on'
+        Assert ($exit -eq 0 -and !$state.ColdStage -and !$state.Early) 'opt-out has no startup stage'
     }
     Check-NetworkCase 'blocked Home reaches only existing authenticated rendezvous path' {
         Reset-NetworkEntry 'blocked';$exit=Start-YeManBoot
         Assert ($exit -eq 0 -and $state.Reads -eq 2 -and $state.Flow -eq 1 -and $state.StageAtInit -eq 1) 'Home re-reads original settings and stages before window initialization'
+        Assert (!$state.ColdStage -and !$state.Early) 'Home cannot open the ordinary recovery stage'
         Assert ($state.Log[0] -match 'origin=gaming-home stage=owner-unavailable submitted=unknown' -and $state.Ports -eq 0 -and $state.Legacy -eq 0) 'blocked Home has no fallback or false submitted receipt'
+        Assert (!$state.ColdPort) 'consumed Home stage cannot stack an ordinary cold wait'
     }
     Check-NetworkCase 'settings opt-out denies original Home stage' {
         Reset-NetworkEntry 'blocked';$state.DenyFinal=$true;$exit=Start-YeManBoot
@@ -290,6 +653,10 @@ try {
           }
           'property-order-and-whitespace'={
             [IO.File]::WriteAllText($script:fixtureSettings,'{ "theme":"other", "extensions":{"bootModes":{"preparation":{"observedBoot":"same-boot","enabled":true,"mode":"steam","revision":11,"schema":1},"bootEnabled":true,"boot":"steam","schema":1}}}')
+            # A preparation at revision 11 cannot belong to an omitted (zero)
+            # document revision. Preserve this malformed fixture as a negative.
+            $r=Invoke-OwnedSubmission;Assert (!$r.Current -and !$r.Submitted) 'future preparation without a document revision is refused'
+            [IO.File]::WriteAllText($script:fixtureSettings,'{ "theme":"other", "extensions":{"bootModes":{"preparation":{"observedBoot":"same-boot","enabled":true,"mode":"steam","revision":11,"schema":1},"bootEnabled":true,"boot":"steam","schema":1,"revision":20}}}')
             $r=Invoke-OwnedSubmission;Assert ($r.Current -and $r.Submitted) 'semantic source identity ignores JSON property order and whitespace'
           }
           'writer-change-during-mutex-wait'={
@@ -298,6 +665,24 @@ try {
           }
           'bounded-mutex-timeout'={
             Start-OwnedMutexHold 2500;$r=Invoke-OwnedSubmission;Finish-OwnedMutexHold;Assert (-not $r.Current -and -not $r.Submitted -and $r.Reason -ceq 'settings-lock-timeout') 'occupied original mutex has bounded refusal and no launch'
+          }
+          'flow-network-wait-revokes-cold-start'={
+            $script:ownedSettings|Add-Member NoteProperty startupDesired ([pscustomobject]@{networkAccelerationOnBoot=$true})
+            Write-OwnedJson $script:ownedSettings
+            $script:networkWaits=0;$errorText='';$n=$script:kernelStarts
+            $ports=@{
+                StartupAdmission={Read-BootSteamAdmission -ExpectedRequest $script:bootSteamRequest -ObserveNetwork}
+                Now={0};Log={param($E,$D)};Snapshot={@{SteamRunning=$false;SteamWindow=$false;Xbox=@()}}
+                ColdNetwork={param($Mode)
+                    if($Mode -eq 'on'){$script:networkWaits++}
+                    $script:ownedSettings.extensions.bootModes.preparation.revision=12
+                    Write-OwnedJson $script:ownedSettings
+                    return $true
+                }
+                StartSteam={Request-Steam $false};Wait={throw 'must not observe a revoked request'}
+            }
+            try{$null=Invoke-BootFlow $ports}catch{$errorText=$_.Exception.Message}
+            Assert ($errorText -ceq 'BOOT_STEAM_REQUEST_EXPIRED' -and $script:networkWaits -eq 1 -and $script:kernelStarts -eq $n) 'cold wait cannot bypass final settings validation'
           }
           'flow-preparation-revokes-cold-start'={
             $script:flowTime=0;$script:flowWarm=0;$errorText=''

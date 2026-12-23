@@ -20221,7 +20221,7 @@
         },
         {
           "file": "native/BatteryHost/Policy.cs",
-          "sha256": "be9b94a469f2e30f3e561cf19f03086c71803804b9df1700ce72d1b49f4700a1"
+          "sha256": "8c098526818f7153867b15c6bf8596f720977f7e598cf347835891ea3db79bd0"
         },
         {
           "file": "native/BatteryHost/Controller.cs",
@@ -20229,7 +20229,7 @@
         },
         {
           "file": "native/BatteryHost/Providers.cs",
-          "sha256": "290884587d73c3b9a9240af13536269bc721db73e9cc820c16a31908beb72975"
+          "sha256": "9ae77f14cfdd28fd1a9acbf34209ac3c16484af601b0df6eec65cb82f5093e55"
         },
         {
           "file": "native/BatteryHost/MsiWmi.cs",
@@ -20285,7 +20285,7 @@
         },
         {
           "file": "native/BatteryHost/InProcessEntry.cs",
-          "sha256": "dfb8317327dd2193f57e511337548d80484ca8cce6107b6968b436de711c67e7"
+          "sha256": "eb9f5b20c6e9ce10368fadb2bde6d26bf0817992bb68c8652fe37d3dfa8eea35"
         },
         {
           "file": "native/BatteryHost/HostDomainRouter.cs",
@@ -20304,7 +20304,7 @@
           "sha256": "5c0f9ae26f1b01233d0ffee78dc7831df2bf2447dacbbea7145f8a321617371a"
         }
       ],
-      "catalogSha256": "05ff7f2869aa5b765caf34a3c360c1f7d43dbf5165f41552972a9754ab8972e4"
+      "catalogSha256": "a9ed927894a049308a8dcad891cc2fdb623e32a6a10907d7713a6b0f157510ec"
     },
     "motion": {
       "schemaVersion": 1,

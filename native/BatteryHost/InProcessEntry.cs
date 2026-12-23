@@ -122,6 +122,7 @@ internal sealed class InProcessRuntime
         TraceLog.Configure(stateRoot);
         var identity=WindowsFacts.Identity();
         TraceLog.Write("in-process-start",new {identity.Manufacturer,identity.BoardProduct,identity.SystemProduct,identity.Processor,identity.Bios,identity.EcMajor,identity.EcMinor,
+            legionInvalidModelAlias=Policy.LegionInvalidAlias(identity),
             powerRoot,stateRoot,pollingIntervalMs=(int)PollingInterval.TotalMilliseconds},true);
         return new HostDomainRouter(
             ()=>new Controller(identity,new Store(stateRoot,RequestOwnerCurrent),route=>Providers.Open(route,powerRoot,identity),power,ready,RequestOwnerCurrent,powerReader.BatteryPresentForAdmission),

@@ -476,6 +476,22 @@ int wmain(int argc,wchar_t** argv){try{
  until([&]{return notifications.load()>beforeRestartNotice;});
  fair.stop();
  check(notifications.load()==beforeRestartNotice+1,"restarted observer delivers a new bounded hint");
+ {
+   WindowProcessCache cache;
+   constexpr DWORD first=31301, second=31302;
+   const auto classify=[](const std::wstring& path){return path==L"replacement.exe"?2u:0u;};
+   lifetime(first,L"original.exe");lifetime(second,L"steady.exe");
+   cache.classify(first,100,classify);
+   lifetime(first,L"replacement.exe"); // Signal the old process, reuse PID inside the negative TTL.
+   cache.classify(second,101,classify);
+   check(processHandles.size()==1,"next miss releases the exited non-Steam process hint");
+   check(cache.classify(first,102,classify)==2,"retired slot reopens even before 1 second");
+   const auto reads=imageReads.load();
+   check(cache.classify(second,103,classify)==0&&imageReads==reads&&processHandles.size()==2,
+         "live neighbor retains its original identity");
+   cache.clear();
+   check(processHandles.empty(),"retirement does not double-own a handle");
+ }
 #endif
  {std::lock_guard lock(fixtureMutex);check(processHandles.empty(),"stop releases all cached process handles");for(const auto& [pid,h]:lifetimes)CloseHandle(h);lifetimes.clear();}
  nlohmann::json report{{"ok",true},{"checks",checks},{"syntheticCreateHints",2000},{"processOpens",createOpens},{"imageQueries",createImages},{"fanoutNotifications",createNotifies},{"syntheticDeniedHints",2000},{"deniedProcessOpens",deniedOpens},{"hintCpuMs",createCpu/10000.0},{"idleSampleMs",700},{"idleCpuMs",idleCpu/10000.0},{"stopDuringStormMs",stopMs},{"retainedHandlePeakSample",retained},{"realSteamOperations",0},{"realCssOperations",0}};

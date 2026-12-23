@@ -62,14 +62,16 @@ const bluetoothOptions = [
   { label: '关闭并保持', value: 'off' },
   { label: '不干预', value: 'keep' },
 ];
-type SleepGuardOption = 'sleepBluetooth' | 'pauseGameOnSleep' | 'retryOnEntryFailure' | 'retryOnSleepTimeout' | 'retryOnNonUserWake';
+type SleepGuardOption = 'sleepBluetooth' | 'pauseGameOnSleep' | 'retryOnEntryFailure' | 'retryOnSleepTimeout' | 'retryOnNonUserWake' | 'deckS3Shelf';
 const cfg = reactive<Pick<SleepGuardStatus, SleepGuardOption>>({
   sleepBluetooth: 'temporary',
   pauseGameOnSleep: true,
   retryOnEntryFailure: true,
   retryOnSleepTimeout: true,
   retryOnNonUserWake: false,
+  deckS3Shelf: false,
 });
+const deckS3Device = ref(false);
 const sleepGuardReady = ref(false);
 let sleepGuardConfigPowerKey: string | undefined;
 let sleepGuardConfigPublication: number | undefined;
@@ -381,6 +383,8 @@ const sleepCapabilities = ref<{
 // receipt arrives. Scope invalidation clears sleepCapabilities independently.
 const sleepCapabilityPending = computed(() => hibLoading.value || sleepCapabilities.value === null);
 const canEnableS0Repairs = computed(() => !sleepCapabilityPending.value && sleepCapabilities.value?.modern === true);
+const canEnableDeckShelf = computed(() => deckS3Device.value && !sleepCapabilityPending.value &&
+  sleepCapabilities.value?.classic === true && sleepCapabilities.value.modern === false);
 const s0RepairCapabilityHint = computed(() => {
   if (sleepCapabilityPending.value) return '睡眠能力待确认，暂不能开启此项。';
   return sleepCapabilities.value?.modern === false
@@ -1102,6 +1106,8 @@ async function refreshSleepGuardConfig(recoveringWrite = false, ownsRead = () =>
     cfg.retryOnEntryFailure = s.retryOnEntryFailure;
     cfg.retryOnSleepTimeout = s.retryOnSleepTimeout;
     cfg.retryOnNonUserWake = s.retryOnNonUserWake;
+    cfg.deckS3Shelf = s.deckS3Shelf === true;
+    deckS3Device.value = s.deckS3Device === true;
     sleepGuardConfigPowerKey = key;
     sleepGuardConfigPublication = submitted?.publicationRevision;
     sleepGuardReady.value = true;
@@ -1418,7 +1424,8 @@ function setSleepBluetooth(value: string | number, accepted: () => void) {
 }
 async function setSleepGuardOption<K extends SleepGuardOption>(option: K, value: (typeof cfg)[K], accepted: () => void) {
   if (!staticWakeViewActive || busy.value || !sleepGuardReady.value || cfg[option] === value) return;
-  if (value === true && option !== 'pauseGameOnSleep' && !canEnableS0Repairs.value) return;
+  if (value === true && option !== 'pauseGameOnSleep' &&
+      !(option === 'deckS3Shelf' ? canEnableDeckShelf.value : canEnableS0Repairs.value)) return;
   const epoch = staticWakeFeedbackEpoch;
   const submitted = getSharedPowerLifecycle();
   const key = staticWakeReadbackKey(submitted);
@@ -2475,6 +2482,9 @@ refresh();
      </div>
      <div class="guard-option"><InlineIcon name="clock"/>
       <Toggle description="等待 240 秒仍未入睡时重试" :model-value="cfg.retryOnSleepTimeout" label="入睡超时重试" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnSleepTimeout)" :commit="(value,accepted)=>setSleepGuardOption('retryOnSleepTimeout', value,accepted)" />
+     </div>
+     <div v-if="deckS3Device || cfg.deckS3Shelf" class="guard-option"><InlineIcon name="sleep"/>
+      <Toggle description="电池供电下，S3 睡眠约 96 小时后唤醒，若两分钟无操作且未检测到游戏，尝试重睡一次。接电或操作可取消。" :model-value="cfg.deckS3Shelf" label="S3 满 96 小时唤醒保护" :disabled="busy||!sleepGuardReady||(!canEnableDeckShelf&&!cfg.deckS3Shelf)" :commit="(value,accepted)=>setSleepGuardOption('deckS3Shelf', value,accepted)" />
      </div>
      <div class="guard-option"><InlineIcon name="plug"/>
       <Toggle description="接通电源唤醒时，自动回到睡眠" :model-value="cfg.retryOnNonUserWake" label="插电唤醒后重睡" :disabled="busy||!sleepGuardReady||(!canEnableS0Repairs&&!cfg.retryOnNonUserWake)" :commit="(value,accepted)=>setSleepGuardOption('retryOnNonUserWake', value,accepted)" />

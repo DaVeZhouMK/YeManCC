@@ -11,10 +11,20 @@ const script=parse(component).descriptor.scriptSetup.content
 const tree=ts.createSourceFile('menu.ts',script,ts.ScriptTarget.Latest,true)
 const handlers=tree.statements.filter(n=>ts.isFunctionDeclaration(n)&&['openSettings','manageSettings','closeLosslessMenu','onLosslessMenuAction','runLosslessScaling'].includes(n.name?.text))
 assert.equal(handlers.length,5)
+const dialog=parse(fs.readFileSync('src/components/GameLosslessSettings.vue','utf8')).descriptor.scriptSetup.content
+const dialogTree=ts.createSourceFile('dialog.ts',dialog,ts.ScriptTarget.Latest,true)
+const apply=dialogTree.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='apply')
+assert(apply)
 const {outputFiles}=await build({stdin:{resolveDir:process.cwd(),loader:'ts',contents:`
- import {ySettings,saveYSettings,yDefaults,captureYSettings} from './src/components/yLosslessOptions'
+ import {gameFrameSetting,ySettings,saveYSettings,yDefaults,captureYSettings} from './src/components/yLosslessOptions'
  import {applyYSettings} from './src/components/applyYSettings'
- export {ySettings,saveYSettings,yDefaults,applyYSettings,captureYSettings}
+ export {gameFrameSetting,ySettings,saveYSettings,yDefaults,applyYSettings,captureYSettings}
+ export function submitDialog(ports){
+  const {props,draft,config,selection,fileChoice,boot,current,emit,error}=ports
+  const busy={value:false},readingBoot={value:false},owns=()=>true,read=new AbortController(),feedback={close(){}}
+  ${apply.getText(dialogTree)}
+  return apply()
+ }
  export function menu(ports){
   const document={activeElement:null,body:{}},nextTick=async()=>{}
   const {getSettingsGeneration=()=>1,losslessMenu,isGameStatusCurrent=()=>true,captureSharedPowerPublicationPermit,captureKeyFeedbackPopupActivation,props,targetGame,disabledForAction,
@@ -42,6 +52,33 @@ const permit={wire:{powerScope:[1,0,1],powerPublicationRevision:1},current:()=>t
 const path='D:/Games/Test.exe'
 const game={path,pid:123,processCreated:'1234'}
 const initial={...yDefaults,multiplier:2},peer={...yDefaults,multiplier:3},latest={...yDefaults,multiplier:4}
+const fixed='<FrameGeneration>LSFG4</FrameGeneration><LSFG3Mode1>FIXED</LSFG3Mode1><LSFG3Multiplier>4</LSFG3Multiplier>'
+assert.equal(mod.exports.gameFrameSetting(fixed),'LSFG 4.0 · 4×')
+assert.equal(mod.exports.gameFrameSetting(fixed.replace('>4<','>2<')),'LSFG 4.0 · 2×')
+assert.equal(mod.exports.gameFrameSetting(fixed.replace('FIXED','ADAPTIVE')),'LSFG 4.0 · 自适应')
+assert.equal(mod.exports.gameFrameSetting(undefined),'')
+for(const enabled of [true,false])for(const kind of ['boot','file','both','picture-and-boot']){
+ disk.clear();edits=0;duringBoot=undefined
+ saveYSettings('',initial)
+ const preset=mod.exports.captureYSettings(path)
+ const base={fixed:{steamscale:{enabled,token:'prior'}}}
+ let file='auto',saved=0
+ readLinked=async()=>base
+ const error={value:''}
+ await mod.exports.submitDialog({
+  props:{path,permit,initial:preset.value},draft:{value:kind==='picture-and-boot'?latest:initial},config:{value:base},
+  selection:{value:file,save:value=>{file=value}},fileChoice:{value:['both','file'].includes(kind)?'steam':'auto'},
+  boot:{value:kind==='file'?enabled:!enabled},current:preset.current,error,emit:event=>{if(event==='saved')saved++}
+ })
+ assert.equal(error.value,'')
+ assert.equal(saved,1)
+ assert.equal(edits,kind==='file'?0:1)
+ assert.equal(file,['both','file'].includes(kind)?'steam':'auto')
+ saveYSettings('',peer)
+ assert.deepEqual(ySettings(path),kind==='picture-and-boot'?latest:peer)
+ console.log('PASS Y dialog preset ownership',kind,enabled)
+}
+disk.clear();edits=0
 const failures=[]
 for(const bad of [undefined,'','   '])for(const mode of ['on','off','remove']){
  const targetGame={value:{...game,path:bad}}

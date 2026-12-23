@@ -250,6 +250,8 @@ interface SimEnv {
   lifecycle: FanHostLifecycle;
   sharedPower?: SharedPowerLifecycleSnapshot;
   preference: boolean;
+  curveUnavailable?: boolean;
+  recoverCurve?: boolean;
   readPreference?: (strict: boolean) => Promise<{ fanControl?: boolean }>;
   readFailed?: boolean;
   settingsGeneration?: number;
@@ -306,7 +308,8 @@ function buildOrchestrator(lifecycle: FanHostLifecycle, logs: string[]) {
     'const readSettingsSection = async (_, options) => env.readPreference ? env.readPreference(options?.retryTransientRead === true) : ({ fanControl: env.preference });',
     // No scene override: these cases consume the enabled/disabled startup preference.
     'const readBootModeFanIntent = async () => null;',
-    'const isFanFeatureRequested = () => env.featureEnabled === true;',
+    'const isFanFeatureRequested = () => env.featureEnabled === true && !env.curveUnavailable;',
+    'const confirmFanStartupCurve = async current => { if (!current() || !env.featureEnabled || !env.recoverCurve) return false; env.curveUnavailable = false; return true; };',
     'const getFanFeatureSettings = () => ({ featureEnabled: env.featureEnabled, preset: "balanced" });',
     'const getFanPresetCurve = () => env.curve.map((n) => ({ ...n }));',
     'const fanDiagnosticLog = (event, detail) => { env.logs.push(event + (detail ? " " + JSON.stringify(detail) : "")); };',
@@ -405,7 +408,7 @@ async function test(name: string, run: () => Promise<void>): Promise<void> {
 
 async function main(): Promise<void> {
   for (const reason of ['boot', 'resume'] as const) {
-    for (const fault of ['cold-once', 'stale-on', 'stale-before-apply', 'settings-changed', 'other-error'] as const) {
+    for (const fault of ['cold-once', 'stale-on', 'stale-before-apply', 'settings-changed', 'other-error', 'curve-failed', 'curve-recovered', 'curve-replaced-off', 'curve-stale-before-apply'] as const) {
       await test(`AUTO-PREF ${reason} ${fault}`, async () => {
         const adapter = new AutoOwnerHost(), launcher = new SimLauncher();
         const lifecycle = newLifecycle(adapter, launcher, 500);
@@ -416,8 +419,12 @@ async function main(): Promise<void> {
           api.setLatestResumeGeneration(3);
         }
         let reads = 0, failed = 0;
+        env.curveUnavailable = fault.startsWith('curve-') && fault !== 'curve-stale-before-apply';
+        env.recoverCurve = fault === 'curve-recovered' || fault === 'curve-replaced-off';
         env.readPreference = async strict => {
           ++reads;
+          if (fault === 'curve-stale-before-apply' && env.autoStartInputs.length) env.curveUnavailable = true;
+          if (fault.startsWith('curve-')) return { fanControl: fault !== 'curve-replaced-off' || reads === 1 };
           if (fault === 'other-error') throw new Error('not a settings fallback');
           if (fault === 'settings-changed') {
             env.settingsGeneration = 2;
@@ -434,8 +441,10 @@ async function main(): Promise<void> {
         };
         await api.ensureFanAutoStart(reason, reason === 'resume' ? 3 : 0);
         observations.push({reason, fault, reads, failed, starts:env.autoStartInputs.length, enables:adapter.enables});
-        const recover = fault === 'cold-once';
-        assert.equal(env.autoStartInputs.length, recover || fault === 'stale-before-apply' ? 1 : 0);
+        const recover = fault === 'cold-once' || fault === 'curve-recovered';
+        if (fault === 'curve-replaced-off') assert.equal(reads,2);
+        if (fault === 'curve-failed') assert.equal(reads,1);
+        assert.equal(env.autoStartInputs.length, recover || fault === 'stale-before-apply' || fault === 'curve-stale-before-apply' ? 1 : 0);
         assert.equal(adapter.enables, recover ? 1 : 0);
         assert.equal(env.autoApplyInputs.length, recover ? 1 : 0);
         if (recover) assert.deepEqual(adapter.enabledNodeSets, [SAVED_CURVE]);

@@ -214,7 +214,7 @@ function parseTopPayload(raw: string): TopMonData | null {
       tdpW: cpuPower ?? 0,
       freqMhz: cpuClock ?? 0,
       tempC: cpuTemp ?? 0,
-      ac: Number(r.ac) === 0 ? 0 : 1,
+      ac: r.ac === 0 ? 0 : r.ac === 1 ? 1 : 255,
       hasBattery: r.hasBattery === true,
       batteryPercent,
       ...(r.batteryStatusTs === undefined ? {} : { batteryStatusTs: typeof r.batteryStatusTs === 'number' && Number.isFinite(r.batteryStatusTs) && r.batteryStatusTs > 0 ? r.batteryStatusTs : 0 }),

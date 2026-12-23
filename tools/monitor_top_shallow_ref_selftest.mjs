@@ -4,16 +4,23 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {createRequire} from 'node:module';
-import {pathToFileURL} from 'node:url';
+import {resolveHwinfoInput} from './fixtures/hwinfo_fixture_output.mjs';
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
+await withMonitorModelOutput(null,'top-shallow-ref',async()=>{
 const root=process.cwd(), out=path.resolve(process.env.YMCC_TOP_SHALLOW_REF_OUT || '../../../Build/Tasks/YMCC-Steam-HUD-Probe/internal-top-shallow-ref-20261017');
-fs.mkdirSync(out,{recursive:true});
 const {build}=createRequire(root+'/package.json')('esbuild');
-const before=fs.readFileSync('tools/fixtures/monitor_top_shallow_ref_before_20261017.ts','utf8');
-const current=fs.readFileSync(process.argv.includes('--probe')?out+'/proposed-topmon.ts':'src/bridge/topmon.ts','utf8');
+const captured=new Map();
+function read(file){
+ const key=path.resolve(file);
+ if(!captured.has(key))captured.set(key,fs.readFileSync(key,'utf8'));
+ return captured.get(key);
+}
+const before=read('tools/fixtures/monitor_top_shallow_ref_before_20261017.ts');
+const current=read(process.argv.includes('--probe')?resolveHwinfoInput(path.join(out,'proposed-topmon.ts')):'src/bridge/topmon.ts');
 const now=2_000_000, sourcePins={}, results={}, tracking=!process.argv.includes('--production');
 globalThis.__topShallowRef={};
 const require=createRequire(root+'/package.json'), ts=require('typescript');
-const appText=fs.readFileSync('src/App.vue','utf8');
+const appText=read('src/App.vue');
 const appScript=require('vue/compiler-sfc').parse(appText).descriptor.scriptSetup.content;
 const ast=ts.createSourceFile('App.ts',appScript,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
 const functionNames=['classifyVideoPower','updateLowBatteryStatic','observeVideoPower'];
@@ -21,7 +28,7 @@ const appFunctions=functionNames.map(name=>{const node=ast.statements.find(n=>ts
 const powerWatcher=ast.statements.find(n=>ts.isExpressionStatement(n)&&ts.isCallExpression(n.expression)&&n.expression.expression.getText(ast)==='watch'&&n.expression.arguments[0]?.getText(ast)==='topMonitorData');
 assert(powerWatcher,'production App monitor watcher');
 sourcePins.App=crypto.createHash('sha256').update(appText).digest('hex');
-sourcePins.backgroundPolicy=crypto.createHash('sha256').update(fs.readFileSync('src/bridge/backgroundPolicy.ts')).digest('hex');
+sourcePins.backgroundPolicy=crypto.createHash('sha256').update(read('src/bridge/backgroundPolicy.ts')).digest('hex');
 function appHooks(ref){return `
 import {ref,watch} from 'vue';
 import {topMonitorData} from './src/bridge/topmon';
@@ -43,10 +50,16 @@ async function load(side){
   b.onLoad({filter:/[\\/]src[\\/]bridge[\\/]powerSource\.ts$/},()=>({contents:"import {ref} from 'vue';export const powerSourceMode=ref(null),powerSourceBatteryPresent=ref(null);",loader:'ts',resolveDir:root}));
   b.onLoad({filter:/[\\/]src[\\/]bridge[\\/]monitorData\.ts$/},()=>({contents:`const h=${ref};export function acquireMonitorDemand(owner,need){h.calls.push({kind:'start',owner,need});return ()=>h.calls.push({kind:'stop',owner});}export async function readMonitorSnapshot(){h.calls.push({kind:'read'});return h.reply;}`,loader:'ts'}));
   b.onLoad({filter:/[\\/]src[\\/]bridge[\\/]uiLifecycle\.ts$/},()=>({contents:`const h=${ref};export const isUiVisible=()=>h.visible;export function onUiVisibilityChange(fn){h.callbacks.add(fn);fn(h.visible);return ()=>h.callbacks.delete(fn);}`,loader:'ts'}));
+  // Freeze shared production helpers after registering the explicit mocks.
+  b.onLoad({filter:/[\\/]src[\\/]bridge[\\/].*\.ts$/},a=>{
+   const contents=read(a.path);
+   sourcePins[path.relative(root,a.path).split(path.sep).join('/')]=crypto.createHash('sha256').update(contents).digest('hex');
+   return {contents,loader:'ts',resolveDir:path.dirname(a.path)};
+  });
  }};
  const code=await build({stdin:{contents:`export * from './src/bridge/topmon';export {monitorCpuTemperature} from './src/bridge/monitorSnapshotSignals';export {powerSourceMode,powerSourceBatteryPresent} from './src/bridge/powerSource';export {effect,stop,watch,computed,isReactive,toRaw,nextTick} from 'vue';`+appHooks(ref),loader:'ts',resolveDir:root},bundle:true,write:false,platform:'node',format:'esm',plugins:[plugin],define:{'process.env.NODE_ENV':JSON.stringify(tracking?'development':'production'),__VUE_OPTIONS_API__:'true',__VUE_PROD_DEVTOOLS__:'false',__VUE_PROD_HYDRATION_MISMATCH_DETAILS__:'false'}});
- const file=out+'/'+side+'.mjs';fs.writeFileSync(file,code.outputFiles[0].text);
- return {h,m:await import(pathToFileURL(file).href+'?'+Date.now())};
+ const js=code.outputFiles[0].text+'\n//# sourceURL=ymcc-topmon-'+side+'.mjs';
+ return {h,m:await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64'))};
 }
 function top(patch={}){return {ts:now,cpuPowerValid:true,cpuClockValid:true,cpuTempValid:true,tdpW:30,freqMhz:4000,tempC:65,ac:1,hasBattery:true,batteryPercent:60,chargeW:-25,batteryPowerValid:true,batteryPowerEstimated:false,batteryPowerTs:now,batteryStatusTs:now,batteryTimeValid:true,batteryTimeEstimated:true,batteryTimeTs:now,remainMin:70,cpuUsage:25,cpuUsageValid:true,cpuUsageTs:now,gpuPowerW:40,gpuClockMhz:1800,thermalThrottleFound:false,thermalThrottleMax:0,virtualMemoryCommittedFound:true,virtualMemoryCommittedMb:10000,virtualMemoryLoadFound:true,virtualMemoryLoadPct:40,hwDown:false,...patch};}
 function snapshot(t,patch={}){return {schema:1,session:1,relayEpoch:0,generation:1,seq:1,collectedAt:now,heartbeatAt:now,hwinfoOkAt:now,top:t,fps:null,topActive:true,fpsActive:false,hwDown:false,source:'snapshot',...patch};}
@@ -160,4 +173,6 @@ const withoutHint=events=>events.map(event=>event.kind==='start'?{...event,need:
 assert.deepEqual(withoutHint(results.after.calls),withoutHint(results.before.calls));
 assert(results.after.calls.filter(event=>event.kind==='start').every(event=>event.need.fileSystem===false));
 const result={ok:true,vueBuild:tracking?'development-with-dependency-instrumentation':'production',scope:'Actual production topmon module and actual Vue; native boundaries inert. Whole-snapshot API and current consumer behavior only. Direct in-place consumer mutation is not used by current production and is not claimed equivalent.',cases:results.after.cases.length,sourcePins,work:{before:{rootIsReactive:results.before.reactive,dependencyRegistrations:results.before.trackedKeys.length,scalarRegistrations:results.before.trackedKeys.filter(k=>k!=='value').length},after:{rootIsReactive:results.after.reactive,dependencyRegistrations:results.after.trackedKeys.length,scalarRegistrations:results.after.trackedKeys.filter(k=>k!=='value').length}},results,wholeProcessCpuMeasured:false,hardwareAccessed:false};
-fs.writeFileSync(out+'/RESULT.json',JSON.stringify(result,null,2));console.log(JSON.stringify({ok:true,cases:result.cases,work:result.work,sourcePins},null,2));
+for(const [file,text] of captured)assert(fs.readFileSync(file,'utf8')===text,'topmon fixture input changed: '+file);
+console.log(JSON.stringify(result));
+});

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { transformSync } from 'esbuild';
+import { transform } from 'esbuild';
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
 import ts from 'typescript';
 
 const files = ['src/bridge/controllerShortcutRuntime.ts', 'src/bridge/yeman.ts', 'src/bridge/powerLifecycleState.ts'];
@@ -24,7 +25,7 @@ ${['steamLaunchInFlight', 'launchSteam', 'launchSteamAddon', 'executePowerScoped
 ${['matchesScope', 'exactPublication', 'locked'].map(name => declaration(runtime, name)).join('\n')}
 return { action: ${action.initializer.getText(runtime)}, launchSteamAddon };`;
 const make = new Function('getSharedPowerLifecycle', 'ready', 'tryAcquireQuickAction', 'readSettingsSection', 'invoke', 'captureTaskBatchPower', 'onSharedPowerLifecycle', 'loadScopedSettings',
-  transformSync(source, { loader: 'ts' }).code);
+  (await withMonitorModelOutput(null,'shortcut-publication',()=>transform(source, { loader: 'ts' }))).code);
 
 function fixture(appPath, fault) {
   let publicationRevision = 10, reads = 0, releases = 0, held = false;

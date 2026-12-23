@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { buildSync, transformSync } from 'esbuild';
+import { build, transform } from 'esbuild';
 import { fileURLToPath } from 'node:url';
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
+await withMonitorModelOutput(null,'controller-lighting-publication',async()=>{
 
 const card = fs.readFileSync(new URL('../src/components/ControllerFeedbackCapabilitiesCard.vue', import.meta.url), 'utf8');
 const slice = (first, last) => {
@@ -16,11 +18,14 @@ const source = [slice('let applyTimer:', 'async function copyDiagnostics'),
   'let capabilityPermit = null, stopCapabilityPower;',
   slice('async function refreshCapabilities(', 'async function saveFeedback('),
   slice('function activateFeedback()', 'onMounted(activateFeedback)')].join('\n');
+const compiled0 = (await transform(source,{loader:'ts'})).code;
+const compiled1 = (await transform(slice('async function saveFeedback(', 'let applyTimer:'),{loader:'ts'})).code;
+const compiled2 = (await transform(slice('async function loadFeedback(', 'async function refreshCapabilities('),{loader:'ts'})).code;
 const powerModule = {exports:{}};
-const powerSource = buildSync({
+const powerSource = (await build({
   entryPoints:[fileURLToPath(new URL('../src/bridge/powerLifecycleState.ts', import.meta.url))],
   bundle:true, platform:'node', format:'cjs', write:false,
-}).outputFiles[0].text;
+})).outputFiles[0].text;
 vm.runInNewContext(powerSource, {module:powerModule});
 const {captureSharedPowerPublicationPermit, sharedPowerWriteScope, sharedPowerOperationKey} = powerModule.exports;
 const ready = {known:true, phase:'ready', hardwareWritesAllowed:true, generation:3, suspendSerial:2,
@@ -40,7 +45,7 @@ function setup() {
   c.currentFeedbackSession = epoch => c.feedbackActive && epoch === c.feedbackEpoch;
   c.getSharedPowerLifecycle = () => c.power;
   c.captureSharedPowerPublicationPermit = () => captureSharedPowerPublicationPermit(c.getSharedPowerLifecycle);
-  vm.runInNewContext(transformSync(source,{loader:'ts'}).code,c);
+  vm.runInNewContext(compiled0,c);
   return {c,timers,applied,saved};
 }
 {
@@ -142,7 +147,7 @@ for (const startup of ['current','changed','unknown','deactivated']) {
   c.feedbackSaveIssue={value:'unchanged'};
   let reject;
   c.saveSettingsSection=()=>new Promise((_,fail)=>{reject=fail;});
-  vm.runInNewContext(transformSync(slice('async function saveFeedback(', 'let applyTimer:'),{loader:'ts'}).code,c);
+  vm.runInNewContext(compiled1,c);
   const pending=c.saveFeedback({lighting:{mode:'breathing'}},c.captureLightingPermit());
   c.power.publicationRevision++;
   reject(Error('late settings failure'));
@@ -158,7 +163,7 @@ for (const startup of ['current','changed','unknown','deactivated']) {
   c.readLighting=value=>value;
   const reads=[];
   c.loadScopedSettings=scope=>{const reply=deferred();reads.push({scope,...reply});return reply.promise;};
-  vm.runInNewContext(transformSync(slice('async function loadFeedback(', 'async function refreshCapabilities('),{loader:'ts'}).code,c);
+  vm.runInNewContext(compiled2,c);
   const old=c.captureSharedPowerPublicationPermit();
   const first=c.loadFeedback(old,old.current);
   c.power.publicationRevision++;
@@ -203,3 +208,4 @@ for (const mode of ['automatic','manual','power','leave','hidden','foreign','man
   assert.deepEqual([timers.size,applied.length,saved.length,c.caps.value.ledAvailable],[0,0,0,false]);
 }
 console.log('CONTROLLER_LIGHTING_PUBLICATION_OK cases=13 deck=8 ports=memory');
+});

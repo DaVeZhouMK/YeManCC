@@ -15,7 +15,7 @@ import { createHudCarrierRouter } from './monitorHudCarrierRouter';
 import { createHudSampleSource } from './monitorHudSampleSource';
 import { createHudClock } from './monitorHudClock';
 import { acquireMonitorDemand, readMonitorSnapshot, subscribeMonitorHudSnapshot, subscribeMonitorTdpState, acceptPublishedMonitorSnapshot, isOwnedMonitorDisplaySnapshot } from './monitorData';
-import { hudLayoutFields, hudNativeDemand, normalizeMonitorOutput, type MonitorOutputPreferences } from './monitorHudModel';
+import { hudLayoutFields, hudNativeDemand, normalizeMonitorAlerts, normalizeMonitorOutput, type MonitorOutputPreferences } from './monitorHudModel';
 import { readPersistedMonitorOutput, readSettingsSection, type UnifiedSettings } from './settingsRepository';
 import { monitorOutputCoordinator, publishMonitorHudAvailability, onMonitorOutputPreferencesChanged, onMonitorOutputApplied,
   MonitorOutputPublicationUnconfirmed, readMonitorOutputPreferences, saveMonitorGamepadStatusPlacement, saveMonitorHudPlacement, saveMonitorHudTemplate, onMonitorOutputApplying, registerYmccHudOutputAdapter } from './monitorOutput';
@@ -428,8 +428,9 @@ export function startMonitorHudHost() {
     const committedAt=settingsCommittedScope;
     const preferenceAt=preferenceRevision,intentAt=latestIntent;
     try{
+      // A temporary backup view must not start the HUD, alerts or controller overlay.
       ++settingsAttempts;const prefs=await readMonitorOutputPreferences(() =>
-        readSettingsSection<UnifiedSettings['rtss']>('rtss',{retryTransientRead:true}));
+        readSettingsSection<UnifiedSettings['rtss']>('rtss',{requireReady:true}));
       if(ended||powerAt!==settingsPowerRevision)return;
       // An already-published intent owns startup, even if its apply was waiting
       // for this host. A later ordinary save supplies the current startup bank.
@@ -536,7 +537,10 @@ export function startMonitorHudHost() {
       activePreferences=normalizeMonitorOutput(prefs);settingsPending=false;deferredGameWakeRevision=undefined;gameWakeRestoreAvailable=false;cancelRetry();syncVisibilityLease();
     }else if(activePreferences?.output==='ymcc'){
       const next=normalizeMonitorOutput(prefs);
-      activePreferences={...withHudAppearance(activePreferences,next),gamepadStatusEnabled:next.gamepadStatusEnabled,
+      // Rebuilding the carrier must acknowledge the same alert settings
+      // already received by the notice host, without changing HUD ownership.
+      activePreferences={...withHudAppearance(activePreferences,next),...normalizeMonitorAlerts(next),
+        gamepadStatusEnabled:next.gamepadStatusEnabled,
         gamepadStatusPosition:next.gamepadStatusPosition,gamepadStatusScale:next.gamepadStatusScale,
         gamepadStatusAppearance:next.gamepadStatusAppearance};
     }

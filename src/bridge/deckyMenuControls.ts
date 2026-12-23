@@ -3,13 +3,12 @@ import {registerDeckyMirrorExtension} from './deckyMirrorExtensions'
 import type {MirrorPeer,MirrorRequest} from './deckyMirrorRelay'
 import {invoke} from './ipc'
 import {captureSharedPowerPublicationPermit} from './powerLifecycleState'
-import {radioRequest,type RadioAction} from './gameMenuTools'
+import {confirmedVolume,radioRequest,type RadioAction,type VolumeReceipt as Volume} from './gameMenuTools'
 import {brightnessBusy,brightnessView,brightnessEditScope,commitBrightness,refreshBrightness,showBrightness} from './menuBrightness'
 
 import {watch} from 'vue'
 import {chooseDisplay,dedicatedScreen,displayFields,displayRevision,menuBusy,menuChoice,menuError,menuScreen,showDisplay} from './menuDisplay'
 
-type Volume={ok:boolean;source:string;value:number}
 export function startDeckyMenuControls(ready:()=>boolean){
  const pages=createMenuPages(ready)
  let peer:MirrorPeer|undefined,serial=0,disposed=false
@@ -105,6 +104,7 @@ export function startDeckyMenuControls(ready:()=>boolean){
    if(op!=='open'&&op!=='read'&&op!=='level')throw Error()
    const readVolume=(data={})=>invoke<Volume>('game.menuLevel',{action:'system.volume',...permit.wire,...data},{timeoutMs:3500})
    reading=seq
+   let volumeTarget:{source:string;value:number}|undefined
    if(op==='level'){
     if(operation!==permit.operationKey||typeof r.value!=='number'||!Number.isInteger(r.value)||r.value<0||r.value>100)throw Error()
     if(kind==='brightness'){
@@ -112,17 +112,18 @@ export function startDeckyMenuControls(ready:()=>boolean){
      lightScope=undefined
      if(await commitBrightness(r.value)!==true)throw Error()
     }else if(kind==='volume'){
-     if(!volume?.ok||!volume.source||volume.value!==r.expected)throw Error()
-     const before=volume;volume=undefined
+     if(!confirmedVolume(volume)||volume.value!==r.expected)throw Error()
+     const before=volume;volume=undefined;volumeTarget={source:before.source,value:r.value}
      const result=await readVolume({source:before.source,expected:before.value,value:r.value,expiresAt:Date.now()+2500})
-     if(!result?.ok||result.value!==r.value)throw Error()
+     if(!confirmedVolume(result,before.source,r.value))throw Error()
     }else throw Error()
    }
    if(!current())throw Error()
    if(!release)release=showBrightness(false)
    const [v]=await Promise.all([readVolume().catch(()=>undefined),refreshBrightness()])
    if(!current())throw Error()
-   operation=permit.operationKey;volume=v;lightScope=brightnessEditScope()
+   if(volumeTarget&&!confirmedVolume(v,volumeTarget.source,volumeTarget.value))throw Error()
+   operation=permit.operationKey;volume=confirmedVolume(v)?v:undefined;lightScope=brightnessEditScope()
    const light=brightnessView.value
    if(op==='level'&&kind==='brightness'&&(!lightScope||light?.value!==r.value))throw Error()
    // Share the existing YMCC brightness owner. Only a mounted, opted-in
@@ -139,7 +140,7 @@ export function startDeckyMenuControls(ready:()=>boolean){
       kind:'brightness',update:true,ok:true,lightScope,brightness:view.value,dedicated:view.dedicated}},{timeoutMs:3000}).catch(()=>{})
     },{flush:'post'})
    }
-   reply({ok:true,brightness:lightScope?light?.value:null,dedicated:!!light?.dedicated,lightScope,volume:v?.ok?v.value:null})
+   reply({ok:true,brightness:lightScope?light?.value:null,dedicated:!!light?.dedicated,lightScope,volume:volume?.value??null})
   }catch{reply({ok:false,error:'操作未确认，请刷新后重试'})}
   finally{if(captured===serial&&reading===seq)reading=0}
  }

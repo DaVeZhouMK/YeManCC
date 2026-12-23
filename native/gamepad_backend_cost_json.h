@@ -52,9 +52,10 @@ template<class Json> Json windowJson(Counters& counters) {
     static constexpr const char* purposes[kPurposeCount] = {"realtime", "discovery", "guard"};
     Json xinput = Json::object();
     for (std::size_t src = 0; src < kSourceCount; ++src) {
-        Json byPurpose = Json::object();
+        // Null stays empty until the first populated route; keep the outer map an object.
+        Json byPurpose;
         for (std::size_t p = 0; p < kPurposeCount; ++p) {
-            Json apis = Json::object();
+            Json apis;
             auto canonical = compactSnapshotJson<Json>(counters.xinput[Counters::route(src, p, false)].drain());
             auto ordinal = compactSnapshotJson<Json>(counters.xinput[Counters::route(src, p, true)].drain());
             if (canonical.is_object()) apis["canonical"] = std::move(canonical);

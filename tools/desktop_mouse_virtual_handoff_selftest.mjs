@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {spawnSync} from 'node:child_process';
+
 import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {desktopMouseFixtureEnv,pinMouseBuild} from './fixtures/desktop_mouse_fixture_output.mjs';
-import {withMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+import {withTrackedMotionOutput} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
-await withMotionOutput(path.resolve(root,'../../..'),process.argv[2],out=>runFixture(out));
+await withTrackedMotionOutput(path.resolve(root,'../../..'),process.argv[2],(out,_keep,spawnSync)=>runFixture(out,spawnSync));
 
-function runFixture(out){
+function runFixture(out,spawnSync){
 const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
 const isolation=fs.readFileSync(path.join(root,'native/msi_native_foreground_isolation_runtime.h'),'utf8');
 const steamLight=fs.readFileSync(path.join(root,'native/steam_light_gamepad_runtime.h'),'utf8');
@@ -42,6 +42,7 @@ assert.match(fseCache,/static bool queryFseActive/);
 const consumer=[discoveryInterval,
     // This fixture has no classic Ally board. Keep the production port-cycle selector.
     'static bool nativeAllyClassicRoot(const std::string&){return false;}',
+    'static bool nativeAllyClassicInternal(const std::string&,const std::vector<std::wstring>&){return false;}',
     extract(isolation,'nativeRogCycleRoot').code,
     ...['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','desktopMouseStopAndReturn','focusLightFallbackMatches',
@@ -82,14 +83,17 @@ const physicalReturn=[extract(isolation,'nativeDesktopMouseSetRequest').code,
 assert.match(refreshDispatch,/s\.attemptedEdge==facts\.edge\s*&&\s*\(!desktop \|\| s\.desktopMouse!=desktop \|\| !g_msiNativeForegroundSourceRetryNeeded \|\|\s*!nativeDesktopMouseRetryMissingSourceLocked\(\*desktop,GetTickCount64\(\)\)\)/);
 assert.match(refreshDispatch,/if\(candidates\.empty\(\)\)\{\s*if\(s\.desktopMouse\)nativeDesktopMouseScheduleMissingSourceRetryLocked\(/);
 const refresh=extract(isolation,'nativeForegroundRefreshLocked').code;
-const exactRootAdmission=refreshDispatch.indexOf('if(s.desktopMouse && !msiMouse && !nativeDesktopMouseExactXusbRoot(s.root,s.xusbTargets))');
+const exactRootAdmission=refreshDispatch.indexOf('if(s.desktopMouse && !msiMouse && !rogMouse && !nativeDesktopMouseExactXusbRoot(s.root,s.xusbTargets))');
 const clawAdmission=refreshDispatch.indexOf('if(msiMouse && (otherGameCurrent || !msiNativeCompositeRoute(s.root,xusb,s.desktopMouse->route)))');
-assert.ok(clawAdmission>0 && exactRootAdmission>clawAdmission && exactRootAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
+const allyAdmission=refreshDispatch.indexOf('if(rogMouse && (!s.nativeRootPortCycle || !sourceDiscoveryComplete.value_or(false) || !mainCurrent ||');
+assert.match(refreshDispatch,/otherGameCurrent \|\| !nativeRogDesktopRoute\(s.root,xusb,s.desktopMouse->route,source.deviceInstanceId\)\)\)\{\s*msiNativeForegroundReceipt\("deferred","rog-desktop-game-route-unverified"\);return;/);
+assert.match(extract(isolation,'nativeRogDesktopRoute').code,/nativeForegroundCurrentXusbTargetAdmitted\(root,item\)[\s\S]*_wcsicmp\(item.interfacePath.c_str\(\),route.c_str\(\)\)==0/);
+assert.ok(clawAdmission>0 && allyAdmission>clawAdmission && exactRootAdmission>allyAdmission && exactRootAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
 const exactRootRefresh=refresh.indexOf('if(xusbCount!=1 || !nativeDesktopMouseExactXusbRoot(lease.root,lease.xusbTargets))return 2;');
 assert.ok(exactRootRefresh>refresh.indexOf('if(lease.desktopMouse && !restoring)') &&
   exactRootRefresh<refresh.indexOf('lease.refreshSeriesActive=true;lease.cycleForRestore=restoring;'));
 assert.equal(refreshDispatch.match(/!nativeDesktopMouseCompleteRefreshLocked\(\)/g)?.length,2);
-assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline \|\|\s*\(s.profile==ymcc::nativeForeground::Profile::Msi && s.desktopMouse && s.cycleAccepted &&\s*!s.cycleForRestore && !g_nativeDesktopMouseRefreshed.load\(std::memory_order_acquire\)\)\)\{\s*if\(nativeDesktopMouseCompleteRefreshLocked\(\)\)/);
+assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline \|\|\s*\(\(s.profile==ymcc::nativeForeground::Profile::Msi \|\| s.nativeRootPortCycle\) && s.desktopMouse && s.cycleAccepted &&\s*!s.cycleForRestore && !g_nativeDesktopMouseRefreshed.load\(std::memory_order_acquire\)\)\)\{\s*if\(nativeDesktopMouseCompleteRefreshLocked\(\)\)/);
 const apply=extract(main,'mouseModeApplyState').code;
 assert.match(apply,/const bool guardJoyStop=!enabled&&backend=="joyxoff";\s*const auto stopped = ymcc::mouseProcess::set\(JOYXOFF_EXE,false,&ymcc::processEfficiency::createProcess,\s*nullptr,guardJoyStop\?&stillValid:nullptr\);\s*if \(std::string_view\(stopped\.reason\)==ymcc::mouseProcess::StopDeferred\) return requestRetired\(\);/);
 const withdrawal=apply.match(/\n    const bool targetChanged = mouseModeSteamDeckBlocked\(\);[\s\S]*?\n    }\r?\n    auto state = mouseModeStateLocked\(\);\s*if\(reconcileJoyLaunch\)state\["joyLaunchSubmitted"\]=true;\s*if\(reconcileDesktopStart\)state\["exclusiveFeedStarted"\]=true;/)?.[0];
@@ -137,6 +141,7 @@ const summon=observe.match(/^[ \t]*const bool summon=enabled&&[^;]+;/m)?.[0];
 assert.ok(summon,'Expected the production non-activating overlay observation');
 const presentation=[extract(main,'desktopMouseYmccPresentation').code,
   extract(main,'desktopMouseSummonHidden').code,
+  extract(main,'desktopMouseDesktopReturn').code,
   extract(main,'desktopMousePresentationChanged').code,
   `static bool observedSummon(bool enabled,bool desktopOnly){ (void)desktopOnly; ${summon} return summon; }`].join('\n');
 const surface=fs.readFileSync(path.join(root,'native/game_overlay_surface.h'),'utf8');

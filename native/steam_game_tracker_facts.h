@@ -104,6 +104,25 @@ namespace tracker_detail {
 inline bool ownerCurrent(const TrackerOwnerCurrent& callback) noexcept {
     try { return callback && callback(); } catch (...) { return false; }
 }
+// Both tracker projections and both inventories reset on "Client version:".
+// A clipped file can therefore contain the entire current client session.
+// The cut itself is NOT a line boundary. Never fall back to an earlier reset
+// if the last one is malformed, stale, or followed by an unfinished row.
+inline std::size_t clientSessionStart(std::string_view tail,std::string_view birth,std::string_view now) noexcept {
+    constexpr std::string_view marker="] Client version:";
+    if(birth.size()!=19||now.size()!=19||!tail.ends_with('\n'))return 0;
+    const auto pos=tail.rfind(marker);
+    if(pos==std::string_view::npos||pos<=20||tail[pos-21]!='\n')return 0;
+    const auto start=pos-20;
+    auto row=tail.substr(start,tail.find('\n',pos)-start);
+    if(row.ends_with('\r'))row.remove_suffix(1);
+    std::string_view at;
+    if(!ymcc::sleepsteam::timestampView(row,at)||at<birth||at>now)return 0;
+    const auto version=row.substr(20+marker.size());
+    std::uint64_t build=0;
+    if(!version.starts_with(' ')||!ymcc::sleepsteam::unsignedDecimal(version.substr(1),build)||!build)return 0;
+    return start;
+}
 inline bool validFact(const TrackerFactTuple& key) noexcept {
     if (!key.selectedGame.pid || !key.selectedGame.birth || key.selectedGame.exactPath.empty() ||
         key.selectedGame.exactPath.size() > 32768 || key.selectedGame.exactPath.find(L'\0') != std::wstring::npos ||
@@ -638,13 +657,22 @@ private:
         observation.win32ErrorKnown=tail.win32ErrorKnown;observation.win32Error=tail.win32Error;
         if(tail.bytes.size()<=steamLogMaximumBytes(kind))observation.bytes=ConsoleTailScope::publish(kind,std::move(tail.bytes));
         if(!held()||!MainTrackerFactsAdapter::sourceCurrent(*key)||!allowed())return refuse(Reason::ContextChanged);
-        observation.metadataComplete=observation.availableKnown&&observation.available&&observation.truncatedKnown&&!observation.truncated&&observation.bytes&&
+        const bool exactRead=observation.availableKnown&&observation.available&&observation.truncatedKnown&&observation.bytes&&
             observation.originalBytesKnown&&observation.copiedBytesKnown&&observation.limitBytesKnown&&observation.limitBytes==steamLogMaximumBytes(kind)&&
-            observation.originalBytes==observation.copiedBytes&&observation.copiedBytes==observation.returnedBytes;
+            observation.copiedBytes==observation.returnedBytes;
+        if(exactRead&&observation.truncated&&kind==SteamLogKind::GameProcess&&observation.readReason==Reason::None&&
+           observation.originalBytes>observation.limitBytes&&observation.copiedBytes==observation.limitBytes){
+            const auto& port=mainReadTailPort();
+            observation.clientSessionOffset=tracker_detail::clientSessionStart(*observation.bytes,
+                port.localSecond(view->steam.birth),port.localSecond(port.nowFileTime()));
+        }
+        observation.metadataComplete=exactRead&&(observation.truncated?observation.clientSessionOffset!=0:
+            observation.originalBytes==observation.copiedBytes);
         view->complete=observation.metadataComplete;
-        view->diagnosticOnly=kind==SteamLogKind::GameProcess&&policy==SteamLogReadPolicy::TruncatedDiagnostic&&observation.availableKnown&&observation.available&&observation.truncatedKnown&&observation.truncated&&observation.bytes;
+        view->diagnosticOnly=!view->complete&&kind==SteamLogKind::GameProcess&&policy==SteamLogReadPolicy::TruncatedDiagnostic&&
+            observation.availableKnown&&observation.available&&observation.truncatedKnown&&observation.truncated&&observation.bytes;
         if(kind==SteamLogKind::GameProcess&&policy!=SteamLogReadPolicy::Raw&&(view->complete||view->diagnosticOnly)){
-            std::string_view bytes=*observation.bytes;
+            std::string_view bytes=observation.trackerText();
             if(view->diagnosticOnly){
                 const auto end=bytes.find('\n');
                 bytes.remove_prefix(end==std::string_view::npos?bytes.size():end+1);
@@ -961,18 +989,14 @@ private:
             if (!contextCurrent(lease,flight->key)) return refuse(TrackerStatus::ContextChanged);
 
             if (!observation.availableKnown || !observation.available) return refuse(TrackerStatus::SourceUnavailable,true);
-            if (!observation.truncatedKnown) return refuse(TrackerStatus::SourceIncomplete,true);
-            if (observation.truncated) return refuse(TrackerStatus::SourceTruncated,true);
-            observation.metadataComplete = observation.bytes && observation.originalBytesKnown &&
-                observation.copiedBytesKnown && observation.limitBytesKnown &&
-                observation.limitBytes == ymcc::sleepsteam::trackerMaximumBytes &&
-                observation.originalBytes == observation.copiedBytes && observation.copiedBytes == observation.returnedBytes;
-            if (!observation.metadataComplete) return refuse(TrackerStatus::SourceIncomplete,true);
+            // Share the source owner's completeness decision with the inventory reader.
+            if (!source->completeGameProcess())
+                return refuse(observation.truncated?TrackerStatus::SourceTruncated:TrackerStatus::SourceIncomplete,true);
             // Exact old tracked() birth window and helper; no new time/path parser.
             const auto& game = key.observation.selectedGame;
             earliest = mainReadTailPort().localSecond(game.birth > 20000000ULL ? game.birth - 20000000ULL : 0);
             latest = mainReadTailPort().localSecond(game.birth <= (std::numeric_limits<std::uint64_t>::max)() - 30000000ULL ? game.birth + 30000000ULL : game.birth);
-            const ymcc::sleepsteam::TrackerTextLines lines(*observation.bytes);
+            const ymcc::sleepsteam::TrackerTextLines lines(observation.trackerText());
             tracker_detail::TrackerSourceInventories inventories;
             parsedSource=tracker_detail::projectSourceImpl(observation.sourceRevision,lines,game.pid,
                 mainReadTailPort().selectedPathUtf8(game.exactPath),earliest,latest,nullptr,nullptr,startup?&inventories:nullptr);
@@ -981,7 +1005,7 @@ private:
             const auto& projected=parsedSource->processLifetime.binding;
             if (projected.status != "tracked" || !projected.exactPath || !projected.sourceLine) {
                 const auto status=tracker_detail::parserStatus(projected.status);
-                if(startup&&status==TrackerStatus::ParserUnknown)*startup={tracker_detail::sourceLines(*observation.bytes),std::move(inventories)};
+                if(startup&&status==TrackerStatus::ParserUnknown)*startup={tracker_detail::sourceLines(observation.trackerText()),std::move(inventories)};
                 return refuse(status,true);
             }
             if (!projected.fullGameIdKnown) return refuse(TrackerStatus::FullGameIdUnknown,true);

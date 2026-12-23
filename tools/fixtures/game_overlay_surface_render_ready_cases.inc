@@ -19,7 +19,15 @@ static void completeWebViewRecovery(){}
 static void recordHealthyWebViewGpuBoot(){}
 static bool focusLightMayRefocus(ULONGLONG){return true;}
 static bool focusSummonRefocus(bool){return true;}
-static void showWindowAnimated(HWND window,int cmd,bool){++regularReveals;ShowWindow(window,cmd);g_ctrl->put_IsVisible(TRUE);}
+static struct {bool isolated=true;} g_aiFanMockSession;
+static bool poolSubmit(std::function<void()>){throw std::logic_error("unselected browser probe");}
+namespace ymcc::rtssguard {
+static const char* browserHook(UINT32){return "not-probed";}
+static bool loaded(){return false;}
+static bool enabled(){return false;}
+}
+static struct {std::uint64_t ticket=0;std::optional<std::uint64_t> suspend;} g_desktopMouseDeferredSummon;
+static void showWindowAnimated(HWND window,int cmd,bool,const std::function<bool()>*,bool*,std::uint64_t,std::optional<std::uint64_t>){++regularReveals;ShowWindow(window,cmd);g_ctrl->put_IsVisible(TRUE);}
 static constexpr bool g_webviewRecoveryInProgress=false;
 static unsigned long long g_webviewExplicitHideRevision=0;
 static bool runtimeWebViewDocumentCurrent(unsigned long long,UINT64){throw std::logic_error("runtime document owned by dedicated fixture");}

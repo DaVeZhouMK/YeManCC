@@ -11,10 +11,18 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'package.json'));
 const vue = require('vue');
 const { parse, compileScript } = require('vue/compiler-sfc');
-const { transformSync } = require('esbuild');
+import {withMonitorModelOutput} from './fixtures/hwinfo_fixture_output.mjs';
+const { transform } = require('esbuild');
+const compile = source=>withMonitorModelOutput(null,'shield-ui',async()=>
+  (await transform(source,{loader:'ts',format:'cjs'})).code);
 const bridgeSource = fs.readFileSync(path.join(root, 'src/bridge/yeman.ts'), 'utf8');
 const settingsSource = fs.readFileSync(path.join(root, 'src/views/SettingsView.vue'), 'utf8');
 const cases = [];
+const presentationFailures=[];
+function checkText(text,pattern){
+  try { assert.match(text,pattern); }
+  catch (error) { presentationFailures.push(error); }
+}
 const powerOnly = process.argv.includes('--power-only');
 async function check(name, run) {
   if (powerOnly && !/coherent snapshot|power scopes|retired admission|Native notification/.test(name)) return;
@@ -29,7 +37,7 @@ function slice(source, start, end) {
 }
 function evaluate(source, imports = {}, globals = {}) {
   const module = { exports: {} };
-  vm.runInNewContext(transformSync(source, { loader: 'ts', format: 'cjs' }).code, {
+  vm.runInNewContext(source, {
     module, exports: module.exports, Error,
     require(name) {
       if (name === 'vue') return vue;
@@ -55,8 +63,12 @@ const cardEntries = templateEntries(settingsParsed.descriptor.template.ast).filt
   node.type === 1 && node.tag === 'section' && node.props.some(prop => prop.name === 'class' && prop.value?.content.split(/\s+/).includes('msi-controller-shield-card')));
 assert.equal(cardEntries.length, 1, 'Settings must mount exactly one real MSI shield card');
 const cardEntry = cardEntries[0];
-assert.ok(cardEntry.ancestors.some(node => node.tag === 'template' && node.props?.some(prop => prop.type === 7 && prop.name === 'slot' && prop.arg?.content === 'device')),
-  'MSI shield card must remain in the actual settings device slot');
+assert.ok(cardEntry.ancestors.some(node => node.tag === 'template' && node.props?.some(prop => prop.type === 7 && prop.name === 'slot' && prop.arg?.content === 'appearance')),
+  'MSI shield card must remain in the current appearance slot');
+assert.ok(cardEntry.ancestors.some(node => node.tag === 'SettingsSections' &&
+  node.props.some(prop => prop.name === 'bind' && prop.arg?.content === 'initial-section' &&
+    prop.exp?.content.startsWith("settingsRoute.query.section === 'device' ? 'appearance' :"))),
+  'Legacy device links must still open the section containing the MSI card');
 assert.ok(cardEntry.node.props.some(prop => prop.type === 7 && prop.name === 'if' && prop.exp?.content === 'msiControllerShield.supported'),
   'The native supported capability must gate the real card');
 const cardSlice = cardEntry.node.loc.source;
@@ -82,11 +94,12 @@ function snapshot(patch = {}) {
 const pending = (patch = {}) => snapshot({ enabled: true, effective: true, applied: false,
   pending: true, lastOutcome: 'pending', lastOutcomeKnown: false, lastOutcomeOk: false,
   requestedEpoch: 11, completedEpoch: 10, ...patch });
+const bridgeCode = await compile(bridgeSlice);
 function port() {
   const calls = [], gets = [], sets = [];
   const fact = { known: true, generation: 4, suspendSerial: 7, observedNotificationSequence: 11, publicationRevision: 2, admissionRevision: 1 };
   let power = fact, readback = () => power;
-  const bridge = evaluate(bridgeSlice, {}, {
+  const bridge = evaluate(bridgeCode, {}, {
     getSharedPowerLifecycle: () => power,
     sharedPowerWriteScope: p => p?.known ? [p.generation,p.suspendSerial,p.observedNotificationSequence] : null,
     sharedPowerOperationKey: p => p?.known ? [p.generation,p.suspendSerial,p.observedNotificationSequence,p.admissionRevision].join(':') : undefined,
@@ -154,8 +167,9 @@ const { descriptor, errors } = parse(componentSource, { filename: 'MsiController
 assert.equal(errors.length, 0);
 const compiledUi = compileScript(descriptor, { id: 'msi-controller-shield-selftest', inlineTemplate: true,
   templateOptions: { compilerOptions: { hoistStatic: false } } }).content;
+const uiCode = await compile(compiledUi);
 function harness(p = port()) {
-  const component = evaluate(compiledUi, {
+  const component = evaluate(uiCode, {
     '@/bridge/yeman': p.bridge,
     '@/components/Toggle.vue': { __esModule: true, default: toggleStub },
     '@/components/InlineIcon.vue': { __esModule: true, default: iconStub },
@@ -258,7 +272,7 @@ await check('loading makes no enabled assumption; only a supported MSI card is v
   assert.equal(h.shieldToggle(), undefined);
   await h.read(snapshot());
   assert.ok(h.shieldToggle());
-  assert.match(h.text(), /微星屏蔽 关闭/);
+  checkText(h.text(), /微星屏蔽 关闭/);
   h.app.unmount();
 });
 await check('known native admission keeps the initial failed read recoverable without claiming execution', async () => {
@@ -267,7 +281,7 @@ await check('known native admission keeps the initial failed read recoverable wi
   assert.ok(h.shieldToggle());
   assert.equal(h.ui.msiShieldSnapshotCurrent, false);
   assert.equal(h.ui.msiShieldExecutionStatus, '总体 待确认');
-  assert.match(h.text(), /读取失败，请重新进入设置/);
+  checkText(h.text(), /读取失败，请重新进入设置/);
   assert.doesNotMatch(h.text(), /总体 OK/);
   await h.read(snapshot({ enabled: true, applied: true }));
   assert.equal(h.ui.msiShieldExecutionStatus, '总体 OK（屏蔽已执行）');
@@ -290,7 +304,7 @@ await check('pending, retrying and mismatched epochs stay in progress', async ()
   for (const state of [pending(), pending({ lastOutcome: 'retrying' }), snapshot({ enabled: true, applied: true, requestedEpoch: 11 })]) {
     await h.read(state);
     assert.equal(h.ui.msiShieldExecutionStatus, '总体 执行中');
-    assert.match(h.text(), /按键效果 待验证/);
+    checkText(h.text(), /按键效果 待验证/);
     assert.doesNotMatch(h.text(), /总体 OK/);
   }
   h.app.unmount();
@@ -310,7 +324,7 @@ await check('page reload completes a pending operation without a manual refresh 
   assert.equal(h.p.calls.length, count + 1);
   assert.equal(h.p.calls.at(-1).command, 'msiControllerShield.get');
   assert.equal(h.ui.msiShieldExecutionStatus, '总体 OK（屏蔽已执行）');
-  assert.match(h.text(), /按键效果 待验证/);
+  checkText(h.text(), /按键效果 待验证/);
   h.app.unmount();
 });
 await check('completed toggle is concise with no duplicate success message', async () => {
@@ -318,7 +332,7 @@ await check('completed toggle is concise with no duplicate success message', asy
   await h.set(true, snapshot({ enabled: true, effective: true, applied: true }));
   assert.equal(h.ui.msiShieldExecutionStatus, '总体 OK（屏蔽已执行）');
   assert.equal(h.ui.msiShieldStatus, '');
-  assert.match(h.text(), /微星屏蔽 开启/);
+  checkText(h.text(), /微星屏蔽 开启/);
   h.app.unmount();
 });
 await check('generic completion or explicitly unknown/failed outcome never implies applied', async () => {
@@ -333,7 +347,9 @@ await check('off completes only with applied false and both owners released', as
   const h = harness(); await h.read(snapshot({ enabled: true, applied: true }));
   await h.set(false, snapshot());
   assert.equal(h.ui.msiShieldExecutionStatus, '总体 OK（屏蔽已关闭）');
-  assert.match(h.text(), /前端未运行时可手动启动/);
+  // Preserve the actual rendered text, then finish ownership and power checks
+  // before reporting a missing recovery hint.
+  checkText(h.text(), /前端未运行时可手动启动/);
   await h.read(snapshot({ applied: true }));
   assert.equal(h.ui.msiShieldExecutionStatus, '总体 待确认');
   assert.doesNotMatch(h.text(), /前端未运行时可手动启动/);
@@ -347,7 +363,7 @@ await check('remaining shortcut or isolation ownership is visible without claimi
     assert.doesNotMatch(h.text(), /总体 OK|前端未运行时可手动启动/);
   }
   await h.read(snapshot({ shortcutOwnerActive: true }));
-  assert.match(h.text(), /专用键接管 开启/);
+  checkText(h.text(), /专用键接管 开启/);
   h.app.unmount();
 });
 await check('missing ownership or completion remains unknown', async () => {
@@ -356,7 +372,7 @@ await check('missing ownership or completion remains unknown', async () => {
     await h.read(state);
     assert.equal(h.ui.msiShieldExecutionStatus, '总体 待确认');
   }
-  assert.match(h.text(), /专用键接管 待确认/);
+  checkText(h.text(), /专用键接管 待确认/);
   h.app.unmount();
 });
 await check('read failures retain card and requested switch but hide stale success', async () => {
@@ -369,7 +385,7 @@ await check('read failures retain card and requested switch but hide stale succe
     assert.equal(h.ui.msiShieldSnapshotCurrent, false);
     assert.equal(h.ui.msiShieldExecutionStatus, '总体 待确认');
     assert.equal(h.ui.msiShieldStatus, '读取失败，请重新进入设置');
-    assert.match(h.text(), /专用键接管 待确认/);
+    checkText(h.text(), /专用键接管 待确认/);
     assert.equal(h.ui.msiShieldBusy, false);
   }
   h.app.unmount();
@@ -423,27 +439,27 @@ await check('older successful IPC without epoch metadata still supports executio
   for (const field of ['requestedEpoch', 'completedEpoch', 'lastOutcomeKnown', 'lastOutcomeOk']) delete state[field];
   await h.read(state);
   assert.equal(h.ui.msiShieldExecutionStatus, '总体 OK（屏蔽已执行）');
-  assert.match(h.text(), /基础服务 待确认/);
+  checkText(h.text(), /基础服务 待确认/);
   h.app.unmount();
 });
 await check('service state requires matching operation and a known service-state read', async () => {
   const h = harness();
   const observation = { observedRequestedEpoch: 10, stateRead: true, serviceState: 1 };
   await h.read(snapshot({ enabled: true, applied: true, protectedServiceObservation: observation }));
-  assert.match(h.text(), /基础服务 关闭（执行时）/);
+  checkText(h.text(), /基础服务 关闭（执行时）/);
   await h.read(snapshot({ protectedServiceObservation: { ...observation, serviceState: 4 } }));
-  assert.match(h.text(), /基础服务 开启（执行时）/);
+  checkText(h.text(), /基础服务 开启（执行时）/);
   for (const patch of [{ observedRequestedEpoch: 9 }, { observedRequestedEpoch: undefined }, { stateRead: false }]) {
     await h.read(snapshot({ protectedServiceObservation: { ...observation, ...patch } }));
-    assert.match(h.text(), /基础服务 待确认/);
+    checkText(h.text(), /基础服务 待确认/);
   }
   await h.read(pending({ protectedServiceObservation: observation }));
-  assert.match(h.text(), /基础服务 待确认/);
+  checkText(h.text(), /基础服务 待确认/);
   h.app.unmount();
 });
 await check('physical-controller report alone never verifies OEM key suppression', async () => {
   const h = harness(); await h.read(snapshot({ enabled: true, applied: true, physicalControllerVerified: true }));
-  assert.match(h.text(), /按键效果 待验证/);
+  checkText(h.text(), /按键效果 待验证/);
   assert.doesNotMatch(h.text(), /按键效果 OK|Steam.*通过/);
   h.app.unmount();
 });
@@ -509,4 +525,6 @@ await check('source integration uses manual getter with no polling or unrelated 
   compileScript(parsed.descriptor, { id: 'settings-full-syntax-check', inlineTemplate: true });
 });
 if (powerOnly) assert.equal(cases.length, 5);
+if(presentationFailures.length)throw new AggregateError(presentationFailures,
+  'MSI presentation failures: '+presentationFailures.length+' after '+cases.length+' scenarios');
 console.log('PASS msi_controller_shield_ui_selftest: ' + cases.length + ' cases (mock IPC/Vue only)');

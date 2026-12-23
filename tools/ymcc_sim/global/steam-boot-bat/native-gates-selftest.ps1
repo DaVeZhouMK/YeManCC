@@ -64,15 +64,14 @@ public static class YmBootWindowFixture {
 $script:fixtureSteam=@();$script:fixtureHelpers=@();$script:processQueries=0
 function Get-Process {param([string[]]$Name,$ErrorAction)
  $script:processQueries++
- if(@($Name).Count -eq 1 -and $Name[0] -ieq 'Steam'){return $script:fixtureSteam}
- if(@($Name).Count -eq 1 -and $Name[0] -ieq 'steamwebhelper'){return $script:fixtureHelpers}
+ if(@($Name).Count -eq 2 -and $Name[0] -ieq 'Steam' -and $Name[1] -ieq 'steamwebhelper'){return $script:fixtureSteam+$script:fixtureHelpers}
  throw 'Unexpected process query escaped the fixture'
 }
 function Get-BootXboxTargets {return @()}
 function Reset-WindowFixture {
  $script:session=42;$script:steamRoot='G:\FixtureSteam'
- $script:fixtureSteam=@([pscustomobject]@{Id=11;SessionId=42;Path='G:\FixtureSteam\steam.exe'})
- $script:fixtureHelpers=@([pscustomobject]@{Id=88;SessionId=42;Path='G:\FixtureSteam\bin\cef\cef.win64\steamwebhelper.exe';StartTime=[DateTime]::FromFileTimeUtc(134000000000000000L)})
+ $script:fixtureSteam=@([pscustomobject]@{Id=11;ProcessName='Steam';SessionId=42;Path='G:\FixtureSteam\steam.exe'})
+ $script:fixtureHelpers=@([pscustomobject]@{Id=88;ProcessName='steamwebhelper';SessionId=42;Path='G:\FixtureSteam\bin\cef\cef.win64\steamwebhelper.exe';StartTime=[DateTime]::FromFileTimeUtc(134000000000000000L)})
  $script:processQueries=0;[YmBootWindowFixture]::Windows.Clear();[YmBootWindowFixture]::Enumerations=0
 }
 function Add-WindowFixture([long]$Handle,[uint32]$Owner,[bool]$Visible=$true,[string]$Class='SDL_app',[long]$Style=0,[long]$ExStyle=262144) {
@@ -82,7 +81,7 @@ $script:windowCases=0
 Reset-WindowFixture;Add-WindowFixture 100 88;$selected=Get-BootSnapshot;$script:windowCases++
 Assert ($selected.SteamRunning -and $selected.SteamWindow -and $script:steamWindow.ToInt64() -eq 100) 'actual BPM selector admits visible SDL_app from current Steam helper'
 Assert ($script:steamWindowPid -eq 88 -and $script:steamWindowBirth -eq 134000000000000000L) 'selected HWND retains its actual helper PID and birth for later revalidation'
-Assert ([YmBootWindowFixture]::Enumerations -eq 1 -and $script:processQueries -eq 2) 'one snapshot uses one bounded window walk and two fixture process queries'
+Assert ([YmBootWindowFixture]::Enumerations -eq 1 -and $script:processQueries -eq 1) 'one snapshot uses one bounded window walk and one combined fixture process query'
 Reset-WindowFixture;Add-WindowFixture 200 999;$selected=Get-BootSnapshot;$script:windowCases++
 Assert (-not $selected.SteamWindow -and $script:steamWindow.ToInt64() -eq 0) 'monitor or unrelated SDL_app never becomes Steam merely through window class and styles'
 Reset-WindowFixture;Add-WindowFixture 200 999;Add-WindowFixture 100 88;$selected=Get-BootSnapshot;$script:windowCases++

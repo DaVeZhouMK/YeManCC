@@ -6,12 +6,13 @@ import OverflowGameName from './OverflowGameName.vue';
 import AppIcon from '@/components/AppIcon.vue';
 import GameTrainerMenu from '@/components/GameTrainerMenu.vue';
 import GameLosslessSettings from './GameLosslessSettings.vue';
-import { captureYSettings, saveYSettings, ySettings } from './yLosslessOptions';
+import { captureYSettings, gameFrameSetting, saveYSettings, ySettings } from './yLosslessOptions';
 import type { YLosslessOptions, LosslessPermit } from '@/bridge/quickapp';
 import GameLosslessMenu from '@/components/GameLosslessMenu.vue';
 import losslessAppIcon from '@/assets/apps/lossless-scaling.png';
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
 import { captureTaskBatchPower, executePowerScoped } from '@/bridge/yeman';
+import { SCREEN_DOWNLOAD_PATH } from '@/bridge/quickAppDefaults';
 import GameCustomProfilePanel from '@/components/GameCustomProfilePanel.vue';
 import MenuBubble from './MenuBubble.vue';
 import { menuTool,scheduleCapture } from '@/bridge/gameMenuTools';
@@ -109,8 +110,9 @@ const gear = ref<HTMLButtonElement|null>(null);
 const settings = ref<{origin:KeyFeedbackScope|null;permit:LosslessPermit;path:string;current:()=>boolean}|null>(null);
 const savedSettings = ref<YLosslessOptions>();
 const losslessHint = computed(()=>{
-  const frame=losslessState.value?.profile?.block.match(/<FrameGeneration>\s*(\w+)\s*<\/FrameGeneration>/)?.[1] ?? savedSettings.value?.frame;
-  const label=frame==='LSFG3'?'LSFG 3.1':frame==='NONE'?'缩放':'LSFG 4.0';
+  const frame=savedSettings.value?.frame;
+  const profile=losslessState.value?.profile;
+  const label=profile ? gameFrameSetting(profile.block)||'游戏配置' : (frame==='LSFG3'?'LSFG 3.1':frame==='NONE'?'缩放':'LSFG 4.0');
   return (losslessNext.value==='off'?'停止':'启动')+' · '+label;
 });
 const losslessEntry = ref<HTMLButtonElement | null>(null);
@@ -281,7 +283,29 @@ const targetName = computed(() => targetGame.value
   : '未识别游戏');
 // 修改器是独立的异步任务：它处理中只锁住自身按钮，不能阻塞游戏菜单
 // 的其它功能（暂停、变速、FSR、黑白名单、专属配置等）。
-const disabledForAction = computed(() => busy.value || speedBusy.value || pauseBusy.value || closeBusy.value || desktopBusy.value || taskViewBusy.value);
+const downloadBusy = ref(false);
+const disabledForAction = computed(() => busy.value || speedBusy.value || pauseBusy.value || closeBusy.value || desktopBusy.value || taskViewBusy.value || downloadBusy.value);
+
+async function screenDownload() {
+  if (disabledForAction.value || disposed || !props.open) return;
+  const permit = captureSharedPowerPublicationPermit();
+  if (!permit?.current()) { status('', '电源尚未就绪，请重试'); return; }
+  const epoch = taskViewSessionEpoch;
+  const current = () => !disposed && props.open && epoch === taskViewSessionEpoch && permit.current();
+  const release = tryAcquireQuickAction('top-screen-download');
+  if (!release) return;
+  downloadBusy.value = true;
+  try {
+    const power = captureTaskBatchPower(undefined, undefined, permit);
+    if (!await executePowerScoped(SCREEN_DOWNLOAD_PATH, [], current, power)) throw new Error();
+    if (current()) emit('close-request');
+  } catch {
+    if (current()) status('', '关屏下载启动未确认');
+  } finally {
+    downloadBusy.value = false;
+    release();
+  }
+}
 
 function status(message = '', error = ''): void {
   statusMsg.value = message;
@@ -888,7 +912,7 @@ function openSettings(event:MouseEvent) {
 }
 function closeSettings(value?:YLosslessOptions) {
   settings.value=null;
-  if(value){savedSettings.value=value;status('已保存，插帧设置仅在新建 EXE 预设时生效')}
+  if(value){savedSettings.value=value;status('已保存，画面预设用于新增 EXE，文件选择在下次启动时生效')}
   void nextTick(()=>{
     const modal=topGamepadModal(document);
     if(gear.value?.isConnected && (!modal||modal.contains(gear.value)))focusGamepadElement(gear.value);
@@ -1363,7 +1387,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 视觉顺序即手柄横向顺序：data-gp-col 必须与按钮的 DOM 顺序一致（0 切换程序、
-         1 返回桌面、2 暂停游戏、3 关闭游戏），否则手柄左右与看到的图标对不上。 -->
+         1 返回桌面、2 暂停游戏、3 关屏下载、4 关闭游戏）。 -->
     <div class="quick-game-controls" data-gp-group="game-quick-game-controls" data-gp-game-row="controls">
       <button type="button" data-gp-row="0" data-gp-col="0" data-gp-game-control="switch-program" data-key-feedback-own-cue :disabled="disabledForAction" @click="openTaskView">
         <AppIcon name="monitor" />切换程序
@@ -1374,7 +1398,10 @@ onBeforeUnmount(() => {
       <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue :disabled="disabledForAction || (!paused && !targetGame)" @click="requestPause">
         <AppIcon :name="paused ? 'play' : 'pause'" />{{ paused ? '继续游戏' : '暂停游戏' }}
       </button>
-      <button type="button" class="danger" data-gp-row="0" data-gp-col="3" data-key-feedback-own-cue :disabled="disabledForAction || !targetGame" @click="closeCurrentGame">
+      <button type="button" data-gp-row="0" data-gp-col="3" data-gp-game-control="screen-download" :disabled="disabledForAction" @click="screenDownload">
+        <svg class="app-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 4h18v12H3zM8 20h8M12 16v4M12 7v5M9 10l3 3 3-3"/></svg>关屏下载
+      </button>
+      <button type="button" class="danger" data-gp-row="0" data-gp-col="4" data-key-feedback-own-cue :disabled="disabledForAction || !targetGame" @click="closeCurrentGame">
         <AppIcon name="close" />关闭游戏
       </button>
     </div>
@@ -1398,7 +1425,7 @@ onBeforeUnmount(() => {
         </button>
         <button ref="gear" type="button" class="y-lossless-gear" aria-label="小黄鸭设置" aria-haspopup="dialog" :aria-expanded="!!settings" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="2" data-gp-game-control="lossless-settings" data-key-feedback-own-cue :disabled="disabledForAction||losslessState?.pending" @click="openSettings"><AppIcon name="settings"/></button>
       </div>
-      <GameLosslessSettings v-if="settings" v-bind="settings" :initial="savedSettings" :manage="!!losslessState?.profile" @close="closeSettings()" @saved="closeSettings" @manage="manageSettings"/>
+      <GameLosslessSettings v-if="settings" v-bind="settings" :initial="savedSettings" :game-setting="gameFrameSetting(losslessState?.profile?.block)" :manage="!!losslessState?.profile" @close="closeSettings()" @saved="closeSettings" @manage="manageSettings"/>
       <GameLosslessMenu v-if="losslessMenu" :origin="losslessMenu.origin" :game-name="targetName" :removable="!!losslessState?.profile" :disabled="disabledForAction || losslessReading || !!losslessState?.pending || !losslessState?.controlAvailable" @close="closeLosslessMenu" @action="onLosslessMenuAction" />
       <button type="button" class="quick-action" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="0" data-gp-game-control="trainer-menu" data-key-feedback-own-cue :disabled="disabledForAction" :aria-expanded="trainerMenuOpen" aria-haspopup="dialog" @click="openTrainerMenu">
         <AppIcon :name="trainerBusy ? 'close' : 'play'" /><span><strong>{{ trainerButtonLabel }}</strong><small>{{ trainerBusy ? trainerButtonHint : '启动与管理' }}</small></span>
@@ -1520,7 +1547,7 @@ onBeforeUnmount(() => {
 .quick-action strong { font-size: 11px; }
 .quick-action small, .quick-speed-title { color: var(--text-dim); font-size: 9px; }
 .lossless-app-icon { width:16px;height:16px;object-fit:contain;flex:0 0 16px; }
-.quick-lossless-text { flex: 1; }
+.quick-lossless-text { flex: 1; min-width: 0; }
 .quick-action .quick-lossless-text small { display:flex;align-items:center;gap:6px; }
 .quick-action .lossless-program-dot { display:inline-block;flex:0 0 7px; width:7px; height:7px; border-radius:50%; background:#c4c4c4; }
 .lossless-program-dot.running { background:#4cc38a; }
@@ -1539,7 +1566,8 @@ onBeforeUnmount(() => {
 .quick-submenu-chevron { display: inline-flex; align-items: center; justify-content: center; width: 22px; margin-left: auto; color: var(--accent); font-size: 16px; line-height: 1; }
 .quick-submenu-pop-enter-active, .quick-submenu-pop-leave-active { transition: opacity .16s ease, transform .16s ease; transform-origin: top center; }
 .quick-submenu-pop-enter-from, .quick-submenu-pop-leave-to { opacity: 0; transform: translateY(-5px) scale(.985); }
-.quick-game-controls { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.quick-game-controls { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.quick-game-controls button { flex-direction: column; }
 .quick-game-controls button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 0; min-height: 38px; padding: 6px 5px; border: 1px solid rgba(255,255,255,.08); border-radius: 8px; background: var(--bg-input); color: var(--text); font-size: 10px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .quick-game-controls button :deep(.app-icon) { width: 14px; height: 14px; flex: 0 0 auto; }
 .quick-game-controls button.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
@@ -1602,7 +1630,7 @@ body [data-gp-game-quick-menu] .y-lossless-pair .quick-lossless{border-radius:9p
   line-height:1.35!important;
 }
 [data-gp-game-quick-menu].integrated-game-menu button small{font-weight:500!important}
-[data-gp-game-quick-menu] .quick-lossless-text small{white-space:nowrap}
+[data-gp-game-quick-menu] .quick-lossless-text small{white-space:normal;flex-wrap:wrap;row-gap:1px}
 .y-menu-options:is(.trainer-menu,.menu-backend){border:1px solid #344457!important;border-radius:11px!important;background:var(--bg-solid)!important;box-shadow:0 12px 32px #0009!important}
 .y-menu-options:is(.trainer-menu,.menu-backend) button,
 [data-gp-game-quick-menu] .menu-fly button,

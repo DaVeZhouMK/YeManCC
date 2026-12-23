@@ -1,10 +1,31 @@
 // Real feedback card/controls; IPC, settings, and backend calls are in-memory only.
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {createServer} from 'node:http';import crypto from 'node:crypto';
-const repo=process.cwd(),out=path.resolve(process.argv[2]);fs.mkdirSync(out,{recursive:true});const req=createRequire(path.join(repo,'package.json'));
-const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');const{chromium}=createRequire(process.env.YMCC_UI_TEST_REQUIRE_ANCHOR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_lighting.cjs')('playwright');
+import {pathToFileURL} from 'node:url';
+// Lifecycle and feedback adapters generate a copy beside their own receipts.
+const probe=['browser-probe.mjs','real-component-feedback-probe.mjs'].includes(path.basename(import.meta.filename));
+const repo=probe?process.cwd():path.resolve(import.meta.dirname,'..');
+assert(!path.relative('G:/YeManCC-Work/Mainline/YeManCC-source/YeManCC',repo));
+const helper=file=>import(pathToFileURL(path.join(repo,'tools',file)).href);
+const {withBrowserFixtureOutput}=await helper('fixtures/browser_fixture_output.mjs');
+const {fixtureBrowserExecutable}=await helper('fixtures/hwinfo_fixture_output.mjs');
+const {displayOwnerDirectory,launchBootBrowser,captureBootFixturePng,writeBootFixtureFile}=await helper('boot_modes_fixture/harness.mjs');
+const requested=process.argv[2]??null;
+assert(process.argv.length<=3 && (requested===null || (requested && !requested.startsWith('--'))));
+if(probe){
+ assert(requested && !path.relative(import.meta.dirname,displayOwnerDirectory(requested)));
+ const rel=path.relative(path.resolve(repo,'../../../Testing/YMCC/Evidence'),import.meta.dirname);
+ assert(rel&&!path.isAbsolute(rel)&&!rel.startsWith('..'));
+}
+const anchor=process.env.YMCC_UI_TEST_REQUIRE_ANCHOR;
+const runtime=displayOwnerDirectory(anchor!==undefined?path.dirname(anchor):process.env.YMCC_UI_BROWSER_MODULE_DIR||path.resolve(repo,'../../../Testing/YMCC/Evidence/PowerPageLaunch-20261207/browser-deps'));
+const executablePath=fixtureBrowserExecutable(process.env.YMCC_UI_BROWSER_EXE);
+await withBrowserFixtureOutput(probe?null:requested,async scratch=>{
+const out=probe?import.meta.dirname:scratch;
+const req=createRequire(path.join(repo,'package.json'));
+const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');const{chromium}=createRequire(path.join(runtime,'_lighting.cjs'))('playwright');
 const styles=[],errors=[],cases=[];
 const mocks={
- '@/bridge/api':`export const gamepadFeedback={capabilities:async()=>structuredClone(window.f.caps),setLed:async a=>{window.f.applies.push(structuredClone(a));if(window.f.failure!==undefined)return {ok:false,reason:window.f.failure};if(window.f.busy>0){window.f.busy--;return {ok:false,reason:"owner-lease-busy"}}return {ok:true,physicalEffectVerified:false}},vibrate:async()=>{throw Error('Unexpected vibration')}};`,
+ '@/bridge/api':`export const gamepadFeedback={capabilities:async()=>structuredClone(window.f.caps),setLed:async a=>{window.f.applies.push(structuredClone(a));if(window.f.failure!==undefined)return {ok:false,reason:window.f.failure,note:window.f.note};if(window.f.busy>0){window.f.busy--;return {ok:false,reason:"owner-lease-busy"}}return {ok:true,physicalEffectVerified:false}},vibrate:async()=>{throw Error('Unexpected vibration')}};`,
  '@/bridge/ipc':`export async function invoke(){return {}};`,
  '@/bridge/powerLifecycleState':`export function captureSharedPowerPublicationPermit(){return {wire:{},current:()=>true,check(){}}}export async function confirmSharedPowerPublication({current}){return current()}export function onSharedPowerLifecycle(){return ()=>{}}`,
  '@/bridge/settingsRepository':`export async function loadScopedSettings(scope){scope.check();if(window.__settingsRuntimeFallback)throw Error('settings unavailable');return structuredClone(window.f.settings)};export async function saveSettingsSection(section,value){window.f.saved.push({section,value:JSON.parse(JSON.stringify(value))});Object.assign(window.f.settings[section].feedback.lighting,JSON.parse(JSON.stringify(value.feedback.lighting)))};`,
@@ -32,13 +53,15 @@ async function listenForBrowser(){
  }
  throw new Error('Could not reserve a browser-compatible loopback port');
 }
-await listenForBrowser();let browser;
+await listenForBrowser();let session;
 try{
- browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});const page=await browser.newPage({viewport:{width:1280,height:900}});page.on('pageerror',e=>errors.push(e.message));await page.goto('http://127.0.0.1:'+server.address().port);
+ session=await launchBootBrowser(()=>chromium,{executablePath});const page=await session.browser.newPage({serviceWorkers:'block',viewport:{width:1280,height:900}});page.on('pageerror',e=>errors.push(e.message));const origin='http://127.0.0.1:'+server.address().port;
+ await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+ await page.goto(origin);
  await page.locator('.preset-field').waitFor();await page.waitForFunction(()=>window.f.applies.length===1);await page.getByRole('status').filter({hasText:'实体效果仍需手动确认'}).waitFor();cases.push('successful lighting receipt without physical proof stays visibly unconfirmed');assert.equal(await page.locator('.preset-field button').first().textContent().then(s=>s.trim()),'预设 9');let call=await page.evaluate(()=>window.f.applies[0]);assert.equal(call.mode,'preset');assert.equal(call.presetId,'LEDPreset_OneXPlayerX1_Preset09');assert.equal(call.brightness,42);assert.equal(await page.locator('.color-field').count(),0);cases.push('persisted stable preset ID reaches real card/API args, not enum128 or array position');
- await page.locator('.preset-field button').first().click();assert.equal(await page.getByRole('option').count(),11);await page.getByRole('option',{name:'预设 11',exact:true}).click();await page.waitForFunction(()=>window.f.applies.length===2);call=await page.evaluate(()=>window.f.applies[1]);assert.equal(call.presetId,'LEDPreset_OneXPlayerX1_Preset11');const saved=await page.evaluate(()=>window.f.saved.at(-1).value.feedback.lighting.presetId);assert.equal(saved,call.presetId);cases.push('real preset selection persists and applies the same stable ID');await page.screenshot({path:path.join(out,'onex-preset-card.png')});
+ await page.locator('.preset-field button').first().click();assert.equal(await page.getByRole('option').count(),11);await page.getByRole('option',{name:'预设 11',exact:true}).click();await page.waitForFunction(()=>window.f.applies.length===2);call=await page.evaluate(()=>window.f.applies[1]);assert.equal(call.presetId,'LEDPreset_OneXPlayerX1_Preset11');const saved=await page.evaluate(()=>window.f.saved.at(-1).value.feedback.lighting.presetId);assert.equal(saved,call.presetId);cases.push('real preset selection persists and applies the same stable ID');if(requested)await captureBootFixturePng(page,out,'onex-preset-card.png');
  await page.locator('.effect-field button').first().click();await page.getByRole('option',{name:'常亮',exact:true}).click();await page.waitForFunction(()=>window.f.applies.length===3);assert.equal(await page.locator('.preset-field').count(),0);assert.equal(await page.locator('.color-field').count(),1);call=await page.evaluate(()=>window.f.applies.at(-1));assert.equal(call.mode,'solid');assert.equal(call.presetId,undefined);cases.push('normal color mode resumes its existing route without preset ID');
- await page.evaluate(()=>window.mount('loki'));await page.waitForFunction(()=>window.f.applies.length===1);assert.equal(await page.getByRole('slider',{name:'亮度',exact:true}).count(),0);assert.equal(await page.locator('.color-field').count(),1);assert.equal(await page.locator('.preset-field').count(),0);cases.push('Loki keeps normal color and on/off controls without a no-op brightness slider');await page.screenshot({path:path.join(out,'loki-color-without-fake-brightness.png')});
+ await page.evaluate(()=>window.mount('loki'));await page.waitForFunction(()=>window.f.applies.length===1);assert.equal(await page.getByRole('slider',{name:'亮度',exact:true}).count(),0);assert.equal(await page.locator('.color-field').count(),1);assert.equal(await page.locator('.preset-field').count(),0);cases.push('Loki keeps normal color and on/off controls without a no-op brightness slider');if(requested)await captureBootFixturePng(page,out,'loki-color-without-fake-brightness.png');
  await page.evaluate(()=>window.mount('mini'));await page.waitForFunction(()=>window.f.applies.length===1);assert.equal(await page.getByRole('slider',{name:'亮度',exact:true}).count(),1);assert.equal(await page.locator('.preset-field').count(),0);assert.equal(await page.locator('.unavailable-hint').filter({hasText:'预设暂不可用'}).count(),1);await page.locator('.effect-field button').first().click();assert.equal(await page.getByRole('option',{name:'预设',exact:true}).count(),0);assert.equal(await page.getByRole('option',{name:'彩虹',exact:true}).count(),1);cases.push('Mini retains HID light/brightness with explicit unsupported preset rather than serial fallback');
  await page.evaluate(()=>window.mount('x2mini'));
  await page.waitForFunction(()=>window.f.applies.length===1);
@@ -114,5 +137,19 @@ try{
  }
  cases.push('Aura failures identify the affected operation, without automatic replay');
  cases.push('Legacy empty failure reason remains actionable');
- assert.deepEqual(errors,[]);fs.writeFileSync(path.join(out,'browser-results.json'),JSON.stringify({ok:true,cases,errors,browserPort:server.address().port,hardwareIo:false,HCAssemblyLoaded:false,scope:'real Vue card and controls with IPC/settings memory fakes'},null,2));console.log('LIGHTING_OPERATIONS_BROWSER_OK groups='+cases.length+' deviceOperations=0');
-}finally{await browser?.close();await new Promise(r=>server.close(r));}
+ for(const [note,message] of [
+   ["Access to the path 'COM3' is denied.",'灯光串口访问被拒绝'],
+   ['OneX lighting serial port not found; expectedDescriptor=private','未找到可用的灯光串口'],
+   ['onex-write-queue-timeout','灯光写入未确认'],
+   ["Access to the path 'COM3/private' is denied.",'灯光组件未完成设置'],
+ ]) {
+   await page.evaluate(value=>{window.mount('onex');window.f.failure='light-setter-result-not-ok';window.f.note=value;},note);
+   const status=page.locator('.feedback-status').filter({hasText:message});
+   await status.waitFor({timeout:3000});
+   assert.doesNotMatch(await status.textContent(),/private|COM3/);
+   assert.equal(await page.evaluate(()=>window.f.applies.length),1);
+ }
+ cases.push('OneX serial denial, absent port, queue failure and untrusted note are distinct with no raw path exposure');
+ assert.deepEqual(errors,[]);if(requested)writeBootFixtureFile(out,'browser-results.json',JSON.stringify({ok:true,cases,errors,browserPort:server.address().port,hardwareIo:false,HCAssemblyLoaded:false,scope:'real Vue card and controls with IPC/settings memory fakes'},null,2));console.log('LIGHTING_OPERATIONS_BROWSER_OK groups='+cases.length+' deviceOperations=0');
+}finally{try{await session?.close();}finally{await new Promise(r=>server.close(r));}}
+});

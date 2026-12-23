@@ -66,19 +66,45 @@ function pinFixtureBuild(dir,names,label){
   const root=path.resolve(import.meta.dirname,'../../../../../Testing/YMCC/Evidence/Build/Sim');
   const relative=path.relative(root,dir);
   assert(!path.isAbsolute(relative)&&/^(Runs|Temp)[\\/][^\\/]+/.test(relative));
-  const inspect=name=>{
-    const file=path.join(dir,name);
-    const info=fs.lstatSync(file,{bigint:true});
-    assert(info.isFile()&&!info.isSymbolicLink()&&info.nlink===1n&&info.ino>0n&&info.size>0n&&info.size<=128n*1024n*1024n);
+  const chunk=Buffer.allocUnsafe(64*1024);
+  const stamps=new Map();
+  function stamp(s){
+    assert(s.isFile()&&!s.isSymbolicLink()&&s.nlink===1n&&s.ino>0n&&s.size>0n&&s.size<=128n*1024n*1024n);
+    return [s.ino,s.birthtimeNs,s.size,s.mtimeNs,s.ctimeNs].join('/');
+  }
+  function current(name){
+    const file=path.join(dir,name),info=fs.lstatSync(file,{bigint:true});
     assert.equal(path.relative(file,fs.realpathSync.native(file)),'');
-    return {name,identity:[info.dev,info.ino,info.birthtimeNs].join('/'),bytes:Number(info.size),
-      sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')};
-  };
+    const id=stamp(info);
+    if(stamps.has(name))assert.equal(id,stamps.get(name),label+' build changed before cleanup');
+    else stamps.set(name,id);
+    return info;
+  }
+  function inspect(name){
+    const info=current(name),bytes=Number(info.size),hash=createHash('sha256');
+    const fd=fs.openSync(path.join(dir,name),'r');
+    try{
+      const verify=()=>assert.equal(stamp(fs.fstatSync(fd,{bigint:true})),stamps.get(name),label+' build changed during read');
+      verify();
+      for(let offset=0;offset<bytes;){
+        const n=fs.readSync(fd,chunk,0,Math.min(chunk.length,bytes-offset),offset);
+        assert(n>0,label+' short artifact read');
+        hash.update(chunk.subarray(0,n));
+        offset+=n;
+      }
+      verify();
+    }finally{fs.closeSync(fd);}
+    current(name);
+    return {name,identity:[info.dev,info.ino,info.birthtimeNs].join('/'),bytes,sha256:hash.digest('hex')};
+  }
   const files=names.map(inspect);
   return ()=>{
     for(const pin of files)assert.deepEqual(inspect(pin.name),pin,label+' build changed before cleanup');
-    fs.writeFileSync(path.join(dir,'build-hashes.json'),JSON.stringify(files,null,2),{flag:'wx'});
-    for(const pin of files)fs.unlinkSync(path.join(dir,pin.name));
+    const receipt='build-hashes.json',encoded=JSON.stringify(files,null,2);
+    fs.writeFileSync(path.join(dir,receipt),encoded,{flag:'wx'});
+    assert.equal(inspect(receipt).sha256,createHash('sha256').update(encoded).digest('hex'));
+    for(const name of names)current(name);
+    for(const name of names){current(receipt);current(name);fs.unlinkSync(path.join(dir,name));}
     return files.reduce((sum,file)=>sum+file.bytes,0);
   };
 }

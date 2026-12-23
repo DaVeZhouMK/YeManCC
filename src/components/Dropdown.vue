@@ -9,6 +9,7 @@ export interface DropdownOption {
   value: string | number;
   label: string;
   sub?: string;
+  muted?: boolean;
   disabled?: boolean;
   /** Optional visual grouping; headers are never selectable or gamepad targets. */
   group?: string;
@@ -480,7 +481,7 @@ function onGpNav(e: Event) {
           <button
             type="button"
             class="dd-option"
-            :class="{ 'dd-opt-selected': o.value === modelValue, 'dd-opt-disabled': o.disabled }"
+            :class="{ 'dd-opt-selected': o.value === modelValue, 'dd-opt-disabled': o.disabled, 'dd-opt-muted': o.muted }"
             :data-hl="i === highlight"
             :data-dd-index="i"
             role="option"
@@ -666,4 +667,5 @@ function onGpNav(e: Event) {
   opacity: 0;
   transform: translateY(calc(-1 * var(--dd-popup-enter-offset, 4px)));
 }
+.dd-option.dd-opt-muted .dd-opt-label {color:var(--text-dim)}
 </style>

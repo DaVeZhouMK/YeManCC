@@ -31,7 +31,7 @@ const motionStyle=computed(()=>({transform:`perspective(480px) rotateX(${motion.
   </svg>
   <div class="gyro-preview-controls">
    <div class="gyro-integrated-power"><slot name="power"/></div>
-   <div class="gyro-state-line" aria-live="polite"><span class="gyro-state" :data-tone="connected ? 'on' : 'off'"><i/>{{connected?'传感器已连接':'等待传感器输入'}}</span><span class="gyro-state" :data-tone="calibrationTone" :title="calibrationError || calibrationText"><i/>{{calibrationError?'校准未完成':calibrationText}}</span></div>
+   <div class="gyro-state-line" aria-live="polite"><span class="gyro-state" :data-tone="connected ? 'on' : 'off'"><i/>{{power==='off'?'信号已断开':connected?'传感器已连接':'等待传感器输入'}}</span><span class="gyro-state" :data-tone="calibrationTone" :title="calibrationError || calibrationText"><i/>{{calibrationError?'校准未完成':calibrationText}}</span></div>
    <div class="gyro-space-caption"><span>角速度 °/s</span><div class="gyro-rate-values"><slot name="rates"><span v-for="(axis,index) in ['X','Y','Z']" :key="axis">{{axis}} <b>{{rates[index].toFixed(1)}}</b></span></slot></div></div>
   </div>
  </div>

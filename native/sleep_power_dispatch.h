@@ -22,6 +22,9 @@ public:
         // Frozen at ingress, including wakes still awaiting delivery. Zero
         // means no earlier resume was observed by this process.
         Sequence precedingResumeSequence=0;
+        // Earlier callback suspend separated by a callback resume. Frozen
+        // before queuing: a wake after this receipt cannot split the pair.
+        Sequence resumedCallbackSuspend=0;
         explicit operator bool() const noexcept {return sequence!=0;}
     };
     enum class QueryDisposition { Candidate, ObserveOnly };
@@ -108,7 +111,11 @@ private:
         // No wraparound can turn an old receipt into a new delivery.
         if(!transition(type)||issued_==~Sequence{0})return {};
         const bool queryObserveOnly=!callback&&type==PBT_APMQUERYSUSPEND&&query==QueryDisposition::ObserveOnly;
-        const Receipt receipt{++issued_,tick,type,callback,fileTime100ns,queryObserveOnly,latestResumeBoundary_.sequence};
+        Receipt receipt{++issued_,tick,type,callback,fileTime100ns,queryObserveOnly,latestResumeBoundary_.sequence};
+        if(callback&&type==PBT_APMSUSPEND&&latestActualSuspend_.callback&&latestResumeBoundary_.callback&&
+           latestActualSuspend_.sequence<latestResumeBoundary_.sequence&&latestActualSuspend_.tick&&
+           latestActualSuspend_.tick<=latestResumeBoundary_.tick&&latestResumeBoundary_.tick<=tick)
+            receipt.resumedCallbackSuspend=latestActualSuspend_.sequence;
         auto& timing=timingFor(receipt.sequence);
         if(timing.receipt)++timingEvictions_;
         timing=Timing{};timing.receipt=receipt;

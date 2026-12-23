@@ -14,7 +14,7 @@ const mocks={
  'src/bridge/monitorNoticeHost.ts':`export function startMonitorNoticeHost(){return {ready(){},update(){},stop(){}}}`,
  'src/bridge/monitorGameLogo.ts':"export const subscribeMonitorGameLogo=()=>()=>{};",
  'src/bridge/ipc.ts':"export class IpcRemoteError extends Error {} export class IpcPostError extends Error {} export const isNativeRuntime=true;export const invoke=(command,args,options)=>globalThis.__hudHostTest.invoke(command,args,options);export function on(name,fn){const f=globalThis.__hudHostTest;const listeners=f.events.get(name)||new Set();f.events.set(name,listeners);listeners.add(fn);return ()=>listeners.delete(fn)}",
- 'src/bridge/settingsRepository.ts':"export function cachedBootStartupReceiptOwner(){return undefined}export async function loadSettings(){return structuredClone(globalThis.__hudHostTest.settings)}export async function updateSettings(edit){edit(globalThis.__hudHostTest.settings)}export async function readSettingsSection(name){const f=globalThis.__hudHostTest;f.settingsReads++;if(f.settingsReadFailures>0){--f.settingsReadFailures;throw Error('synthetic settings read failure')}const value=structuredClone(f.settings[name]||{});if(f.settingsReadGate){const wait=f.settingsReadGate;f.settingsReadGate=null;await wait}return value}export async function saveSettingsSection(name,patch){Object.assign(globalThis.__hudHostTest.settings[name],structuredClone(patch))}",
+ 'src/bridge/settingsRepository.ts':"export function cachedBootStartupReceiptOwner(){return undefined}export async function loadSettings(){return structuredClone(globalThis.__hudHostTest.settings)}export async function updateSettings(edit){edit(globalThis.__hudHostTest.settings)}export async function readSettingsSection(name,options){const f=globalThis.__hudHostTest;f.settingsReads++;if(f.sectionReader)return f.sectionReader(name,options);if(f.settingsReadFailures>0){--f.settingsReadFailures;throw Error('synthetic settings read failure')}const value=structuredClone(f.settings[name]||{});if(f.settingsReadGate){const wait=f.settingsReadGate;f.settingsReadGate=null;await wait}return value}export async function saveSettingsSection(name,patch){Object.assign(globalThis.__hudHostTest.settings[name],structuredClone(patch))}",
  'src/bridge/yeman.ts':`import {beginRtssOsdEnable} from './rtssOsdIntent';const f=()=>globalThis.__hudHostTest;export async function rtssRunning(){return f().rtss}export async function toggleRtss(show){if(!show)throw Error('RTSS must remain in background');++f().backendStarts;if(f().failRtssStart)throw Error('synthetic RTSS backend unavailable');f().rtss=show}export async function readRtssMonitorState(check){const layout=await readOverlayLayout();return {layout,visible:check?.(layout)===false?null:await monitorOn(layout)}};export async function readOverlayLayout(){return f().layout};export async function monitorOn(layout){return !!layout&&layout!=='Empty.ovl'&&f().osd!==false}export async function setOverlayLayout(v,_scale,current,_power,options){if(v!=='off')beginRtssOsdEnable();if(current&&!await current())throw Error('RTSS_OUTPUT_REQUEST_EXPIRED');if(options?.visibilityOnly)f().calls.push(['fixture.rtssHideOnly',current?.startupPower?.wire]);else f().rtssLoads.push(v);if(v==='off'&&f().rtssOffGate)await f().rtssOffGate;if(current&&!await current())throw Error('RTSS_OUTPUT_REQUEST_EXPIRED');if(options?.visibilityOnly){if(f().failRtssOff)throw Error('synthetic RTSS visibility save failure');f().osd=false;return {mode:'hidden'}}if(v==='off'?f().failRtssOff:f().failRtssLoad)throw Error('synthetic RTSS template save or readback failure');f().osd=v!=='off';f().layout=v==='off'?'Empty.ovl':({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[v];return {mode:f().rtss?'live':'saved'}}export async function readRtssZoom(){return 5}export async function detectCpuName(){return 'Fixture CPU'}`,
  'src/bridge/monitorData.ts':"const f=()=>globalThis.__hudHostTest;export function acquireMonitorDemand(){f().demand++;let closed=false;return()=>{if(!closed){closed=true;f().demand--}}}export async function readMonitorSnapshot(){f().reads++;return f().snapshot}export function subscribeMonitorSnapshot(fn){fn(f().snapshot);return ()=>{}}export const subscribeMonitorHudSnapshot=subscribeMonitorSnapshot;export function subscribeMonitorTdpState(fn){fn(null);return ()=>{}}export function acceptPublishedMonitorSnapshot(){}export function isOwnedMonitorDisplaySnapshot(){return false}",
  'src/bridge/deckyMirrorExtensions.ts':"export function registerDeckyMirrorExtension(ext){globalThis.__hudHostTest.extension=ext;return()=>{globalThis.__hudHostTest.extension=null}}",
@@ -1313,6 +1313,31 @@ try{
     assert.equal(host.inspect().recovery.retryAt,retryAt);assert.equal(f.native,null);
     await advance(999);assert.equal(f.settingsReads,1);
     await advance(1);assert.equal(f.settingsReads,2);assert(f.native);assert.equal(f.demand,1);assert.equal(timers.size,0);
+    // A failed backup commit must not arm the HUD or its alerts from the fallback.
+    host.stop();await flush(48);host=null;
+    const {compileSettingsConsumer,createSettingsFixture}=await import('./fixtures/settings_baseline.mjs');
+    const code=await compileSettingsConsumer(root);
+    const backup=await createSettingsFixture(code).repo.loadSettings({requireReady:true});
+    backup.rtss.monitorOutput=structuredClone(f.settings.rtss.monitorOutput);
+    const store=createSettingsFixture(code,'{broken',backup);
+    store.state.writeFailure=true;
+    const priorCreates=creates(),priorReads=f.settingsReads;
+    f.sectionReader=store.repo.readSettingsSection;
+    try{
+     await start();
+     assert.equal(store.repo.getSettingsRecoveryState().reason,'write-failed');
+     assert.equal(store.state.writes.length,0);
+     assert.equal(creates(),priorCreates,'uncommitted backup started the HUD');
+     assert.equal(f.demand,0);
+     assert.equal(host.inspect().recovery.settingsPending,true);
+     store.state.writeFailure=false;
+     await advance(999);assert.equal(f.settingsReads,priorReads+1);
+     await advance(1);await flush(128);
+     assert.equal(f.settingsReads,priorReads+2);
+     assert.equal(store.state.writes.length,1);
+     assert.equal(creates(),priorCreates+1);
+     assert.equal(f.demand,1);
+    }finally{delete f.sectionReader;}
    }else if(name==='create-retry'){
     f.createFailures=1;await start();assert.equal(creates(),1);assert.equal(f.native,null);
     for(let i=0;i<1000;i++)f.emit('deckySidebar.updated',{steamKnown:true,steamRunning:false});await flush(48);
@@ -1429,13 +1454,16 @@ try{
     publish('suspended',2,8,2);await flush(48);assert.equal(timers.size,0);
     publish('ready',2,8,3);await flush(48);assert.equal(f.settingsReads,2);
     await advance(1000);assert.equal(f.settingsReads,3);
-    const invoke=f.invoke;let release;const checked=[];
+    const invoke=f.invoke;let release;const checked=[],cpuReads=[],cpuChecks=[];
     const gate=new Promise(resolve=>{release=resolve});
     f.invoke=async(command,args,options)=>{
+     if(command==='sys.info')cpuReads.push(options?.signal);
      if(command==='power.lifecycle'){
       const settingsReads=f.settingsReads, created=creates();
       const receipt=await invoke(command,args,options);
-      checked.push({generation:receipt.generation,phase:receipt.phase,settingsReads,created});
+      // CPU metadata confirms sys.info with the same abort signal; it is not a HUD retry.
+      const metadata=options?.signal&&cpuReads.includes(options.signal);
+      (metadata?cpuChecks:checked).push({generation:receipt.generation,phase:receipt.phase,settingsReads,created});
       await gate;
       return receipt;
      }
@@ -1462,6 +1490,9 @@ try{
      if(restores)expectedChecks.push({generation:2,phase:'ready',settingsReads:5,created:1});
      if(name==='settings-wake-new-hold')expectedChecks.push({generation:3,phase:'suspended',settingsReads:4,created:0});
      assert.deepEqual(checked,expectedChecks,'settings recovery and carrier confirmation must stay bounded and observe a new hold');
+     const expectedCpu=name==='settings-wake-confirm'?[{generation:2,phase:'ready',settingsReads:5,created:1}]:[];
+     assert.equal(cpuReads.length,expectedCpu.length);
+     assert.deepEqual(cpuChecks,expectedCpu,'CPU name needs its own single matching publication check');
      if(name!=='settings-wake-new-hold')assert.equal(timers.size,0);
     }finally{release();f.invoke=invoke;await flush(48);}
    }else if(name.startsWith('settings-confirmed-')){

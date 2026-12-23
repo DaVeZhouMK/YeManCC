@@ -346,6 +346,20 @@ for (const action of ['crosshair','scale','template','visibility']) {
   }
   cases.push('First '+action+' edit after recovery keeps shared timing unless explicitly changed');
 }
+for(const bank of ['A','B'])for(const peer of ['game-focused','disabled']){
+  const prior=m.normalizeMonitorOutput({enabled:true,output:'ymcc',ymccTemplate:bank,ymccVisibility:'game-running'});
+  f.document.rtss.monitorOutput=prior;
+  const current=await m.readMonitorOutputPreferences();
+  const choice={key:'visibility',from:current.ymccVisibility,value:'always'};
+  const context=m.monitorHudChoiceContext(current);
+  f.document.rtss.monitorOutput=m.normalizeMonitorOutput({...prior,...(peer==='disabled'?{enabled:false}:{ymccVisibility:peer})});
+  const disk=JSON.stringify(f.document),writes=f.writes.length,events=published.length;
+  await assert.rejects(m.saveMonitorHudChoice(context,choice),/监控显示时机已变化/);
+  assert.equal(JSON.stringify(f.document),disk);
+  assert.equal(f.writes.length,writes);
+  assert.equal(published.length,events);
+  cases.push('Stale '+bank+' visibility cannot overwrite '+peer);
+}
 off();
 console.log('YMCC_HUD_CHOICE_RECEIPT_RESULT '+JSON.stringify({cases,storageWrites:f.writes.length,published:published.length}));
 console.log(`PASS ${cases.length} monitor HUD choice receipt cases`);

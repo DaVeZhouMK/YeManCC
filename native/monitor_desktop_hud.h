@@ -1181,9 +1181,8 @@ public:
    };
    const Json* appearance=&appearanceOf(*preferences);
    const auto presetLayout=appearance->value("layout",std::string{});
-   const bool steamOsBar=presetLayout=="steamOs";
-   huddrag::Position drag;drag.locked=steamOsBar||appearance->value("dragLocked",false);drag.revision=appearance->value("dragRevision",0ULL);
-   if(!steamOsBar&&appearance->contains("dragX")&&appearance->contains("dragY")&&(*appearance)["dragX"].is_number()&&(*appearance)["dragY"].is_number()){
+   huddrag::Position drag;drag.locked=appearance->value("dragLocked",false);drag.revision=appearance->value("dragRevision",0ULL);
+   if(appearance->contains("dragX")&&appearance->contains("dragY")&&(*appearance)["dragX"].is_number()&&(*appearance)["dragY"].is_number()){
      drag.x=(*appearance)["dragX"].get<double>();drag.y=(*appearance)["dragY"].get<double>();drag.placed=std::isfinite(drag.x)&&std::isfinite(drag.y)&&drag.x>=0&&drag.x<=1&&drag.y>=0&&drag.y<=1;
    }
    std::optional<Json> reentryPreferences;
