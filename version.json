@@ -1,9 +1,13 @@
 {
-  "version": "0.0.55",
-  "notes": "改进弱网升级、自动换路和断点续传，修复部分系统解压失败、旧配置干扰更新和手动升级被误拦截的问题。优化手柄、风扇控制和多语言界面。",
-  "sha256": "",
-  "publishedAt": "",
-  "package": "Packages/YeManCC.zip",
-  "releaseMode": "fast",
-  "fixtureValidation": "NOT_RUN"
+    "version":  "0.0.55",
+    "notes":  "改进弱网升级、自动换路和断点续传，修复部分系统解压失败、旧配置干扰更新和手动升级被误拦截的问题。优化手柄、风扇控制和多语言界面。",
+    "sha256":  "14905440FCC82A21F8753F8D3E148C76E113BB1A22E69B5700D08B977A0F0C7D",
+    "packageBytes":  118431510,
+    "publishedAt":  "2026-12-25",
+    "buildId":  "4902a05cba19d0a741262ebcfe000099a7a44fb49614d4af5ff3aed792311253",
+    "nativeSha256":  "d2c06227204920e64c42ac66876b864e7539aa3c96e3db22eb6654fe11a9fc67",
+    "pluginSha256":  "9660fdc7e579c2bc05089c894d273ac9e47c53082ee4b6c892682c8a725ccaf0",
+    "package":  "Packages/YeManCC.zip",
+    "releaseMode":  "fast",
+    "fixtureValidation":  "NOT_RUN"
 }
